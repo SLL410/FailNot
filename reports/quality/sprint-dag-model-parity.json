@@ -1,0 +1,85 @@
+{
+  "pass": true,
+  "checks": [
+    {
+      "token": 0,
+      "tensor": "hidden",
+      "bitwise_equal": true
+    },
+    {
+      "token": 0,
+      "tensor": "logits",
+      "bitwise_equal": true
+    },
+    {
+      "token": 1,
+      "tensor": "hidden",
+      "bitwise_equal": true
+    },
+    {
+      "token": 1,
+      "tensor": "logits",
+      "bitwise_equal": true
+    },
+    {
+      "token": 2,
+      "tensor": "hidden",
+      "bitwise_equal": true
+    },
+    {
+      "token": 2,
+      "tensor": "logits",
+      "bitwise_equal": true
+    },
+    {
+      "token": 3,
+      "tensor": "hidden",
+      "bitwise_equal": true
+    },
+    {
+      "token": 3,
+      "tensor": "logits",
+      "bitwise_equal": true
+    },
+    {
+      "token": 4,
+      "tensor": "hidden",
+      "bitwise_equal": true
+    },
+    {
+      "token": 4,
+      "tensor": "logits",
+      "bitwise_equal": true
+    },
+    {
+      "token": 5,
+      "tensor": "hidden",
+      "bitwise_equal": true
+    },
+    {
+      "token": 5,
+      "tensor": "logits",
+      "bitwise_equal": true
+    },
+    {
+      "token": 6,
+      "tensor": "hidden",
+      "bitwise_equal": true
+    },
+    {
+      "token": 6,
+      "tensor": "logits",
+      "bitwise_equal": true
+    },
+    {
+      "token": 7,
+      "tensor": "hidden",
+      "bitwise_equal": true
+    },
+    {
+      "token": 7,
+      "tensor": "logits",
+      "bitwise_equal": true
+    }
+  ]
+}

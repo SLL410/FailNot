@@ -1,0 +1,15 @@
+PASS GQA host validation
+PASS GQA batch=2 position=12003 splits=32 scratch_bitwise=true output_bitwise=true reversed_offsets=true
+{"evidence":"synthetic_GQA","batch":2,"position":12003,"splits":32,"trials":5,"iterations":16,"baseline_ms":0.307130814,"candidate_ms":0.543791056,"speedup":0.564795613,"baseline_samples_ms":[0.305960566,0.307130814,0.314240813,0.306870997,0.312558562],"candidate_samples_ms":[0.543791056,0.52479887,0.546511829,0.536654294,0.547549486],"model_gate":"NOT_RUN"}
+PASS GQA batch=2 position=19007 splits=32 scratch_bitwise=true output_bitwise=true reversed_offsets=true
+{"evidence":"synthetic_GQA","batch":2,"position":19007,"splits":32,"trials":5,"iterations":16,"baseline_ms":0.515447617,"candidate_ms":0.850164235,"speedup":0.606291831,"baseline_samples_ms":[0.561297894,0.50268507,0.51654011,0.504665017,0.515447617],"candidate_samples_ms":[0.837306738,0.843814373,0.869216919,0.850164235,0.869694293],"model_gate":"NOT_RUN"}
+PASS GQA batch=1 position=17 splits=32 scratch_bitwise=true output_bitwise=true reversed_offsets=true
+PASS GQA batch=3 position=17 splits=32 scratch_bitwise=true output_bitwise=true reversed_offsets=true
+PASS GQA batch=4 position=17 splits=32 scratch_bitwise=true output_bitwise=true reversed_offsets=true
+PASS GQA batch=2 position=12003 splits=64 scratch_bitwise=true output_bitwise=true reversed_offsets=true
+{"evidence":"synthetic_GQA","batch":2,"position":12003,"splits":64,"trials":5,"iterations":16,"baseline_ms":0.261181325,"candidate_ms":0.323479176,"speedup":0.807413101,"baseline_samples_ms":[0.333756685,0.251626253,0.269801378,0.261181325,0.261093825],"candidate_samples_ms":[0.354688615,0.31964913,0.312364072,0.326511681,0.323479176],"model_gate":"NOT_RUN"}
+PASS GQA batch=2 position=19007 splits=64 scratch_bitwise=true output_bitwise=true reversed_offsets=true
+{"evidence":"synthetic_GQA","batch":2,"position":19007,"splits":64,"trials":5,"iterations":16,"baseline_ms":0.420467257,"candidate_ms":0.51368022,"speedup":0.818538904,"baseline_samples_ms":[0.468067497,0.416567236,0.420467257,0.41707474,0.421662301],"candidate_samples_ms":[0.502065182,0.489097625,0.51368022,0.514820278,0.522152603],"model_gate":"NOT_RUN"}
+PASS GQA batch=1 position=17 splits=64 scratch_bitwise=true output_bitwise=true reversed_offsets=true
+PASS GQA batch=3 position=17 splits=64 scratch_bitwise=true output_bitwise=true reversed_offsets=true
+PASS GQA batch=4 position=17 splits=64 scratch_bitwise=true output_bitwise=true reversed_offsets=true

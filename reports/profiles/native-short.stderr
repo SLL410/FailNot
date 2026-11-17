@@ -1,0 +1,17 @@
+W1117 17:36:55.486379   90375 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001933 sec
+W1117 17:36:55.486649   90375 simple_timer.cpp:55] [rocprofv3] 'build/g4_infer --model gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --sessions 1 --context 64 --diagnostic profile-short --tokens 2,100 --max-output 4' ::     0.000000 sec
+W1117 17:36:55.498722   90375 tool.cpp:3776] HIP (runtime) version 7.17.0 initialized (instance=0)
+W1117 17:36:55.504180   90375 tool.cpp:3776] HSA version 1.21.0 initialized (instance=0)
+W1117 17:36:55.510581   90375 queue_controller.cpp:221] [queue-intercept] replacing hsa_amd_queue_create queue with a system-memory InterceptQueue for agent 103608122324496; priority and CU mask from the descriptor are not preserved
+W1117 17:36:56.367958   90375 simple_timer.cpp:55] [rocprofv3] 'build/g4_infer --model gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --sessions 1 --context 64 --diagnostic profile-short --tokens 2,100 --max-output 4' ::     0.881309 sec
+E1117 17:36:56.391843   90375 output_stream.cpp:110] Opened result file: reports/profiles/native-short/native-short_kernel_stats.csv
+E1117 17:36:56.391997   90375 output_stream.cpp:110] Opened result file: reports/profiles/native-short/native-short_kernel_trace.csv
+E1117 17:36:56.415110   90375 output_stream.cpp:110] Opened result file: reports/profiles/native-short/native-short_hip_api_stats.csv
+E1117 17:36:56.415247   90375 output_stream.cpp:110] Opened result file: reports/profiles/native-short/native-short_hip_api_trace.csv
+E1117 17:36:56.434728   90375 output_stream.cpp:110] Opened result file: reports/profiles/native-short/native-short_memory_allocation_stats.csv
+E1117 17:36:56.434866   90375 output_stream.cpp:110] Opened result file: reports/profiles/native-short/native-short_memory_allocation_trace.csv
+E1117 17:36:56.437502   90375 output_stream.cpp:110] Opened result file: reports/profiles/native-short/native-short_agent_info.csv
+E1117 17:36:56.437600   90375 output_stream.cpp:110] Opened result file: reports/profiles/native-short/native-short_domain_stats.csv
+W1117 17:36:56.440033   90375 simple_timer.cpp:55] [rocprofv3] output generation ::     0.070018 sec
+W1117 17:36:56.440081   90375 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.070115 sec
+W1117 17:36:56.440282   90390 tool.cpp:4682] [PPID=90373][PID=90375][TID=90390][signal_finalization_worker] rocprofv3 finalizing after signal 0...

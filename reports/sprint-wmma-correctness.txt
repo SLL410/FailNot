@@ -1,0 +1,38 @@
+PASS host API validation, canonical Q4 decoder, exact weight splits=1015808; GPU=NOT_RUN
+PASS dense N=1 M=35 K=64 E=1 precision=fp16 checked=35 max_abs=0.00248306 relative_l2=0.000231355
+PASS dense N=1 M=35 K=64 E=1 precision=dual_half checked=35 max_abs=2.8866e-06 relative_l2=2.46402e-07
+PASS dense N=15 M=35 K=64 E=1 precision=fp16 checked=525 max_abs=0.00321944 relative_l2=0.000176188
+PASS dense N=15 M=35 K=64 E=1 precision=dual_half checked=525 max_abs=5.55622e-06 relative_l2=2.19745e-07
+PASS dense N=16 M=35 K=64 E=1 precision=fp16 checked=560 max_abs=0.00293132 relative_l2=0.000167543
+PASS dense N=16 M=35 K=64 E=1 precision=dual_half checked=560 max_abs=5.69883e-06 relative_l2=2.05986e-07
+PASS dense N=17 M=35 K=64 E=1 precision=fp16 checked=595 max_abs=0.00403013 relative_l2=0.000197437
+PASS dense N=17 M=35 K=64 E=1 precision=dual_half checked=595 max_abs=5.10475e-06 relative_l2=2.0434e-07
+PASS dense N=31 M=35 K=64 E=1 precision=fp16 checked=1085 max_abs=0.00387125 relative_l2=0.000204953
+PASS dense N=31 M=35 K=64 E=1 precision=dual_half checked=1085 max_abs=5.5324e-06 relative_l2=2.29504e-07
+PASS dense N=32 M=35 K=64 E=1 precision=fp16 checked=1120 max_abs=0.00462196 relative_l2=0.000178951
+PASS dense N=32 M=35 K=64 E=1 precision=dual_half checked=1120 max_abs=1.15704e-05 relative_l2=2.35846e-07
+PASS dense N=33 M=35 K=64 E=1 precision=fp16 checked=1155 max_abs=0.00376322 relative_l2=0.000181164
+PASS dense N=33 M=35 K=64 E=1 precision=dual_half checked=1155 max_abs=5.60655e-06 relative_l2=2.08405e-07
+PASS dense N=128 M=35 K=64 E=1 precision=fp16 checked=4480 max_abs=0.00434531 relative_l2=0.000191122
+PASS dense N=128 M=35 K=64 E=1 precision=dual_half checked=4480 max_abs=9.39315e-06 relative_l2=2.29651e-07
+PASS dense N=512 M=35 K=64 E=1 precision=fp16 checked=8192 max_abs=0.00481386 relative_l2=0.000182686
+PASS dense N=512 M=35 K=64 E=1 precision=dual_half checked=8192 max_abs=1.01251e-05 relative_l2=2.19973e-07
+PASS shared N=33 M=37 K=96 E=17 precision=fp16 checked=8192 max_abs=0.0046729 relative_l2=0.000178026
+PASS shared N=33 M=37 K=96 E=17 precision=dual_half checked=8192 max_abs=1.18277e-05 relative_l2=3.07398e-07
+PASS routed N=33 M=37 K=96 E=17 precision=fp16 checked=8192 max_abs=0.00555305 relative_l2=0.000185995
+PASS routed N=33 M=37 K=96 E=17 precision=dual_half checked=8192 max_abs=1.63464e-05 relative_l2=3.07321e-07
+PASS shared N=33 M=37 K=96 E=17 precision=fp16 checked=8192 max_abs=0.00493416 relative_l2=0.000180575
+PASS shared N=33 M=37 K=96 E=17 precision=dual_half checked=8192 max_abs=8.59161e-06 relative_l2=3.16513e-07
+PASS routed N=33 M=37 K=96 E=17 precision=fp16 checked=8192 max_abs=0.00556698 relative_l2=0.000181089
+PASS routed N=33 M=37 K=96 E=17 precision=dual_half checked=8192 max_abs=1.35239e-05 relative_l2=3.08661e-07
+PASS shared N=33 M=37 K=96 E=17 precision=fp16 checked=8192 max_abs=0.0051155 relative_l2=0.000175442
+PASS shared N=33 M=37 K=96 E=17 precision=dual_half checked=8192 max_abs=9.02381e-06 relative_l2=3.09221e-07
+PASS routed N=33 M=37 K=96 E=17 precision=fp16 checked=8192 max_abs=0.00514481 relative_l2=0.00018741
+PASS routed N=33 M=37 K=96 E=17 precision=dual_half checked=8192 max_abs=1.21946e-05 relative_l2=3.12752e-07
+PASS shared N=512 M=17 K=32 E=256 precision=fp16 checked=8192 max_abs=0.00446309 relative_l2=0.000187975
+PASS shared N=512 M=17 K=32 E=256 precision=dual_half checked=8192 max_abs=5.1781e-06 relative_l2=1.33998e-07
+PASS routed N=17 M=33 K=32 E=1 precision=fp16 checked=561 max_abs=0.0025553 relative_l2=0.000184743
+PASS routed N=17 M=33 K=32 E=1 precision=dual_half checked=561 max_abs=3.40042e-06 relative_l2=1.36233e-07
+PASS shared N=128 M=1408 K=2816 E=128 precision=fp16 checked=8192 max_abs=0.024006 relative_l2=0.000188165
+numerical failure max_abs=0.00102347 relative_l2=8.57612e-06 scaled_max=0.725238
+Q4 WMMA numerical gate failed

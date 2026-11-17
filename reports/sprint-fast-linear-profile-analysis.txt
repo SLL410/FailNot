@@ -1,0 +1,53 @@
+Native Q4 GEMV profile breakdown; CPU-only analysis, no new GPU work.
+Input: reports/profiles/sprint-fast1/decode-summary.json and fast1_kernel_trace.csv.
+Scope: last 32 decode tokens, profiling overhead included; user reports independent full-model 111 tok/s at P512.
+The unprofiled 111 tok/s and profiled kernel times are distinct measurements.
+Shape reconstruction: 266 packed_gemv dispatches/token; every grid X/Y and <1>/<4> variant validated for all 32 tokens against src/model.cpp projection order.
+Columns/operation labels are inferred from that validated order; trace does not capture kernel argument values.
+Q4 GEMV: 3.261520875 ms/token, 266 calls/token, logical selected weight bytes 2143696896 (1.996473312 GiB/token).
+Q4 share of summed profiled kernel time: 42.830285%; all profiled kernel time: 7.614987562 ms/token.
+Effective bandwidth is logical weight bytes / elapsed kernel time, NOT measured DRAM traffic.
+It excludes activation/output traffic and cache reuse; timestamps include device kernel execution and profiling effects, not host launch latency.
+
+shape rows cols selected calls/token ms/token effective_GB/s Q4_share
+expert_gate_up 1408 2816 8 30 0.729075406 734.170 22.353848%
+expert_down 2816 704 8 30 0.481205719 556.171 14.754028%
+outputhead 262144 2816 1 1 0.471581656 880.518 14.458950%
+local_q 4096 2816 1 25 0.275637937 588.459 8.451209%
+local_out 2816 4096 1 25 0.267574313 606.193 8.203974%
+shared_up 2112 2816 1 30 0.177815500 564.418 5.451920%
+shared_down 2816 2112 1 30 0.174553969 574.964 5.351919%
+shared_gate 2112 2816 1 30 0.172249656 582.656 5.281268%
+local_v 2048 2816 1 25 0.140895125 575.611 4.319921%
+local_k 2048 2816 1 25 0.140174688 578.570 4.297832%
+global_out 2816 8192 1 5 0.116869625 555.154 3.583286%
+global_q 8192 2816 1 5 0.090465344 717.188 2.773717%
+global_k 1024 2816 1 5 0.023421938 346.260 0.718129%
+
+Head: 19.370094% of logical Q4 weight bytes; 14.458950% of Q4 time; 6.192809% of profiled kernel time.
+Head measurement: 471.582 us, observed range 470.289..472.649 us across 32 dispatches.
+A 1.2x head speedup would require 1056.621 GB/s logical streaming rate.
+Source for nominal 960 GB/s: https://www.amd.com/en/products/specifications/graphics.html .
+Uncached 960 GB/s streaming model gives Q4 floor 2.233017600 ms/token, vs measured 3.261520875 ms/token; it is an assumption, not a hard hardware bound.
+Even ideal streaming leaves 1.028503275 ms/token potential Q4 savings before fixed kernel/math/other-traffic costs; real layout gains would be a fraction.
+A 1.2x speedup of ALL Q4 kernels saves 0.543586813 profiled ms/token; this is not a prediction of whole-model speedup.
+
+Most actionable observations:
+1. Output head is already near nominal streaming bandwidth. It is not one-third of current weight reads in this trace: it is 19.37%.
+2. Expert gate/up is the largest Q4 category (0.729 ms/token); effective selected-weight rate 734 GB/s. It has 30 calls/token with 8 selected experts each.
+3. Expert down (0.481 ms/token, 556 GB/s) has more apparent headroom, but shorter cols=704, four-row accumulation/reduction, and fixed kernel costs confound a DRAM interpretation.
+4. Global output 2816x8192 (23.374 us/call) was absent from the initial 2816x4096 attention_out microbenchmark. It should be represented if a further matched stable benchmark is warranted.
+5. Profile also spends 1.430 ms/token in 331 norm calls and about 1.993 ms/token in attention including merges; linear-layout work alone cannot be assumed to deliver <=5 ms decode.
+
+Repack decision: STOP_UNJUSTIFIED, not a measured NO_IMPROVEMENT result.
+An exact scale/payload split retains 18 bytes/block and still needs one scale plus one packed payload load per lane. Current assembly already has native 32-bit payload loads.
+The previous CPU sector-address model can improve instruction request patterns, but existing scale/payload lines overlap in cache; it cannot establish a >=20% kernel speedup.
+No DRAM/cache hardware counters are present in this trace, so the bandwidth gap cannot be attributed to alignment.
+No new repack API or source changes. Current packed4/default expert-down rows4 selection remains.
+New repack GPU correctness/performance: NOT_RUN. No GPU launched during this analysis.
+
+SHA256 inputs at analysis time:
+20605d314654e3c8a01a539387c6f204be0dd5ebb27230ef48e515ee691c0b8e reports/profiles/sprint-fast1/decode-summary.json
+698fd299efb4f58689f728e3100f26ed48b540e79546e5f2acf138a6d9d39efd reports/profiles/sprint-fast1/fast1_kernel_trace.csv
+7cd0a1f26baa5b97a9f22e1e9621c3b1b39000a02010a07fea1ff9970a59f043 src/model.cpp
+6725a6ab964ad96851f2a081264ea1ed3112d38be1aa880af9a2c4f9af7a206c src/fast_linear.hip

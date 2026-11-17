@@ -1,0 +1,16 @@
+{
+  "gpu_released": true,
+  "correctness": "PASS_REPAIR1",
+  "correctness_report": "reports/sprint-wmma-correctness-repair1.txt",
+  "original_failure_preserved": "reports/sprint-wmma-correctness.txt",
+  "repair": [
+    "activation residual scaled by 256",
+    "32-K WMMA partials summed in FP32",
+    "sticky external route status"
+  ],
+  "thresholds_changed": false,
+  "causal_isolation": "UNRESOLVED: residual scaling and bounded accumulation changed together",
+  "model_gate": "NOT_RUN",
+  "speed_targets": "NOT_RUN",
+  "next_priority": "Use grouped WMMA at N512; preserve rocBLAS dense; profile/tune larger tiles and staging before changing arithmetic"
+}

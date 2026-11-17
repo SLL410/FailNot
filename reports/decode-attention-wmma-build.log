@@ -1,0 +1,10 @@
+-- HIP: Using hipcc from relative path: /opt/gemma4-rocm10.2/.venv/lib/python3.12/site-packages/_rocm_sdk_devel/bin/hipcc
+-- HIP_PLATFORM using hip_HIPCONFIG_EXECUTABLE: amd
+-- HIP: Using hipcc from relative path: /opt/gemma4-rocm10.2/.venv/lib/python3.12/site-packages/_rocm_sdk_devel/bin/hipcc
+-- Configuring done (0.0s)
+-- Generating done (0.0s)
+-- Build files have been written to: /home/user/바탕화면/gemma4-optimize/build
+[1/4] Building HIP object CMakeFiles/decode_attention_wmma_test.dir/tests/decode_attention_wmma_test.hip.o
+[2/4] Building HIP object CMakeFiles/g4_decode_attention_wmma.dir/src/decode_attention_wmma.hip.o
+[3/4] Linking HIP static library libg4_decode_attention_wmma.a
+[4/4] Linking HIP executable decode_attention_wmma_test

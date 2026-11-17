@@ -1,0 +1,45 @@
+Internal ctest changing into directory: /home/user/바탕화면/gemma4-optimize/build
+Test project /home/user/바탕화면/gemma4-optimize/build
+      Start  1: gguf
+ 1/15 Test  #1: gguf .............................   Passed    0.01 sec
+      Start  2: scheduler
+ 2/15 Test  #2: scheduler ........................   Passed    0.00 sec
+      Start  3: memory
+ 3/15 Test  #3: memory ...........................***Skipped   0.00 sec
+      Start  4: local_gguf
+ 4/15 Test  #4: local_gguf .......................   Passed    0.03 sec
+      Start  5: local_memory
+ 5/15 Test  #5: local_memory .....................   Passed    0.01 sec
+      Start  6: local_tokenizer
+ 6/15 Test  #6: local_tokenizer ..................   Passed    0.16 sec
+      Start  7: fast_linear
+ 7/15 Test  #7: fast_linear ......................   Passed    1.89 sec
+      Start  8: fast_misc
+ 8/15 Test  #8: fast_misc ........................   Passed    2.07 sec
+      Start  9: kernels
+ 9/15 Test  #9: kernels ..........................   Passed    0.28 sec
+      Start 10: batch_kernels
+10/15 Test #10: batch_kernels ....................   Passed    0.14 sec
+      Start 11: prefill_kernels
+11/15 Test #11: prefill_kernels ..................   Passed    0.70 sec
+      Start 12: local_model_batch_contract
+12/15 Test #12: local_model_batch_contract .......   Passed    0.07 sec
+      Start 13: local_model_prefill_contract
+13/15 Test #13: local_model_prefill_contract .....***Failed    0.07 sec
+model_prefill FAIL: prefill workspace accounting
+
+      Start 14: blas
+14/15 Test #14: blas .............................   Passed    0.42 sec
+      Start 15: local_model_contract
+15/15 Test #15: local_model_contract .............   Passed    0.07 sec
+
+93% tests passed, 1 tests failed out of 15
+
+Total Test time (real) =   5.94 sec
+
+The following tests did not run:
+	  3 - memory (Skipped)
+
+The following tests FAILED:
+	 13 - local_model_prefill_contract (Failed)
+Errors while running CTest

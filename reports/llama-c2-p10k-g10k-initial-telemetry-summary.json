@@ -1,0 +1,25 @@
+{
+  "samples": 241,
+  "active_samples": 222,
+  "scope": "initial upstream C2 comparison; workload boundaries not separated",
+  "core_hz": {
+    "min": 2612000000,
+    "median": 3043000000.0,
+    "max": 3111000000
+  },
+  "power_uw": {
+    "min": 227000000,
+    "median": 302000000.0,
+    "max": 310000000
+  },
+  "temperature_mc": {
+    "min": 55000,
+    "median": 66000.0,
+    "max": 70000
+  },
+  "gpu_busy_percent": {
+    "min": 96,
+    "median": 99.0,
+    "max": 100
+  }
+}

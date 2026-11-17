@@ -1,0 +1,187 @@
+{
+  "scope": "instrumented real model batch correctness test, includes serial reference work; not benchmark speed",
+  "kernel_statistics": [
+    {
+      "Name": "g4::gpu::(anonymous namespace)::mv_wave32(unsigned char const*, float const*, float*, int, int, int const*, int, bool)",
+      "Calls": "12756",
+      "TotalDurationNs": "362316051",
+      "AverageNs": "28403.578786",
+      "Percentage": "61.39",
+      "MinNs": "10760",
+      "MaxNs": "4108556",
+      "StdDev": "89966.786752"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::norm(float const*, float const*, float*, int, float)",
+      "Calls": "15876",
+      "TotalDurationNs": "77061358",
+      "AverageNs": "4853.953011",
+      "Percentage": "13.06",
+      "MinNs": "1560",
+      "MaxNs": "144002",
+      "StdDev": "2213.231162"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::routing(float const*, int, int*, float*)",
+      "Calls": "1440",
+      "TotalDurationNs": "65221898",
+      "AverageNs": "45292.984722",
+      "Percentage": "11.05",
+      "MinNs": "43561",
+      "MaxNs": "54760",
+      "StdDev": "1357.563874"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::elt(float const*, float const*, float*, unsigned long, float, int)",
+      "Calls": "19608",
+      "TotalDurationNs": "29124369",
+      "AverageNs": "1485.330936",
+      "Percentage": "4.93",
+      "MinNs": "1120",
+      "MaxNs": "7160",
+      "StdDev": "499.631178"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::rope(float const*, float*, int, int, unsigned int, double, float const*)",
+      "Calls": "2640",
+      "TotalDurationNs": "12420449",
+      "AverageNs": "4704.715530",
+      "Percentage": "2.10",
+      "MinNs": "3920",
+      "MaxNs": "9880",
+      "StdDev": "1199.052649"
+    },
+    {
+      "Name": "void g4::gpu::(anonymous namespace)::maximum<true>(float const*, int, int*, float*, float)",
+      "Calls": "36",
+      "TotalDurationNs": "12130184",
+      "AverageNs": "336949.555556",
+      "Percentage": "2.06",
+      "MinNs": "325483",
+      "MaxNs": "390843",
+      "StdDev": "16025.108350"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::mv(void const*, float const*, float*, int, int, bool, int const*, int, bool)",
+      "Calls": "1440",
+      "TotalDurationNs": "7347295",
+      "AverageNs": "5102.288194",
+      "Percentage": "1.24",
+      "MinNs": "4600",
+      "MaxNs": "10000",
+      "StdDev": "591.498630"
+    },
+    {
+      "Name": "void g4::gpu::(anonymous namespace)::att_partial<__half>(float const*, __half const*, __half const*, float*, g4::gpu::Attention, int)",
+      "Calls": "1800",
+      "TotalDurationNs": "6910399",
+      "AverageNs": "3839.110556",
+      "Percentage": "1.17",
+      "MinNs": "1920",
+      "MaxNs": "10480",
+      "StdDev": "1735.240290"
+    },
+    {
+      "Name": "__amd_rocclr_copyBuffer",
+      "Calls": "646",
+      "TotalDurationNs": "3019343",
+      "AverageNs": "4673.905573",
+      "Percentage": "0.5116",
+      "MinNs": "1160",
+      "MaxNs": "21880",
+      "StdDev": "3555.961796"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::att_merge(float const*, float*, int, int)",
+      "Calls": "1800",
+      "TotalDurationNs": "3004064",
+      "AverageNs": "1668.924444",
+      "Percentage": "0.5090",
+      "MinNs": "1320",
+      "MaxNs": "7120",
+      "StdDev": "793.545902"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::reduce_ex(float const*, float const*, float*, int, int)",
+      "Calls": "1440",
+      "TotalDurationNs": "2985618",
+      "AverageNs": "2073.345833",
+      "Percentage": "0.5059",
+      "MinNs": "1760",
+      "MaxNs": "2880",
+      "StdDev": "168.616695"
+    },
+    {
+      "Name": "void g4::gpu::(anonymous namespace)::copykv<__half>(float const*, float const*, __half*, __half*, int, int, int, unsigned int)",
+      "Calls": "1800",
+      "TotalDurationNs": "2528302",
+      "AverageNs": "1404.612222",
+      "Percentage": "0.4284",
+      "MinNs": "1200",
+      "MaxNs": "6520",
+      "StdDev": "518.357505"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::gather_scale(float const*, float const*, int const*, float*, int, int)",
+      "Calls": "1440",
+      "TotalDurationNs": "2322376",
+      "AverageNs": "1612.761111",
+      "Percentage": "0.3935",
+      "MinNs": "1400",
+      "MaxNs": "6600",
+      "StdDev": "358.894215"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::scale_ptr(float const*, float const*, float*, unsigned long)",
+      "Calls": "1440",
+      "TotalDurationNs": "1970975",
+      "AverageNs": "1368.732639",
+      "Percentage": "0.3340",
+      "MinNs": "1240",
+      "MaxNs": "2000",
+      "StdDev": "90.103647"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::rope(float const*, float*, int, int, unsigned int const*, double, float const*)",
+      "Calls": "240",
+      "TotalDurationNs": "1514770",
+      "AverageNs": "6311.541667",
+      "Percentage": "0.2567",
+      "MinNs": "4080",
+      "MaxNs": "12640",
+      "StdDev": "2182.101133"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::gelu_rows(float const*, float*, int)",
+      "Calls": "120",
+      "TotalDurationNs": "200883",
+      "AverageNs": "1674.025000",
+      "Percentage": "0.0340",
+      "MinNs": "1440",
+      "MaxNs": "5480",
+      "StdDev": "466.948965"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::emb(unsigned char const*, float*, int, unsigned int)",
+      "Calls": "44",
+      "TotalDurationNs": "102361",
+      "AverageNs": "2326.386364",
+      "Percentage": "0.0173",
+      "MinNs": "1320",
+      "MaxNs": "10480",
+      "StdDev": "1850.969114"
+    },
+    {
+      "Name": "g4::gpu::(anonymous namespace)::emb(unsigned char const*, unsigned int const*, float*, int, int)",
+      "Calls": "4",
+      "TotalDurationNs": "9360",
+      "AverageNs": "2340.000000",
+      "Percentage": "1.586e-03",
+      "MinNs": "1680",
+      "MaxNs": "3080",
+      "StdDev": "600.888231"
+    }
+  ],
+  "dispatch_backend": "wave32",
+  "batch_validation": "C4, FP16, max_abs0"
+}

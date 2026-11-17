@@ -1,0 +1,3 @@
+{"kind":"inspection","weight_bytes":14233229824,"kv_bytes":14417920,"workspace_bytes":1396224,"required_bytes":14517479424,"context":64,"sessions":1,"kv_format":"f16","diagnostic":"corrected-expert-order"}
+{"kind":"backend_dispatch","backend":"reference","kv_format":"f16","prefill_backend":"sequential","prefill_chunk":128,"diagnostic":"corrected-expert-order"}
+{"kind":"diagnostic_layer_dump","steps":2,"format":"little_endian_f32","logits":"after_softcap","intermediate_logits_computed":true,"reference_gate":"NOT_RUN"}

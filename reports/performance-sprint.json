@@ -1,0 +1,85 @@
+{
+  "goal_elapsed_start_s": 7095,
+  "goal_elapsed_deadline_s": 14295,
+  "started_utc": "2026-11-17T09:59:11Z",
+  "targets": {
+    "prefill_tokens_s": 4000,
+    "single_session_decode_tokens_s": 200,
+    "two_session_aggregate_decode_tokens_s": 350
+  },
+  "first_workload": {
+    "concurrency": 1,
+    "prompt_tokens": 512,
+    "decode_tokens": 128,
+    "context": 1024
+  },
+  "second_workload": {
+    "concurrency": 1,
+    "prompt_tokens": 4096,
+    "decode_tokens": 128,
+    "context": 8192
+  },
+  "status": "SPEED_TARGETS_NOT_MET_AT_P10000_G10000",
+  "draft_enabled": false,
+  "priority": "single_user_decode_first",
+  "first_decode_200_observation": {
+    "goal_elapsed_s": 11396,
+    "sprint_elapsed_s": 4301,
+    "source": "reports/sprint-decode12.jsonl",
+    "trials": 5,
+    "median_tokens_s": 200.63969200603438,
+    "minimum_tokens_s": 200.43581918935922,
+    "prompt_tokens": 512,
+    "generated_tokens": 128,
+    "context": 1024,
+    "eos_suppressed": true,
+    "draft_enabled": false,
+    "scope": "short-workload speed only; no quality/capacity/long-context pass"
+  },
+  "decode_512_output_observation": {
+    "goal_elapsed_s": 12151,
+    "sprint_elapsed_s": 5056,
+    "source": "reports/sprint-decode14-g512.jsonl",
+    "trials": 5,
+    "median_tokens_s": 204.9558584366011,
+    "minimum_tokens_s": 204.7157588101592,
+    "prompt_tokens": 512,
+    "generated_tokens": 512,
+    "context": 2048,
+    "eos_suppressed": true,
+    "draft_enabled": false,
+    "scope": "P512/G512 workload speed only; no long-context, quality or capacity pass"
+  },
+  "acceptance_workload": {
+    "prompt_tokens_per_session": 10000,
+    "generated_tokens_per_session": 10000,
+    "concurrency": [
+      1,
+      2
+    ],
+    "context": 32768,
+    "source": "Latest explicit user instruction",
+    "eos_suppressed": true,
+    "draft_enabled": false,
+    "short_context_results_are_not_acceptance": true
+  },
+  "c2_extension": {
+    "authorized_utc": "2026-11-17T12:01:07Z",
+    "goal_elapsed_start_s": 14110,
+    "goal_elapsed_deadline_s": 15910,
+    "duration_seconds": 1800,
+    "target_aggregate_tokens_s": 350,
+    "concurrency": 2,
+    "prompt_tokens_per_session": 10000,
+    "generated_tokens_per_session": 10000,
+    "priority": "decode_only_for_this_extension",
+    "status": "FAILED_TARGET",
+    "completed_by_goal_elapsed_s": 15880,
+    "trials": 5,
+    "median_aggregate_tokens_s": 223.318268996111,
+    "minimum_aggregate_tokens_s": 222.7818554314078,
+    "evidence": "reports/sprint-c2-final-p10k-g10k.jsonl",
+    "summary": "reports/sprint-p10k-g10k-final-summary.json",
+    "quality_or_capacity_pass": false
+  }
+}

@@ -1,0 +1,190 @@
+{
+  "started_utc": "2026-11-17T10:31:20.949006+00:00",
+  "finished_utc": "2026-11-17T10:31:26.493614+00:00",
+  "scope": "same executable same build five-trial scalar vs experimental dual-half WMMA; ordinary host launches",
+  "results": [
+    {
+      "backend": "scalar",
+      "dim": 256,
+      "context_at_first_query": 512,
+      "position_upper_bound": 639,
+      "queries": 128,
+      "query_heads": 16,
+      "kv_heads": 8,
+      "window": 1024,
+      "oracle": "PASS",
+      "five_trial_us": [
+        643.938,
+        457.586,
+        502.941,
+        509.872,
+        512.596
+      ],
+      "median_us": 509.872
+    },
+    {
+      "backend": "wmma",
+      "dim": 256,
+      "context_at_first_query": 512,
+      "position_upper_bound": 639,
+      "queries": 128,
+      "query_heads": 16,
+      "kv_heads": 8,
+      "window": 1024,
+      "oracle": "PASS",
+      "five_trial_us": [
+        479.185,
+        308.693,
+        241.095,
+        229.707,
+        230.255
+      ],
+      "median_us": 241.095
+    },
+    {
+      "backend": "scalar",
+      "dim": 256,
+      "context_at_first_query": 4096,
+      "position_upper_bound": 4223,
+      "queries": 128,
+      "query_heads": 16,
+      "kv_heads": 8,
+      "window": 1024,
+      "oracle": "PASS",
+      "five_trial_us": [
+        1043.209,
+        1072.925,
+        1103.116,
+        1101.296,
+        1073.432
+      ],
+      "median_us": 1073.432
+    },
+    {
+      "backend": "wmma",
+      "dim": 256,
+      "context_at_first_query": 4096,
+      "position_upper_bound": 4223,
+      "queries": 128,
+      "query_heads": 16,
+      "kv_heads": 8,
+      "window": 1024,
+      "oracle": "PASS",
+      "five_trial_us": [
+        616.238,
+        370.744,
+        352.344,
+        359.076,
+        374.54
+      ],
+      "median_us": 370.744
+    },
+    {
+      "backend": "scalar",
+      "dim": 512,
+      "context_at_first_query": 512,
+      "position_upper_bound": 639,
+      "queries": 128,
+      "query_heads": 16,
+      "kv_heads": 2,
+      "window": 0,
+      "oracle": "PASS",
+      "five_trial_us": [
+        629.51,
+        535.156,
+        532.001,
+        537.489,
+        559.44
+      ],
+      "median_us": 537.489
+    },
+    {
+      "backend": "wmma",
+      "dim": 512,
+      "context_at_first_query": 512,
+      "position_upper_bound": 639,
+      "queries": 128,
+      "query_heads": 16,
+      "kv_heads": 2,
+      "window": 0,
+      "oracle": "PASS",
+      "five_trial_us": [
+        526.632,
+        307.341,
+        286.306,
+        288.254,
+        305.041
+      ],
+      "median_us": 305.041
+    },
+    {
+      "backend": "scalar",
+      "dim": 512,
+      "context_at_first_query": 4096,
+      "position_upper_bound": 4223,
+      "queries": 128,
+      "query_heads": 16,
+      "kv_heads": 2,
+      "window": 0,
+      "oracle": "PASS",
+      "five_trial_us": [
+        5711.998,
+        5642.347,
+        5534.262,
+        5476.087,
+        5435.791
+      ],
+      "median_us": 5534.262
+    },
+    {
+      "backend": "wmma",
+      "dim": 512,
+      "context_at_first_query": 4096,
+      "position_upper_bound": 4223,
+      "queries": 128,
+      "query_heads": 16,
+      "kv_heads": 2,
+      "window": 0,
+      "oracle": "PASS",
+      "five_trial_us": [
+        2134.634,
+        2162.542,
+        2145.11,
+        2136.014,
+        2107.587
+      ],
+      "median_us": 2136.014
+    }
+  ],
+  "comparisons": [
+    {
+      "dim": 256,
+      "context_at_first_query": 512,
+      "scalar_median_us": 509.872,
+      "wmma_median_us": 241.095,
+      "speedup": 2.114817810406686
+    },
+    {
+      "dim": 256,
+      "context_at_first_query": 4096,
+      "scalar_median_us": 1073.432,
+      "wmma_median_us": 370.744,
+      "speedup": 2.895345575383553
+    },
+    {
+      "dim": 512,
+      "context_at_first_query": 512,
+      "scalar_median_us": 537.489,
+      "wmma_median_us": 305.041,
+      "speedup": 1.762022154398917
+    },
+    {
+      "dim": 512,
+      "context_at_first_query": 4096,
+      "scalar_median_us": 5534.262,
+      "wmma_median_us": 2136.014,
+      "speedup": 2.5909296474648573
+    }
+  ],
+  "real_model": "NOT_RUN"
+}

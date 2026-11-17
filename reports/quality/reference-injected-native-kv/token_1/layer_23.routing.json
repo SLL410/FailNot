@@ -1,0 +1,1 @@
+{"top8_minus_top9_logit": 0.004663705825805664, "tie_policy": "descending logits, ascending expert ID", "weights": "selected probabilities renormalized before expert scales"}

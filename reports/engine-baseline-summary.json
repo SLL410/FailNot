@@ -1,0 +1,45 @@
+[
+  {
+    "source": "reports/engine-c1-reference.jsonl",
+    "backend": "reference",
+    "concurrency": 1,
+    "prompt_tokens": 32,
+    "decode_steps": 16,
+    "context": 128,
+    "execution": "round_robin_unbatched",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 29.15399159680288,
+      "minimum": 29.138088530247096,
+      "stddev": 0.0080792700238316,
+      "samples": [
+        29.162313014324667,
+        29.15399159680288,
+        29.138088530247096,
+        29.15693406688924,
+        29.153916854056806
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 35.17388115266792,
+      "minimum": 35.13351383029674,
+      "stddev": 0.024381520425791007,
+      "samples": [
+        35.19620275559672,
+        35.14186918097663,
+        35.17388115266792,
+        35.184983323560374,
+        35.13351383029674
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 34.3070895,
+      "p95": 34.532707099999996,
+      "p99": 34.58031857
+    },
+    "speed_acceptance": "PENDING_INPUT",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": ""
+  }
+]

@@ -1,0 +1,123 @@
+{
+  "sample_steps": 48,
+  "span_ms_per_batch": 10.452813895833334,
+  "kernel_busy_ms_per_batch": 8.68118525,
+  "gaps_ms_per_batch": 1.7716286458333332,
+  "kernels": [
+    {
+      "name": "void g4::gpu::(anonymous namespace)::packed_gemv<1, 128>(unsigned char const*, float const*, float*, int, int, int const*, int, unsigned long, int)",
+      "ms_per_batch": 1.6275920625,
+      "calls_per_batch": 31.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::tiled_attention<__half, 512, 512, false, 1>(float const*, __half const*, __half const*, unsigned int const*, float*, float*, g4::gpu::FastAttention, int, unsigned int*)",
+      "ms_per_batch": 1.5840866041666668,
+      "calls_per_batch": 10.0
+    },
+    {
+      "name": "g4::gpu::(anonymous namespace)::gate_up(unsigned char const*, float const*, int const*, float*, int, int, int)",
+      "ms_per_batch": 1.2965527916666666,
+      "calls_per_batch": 30.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::tiled_attention<__half, 256, 256, false, 1>(float const*, __half const*, __half const*, unsigned int const*, float*, float*, g4::gpu::FastAttention, int, unsigned int*)",
+      "ms_per_batch": 0.9448036875,
+      "calls_per_batch": 50.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::down_reduce<4>(unsigned char const*, float const*, int const*, float const*, float const*, float*, int, int, int)",
+      "ms_per_batch": 0.8875837291666667,
+      "calls_per_batch": 30.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::multi_project<3, 128>(g4::gpu::(anonymous namespace)::MultiProjection, float const*, int, unsigned long)",
+      "ms_per_batch": 0.7232424375000001,
+      "calls_per_batch": 25.0
+    },
+    {
+      "name": "g4::gpu::(anonymous namespace)::gate_up(unsigned char const*, unsigned char const*, float const*, float*, int, int, unsigned long)",
+      "ms_per_batch": 0.45813229166666664,
+      "calls_per_batch": 30.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::down_router<true>(unsigned char const*, float const*, float*, int, int, float const*, float const*, float*, int, int, unsigned long, unsigned long, unsigned int)",
+      "ms_per_batch": 0.3484420416666667,
+      "calls_per_batch": 30.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::multi_project<2, 128>(g4::gpu::(anonymous namespace)::MultiProjection, float const*, int, unsigned long)",
+      "ms_per_batch": 0.16234052083333333,
+      "calls_per_batch": 5.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::merge_attention<256>(float const*, float*, int)",
+      "ms_per_batch": 0.14258816666666665,
+      "calls_per_batch": 50.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::ffn_next_preload<1>(float const*, float const*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, int, float)",
+      "ms_per_batch": 0.11389927083333333,
+      "calls_per_batch": 30.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::route_sort128<true>(float const*, int*, float*)",
+      "ms_per_batch": 0.11008685416666668,
+      "calls_per_batch": 30.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::post_attention_preload<1>(float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, float*, float*, int, float, float)",
+      "ms_per_batch": 0.10519564583333334,
+      "calls_per_batch": 30.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::transform<__half, 256, false>(float const*, float const*, float const*, float*, float*, float*, __half*, __half*, unsigned int const*, float const*, float const*, float const*, unsigned long const*, int, int, int, unsigned int, bool, float)",
+      "ms_per_batch": 0.0902221875,
+      "calls_per_batch": 50.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::merge_attention<512>(float const*, float*, int)",
+      "ms_per_batch": 0.03169608333333333,
+      "calls_per_batch": 10.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::transform<__half, 512, true>(float const*, float const*, float const*, float*, float*, float*, __half*, __half*, unsigned int const*, float const*, float const*, float const*, unsigned long const*, int, int, int, unsigned int, bool, float)",
+      "ms_per_batch": 0.02136995833333333,
+      "calls_per_batch": 10.0
+    },
+    {
+      "name": "__amd_rocclr_copyBuffer",
+      "ms_per_batch": 0.010182583333333333,
+      "calls_per_batch": 3.0
+    },
+    {
+      "name": "g4::gpu::(anonymous namespace)::rope_tables(unsigned int const*, float*, float const*, int, int, double, double)",
+      "ms_per_batch": 0.007646062499999999,
+      "calls_per_batch": 1.0
+    },
+    {
+      "name": "g4::gpu::(anonymous namespace)::maximum_partial(float const*, int, int, g4::gpu::(anonymous namespace)::Partial*, float)",
+      "ms_per_batch": 0.005907854166666667,
+      "calls_per_batch": 1.0
+    },
+    {
+      "name": "void g4::gpu::(anonymous namespace)::norm_hidden_ordered<(g4::gpu::(anonymous namespace)::OrderedOp)0, 2816>(float const*, float const*, float*, int, float, float, float const*, float const*)",
+      "ms_per_batch": 0.004718125,
+      "calls_per_batch": 1.0
+    },
+    {
+      "name": "g4::gpu::(anonymous namespace)::maximum_finish(g4::gpu::(anonymous namespace)::Partial const*, int, int*, float*)",
+      "ms_per_batch": 0.002040708333333333,
+      "calls_per_batch": 1.0
+    },
+    {
+      "name": "g4::gpu::(anonymous namespace)::emb(unsigned char const*, unsigned int const*, float*, int, int)",
+      "ms_per_batch": 0.0016098333333333331,
+      "calls_per_batch": 1.0
+    },
+    {
+      "name": "g4::gpu::(anonymous namespace)::elt(float const*, float const*, float*, unsigned long, float, int)",
+      "ms_per_batch": 0.0012457500000000001,
+      "calls_per_batch": 1.0
+    }
+  ]
+}

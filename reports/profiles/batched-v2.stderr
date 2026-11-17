@@ -1,0 +1,11 @@
+W1117 18:22:44.880103  106993 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.000735 sec
+W1117 18:22:44.880403  106993 simple_timer.cpp:55] [rocprofv3] 'build/model_batch_test gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --gpu --f16 4 --wave32' ::     0.000000 sec
+W1117 18:22:44.896815  106993 tool.cpp:3776] HSA version 1.21.0 initialized (instance=0)
+W1117 18:22:46.396834  106993 simple_timer.cpp:55] [rocprofv3] 'build/model_batch_test gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --gpu --f16 4 --wave32' ::     1.516429 sec
+E1117 18:22:46.415988  106993 output_stream.cpp:110] Opened result file: reports/profiles/batched-v2/batched-v2_kernel_stats.csv
+E1117 18:22:46.416140  106993 output_stream.cpp:110] Opened result file: reports/profiles/batched-v2/batched-v2_kernel_trace.csv
+E1117 18:22:46.507392  106993 output_stream.cpp:110] Opened result file: reports/profiles/batched-v2/batched-v2_agent_info.csv
+E1117 18:22:46.507520  106993 output_stream.cpp:110] Opened result file: reports/profiles/batched-v2/batched-v2_domain_stats.csv
+W1117 18:22:46.508629  106993 simple_timer.cpp:55] [rocprofv3] output generation ::     0.110274 sec
+W1117 18:22:46.508673  106993 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.110335 sec
+W1117 18:22:46.508806  107004 tool.cpp:4682] [PPID=106991][PID=106993][TID=107004][signal_finalization_worker] rocprofv3 finalizing after signal 0...

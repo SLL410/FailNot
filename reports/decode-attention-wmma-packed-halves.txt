@@ -1,0 +1,110 @@
+PASS host validation; GPU_correctness=NOT_RUN GPU_speed=NOT_RUN model_gate=NOT_RUN
+WMMA C=1 position=17 splits=32 Qscale=1 ties=0 separate=1 max_abs=3.94880772e-07 failures=0
+WMMA C=1 position=17 splits=32 Qscale=1 ties=0 separate=1 max_abs=3.94880772e-07 failures=0
+PASS exceptional inputs, sticky status, guards
+WMMA C=1 position=12003 splits=32 Qscale=1 ties=0 separate=1 max_abs=2.18860805e-08 failures=0
+WMMA C=1 position=12003 splits=32 Qscale=10 ties=0 separate=1 max_abs=6.15417957e-06 failures=0
+WMMA C=1 position=12003 splits=32 Qscale=100 ties=0 separate=1 max_abs=1.04010105e-05 failures=0
+WMMA C=1 position=19007 splits=32 Qscale=1 ties=0 separate=1 max_abs=2.09547579e-08 failures=0
+WMMA C=1 position=19007 splits=32 Qscale=10 ties=0 separate=1 max_abs=6.06477261e-06 failures=0
+WMMA C=1 position=19007 splits=32 Qscale=100 ties=0 separate=1 max_abs=4.30196524e-05 failures=0
+WMMA C=1 position=12003 splits=32 Qscale=100 ties=1 separate=1 max_abs=4.34496906e-06 failures=0
+WMMA C=1 position=19007 splits=32 Qscale=100 ties=1 separate=1 max_abs=3.08195013e-06 failures=0
+WMMA C=2 position=17 splits=32 Qscale=1 ties=0 separate=1 max_abs=3.7252903e-07 failures=0
+WMMA C=2 position=17 splits=32 Qscale=1 ties=0 separate=1 max_abs=3.7252903e-07 failures=0
+PASS exceptional inputs, sticky status, guards
+WMMA C=2 position=12003 splits=32 Qscale=1 ties=0 separate=1 max_abs=2.3515895e-08 failures=0
+WMMA C=2 position=12003 splits=32 Qscale=10 ties=0 separate=1 max_abs=4.51970845e-06 failures=0
+WMMA C=2 position=12003 splits=32 Qscale=100 ties=0 separate=1 max_abs=4.32431698e-05 failures=0
+WMMA C=2 position=19007 splits=32 Qscale=1 ties=0 separate=1 max_abs=1.86264515e-08 failures=0
+WMMA C=2 position=19007 splits=32 Qscale=10 ties=0 separate=1 max_abs=3.96370888e-06 failures=0
+WMMA C=2 position=19007 splits=32 Qscale=100 ties=0 separate=1 max_abs=2.63145193e-05 failures=0
+WMMA C=2 position=12003 splits=32 Qscale=100 ties=1 separate=1 max_abs=4.52261884e-06 failures=0
+WMMA C=2 position=19007 splits=32 Qscale=100 ties=1 separate=1 max_abs=3.19382525e-06 failures=0
+WMMA C=4 position=17 splits=32 Qscale=1 ties=0 separate=1 max_abs=4.17232513e-07 failures=0
+WMMA C=4 position=17 splits=32 Qscale=1 ties=0 separate=1 max_abs=4.17232513e-07 failures=0
+PASS exceptional inputs, sticky status, guards
+WMMA C=4 position=12003 splits=32 Qscale=1 ties=0 separate=1 max_abs=2.70083547e-08 failures=0
+WMMA C=4 position=12003 splits=32 Qscale=10 ties=0 separate=1 max_abs=7.56978989e-06 failures=0
+WMMA C=4 position=12003 splits=32 Qscale=100 ties=0 separate=1 max_abs=1.34557486e-05 failures=0
+WMMA C=4 position=19007 splits=32 Qscale=1 ties=0 separate=1 max_abs=1.95577741e-08 failures=0
+WMMA C=4 position=19007 splits=32 Qscale=10 ties=0 separate=1 max_abs=4.90248203e-06 failures=0
+WMMA C=4 position=19007 splits=32 Qscale=100 ties=0 separate=1 max_abs=4.19914722e-05 failures=0
+WMMA C=4 position=12003 splits=32 Qscale=100 ties=1 separate=1 max_abs=4.85824421e-06 failures=0
+WMMA C=4 position=19007 splits=32 Qscale=100 ties=1 separate=1 max_abs=4.15724935e-06 failures=0
+WMMA C=1 position=17 splits=64 Qscale=1 ties=0 separate=1 max_abs=3.94880772e-07 failures=0
+WMMA C=1 position=17 splits=64 Qscale=1 ties=0 separate=1 max_abs=3.94880772e-07 failures=0
+PASS exceptional inputs, sticky status, guards
+WMMA C=1 position=12003 splits=64 Qscale=1 ties=0 separate=1 max_abs=2.18860805e-08 failures=0
+WMMA C=1 position=12003 splits=64 Qscale=10 ties=0 separate=1 max_abs=6.15417957e-06 failures=0
+WMMA C=1 position=12003 splits=64 Qscale=100 ties=0 separate=1 max_abs=1.04010105e-05 failures=0
+WMMA C=1 position=19007 splits=64 Qscale=1 ties=0 separate=1 max_abs=1.62981451e-08 failures=0
+WMMA C=1 position=19007 splits=64 Qscale=10 ties=0 separate=1 max_abs=6.10947609e-06 failures=0
+WMMA C=1 position=19007 splits=64 Qscale=100 ties=0 separate=1 max_abs=4.30196524e-05 failures=0
+WMMA C=1 position=12003 splits=64 Qscale=100 ties=1 separate=1 max_abs=4.34508547e-06 failures=0
+WMMA C=1 position=19007 splits=64 Qscale=100 ties=1 separate=1 max_abs=3.08160088e-06 failures=0
+WMMA C=2 position=17 splits=64 Qscale=1 ties=0 separate=1 max_abs=3.7252903e-07 failures=0
+WMMA C=2 position=17 splits=64 Qscale=1 ties=0 separate=1 max_abs=3.7252903e-07 failures=0
+PASS exceptional inputs, sticky status, guards
+WMMA C=2 position=12003 splits=64 Qscale=1 ties=0 separate=1 max_abs=2.49128789e-08 failures=0
+WMMA C=2 position=12003 splits=64 Qscale=10 ties=0 separate=1 max_abs=4.48804349e-06 failures=0
+WMMA C=2 position=12003 splits=64 Qscale=100 ties=0 separate=1 max_abs=4.32431698e-05 failures=0
+WMMA C=2 position=19007 splits=64 Qscale=1 ties=0 separate=1 max_abs=1.76951289e-08 failures=0
+WMMA C=2 position=19007 splits=64 Qscale=10 ties=0 separate=1 max_abs=3.96370888e-06 failures=0
+WMMA C=2 position=19007 splits=64 Qscale=100 ties=0 separate=1 max_abs=2.62898393e-05 failures=0
+WMMA C=2 position=12003 splits=64 Qscale=100 ties=1 separate=1 max_abs=4.52296808e-06 failures=0
+WMMA C=2 position=19007 splits=64 Qscale=100 ties=1 separate=1 max_abs=3.19309765e-06 failures=0
+WMMA C=4 position=17 splits=64 Qscale=1 ties=0 separate=1 max_abs=4.17232513e-07 failures=0
+WMMA C=4 position=17 splits=64 Qscale=1 ties=0 separate=1 max_abs=4.17232513e-07 failures=0
+PASS exceptional inputs, sticky status, guards
+WMMA C=4 position=12003 splits=64 Qscale=1 ties=0 separate=1 max_abs=2.70083547e-08 failures=0
+WMMA C=4 position=12003 splits=64 Qscale=10 ties=0 separate=1 max_abs=7.58469105e-06 failures=0
+WMMA C=4 position=12003 splits=64 Qscale=100 ties=0 separate=1 max_abs=1.34855509e-05 failures=0
+WMMA C=4 position=19007 splits=64 Qscale=1 ties=0 separate=1 max_abs=1.86264515e-08 failures=0
+WMMA C=4 position=19007 splits=64 Qscale=10 ties=0 separate=1 max_abs=4.88758087e-06 failures=0
+WMMA C=4 position=19007 splits=64 Qscale=100 ties=0 separate=1 max_abs=4.20212746e-05 failures=0
+WMMA C=4 position=12003 splits=64 Qscale=100 ties=1 separate=1 max_abs=4.85940836e-06 failures=0
+WMMA C=4 position=19007 splits=64 Qscale=100 ties=1 separate=1 max_abs=4.15666727e-06 failures=0
+WMMA C=3 position=17 splits=128 Qscale=10 ties=0 separate=1 max_abs=1.51991844e-06 failures=0
+WMMA C=3 position=17 splits=128 Qscale=10 ties=0 separate=1 max_abs=1.51991844e-06 failures=0
+PASS exceptional inputs, sticky status, guards
+WMMA C=4 position=17 splits=64 Qscale=1 ties=0 separate=0 max_abs=3.94880772e-07 failures=0
+WMMA C=4 position=17 splits=64 Qscale=1 ties=0 separate=0 max_abs=3.94880772e-07 failures=0
+PASS exceptional inputs, sticky status, guards
+PASS synthetic correctness; model_gate=NOT_RUN
+WMMA C=1 position=12003 splits=32 Qscale=1 ties=0 separate=1 max_abs=2.18860805e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":1,"position":12003,"splits":32,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.138657182,"wmma_ms":0.208240807,"speedup":0.665850222,"native_samples_ms":[0.240655005,0.146820128,0.138657182,0.120791309,0.12125881],"wmma_samples_ms":[0.293805301,0.242687628,0.194092557,0.183487058,0.208240807],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":1,"position":12003,"splits":32,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.126086563,"wmma_ms":0.177291751,"speedup":0.711181223,"native_samples_ms":[0.128984183,0.129321694,0.125651494,0.126086563,0.125221506],"wmma_samples_ms":[0.174294069,0.1728715,0.191289932,0.177291751,0.18490462],"model_gate":"NOT_RUN"}
+WMMA C=1 position=19007 splits=32 Qscale=1 ties=0 separate=1 max_abs=2.09547579e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":1,"position":19007,"splits":32,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.199785382,"wmma_ms":0.294997811,"speedup":0.67724359,"native_samples_ms":[0.304705799,0.199785382,0.197335243,0.194960117,0.210160941],"wmma_samples_ms":[0.381849885,0.320706695,0.294997811,0.275311798,0.29314518],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":1,"position":19007,"splits":32,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.198235318,"wmma_ms":0.29106763,"speedup":0.681062758,"native_samples_ms":[0.193110004,0.198027745,0.212166056,0.198235318,0.213623568],"wmma_samples_ms":[0.297485501,0.276216865,0.293175191,0.275676876,0.29106763],"model_gate":"NOT_RUN"}
+WMMA C=2 position=12003 splits=32 Qscale=1 ties=0 separate=1 max_abs=2.3515895e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":2,"position":12003,"splits":32,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.300443053,"wmma_ms":0.268488944,"speedup":1.11901462,"native_samples_ms":[0.405288547,0.293980241,0.300458133,0.293060243,0.300443053],"wmma_samples_ms":[0.328594625,0.289730072,0.262498617,0.25088805,0.268488944],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":2,"position":12003,"splits":32,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.298397988,"wmma_ms":0.266236305,"speedup":1.12080121,"native_samples_ms":[0.292302698,0.298397988,0.298857987,0.297390431,0.308083504],"wmma_samples_ms":[0.266236305,0.261031061,0.272479177,0.262648612,0.26629132],"model_gate":"NOT_RUN"}
+WMMA C=2 position=19007 splits=32 Qscale=1 ties=0 separate=1 max_abs=1.86264515e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":2,"position":19007,"splits":32,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.495420754,"wmma_ms":0.455348611,"speedup":1.08800316,"native_samples_ms":[0.575559855,0.505553782,0.495420754,0.493970692,0.492130548],"wmma_samples_ms":[0.467639297,0.441070437,0.455348611,0.440195382,0.4583413],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":2,"position":19007,"splits":32,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.500933409,"wmma_ms":0.442715496,"speedup":1.13150191,"native_samples_ms":[0.500573516,0.511054039,0.503691196,0.500933409,0.499220937],"wmma_samples_ms":[0.452758491,0.437180191,0.455146134,0.441502929,0.442715496],"model_gate":"NOT_RUN"}
+WMMA C=4 position=12003 splits=32 Qscale=1 ties=0 separate=1 max_abs=2.70083547e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":4,"position":12003,"splits":32,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.513441682,"wmma_ms":0.568772078,"speedup":0.902719557,"native_samples_ms":[0.553581238,0.511184037,0.513744175,0.513441682,0.507773876],"wmma_samples_ms":[0.568772078,0.559071481,0.571857274,0.550961137,0.579262614],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":4,"position":12003,"splits":32,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.51777941,"wmma_ms":0.563374221,"speedup":0.919068336,"native_samples_ms":[0.531375051,0.51777941,0.508418918,0.524712265,0.517691851],"wmma_samples_ms":[0.557874024,0.560921609,0.565604329,0.563374221,0.566864431],"model_gate":"NOT_RUN"}
+WMMA C=4 position=19007 splits=32 Qscale=1 ties=0 separate=1 max_abs=1.95577741e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":4,"position":19007,"splits":32,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.804146767,"wmma_ms":0.859417081,"speedup":0.935688615,"native_samples_ms":[0.81721741,0.797498941,0.804146767,0.798501492,0.812277198],"wmma_samples_ms":[0.866737485,0.846816421,0.876440525,0.846931517,0.859417081],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":4,"position":19007,"splits":32,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.807924449,"wmma_ms":0.867132485,"speedup":0.93171972,"native_samples_ms":[0.807924449,0.804834247,0.810602069,0.803334177,0.8153373],"wmma_samples_ms":[0.867132485,0.852979243,0.875407934,0.855504453,0.947211623],"model_gate":"NOT_RUN"}
+WMMA C=1 position=12003 splits=64 Qscale=1 ties=0 separate=1 max_abs=2.18860805e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":1,"position":12003,"splits":64,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.142529935,"wmma_ms":0.157050684,"speedup":0.907540977,"native_samples_ms":[0.235724747,0.151777878,0.142529935,0.125494063,0.129029185],"wmma_samples_ms":[0.228849381,0.197150245,0.157050684,0.149550244,0.143792436],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":1,"position":12003,"splits":64,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.127424121,"wmma_ms":0.144614995,"speedup":0.881126642,"native_samples_ms":[0.129459187,0.126399055,0.12661913,0.127921626,0.127424121],"wmma_samples_ms":[0.142219871,0.144577503,0.144614995,0.146497622,0.146735057],"model_gate":"NOT_RUN"}
+WMMA C=1 position=19007 splits=64 Qscale=1 ties=0 separate=1 max_abs=1.62981451e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":1,"position":19007,"splits":64,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.201462939,"wmma_ms":0.233064622,"speedup":0.864408076,"native_samples_ms":[0.302060753,0.201462939,0.209963441,0.196522743,0.195665181],"wmma_samples_ms":[0.299138069,0.259741008,0.223119125,0.213243619,0.233064622],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":1,"position":19007,"splits":64,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.194810122,"wmma_ms":0.227096811,"speedup":0.857828498,"native_samples_ms":[0.192322493,0.197472751,0.194810122,0.194967687,0.194460064],"wmma_samples_ms":[0.227096811,0.222666562,0.235652253,0.226686805,0.234289691],"model_gate":"NOT_RUN"}
+WMMA C=2 position=12003 splits=64 Qscale=1 ties=0 separate=1 max_abs=2.49128789e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":2,"position":12003,"splits":64,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.255335748,"wmma_ms":0.285437316,"speedup":0.894542277,"native_samples_ms":[0.3475205,0.247980371,0.255335748,0.250728011,0.274264246],"wmma_samples_ms":[0.351938307,0.305763364,0.285437316,0.264768749,0.281939626],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":2,"position":12003,"splits":64,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.251473069,"wmma_ms":0.272431612,"speedup":0.923068583,"native_samples_ms":[0.249125436,0.250252992,0.263448566,0.251473069,0.276161879],"wmma_samples_ms":[0.28576237,0.269829005,0.279104501,0.271901637,0.272431612],"model_gate":"NOT_RUN"}
+WMMA C=2 position=19007 splits=64 Qscale=1 ties=0 separate=1 max_abs=1.76951289e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":2,"position":19007,"splits":64,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.406043559,"wmma_ms":0.478274822,"speedup":0.84897542,"native_samples_ms":[0.472427011,0.425012052,0.406043559,0.405273497,0.402388364],"wmma_samples_ms":[0.501035988,0.457083762,0.479462385,0.467361748,0.478274822],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":2,"position":19007,"splits":64,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.413768947,"wmma_ms":0.472729504,"speedup":0.875276327,"native_samples_ms":[0.41366145,0.416974187,0.420196801,0.413768947,0.399148136],"wmma_samples_ms":[0.476172179,0.453581065,0.472729504,0.451885939,0.475044638],"model_gate":"NOT_RUN"}
+WMMA C=4 position=12003 splits=64 Qscale=1 ties=0 separate=1 max_abs=2.70083547e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":4,"position":12003,"splits":64,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.51908195,"wmma_ms":0.65714407,"speedup":0.789905846,"native_samples_ms":[0.559151471,0.520604491,0.514706671,0.51908195,0.510734022],"wmma_samples_ms":[0.657509148,0.649693668,0.658436596,0.652708888,0.65714407],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":4,"position":12003,"splits":64,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.521584511,"wmma_ms":0.657351613,"speedup":0.793463528,"native_samples_ms":[0.513731658,0.526494801,0.521584511,0.525054753,0.519624412],"wmma_samples_ms":[0.657351613,0.660971761,0.659299195,0.650913835,0.655286491],"model_gate":"NOT_RUN"}
+WMMA C=4 position=19007 splits=64 Qscale=1 ties=0 separate=1 max_abs=1.86264515e-08 failures=0
+{"evidence":"synthetic_decode_WMMA","batch":4,"position":19007,"splits":64,"graph":false,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.813309669,"wmma_ms":0.945554078,"speedup":0.86014086,"native_samples_ms":[0.813309669,0.805704296,0.805519283,0.856726944,0.814084709],"wmma_samples_ms":[0.945584059,0.92861563,0.947276652,0.937211096,0.945554078],"model_gate":"NOT_RUN"}
+{"evidence":"synthetic_decode_WMMA","batch":4,"position":19007,"splits":64,"graph":true,"same_build":true,"trials":5,"iterations":16,"includes_merge_and_status_clear":true,"native_ms":0.809199393,"wmma_ms":0.953684509,"speedup":0.848497987,"native_samples_ms":[0.809199393,0.805099249,0.809741914,0.799266458,0.809926987],"wmma_samples_ms":[0.953684509,0.933418453,0.957037151,0.931358337,1.0357461],"model_gate":"NOT_RUN"}

@@ -1,0 +1,6 @@
+correctness position=12003 max_abs=1.18613e-05 failures=0
+position=12003 upstream=0 median_ms=0.302919 trials=5 ieee_f32=true model_speed_claim=false
+position=12003 upstream=1 median_ms=1.67415 trials=5 ieee_f32=true model_speed_claim=false
+correctness position=19007 max_abs=1.51694e-05 failures=0
+position=19007 upstream=0 median_ms=0.491297 trials=5 ieee_f32=true model_speed_claim=false
+position=19007 upstream=1 median_ms=2.45161 trials=5 ieee_f32=true model_speed_claim=false

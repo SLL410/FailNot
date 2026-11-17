@@ -1,0 +1,6 @@
+correctness position=12003 max_abs=6.04987e-06 failures=0
+position=12003 upstream=0 median_ms=0.302559 trials=5 input_precision=native_fp32 model_speed_claim=false
+position=12003 upstream=1 median_ms=17.1196 trials=5 input_precision=bf16x6 model_speed_claim=false
+correctness position=19007 max_abs=3.74019e-06 failures=0
+position=19007 upstream=0 median_ms=0.506714 trials=5 input_precision=native_fp32 model_speed_claim=false
+position=19007 upstream=1 median_ms=27.0107 trials=5 input_precision=bf16x6 model_speed_claim=false

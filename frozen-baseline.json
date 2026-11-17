@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "frozen_at_utc": "2026-11-17T13:43:25.755443+00:00",
+  "requested_baseline": "decode about 222 tokens/s and prefill about 3.4k tokens/s",
+  "repository": "https://github.com/Love0118/hipgemma",
+  "tag": "freeze-222-3k4-2026-11-17",
+  "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+  "ggml_revision": "054a1babf3f57074b0f63f415fc34bdf13435a64",
+  "toolchain_manifest": "environment_lock.json",
+  "profiles": {
+    "decode": {
+      "evidence": "reports/sprint-c2-final-p10k-g10k.jsonl",
+      "workload": {
+        "resident_sessions": 2,
+        "prompt_tokens_per_session": 10000,
+        "requested_decode_steps_per_session": 10000,
+        "context": 32768,
+        "repetitions": 5,
+        "warmup_runs": 1
+      },
+      "settings": {
+        "backend": "packed4",
+        "prefill_backend": "wmma",
+        "prefill_passes": 3,
+        "native_prefill_chunk": 512,
+        "kv_format": "f16",
+        "decode_graph": true,
+        "fast_attention": true,
+        "local_attention_splits": 32,
+        "global_attention_splits": 32,
+        "execution": "batched_decode",
+        "eos_suppressed": true
+      },
+      "metric": "aggregate_decode_tokens_per_second",
+      "median_tokens_s": 223.318268996111,
+      "minimum_tokens_s": 222.7818554314078,
+      "trials": [
+        222.7818554314078,
+        222.7936687405953,
+        223.318268996111,
+        223.86977151562786,
+        224.01718002377442
+      ],
+      "quality_gate": "FAIL",
+      "command": "./tools/frozen_bench.sh decode /absolute/path/to/model.gguf"
+    },
+    "prefill": {
+      "evidence": "reports/sprint-ggml-one.jsonl",
+      "workload": {
+        "resident_sessions": 1,
+        "prompt_tokens_per_session": 512,
+        "requested_decode_steps_per_session": 128,
+        "context": 2048,
+        "repetitions": 5,
+        "warmup_runs": 1
+      },
+      "settings": {
+        "backend": "packed4",
+        "prefill_backend": "ggml",
+        "prefill_passes": 1,
+        "native_prefill_chunk": 512,
+        "kv_format": "f16",
+        "decode_graph": true,
+        "fast_attention": true,
+        "local_attention_splits": 32,
+        "global_attention_splits": 32,
+        "execution": "batched_decode",
+        "eos_suppressed": true
+      },
+      "metric": "prefill_tokens_per_second",
+      "median_tokens_s": 3448.840502854148,
+      "minimum_tokens_s": 3444.5289393074336,
+      "trials": [
+        3444.5289393074336,
+        3445.1119184306235,
+        3448.840502854148,
+        3451.094007585073,
+        3458.502248857313
+      ],
+      "quality_gate": "FAIL",
+      "command": "./tools/frozen_bench.sh prefill /absolute/path/to/model.gguf"
+    },
+    "combined": {
+      "scope": "composition of the frozen GGML single-pass prefill and native paired decode settings",
+      "concurrency": 2,
+      "prompt_tokens_per_session": 10000,
+      "generated_tokens_per_session": 10000,
+      "context": 32768,
+      "performance": "NOT_RUN",
+      "quality_gate": "FAIL",
+      "command": "./tools/frozen_bench.sh combined /absolute/path/to/model.gguf"
+    }
+  },
+  "measurement_scope": "Separate workload measurements; not a combined P10k/G10k throughput claim",
+  "decode_reference_source_digest": "da3fa6b3dcd419118280b1219102b7fc02a0fa5db4de5e038c168b2a80db503b",
+  "decode_reference_archive": "reports/sprint-c2-final-source.tar.gz",
+  "linked_runtime_sources_equal_measured_archive": true,
+  "runtime_source_sha256": {
+    "src/gguf.cpp": "f09f2fa4d62fbf92c9763d5de66b460baf20ea1ec989b85825cd717e7e731135",
+    "src/scheduler.cpp": "b7b95c26fade7dffe535be8e55d07ae394eafd9093bc77b523672cc5206cb2af",
+    "src/memory.cpp": "896b17cc54172c2583e25f99972c7691d474c59ef9bd329a276e34825bbc1755",
+    "src/tokenizer.cpp": "1aa502c99280f32c626453767788d75fb6f4156136847ffe1a998c499d10332f",
+    "src/model.cpp": "89a51b0e97f0cc1ef02477fd6845191756b6d31e0035a08eb64eb04083314740",
+    "src/kernels.hip": "a4bbc23f52e506212b39910279d657d4379acefe6fcbb5cfe1aba3a2d2b46896",
+    "src/fast_linear.hip": "6701c72c081afa0f3d1070c77de47e4b1218836626284b5c4722af02fc6adb42",
+    "src/batch_kernels.hip": "e00b04643ddc24a72a0946b1524bbddcb9bd01f59b973a92183297dfb91bf353",
+    "src/prefill_kernels.hip": "50a0f36d035239fdf342a6b680ee26d48463cf6564b5cb62b21c3f2d07a62c7f",
+    "src/blas.cpp": "d2f0595404dfc55649b5112af9e2e4885c9aad0fc2ee31f1fdfb29db4fe66eb1",
+    "src/dequant.hip": "24c0c57bc0b6b03bf7e5c89f58a45e8f343fb2b20a5b51b206abcd6daedfb380",
+    "src/fast_misc.hip": "a082f877e0ea4657671c9a07ec95104bdf346c27ef76f5e65722bc21c192326b",
+    "src/fast_attention.hip": "ead5448a1476b3ad42b9195274f05063d7a0592c83a6140f7e2d6d780dab72a2",
+    "src/prefill_wmma.hip": "4fe9f76b35550de0aeed7143c46347b1972470edd9d9e55333a4bbb1429e4888",
+    "src/decode_control.hip": "807352ba4b9acb7ddf710b93c34e9fa78a8485be8f98a03f29e33a575adcb66c",
+    "src/decode_qkv.hip": "fa9feccdca9f78ae25507fe1210681cf95728452cf0ed15e7dc4e9de7f41f8bc",
+    "src/decode_wmma.hip": "a1e6c68aa01e0163152e96488e70fa4e35853b3250e86b728daac1454b6fdb47",
+    "src/ggml_prefill.hip": "2763703f6e36dca00c4ca3e10ff0ef4c5fb16778a38bf94d70d787cd79985ff2"
+  },
+  "later_experiments_selected_by_model": false,
+  "default_build_experiments": false,
+  "outstanding_gates": [
+    "independent FP16 numerical comparison FAIL",
+    "single-pass GGML numerical comparison FAIL",
+    "C2 decode350 target FAIL",
+    "four 200k FP16 KV sessions do not fit device memory",
+    "translation quality NOT_RUN"
+  ],
+  "freeze_validation": "reports/freeze-validation.json"
+}

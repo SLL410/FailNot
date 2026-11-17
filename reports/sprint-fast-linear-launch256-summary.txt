@@ -1,0 +1,28 @@
+256-thread packed4 launch experiment: REJECTED for performance. One variant tested; stop.
+APIs remain opt-in: fast_q4_matvec_256 and fast_q4_multi_project_256. Existing dispatch retains 128 threads. One row per wave, original packed-Q4 weights and FP32 arithmetic; eight independent waves per block. No rows2/rows4 accumulation, Q8 activation, new layout, or approximation.
+Correctness: all output elements bitwise identical on outputhead, local QKV, attention_out and partial QKV rows. Padded/grouped inputs, invalid IDs, NaN classification and output guards PASS. CPU subset maximum error 1.34744838931e-5, below absolute 1e-3.
+Timing: HIP GPU events with captured graphs, at least 500 warmup invocations and 100 ms per shape, five alternating trials, 30 iterations per rotating copy. Rotate physical weights across >=256 MiB (head two copies = 792 MiB, small shapes ~260 MiB). Intended cold-rotation experiment; cache/DRAM counters NOT_RUN, no measured cache-miss assertion.
+outputhead: 128-thread median 552.091344 us; 256-thread median 556.929207 us; speedup 0.991313x. No measured improvement.
+local_qkv: 128-thread median 21.065839 us; 256-thread median 21.195362 us; speedup 0.993889x. No measured improvement.
+attention_out: 128-thread median 12.786783 us; 256-thread median 13.047129 us; speedup 0.980046x. No measured improvement.
+Whole-model accuracy/performance for 256-thread candidate: NOT_RUN. No integration recommendation. Default dispatch and main-owned model plan unchanged. GPU command completed successfully; lock released. No further variants or experiments.
+Reproduce from repository root:
+source /opt/gemma4-rocm10.2/env.sh
+hipcc -O3 -std=c++20 --offload-arch=gfx1100 -Wall -Wextra -Iinclude tools/fast_linear_bench.hip src/fast_linear.hip src/kernels.hip src/batch_kernels.hip -o /tmp/g4-fast-linear/fast_linear_bench_256
+flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx timeout 60s /tmp/g4-fast-linear/fast_linear_bench_256 --launch256
+Exact changed files for this experiment:
+- src/fast_linear.hip
+- include/g4/fast_linear.hpp
+- tests/fast_linear_test.hip
+- tools/fast_linear_bench.hip
+- reports/sprint-fast-linear-launch256.txt
+- reports/sprint-fast-linear-launch256.jsonl
+- reports/sprint-fast-linear-launch256-summary.txt
+Only post-run source edit was the rejection comment in the header.
+Source SHA256 at report time:
+c09e82d478143c3e9e3c7d3a25b89cea42886ca16359605b1cfefd3c02b72f5b  src/fast_linear.hip
+05855d26d39395d9640752d486d4c6a06765242e201538d5f4d2b85dda39ce8c  include/g4/fast_linear.hpp
+10898a2740e5ea039924f4bccc8a1193bd79e03cc80f2086ef1af299b4b42cc9  tests/fast_linear_test.hip
+3be6f59bd013fd6bee41ea863cfbc879429f4be40d206cce1a4b116f1485b71a  tools/fast_linear_bench.hip
+
+Final user steering: stop decode work after this single eight-wave candidate. Main reports default P512G512 ~205 tok/s (goal achieved); DAG P4096 regressed and remains disabled. No prefill or engine changes are part of this worker assignment.

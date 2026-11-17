@@ -1,0 +1,7 @@
+-- HIP: Using hipcc from relative path: /opt/gemma4-rocm10.2/.venv/lib/python3.12/site-packages/_rocm_sdk_devel/bin/hipcc
+-- HIP_PLATFORM using hip_HIPCONFIG_EXECUTABLE: amd
+-- HIP: Using hipcc from relative path: /opt/gemma4-rocm10.2/.venv/lib/python3.12/site-packages/_rocm_sdk_devel/bin/hipcc
+-- Configuring done (0.0s)
+-- Generating done (0.0s)
+-- Build files have been written to: /home/user/바탕화면/gemma4-optimize/build
+ninja: no work to do.

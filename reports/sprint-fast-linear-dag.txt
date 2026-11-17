@@ -1,0 +1,8 @@
+host_validation=PASS cases=16 finite_half_oracle_cases=63488
+host_exact_weight_gate=PASS
+dag_fusion=PASS actual_shapes=0 nonfinite_invalid_ids=0 all_four_outputs_bitwise_finite=PASS nan_classification=PASS guards=PASS
+dag_fusion=PASS actual_shapes=0 nonfinite_invalid_ids=1 all_four_outputs_bitwise_finite=PASS nan_classification=PASS guards=PASS
+dag_fusion=PASS actual_shapes=1 nonfinite_invalid_ids=0 all_four_outputs_bitwise_finite=PASS nan_classification=PASS guards=PASS
+dag_chain_top8_bitwise=PASS
+{"kind":"synthetic_c1_dag_chain","backend":"gate_then_down_router_then_expert","includes_actual_top8":true,"iterations":30,"trials":5,"warmup_iterations":1200,"median_ms":0.0440651,"speedup":1,"sample_max_over_min":1.02624,"timing":"hip_gpu_events_graph","cache_policy":"same_weights_repeated","all_outputs_bitwise":"PASS","model_speed_claim":false,"samples_ms":[0.0440651,0.0442878,0.0448544,0.0437077,0.0437264]}
+{"kind":"synthetic_c1_dag_chain","backend":"gate_router_then_down_expert","includes_actual_top8":true,"iterations":30,"trials":5,"warmup_iterations":1200,"median_ms":0.0405703,"speedup":1.08614,"sample_max_over_min":1.01725,"timing":"hip_gpu_events_graph","cache_policy":"same_weights_repeated","all_outputs_bitwise":"PASS","model_speed_claim":false,"samples_ms":[0.0405703,0.040973,0.0407823,0.0402784,0.0404583]}

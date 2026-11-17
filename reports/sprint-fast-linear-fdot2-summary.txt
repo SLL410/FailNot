@@ -1,0 +1,43 @@
+Decision: REJECT_PERFORMANCE; production fast_q4_matvec unchanged (packed4 / routed 2816x704 rows4).
+One bounded fdot2 dual-half candidate implemented in the four assigned files. No replicated-column WMMA candidate implemented.
+GPU commands used flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx timeout 60s ... . No further GPU work pending.
+Correctness: host exact-weight gate PASS; 22 GPU fdot2 cases PASS with maxabs<=0.001.
+Independent CPU double reference max_abs across fdot2 tests: 4.76056e-05.
+Unsafe high/subnormal input groups and unverified-weight calls match the existing FP32 fallback.
+Positive test fixtures report zero fallback groups, proving the dot2 branch executed.
+Fdot2 arithmetic: exact FP16 Q4 dequantized weights times hi/lo activation halves; separate FP32 accumulators combined using low/256.
+Activation decomposition is approximate and requires validation; no int8 activation quantization, no weight repacking, no checkpoint modification.
+Host proof scans every distinct scale against all 16 nibbles. The corresponding immutable device tensor is a caller contract.
+First screen used a conservative low-subnormal fallback; those results are archived as sprint-fast-linear-fdot2-fallback-screen.* and MUST NOT be interpreted as dot2 speed evidence.
+One correction allowed nonzero low-half subnormals under the independent accuracy gate and exposed fallback counts. Corrected accuracy passed without numerical repairs.
+Corrected benchmark: synthetic normal exact-half weight scales, CPU subset plus full current-wave32 comparison PASS, zero fallback groups.
+Five HIP GPU-event trials, 30 iterations/trial, graph replay, at least 500 warmup launches/backend and 100 ms warmup group.
+Warm repeated weights can reuse cache; not a cold model bandwidth or end-to-end speed measurement.
+No candidate achieves 1.2x speedup including preparation. Stop rather than add variants or lower gates.
+
+shape packed4_us fdot2_with_prepare_us speedup_with_prepare fdot2_prepared_only_us speedup_prepared_only max_min_packed4 max_min_dot2
+outputhead 497.246997 707.789675 0.702535 703.489749 0.706829 1.016337 1.022093
+projection4096 13.485166 18.875734 0.714418 14.737167 0.915045 1.204064 1.068187
+projection8192 18.165100 26.087699 0.696309 21.887700 0.829923 1.021743 1.011914
+key2048 9.938533 14.453167 0.687637 10.555866 0.941518 1.027386 1.026272
+key1024 7.598567 11.838533 0.641850 8.363867 0.908499 1.033998 1.055802
+attention_out 14.626500 18.673100 0.783293 13.902500 1.052077 1.032577 1.015389
+global_out 21.582401 28.883634 0.747219 22.318399 0.967023 1.022380 1.009527
+shared_up 10.179866 14.707800 0.692141 10.547866 0.965111 1.033930 1.014984
+shared_down 9.922533 15.306467 0.648258 11.058533 0.897274 1.039832 1.029373
+expert_gate_up 23.847699 34.488901 0.691460 28.842300 0.826831 1.071221 1.041150
+expert_down 18.651768 26.255667 0.710390 22.409068 0.832331 1.065823 1.097954
+
+Interpretation: two dot2 instructions are needed per pair for dual-half activation, equal in useful multiplication count to two FP32 FMAs; weight conversion/packing and prepare traffic add costs. Native dot2 issue throughput did not translate into a useful kernel win.
+Attention_out prepared-only showed ~5% improvement; it excludes staging, falls below the 20% gate, and cannot justify adoption.
+One projection4096 baseline has ~20% sample spread; no retention decision relies on that shape. Strong regressions on outputhead and expert gate/up have separate evidence.
+Full-model fdot2 logits, generated tokens and tok/s: NOT_RUN (performance rejection before model integration).
+Available API for independent review only: fast_q4_weights_exact_half, fast_q4_fdot2_workspace_bytes, fast_q4_fdot2_prepare, fast_q4_fdot2_prepared, fast_q4_fdot2_matvec.
+
+SHA256 final sources/binaries (comments added after measurement do not alter generated arithmetic):
+a20352c232ee8fb033a69708a1e0278b29fee305c528614081a530f6370a3933 src/fast_linear.hip
+672987fa90524c01a44c9f456821f489572a2429f873ea3b73b6edb7cb001bc6 include/g4/fast_linear.hpp
+fa00421b41e7a3ba87536e4889f46aa7f3ba59e6d7e8aead8c72677499b03047 tests/fast_linear_test.hip
+487dd19bd429ced774aecf87abca231f97bd263a4ff1be37399a2becc21090cc tools/fast_linear_bench.hip
+d2ff4f0c0a4b5fa07443c9bb53547228b0202ab68374e26d422a69b0f048a4b1 /tmp/g4-fast-linear/fast_linear_test_fdot2
+e127b9a71bfcb6534a73dafd6177254939086d1d8d9ac3d57151be50a740884e /tmp/g4-fast-linear/fast_linear_bench_fdot2

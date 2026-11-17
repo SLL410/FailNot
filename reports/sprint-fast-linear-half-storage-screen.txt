@@ -1,0 +1,19 @@
+CPU-only exact FP16 dense-weight materialization screening; no GPU launched.
+Native existing profile used; no cache-counter inference or model speed claim.
+
+Single local Q projection: rows=4096, cols=2816.
+Packed Q4 bytes=6488064; exact FP16 bytes=23068672; traffic expansion=3.555555556x.
+Existing profiled GPU time=11.025517500 us/call.
+Uncached FP16 read alone at nominal 960 GB/s=24.029866667 us/call.
+For 1.2x over current time, required logical FP16 streaming bandwidth=2510.758012039 GB/s.
+FP16 matrix is 22 MiB and can fit in the nominal 96 MB Infinity Cache; a repeated-single-matrix microbenchmark can therefore conceal its extra whole-model DRAM cost.
+Its weights are not reused again until the following token passes all 30 layers, output head, and KV operations. Cache residency is not established.
+
+All dense Q4 projections except output head and routed experts:
+Logical packed bytes/token=925562880, profiled kernel time=1.579658094 ms/token.
+Exact FP16 bytes/token=3290890240 (3.064880371 GiB), uncached 960 GB/s read model=3.428010667 ms/token.
+Coexisting FP16 dense storage requires an additional 3.064880371 GiB, before alignment; replacing packed storage requires modifying other consumers/admission.
+Capacity estimates are separate from allocation or four-session capacity tests. Those gates were NOT_RUN.
+
+Decision: no FP16 materialization kernel or GPU benchmark added. Present traffic model does not justify an additional >=20% gain on this C1 workload.
+Keep production packed4/rows4; fdot2 remains an opt-in rejected experiment. No changes to existing model or loader files.

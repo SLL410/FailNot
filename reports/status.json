@@ -1,0 +1,291 @@
+{
+  "schema_version": 1,
+  "updated_at_utc": "2026-11-17T12:31:17.082204+00:00",
+  "delivery_status": "INCOMPLETE_PROTOTYPE",
+  "goal_complete": false,
+  "gates": {
+    "native_build": {
+      "status": "PASS",
+      "evidence": "reports/ctest.txt"
+    },
+    "kernel_unit_correctness": {
+      "status": "PASS",
+      "scope": "synthetic small shapes and long-position arithmetic; not full long-context model"
+    },
+    "checkpoint_mapping": {
+      "status": "PASS",
+      "scope": "658 tensors and actual layer-0 projection"
+    },
+    "tokenizer_and_single_user_template": {
+      "status": "PASS",
+      "scope": "525 independent tokenizer cases and 10 template fixtures"
+    },
+    "scheduler_lifecycle_unit": {
+      "status": "PASS",
+      "scope": "metadata lifecycle and fences; not GPU paged attention"
+    },
+    "model_session_isolation_and_prefill": {
+      "status": "PASS",
+      "scope": "short actual-model GPU tests; chunk prefill bitwise equal to step path",
+      "evidence": "reports/model-gpu-tests.txt"
+    },
+    "full_numerical_reference": {
+      "status": "FAIL",
+      "thresholds": {
+        "atol": 0.001,
+        "rtol": 0.001
+      },
+      "scope": "tokens [2,100], FP32 activations with FP16 KV reference; second-token discrepancies",
+      "evidence": "reports/quality/reference-expert-order-f16/reference_report.json",
+      "routing_ids_order_agreement": "60/60 layers across two tokens",
+      "cause": "Short diagnostic localizes discrepancy to K/V values entering FP16 storage and propagation; default FP16 gate still fails."
+    },
+    "four_sessions_800k_capacity": {
+      "status": "FAIL_MEMORY_ADMISSION",
+      "runtime_plan_bytes": 31755699712,
+      "device_total_bytes": 25753026560,
+      "real_800k_prefill_and_generation": "NOT_RUN",
+      "evidence": "reports/capacity-admission-v3.stderr"
+    },
+    "speed_targets": {
+      "status": "NOT_PASSED",
+      "acceptance_interpretation": "CONFIRMED_P10000_G10000",
+      "diagnostic": "Current acceptance P10,000/G10,000 at C1/C2; earlier short diagnostics preserved as history.",
+      "short_diagnostic_results": [
+        {
+          "concurrency": 1,
+          "backend": "reference",
+          "decode_tokens_s_median": 29.04579178723121,
+          "prefill_tokens_s_median": 34.994392476678044
+        },
+        {
+          "concurrency": 1,
+          "backend": "wave32",
+          "decode_tokens_s_median": 69.04205899403156,
+          "prefill_tokens_s_median": 80.56874585519438
+        },
+        {
+          "concurrency": 2,
+          "backend": "reference",
+          "decode_tokens_s_median": 29.044623156978883,
+          "prefill_tokens_s_median": 34.98437313920886
+        },
+        {
+          "concurrency": 2,
+          "backend": "wave32",
+          "decode_tokens_s_median": 69.0116113459454,
+          "prefill_tokens_s_median": 80.54671262423805
+        },
+        {
+          "concurrency": 4,
+          "backend": "reference",
+          "decode_tokens_s_median": 29.022243952405685,
+          "prefill_tokens_s_median": 34.961457422739585
+        },
+        {
+          "concurrency": 4,
+          "backend": "wave32",
+          "decode_tokens_s_median": 69.00772885269255,
+          "prefill_tokens_s_median": 80.53132459050754
+        }
+      ],
+      "batched_short_diagnostic_results": [
+        {
+          "concurrency": 1,
+          "decode_tokens_s_median": 71.94998979254488,
+          "host_completion_p95_ms": 14.148805000000001
+        },
+        {
+          "concurrency": 2,
+          "decode_tokens_s_median": 99.56756623618774,
+          "host_completion_p95_ms": 20.6054
+        },
+        {
+          "concurrency": 4,
+          "decode_tokens_s_median": 124.63810110176146,
+          "host_completion_p95_ms": 33.0027488
+        }
+      ],
+      "latest_c4_decode": {
+        "median_tokens_s": 124.33138345914041,
+        "evidence": "reports/bench-batched-v3-summary.json"
+      },
+      "targets": {
+        "c1_decode_tokens_s": 200,
+        "c2_aggregate_decode_tokens_s": 350,
+        "prefill_tokens_s": 4000
+      },
+      "current_short_results": [
+        {
+          "evidence": "reports/sprint-decode14-g512.jsonl",
+          "concurrency": 1,
+          "prompt_tokens": 512,
+          "generated_tokens": 512,
+          "decode_median_tokens_s": 204.9558584366011,
+          "prefill_median_tokens_s": 1320.3537232782294,
+          "p10k_g10k_acceptance": false
+        },
+        {
+          "evidence": "reports/sprint-c2-baseline.jsonl",
+          "concurrency": 2,
+          "prompt_tokens": 512,
+          "generated_tokens": 512,
+          "decode_median_tokens_s": 223.78186448762617,
+          "prefill_median_tokens_s": 1297.2977037985204,
+          "p10k_g10k_acceptance": false
+        }
+      ],
+      "long_context_status": "FAIL",
+      "long_context_c1": {
+        "status": "FAIL",
+        "prompt_tokens": 10000,
+        "generated_tokens": 10000,
+        "trials": 5,
+        "decode_median_tokens_s": 163.2414544431384,
+        "prefill_median_tokens_s": 959.8924178994258,
+        "evidence": "reports/sprint-c1-p10k-g10k.jsonl"
+      },
+      "long_context_c2_exploration": {
+        "status": "BELOW_TARGET",
+        "first_complete_trial_aggregate_tokens_s": 197.86548266243364,
+        "later_profile_probe_aggregate_tokens_s": 225.86,
+        "probe_scope": "single profiled diagnostic, synthetic token input; not five-trial acceptance",
+        "acceptance_run": "reports/sprint-c2-final-p10k-g10k.jsonl"
+      },
+      "long_context_c2": {
+        "status": "FAIL",
+        "target_aggregate_tokens_s": 350,
+        "prompt_tokens_per_session": 10000,
+        "generated_tokens_per_session": 10000,
+        "trials": 5,
+        "decode_median_tokens_s": 223.318268996111,
+        "decode_minimum_tokens_s": 222.7818554314078,
+        "prefill_median_tokens_s": 957.701330231901,
+        "evidence": "reports/sprint-c2-final-p10k-g10k.jsonl"
+      }
+    },
+    "translation_quality": {
+      "status": "NOT_RUN",
+      "smoke_generation": "reports/quality/translation-rocblas-f32-smoke.jsonl"
+    },
+    "service_stability": {
+      "status": "NOT_RUN",
+      "remaining": [
+        "network API and streaming",
+        "timeouts",
+        "GPU paged KV integration",
+        "long-duration load and real capacity boundary",
+        "mixed-load continuous batching service and cancellation integration"
+      ]
+    },
+    "fp32_kv_diagnostic": {
+      "status": "PASS",
+      "scope": "66 comparisons for two-token prefix [2,100], reference backend; no long-context or translation claim",
+      "evidence": "reports/quality/reference-expert-order-f32/reference_report.json"
+    },
+    "native_blas_candidate": {
+      "status": "KERNEL_VALIDATED",
+      "library": "rocBLAS 5.8.0.d8756483",
+      "whole_model_prefill": "IMPLEMENTED_EXPERIMENTAL",
+      "evidence": "reports/blas-prefill-summary.json",
+      "numerical_diagnostic": {
+        "status": "PARTIAL_FAIL",
+        "kv": "FP32",
+        "passing_prefix_lengths": [
+          2,
+          32
+        ],
+        "failing_prefix_lengths": [
+          129
+        ],
+        "max_abs_129_logits": 0.0214977,
+        "independent_two_token_status": "PASS",
+        "threshold_abs": 0.001,
+        "evidence": "reports/model-prefill-f32-extended-v3.txt",
+        "note": "Earlier N129 pass is historical; after correcting expert scale operation order it fails. Defaults remain unchanged.",
+        "independent_evidence": "reports/quality/rocblas-f32-independent-report-v3.json"
+      },
+      "extended_ring_test": {
+        "status": "FAIL",
+        "prefix_tokens": 1153,
+        "kv": "FP32",
+        "max_abs_single_prefill": 0.000190735,
+        "max_abs_incremental_append": 0.00219631,
+        "criterion": "stricter absolute-only 0.001 regression test",
+        "next": "Report original combined tolerance separately without altering the existing failure verdict",
+        "evidence": "reports/model-prefill-f32-ring-diagnostic.txt",
+        "original_combined_tolerance_failures": 4,
+        "note": "Default and extended gates remain failed; no threshold relaxation.",
+        "scope": "Historical before expert scale-order correction; current longer-prefix gate is failed at129."
+      },
+      "performance": {
+        "scope": "C1 P128 FP32 KV diagnostic, whole model,5trials",
+        "sequential_tokens_s": 69.49934825085805,
+        "rocblas_tokens_s": 381.04085274132666,
+        "quality_acceptance": false
+      }
+    },
+    "batched_decode_correctness": {
+      "status": "PASS",
+      "scope": "C1/C2/C4, FP16/FP32; compared against existing serial native execution, max_abs=0 in test cases",
+      "independent_reference": "FP32 short reference passes; FP16 independent gate remains FAIL",
+      "evidence": [
+        "reports/model-batch-f16-wave32.txt",
+        "reports/model-batch-f32-wave32.txt"
+      ],
+      "current_packed4_evidence": [
+        "reports/sprint-c2-peer-model.txt",
+        "reports/sprint-c2-peer-model-f32.txt",
+        "reports/sprint-c2-peer-experts.txt",
+        "reports/sprint-c2-attention-batch.txt"
+      ]
+    },
+    "ggml_prefill_adapter": {
+      "status": "EXPERIMENTAL",
+      "revision": "054a1babf3f57074b0f63f415fc34bdf13435a64",
+      "passes_1_numerical": "FAIL",
+      "passes_2_numerical": "FAIL",
+      "passes_3_short_f32_numerical": "PASS",
+      "long_context_quality": "NOT_RUN",
+      "provenance": "reports/ggml-prefill-provenance.json"
+    },
+    "vllm_comparison": {
+      "status": "SOURCE_COMPATIBILITY_RESEARCH_COMPLETE",
+      "performance": "NOT_RUN",
+      "reason": "Current isolated ROCm10.2 environment has no vLLM/plugin. Official gfx1100 support and Gemma4/Q4_0 expert code exist, but this exact checkpoint/toolchain combination is not verified.",
+      "vllm_revision": "c84273be384d7faaeadfb36caced2f9d5a112f7f",
+      "gguf_plugin_revision": "497542d12327a67f806345438238ea702cadd824",
+      "evidence": "docs/hardware-support-audit.md"
+    },
+    "gqa_shared_kv_candidate": {
+      "correctness": "PASS_BITWISE",
+      "performance": "REJECTED_SLOWER_THAN_BASELINE",
+      "model_selected": false,
+      "evidence": "reports/sprint-c2-gqa-shared-test.txt"
+    }
+  },
+  "pending_user_decisions": [
+    "200k accounting definition",
+    "FP16 memory hardware requirement versus separately authorized KV precision experiment",
+    "language pairs, fixed translation corpus and quality loss threshold"
+  ],
+  "default_kernel_backend": "reference",
+  "experimental_kernel_backend": "packed4",
+  "draft_enabled": false,
+  "offload_enabled": false,
+  "new_weight_quantization": false,
+  "notes": [
+    "Project-owned native runtime; explicitly selected pinned ggml HIP prefill operators are available after user authorization. Python is offline validation only.",
+    "No default switch to experimental wave32 while the numerical gate is open.",
+    "No capacity or target-speed claim from synthetic kernels or logical page reservations."
+  ],
+  "benchmark_measurements_finalized": true,
+  "goal_status": "active",
+  "frozen_snapshot": {
+    "request": "Freeze decode around222 and prefill around3400; publish to Love0118/hipgemma",
+    "manifest": "frozen-baseline.json",
+    "tag": "freeze-222-3k4-2026-11-17",
+    "optimization_state": "FROZEN_BY_USER",
+    "full_contract_pass": false
+  }
+}

@@ -1,0 +1,260 @@
+[
+  {
+    "source": "/home/user/\ubc14\ud0d5\ud654\uba74/gemma4-optimize/reports/bench/c1-reference.jsonl",
+    "backend": "reference",
+    "concurrency": 1,
+    "prompt_tokens": 32,
+    "decode_steps": 16,
+    "context": 128,
+    "execution": "round_robin_unbatched",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 29.04579178723121,
+      "minimum": 29.016532069402214,
+      "stddev": 0.013831625209257636,
+      "samples": [
+        29.04579178723121,
+        29.048567265476013,
+        29.047511685941036,
+        29.022168870285487,
+        29.016532069402214
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 34.994392476678044,
+      "minimum": 34.98685074974864,
+      "stddev": 0.010742699370984495,
+      "samples": [
+        35.01810740920022,
+        34.994392476678044,
+        34.997474051841955,
+        34.99205225517128,
+        34.98685074974864
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 34.4338995,
+      "p95": 34.6912464,
+      "p99": 34.713511329999996
+    },
+    "speed_acceptance": "PENDING_INPUT",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": "e999482411c3c71ced0a7b3e7022e21255a75e58437aba110771779d71f28568"
+  },
+  {
+    "source": "/home/user/\ubc14\ud0d5\ud654\uba74/gemma4-optimize/reports/bench/c1-wave32.jsonl",
+    "backend": "wave32",
+    "concurrency": 1,
+    "prompt_tokens": 32,
+    "decode_steps": 16,
+    "context": 128,
+    "execution": "round_robin_unbatched",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 69.04205899403156,
+      "minimum": 68.99514024536508,
+      "stddev": 0.027792080045823758,
+      "samples": [
+        69.07478402214593,
+        69.01800275505201,
+        68.99514024536508,
+        69.05419801164393,
+        69.04205899403156
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 80.56874585519438,
+      "minimum": 80.50183495505244,
+      "stddev": 0.030217315558149178,
+      "samples": [
+        80.57502081592715,
+        80.58925310527454,
+        80.56874585519438,
+        80.50183495505244,
+        80.55248695331645
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 14.484882500000001,
+      "p95": 14.701884350000002,
+      "p99": 14.737636939999998
+    },
+    "speed_acceptance": "PENDING_INPUT",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": "e999482411c3c71ced0a7b3e7022e21255a75e58437aba110771779d71f28568"
+  },
+  {
+    "source": "/home/user/\ubc14\ud0d5\ud654\uba74/gemma4-optimize/reports/bench/c2-reference.jsonl",
+    "backend": "reference",
+    "concurrency": 2,
+    "prompt_tokens": 32,
+    "decode_steps": 16,
+    "context": 128,
+    "execution": "round_robin_unbatched",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 29.033265073949647,
+      "minimum": 29.011914895168694,
+      "stddev": 0.013001476544107075,
+      "samples": [
+        29.04900510879406,
+        29.04424454811711,
+        29.011914895168694,
+        29.028662691991414,
+        29.033265073949647
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 34.97244857386683,
+      "minimum": 34.94334613179067,
+      "stddev": 0.01319984445087039,
+      "samples": [
+        34.96253630121221,
+        34.97244857386683,
+        34.98179228320728,
+        34.9736012235921,
+        34.94334613179067
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 51.53007949999999,
+      "p95": 103.93627835,
+      "p99": 104.08039977
+    },
+    "speed_acceptance": "PENDING_INPUT",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": "e999482411c3c71ced0a7b3e7022e21255a75e58437aba110771779d71f28568"
+  },
+  {
+    "source": "/home/user/\ubc14\ud0d5\ud654\uba74/gemma4-optimize/reports/bench/c2-wave32.jsonl",
+    "backend": "wave32",
+    "concurrency": 2,
+    "prompt_tokens": 32,
+    "decode_steps": 16,
+    "context": 128,
+    "execution": "round_robin_unbatched",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 69.00365454998864,
+      "minimum": 68.89198840642563,
+      "stddev": 0.06801477046056699,
+      "samples": [
+        69.0579197145919,
+        69.06526907281705,
+        68.89198840642563,
+        68.93467135300648,
+        69.00365454998864
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 80.53357084495381,
+      "minimum": 80.19111638026332,
+      "stddev": 0.14081280276510022,
+      "samples": [
+        80.56843670713184,
+        80.53357084495381,
+        80.54438277018426,
+        80.19111638026332,
+        80.51586494541561
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 21.6288995,
+      "p95": 44.02321140000001,
+      "p99": 44.189552979999995
+    },
+    "speed_acceptance": "PENDING_INPUT",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": "e999482411c3c71ced0a7b3e7022e21255a75e58437aba110771779d71f28568"
+  },
+  {
+    "source": "/home/user/\ubc14\ud0d5\ud654\uba74/gemma4-optimize/reports/bench/c4-reference.jsonl",
+    "backend": "reference",
+    "concurrency": 4,
+    "prompt_tokens": 32,
+    "decode_steps": 16,
+    "context": 128,
+    "execution": "round_robin_unbatched",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 29.015531172386172,
+      "minimum": 29.002551644040476,
+      "stddev": 0.00834286653795394,
+      "samples": [
+        29.015531172386172,
+        29.002551644040476,
+        29.02618989665798,
+        29.017725358744077,
+        29.006758086051466
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 34.94344129665523,
+      "minimum": 34.938296870064875,
+      "stddev": 0.009849692679650527,
+      "samples": [
+        34.96575530276652,
+        34.94344129665523,
+        34.94298028227845,
+        34.95377105311473,
+        34.938296870064875
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 103.670799,
+      "p95": 242.234543,
+      "p99": 242.89869928
+    },
+    "speed_acceptance": "PENDING_INPUT",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": "e999482411c3c71ced0a7b3e7022e21255a75e58437aba110771779d71f28568"
+  },
+  {
+    "source": "/home/user/\ubc14\ud0d5\ud654\uba74/gemma4-optimize/reports/bench/c4-wave32.jsonl",
+    "backend": "wave32",
+    "concurrency": 4,
+    "prompt_tokens": 32,
+    "decode_steps": 16,
+    "context": 128,
+    "execution": "round_robin_unbatched",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 69.0192793181343,
+      "minimum": 68.94328734016756,
+      "stddev": 0.041168449963653764,
+      "samples": [
+        69.0192793181343,
+        69.03947860988777,
+        69.02479719506175,
+        68.9465768440431,
+        68.94328734016756
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 80.50628252568991,
+      "minimum": 80.48082959779991,
+      "stddev": 0.02938828063312897,
+      "samples": [
+        80.56255599235323,
+        80.53781664002602,
+        80.49733993521534,
+        80.50628252568991,
+        80.48082959779991
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 43.6901035,
+      "p95": 102.3155282,
+      "p99": 102.94564649
+    },
+    "speed_acceptance": "PENDING_INPUT",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": "e999482411c3c71ced0a7b3e7022e21255a75e58437aba110771779d71f28568"
+  }
+]
