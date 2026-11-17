@@ -1,0 +1,118 @@
+[
+  {
+    "source": "reports/sprint-c1-p10k-g10k.jsonl",
+    "backend": "packed4",
+    "concurrency": 1,
+    "prefill_backend": "wmma",
+    "prefill_passes": 3,
+    "native_prefill_chunk": 512,
+    "kv_format": "f16",
+    "decode_graph": true,
+    "fast_attention": true,
+    "parallel_ffn": false,
+    "fused_ffn_dag": false,
+    "repack_global_output": false,
+    "local_attention_splits": 32,
+    "global_attention_splits": 32,
+    "rows_per_wave": 1,
+    "prompt_tokens": 10000,
+    "decode_steps": 10000,
+    "context": 32768,
+    "execution": "batched_decode",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 163.2414544431384,
+      "minimum": 160.10476244048172,
+      "stddev": 1.48044508797517,
+      "samples": [
+        163.1449441752547,
+        164.4258522568396,
+        163.70203226431332,
+        163.2414544431384,
+        160.10476244048172
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 959.8924178994258,
+      "minimum": 956.3088581343463,
+      "stddev": 2.9890366658406635,
+      "samples": [
+        965.3055971684828,
+        960.8438245768693,
+        958.4794635476553,
+        959.8924178994258,
+        956.3088581343463
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 6.1507475,
+      "p95": 6.51892895,
+      "p99": 6.6282432899999995
+    },
+    "speed_acceptance": "FAIL",
+    "decode_speed_target": "FAIL",
+    "prefill_speed_target": "FAIL",
+    "acceptance_scope": "P10000/G10000 median numeric rates only; quality/capacity independent",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": ""
+  },
+  {
+    "source": "reports/sprint-c2-final-p10k-g10k.jsonl",
+    "backend": "packed4",
+    "concurrency": 2,
+    "prefill_backend": "wmma",
+    "prefill_passes": 3,
+    "native_prefill_chunk": 512,
+    "kv_format": "f16",
+    "decode_graph": true,
+    "fast_attention": true,
+    "parallel_ffn": false,
+    "fused_ffn_dag": false,
+    "repack_global_output": false,
+    "local_attention_splits": 32,
+    "global_attention_splits": 32,
+    "rows_per_wave": 1,
+    "prompt_tokens": 10000,
+    "decode_steps": 10000,
+    "context": 32768,
+    "execution": "batched_decode",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 223.318268996111,
+      "minimum": 222.7818554314078,
+      "stddev": 0.5193076434625435,
+      "samples": [
+        223.86977151562786,
+        224.01718002377442,
+        223.318268996111,
+        222.7818554314078,
+        222.7936687405953
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 957.701330231901,
+      "minimum": 949.5810709473515,
+      "stddev": 5.271773051993789,
+      "samples": [
+        964.4419131762,
+        961.7890903658515,
+        957.701330231901,
+        954.3928253638462,
+        949.5810709473515
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 8.9614855,
+      "p95": 9.54991855,
+      "p99": 9.65065838
+    },
+    "speed_acceptance": "FAIL",
+    "decode_speed_target": "FAIL",
+    "prefill_speed_target": "FAIL",
+    "acceptance_scope": "P10000/G10000 median numeric rates only; quality/capacity independent",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": "da3fa6b3dcd419118280b1219102b7fc02a0fa5db4de5e038c168b2a80db503b"
+  }
+]

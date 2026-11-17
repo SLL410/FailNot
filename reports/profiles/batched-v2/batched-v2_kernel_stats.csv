@@ -1,0 +1,19 @@
+"Name","Calls","TotalDurationNs","AverageNs","Percentage","MinNs","MaxNs","StdDev"
+"g4::gpu::(anonymous namespace)::mv_wave32(unsigned char const*, float const*, float*, int, int, int const*, int, bool)",12756,362316051,28403.578786,61.39,10760,4108556,89966.786752
+"g4::gpu::(anonymous namespace)::norm(float const*, float const*, float*, int, float)",15876,77061358,4853.953011,13.06,1560,144002,2213.231162
+"g4::gpu::(anonymous namespace)::routing(float const*, int, int*, float*)",1440,65221898,45292.984722,11.05,43561,54760,1357.563874
+"g4::gpu::(anonymous namespace)::elt(float const*, float const*, float*, unsigned long, float, int)",19608,29124369,1485.330936,4.93,1120,7160,499.631178
+"g4::gpu::(anonymous namespace)::rope(float const*, float*, int, int, unsigned int, double, float const*)",2640,12420449,4704.715530,2.10,3920,9880,1199.052649
+"void g4::gpu::(anonymous namespace)::maximum<true>(float const*, int, int*, float*, float)",36,12130184,336949.555556,2.06,325483,390843,16025.108350
+"g4::gpu::(anonymous namespace)::mv(void const*, float const*, float*, int, int, bool, int const*, int, bool)",1440,7347295,5102.288194,1.24,4600,10000,591.498630
+"void g4::gpu::(anonymous namespace)::att_partial<__half>(float const*, __half const*, __half const*, float*, g4::gpu::Attention, int)",1800,6910399,3839.110556,1.17,1920,10480,1735.240290
+"__amd_rocclr_copyBuffer",646,3019343,4673.905573,0.5116,1160,21880,3555.961796
+"g4::gpu::(anonymous namespace)::att_merge(float const*, float*, int, int)",1800,3004064,1668.924444,0.5090,1320,7120,793.545902
+"g4::gpu::(anonymous namespace)::reduce_ex(float const*, float const*, float*, int, int)",1440,2985618,2073.345833,0.5059,1760,2880,168.616695
+"void g4::gpu::(anonymous namespace)::copykv<__half>(float const*, float const*, __half*, __half*, int, int, int, unsigned int)",1800,2528302,1404.612222,0.4284,1200,6520,518.357505
+"g4::gpu::(anonymous namespace)::gather_scale(float const*, float const*, int const*, float*, int, int)",1440,2322376,1612.761111,0.3935,1400,6600,358.894215
+"g4::gpu::(anonymous namespace)::scale_ptr(float const*, float const*, float*, unsigned long)",1440,1970975,1368.732639,0.3340,1240,2000,90.103647
+"g4::gpu::(anonymous namespace)::rope(float const*, float*, int, int, unsigned int const*, double, float const*)",240,1514770,6311.541667,0.2567,4080,12640,2182.101133
+"g4::gpu::(anonymous namespace)::gelu_rows(float const*, float*, int)",120,200883,1674.025000,0.0340,1440,5480,466.948965
+"g4::gpu::(anonymous namespace)::emb(unsigned char const*, float*, int, unsigned int)",44,102361,2326.386364,0.0173,1320,10480,1850.969114
+"g4::gpu::(anonymous namespace)::emb(unsigned char const*, unsigned int const*, float*, int, int)",4,9360,2340.000000,1.586e-03,1680,3080,600.888231

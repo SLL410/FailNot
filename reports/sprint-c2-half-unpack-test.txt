@@ -1,0 +1,1 @@
+PASS all 65536 scale encodings x 16 nibbles, exact FP32 values and signed zero; NaN classification

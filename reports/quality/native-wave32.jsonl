@@ -1,0 +1,3 @@
+{"kind":"inspection","weight_bytes":14233229824,"kv_bytes":14417920,"workspace_bytes":16810240,"required_bytes":14532893440,"context":64,"sessions":1}
+{"kind":"backend_dispatch","backend":"wave32"}
+{"kind":"diagnostic_layer_dump","steps":2,"format":"little_endian_f32","logits":"after_softcap","reference_gate":"NOT_RUN"}

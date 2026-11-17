@@ -1,0 +1,113 @@
+host validation PASS
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=1024 pos=511 window=1024 ring=1 splits=16 max_abs=1.62e-08
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=1024 pos=511 window=1024 ring=1 splits=16 max_abs=1.62e-08
+paired dim=256 position=511 splits=16 mode=tiled trial=1 us=17.219135
+paired dim=256 position=511 splits=16 mode=last_block trial=1 us=18.388157
+paired dim=256 position=511 splits=16 mode=last_block trial=2 us=18.373056
+paired dim=256 position=511 splits=16 mode=tiled trial=2 us=17.431328
+paired dim=256 position=511 splits=16 mode=tiled trial=3 us=17.415089
+paired dim=256 position=511 splits=16 mode=last_block trial=3 us=18.622967
+paired dim=256 position=511 splits=16 mode=last_block trial=4 us=18.507521
+paired dim=256 position=511 splits=16 mode=tiled trial=4 us=17.405382
+paired dim=256 position=511 splits=16 mode=tiled trial=5 us=17.427065
+paired dim=256 position=511 splits=16 mode=last_block trial=5 us=18.618885
+paired_median dim=256 position=511 splits=16 mode=tiled us=17.415089
+paired_median dim=256 position=511 splits=16 mode=last_block us=18.507521
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=1024 pos=511 window=1024 ring=1 splits=32 max_abs=2.65e-08
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=1024 pos=511 window=1024 ring=1 splits=32 max_abs=2.65e-08
+paired dim=256 position=511 splits=32 mode=tiled trial=1 us=16.839682
+paired dim=256 position=511 splits=32 mode=last_block trial=1 us=20.386108
+paired dim=256 position=511 splits=32 mode=last_block trial=2 us=20.150890
+paired dim=256 position=511 splits=32 mode=tiled trial=2 us=16.612068
+paired dim=256 position=511 splits=32 mode=tiled trial=3 us=16.649347
+paired dim=256 position=511 splits=32 mode=last_block trial=3 us=19.975365
+paired dim=256 position=511 splits=32 mode=last_block trial=4 us=20.170815
+paired dim=256 position=511 splits=32 mode=tiled trial=4 us=16.675751
+paired dim=256 position=511 splits=32 mode=tiled trial=5 us=16.641909
+paired dim=256 position=511 splits=32 mode=last_block trial=5 us=20.151209
+paired_median dim=256 position=511 splits=32 mode=tiled us=16.649347
+paired_median dim=256 position=511 splits=32 mode=last_block us=20.151209
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=1024 pos=1023 window=1024 ring=1 splits=16 max_abs=1.38e-08
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=1024 pos=1023 window=1024 ring=1 splits=16 max_abs=1.38e-08
+paired dim=256 position=1023 splits=16 mode=tiled trial=1 us=29.897396
+paired dim=256 position=1023 splits=16 mode=last_block trial=1 us=31.039856
+paired dim=256 position=1023 splits=16 mode=last_block trial=2 us=30.467829
+paired dim=256 position=1023 splits=16 mode=tiled trial=2 us=29.343849
+paired dim=256 position=1023 splits=16 mode=tiled trial=3 us=29.911076
+paired dim=256 position=1023 splits=16 mode=last_block trial=3 us=31.051138
+paired dim=256 position=1023 splits=16 mode=last_block trial=4 us=31.360594
+paired dim=256 position=1023 splits=16 mode=tiled trial=4 us=30.286777
+paired dim=256 position=1023 splits=16 mode=tiled trial=5 us=29.780670
+paired dim=256 position=1023 splits=16 mode=last_block trial=5 us=31.353153
+paired_median dim=256 position=1023 splits=16 mode=tiled us=29.897396
+paired_median dim=256 position=1023 splits=16 mode=last_block us=31.051138
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=1024 pos=1023 window=1024 ring=1 splits=32 max_abs=2.13e-08
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=1024 pos=1023 window=1024 ring=1 splits=32 max_abs=2.13e-08
+paired dim=256 position=1023 splits=32 mode=tiled trial=1 us=21.785456
+paired dim=256 position=1023 splits=32 mode=last_block trial=1 us=26.018160
+paired dim=256 position=1023 splits=32 mode=last_block trial=2 us=25.480213
+paired dim=256 position=1023 splits=32 mode=tiled trial=2 us=21.434881
+paired dim=256 position=1023 splits=32 mode=tiled trial=3 us=21.350079
+paired dim=256 position=1023 splits=32 mode=last_block trial=3 us=25.395889
+paired dim=256 position=1023 splits=32 mode=last_block trial=4 us=25.164593
+paired dim=256 position=1023 splits=32 mode=tiled trial=4 us=21.061340
+paired dim=256 position=1023 splits=32 mode=tiled trial=5 us=21.254549
+paired dim=256 position=1023 splits=32 mode=last_block trial=5 us=25.042189
+paired_median dim=256 position=1023 splits=32 mode=tiled us=21.350079
+paired_median dim=256 position=1023 splits=32 mode=last_block us=25.395889
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=1024 pos=511 window=0 ring=0 splits=16 max_abs=2.18e-08
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=1024 pos=511 window=0 ring=0 splits=16 max_abs=2.18e-08
+paired dim=512 position=511 splits=16 mode=tiled trial=1 us=26.128246
+paired dim=512 position=511 splits=16 mode=last_block trial=1 us=21.278870
+paired dim=512 position=511 splits=16 mode=last_block trial=2 us=21.140705
+paired dim=512 position=511 splits=16 mode=tiled trial=2 us=26.133926
+paired dim=512 position=511 splits=16 mode=tiled trial=3 us=26.146486
+paired dim=512 position=511 splits=16 mode=last_block trial=3 us=21.389038
+paired dim=512 position=511 splits=16 mode=last_block trial=4 us=21.416792
+paired dim=512 position=511 splits=16 mode=tiled trial=4 us=26.141762
+paired dim=512 position=511 splits=16 mode=tiled trial=5 us=26.122561
+paired dim=512 position=511 splits=16 mode=last_block trial=5 us=21.399994
+paired_median dim=512 position=511 splits=16 mode=tiled us=26.133926
+paired_median dim=512 position=511 splits=16 mode=last_block us=21.389038
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=1024 pos=511 window=0 ring=0 splits=32 max_abs=3.69e-08
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=1024 pos=511 window=0 ring=0 splits=32 max_abs=3.69e-08
+paired dim=512 position=511 splits=32 mode=tiled trial=1 us=22.707262
+paired dim=512 position=511 splits=32 mode=last_block trial=1 us=25.453644
+paired dim=512 position=511 splits=32 mode=last_block trial=2 us=25.858227
+paired dim=512 position=511 splits=32 mode=tiled trial=2 us=22.614138
+paired dim=512 position=511 splits=32 mode=tiled trial=3 us=22.631659
+paired dim=512 position=511 splits=32 mode=last_block trial=3 us=26.582024
+paired dim=512 position=511 splits=32 mode=last_block trial=4 us=26.736113
+paired dim=512 position=511 splits=32 mode=tiled trial=4 us=22.626539
+paired dim=512 position=511 splits=32 mode=tiled trial=5 us=22.617018
+paired dim=512 position=511 splits=32 mode=last_block trial=5 us=26.945484
+paired_median dim=512 position=511 splits=32 mode=tiled us=22.626539
+paired_median dim=512 position=511 splits=32 mode=last_block us=26.582024
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=1024 pos=1023 window=0 ring=0 splits=16 max_abs=1.73e-08
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=1024 pos=1023 window=0 ring=0 splits=16 max_abs=1.73e-08
+paired dim=512 position=1023 splits=16 mode=tiled trial=1 us=37.618195
+paired dim=512 position=1023 splits=16 mode=last_block trial=1 us=25.966072
+paired dim=512 position=1023 splits=16 mode=last_block trial=2 us=26.162483
+paired dim=512 position=1023 splits=16 mode=tiled trial=2 us=37.613480
+paired dim=512 position=1023 splits=16 mode=tiled trial=3 us=37.672520
+paired dim=512 position=1023 splits=16 mode=last_block trial=3 us=26.333372
+paired dim=512 position=1023 splits=16 mode=last_block trial=4 us=26.328011
+paired dim=512 position=1023 splits=16 mode=tiled trial=4 us=37.635639
+paired dim=512 position=1023 splits=16 mode=tiled trial=5 us=37.658760
+paired dim=512 position=1023 splits=16 mode=last_block trial=5 us=26.323290
+paired_median dim=512 position=1023 splits=16 mode=tiled us=37.635639
+paired_median dim=512 position=1023 splits=16 mode=last_block us=26.323290
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=1024 pos=1023 window=0 ring=0 splits=32 max_abs=2.42e-08
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=1024 pos=1023 window=0 ring=0 splits=32 max_abs=2.42e-08
+paired dim=512 position=1023 splits=32 mode=tiled trial=1 us=28.865421
+paired dim=512 position=1023 splits=32 mode=last_block trial=1 us=29.078316
+paired dim=512 position=1023 splits=32 mode=last_block trial=2 us=29.668825
+paired dim=512 position=1023 splits=32 mode=tiled trial=2 us=28.605890
+paired dim=512 position=1023 splits=32 mode=tiled trial=3 us=28.477884
+paired dim=512 position=1023 splits=32 mode=last_block trial=3 us=31.338833
+paired dim=512 position=1023 splits=32 mode=last_block trial=4 us=31.356512
+paired dim=512 position=1023 splits=32 mode=tiled trial=4 us=28.652695
+paired dim=512 position=1023 splits=32 mode=tiled trial=5 us=28.644215
+paired dim=512 position=1023 splits=32 mode=last_block trial=5 us=31.407316
+paired_median dim=512 position=1023 splits=32 mode=tiled us=28.644215
+paired_median dim=512 position=1023 splits=32 mode=last_block us=31.338833

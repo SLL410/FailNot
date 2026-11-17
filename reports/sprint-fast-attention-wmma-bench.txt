@@ -1,0 +1,76 @@
+COMMAND flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx /tmp/g4-fast-attention-wmma-test --bench 639 128 256 1 0
+host validation PASS
+oracle PASS storage=f16 n=128 kd=256 vd=256 kvh=8 bound=639 pos=511 window=1024 ring=1 splits=1 max_abs=9.09e-08
+synthetic_kernel trial=1 bound=639 n=128 dim=256 ring=1 splits=1 us=643.938
+synthetic_kernel trial=2 bound=639 n=128 dim=256 ring=1 splits=1 us=457.586
+synthetic_kernel trial=3 bound=639 n=128 dim=256 ring=1 splits=1 us=502.941
+synthetic_kernel trial=4 bound=639 n=128 dim=256 ring=1 splits=1 us=509.872
+synthetic_kernel trial=5 bound=639 n=128 dim=256 ring=1 splits=1 us=512.596
+synthetic_kernel median_us=509.872 scratch_bytes=0; model_speed=NOT_RUN
+COMMAND flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx /tmp/g4-fast-attention-wmma-test --wmma-bench 639 128 256 1 0
+host validation PASS
+backend=wmma_dual_half experimental=1 global_scratch_bytes=0
+oracle PASS storage=f16 n=128 kd=256 vd=256 kvh=8 bound=639 pos=511 window=1024 ring=1 splits=1 max_abs=5.14e-08
+synthetic_kernel trial=1 bound=639 n=128 dim=256 ring=1 splits=1 us=479.185
+synthetic_kernel trial=2 bound=639 n=128 dim=256 ring=1 splits=1 us=308.693
+synthetic_kernel trial=3 bound=639 n=128 dim=256 ring=1 splits=1 us=241.095
+synthetic_kernel trial=4 bound=639 n=128 dim=256 ring=1 splits=1 us=229.707
+synthetic_kernel trial=5 bound=639 n=128 dim=256 ring=1 splits=1 us=230.255
+synthetic_kernel median_us=241.095 scratch_bytes=0; model_speed=NOT_RUN
+COMMAND flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx /tmp/g4-fast-attention-wmma-test --bench 4223 128 256 1 0
+host validation PASS
+oracle PASS storage=f16 n=128 kd=256 vd=256 kvh=8 bound=4223 pos=4095 window=1024 ring=1 splits=1 max_abs=8.3e-08
+synthetic_kernel trial=1 bound=4223 n=128 dim=256 ring=1 splits=1 us=1043.209
+synthetic_kernel trial=2 bound=4223 n=128 dim=256 ring=1 splits=1 us=1072.925
+synthetic_kernel trial=3 bound=4223 n=128 dim=256 ring=1 splits=1 us=1103.116
+synthetic_kernel trial=4 bound=4223 n=128 dim=256 ring=1 splits=1 us=1101.296
+synthetic_kernel trial=5 bound=4223 n=128 dim=256 ring=1 splits=1 us=1073.432
+synthetic_kernel median_us=1073.432 scratch_bytes=0; model_speed=NOT_RUN
+COMMAND flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx /tmp/g4-fast-attention-wmma-test --wmma-bench 4223 128 256 1 0
+host validation PASS
+backend=wmma_dual_half experimental=1 global_scratch_bytes=0
+oracle PASS storage=f16 n=128 kd=256 vd=256 kvh=8 bound=4223 pos=4095 window=1024 ring=1 splits=1 max_abs=4.6e-08
+synthetic_kernel trial=1 bound=4223 n=128 dim=256 ring=1 splits=1 us=616.238
+synthetic_kernel trial=2 bound=4223 n=128 dim=256 ring=1 splits=1 us=370.744
+synthetic_kernel trial=3 bound=4223 n=128 dim=256 ring=1 splits=1 us=352.344
+synthetic_kernel trial=4 bound=4223 n=128 dim=256 ring=1 splits=1 us=359.076
+synthetic_kernel trial=5 bound=4223 n=128 dim=256 ring=1 splits=1 us=374.540
+synthetic_kernel median_us=370.744 scratch_bytes=0; model_speed=NOT_RUN
+COMMAND flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx /tmp/g4-fast-attention-wmma-test --bench 639 128 512 0 0
+host validation PASS
+oracle PASS storage=f16 n=128 kd=512 vd=512 kvh=2 bound=639 pos=511 window=0 ring=0 splits=1 max_abs=1e-07
+synthetic_kernel trial=1 bound=639 n=128 dim=512 ring=0 splits=1 us=629.510
+synthetic_kernel trial=2 bound=639 n=128 dim=512 ring=0 splits=1 us=535.156
+synthetic_kernel trial=3 bound=639 n=128 dim=512 ring=0 splits=1 us=532.001
+synthetic_kernel trial=4 bound=639 n=128 dim=512 ring=0 splits=1 us=537.489
+synthetic_kernel trial=5 bound=639 n=128 dim=512 ring=0 splits=1 us=559.440
+synthetic_kernel median_us=537.489 scratch_bytes=0; model_speed=NOT_RUN
+COMMAND flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx /tmp/g4-fast-attention-wmma-test --wmma-bench 639 128 512 0 0
+host validation PASS
+backend=wmma_dual_half experimental=1 global_scratch_bytes=0
+oracle PASS storage=f16 n=128 kd=512 vd=512 kvh=2 bound=639 pos=511 window=0 ring=0 splits=1 max_abs=1.59e-07
+synthetic_kernel trial=1 bound=639 n=128 dim=512 ring=0 splits=1 us=526.632
+synthetic_kernel trial=2 bound=639 n=128 dim=512 ring=0 splits=1 us=307.341
+synthetic_kernel trial=3 bound=639 n=128 dim=512 ring=0 splits=1 us=286.306
+synthetic_kernel trial=4 bound=639 n=128 dim=512 ring=0 splits=1 us=288.254
+synthetic_kernel trial=5 bound=639 n=128 dim=512 ring=0 splits=1 us=305.041
+synthetic_kernel median_us=305.041 scratch_bytes=0; model_speed=NOT_RUN
+COMMAND flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx /tmp/g4-fast-attention-wmma-test --bench 4223 128 512 0 0
+host validation PASS
+oracle PASS storage=f16 n=128 kd=512 vd=512 kvh=2 bound=4223 pos=4095 window=0 ring=0 splits=1 max_abs=1.08e-07
+synthetic_kernel trial=1 bound=4223 n=128 dim=512 ring=0 splits=1 us=5711.998
+synthetic_kernel trial=2 bound=4223 n=128 dim=512 ring=0 splits=1 us=5642.347
+synthetic_kernel trial=3 bound=4223 n=128 dim=512 ring=0 splits=1 us=5534.262
+synthetic_kernel trial=4 bound=4223 n=128 dim=512 ring=0 splits=1 us=5476.087
+synthetic_kernel trial=5 bound=4223 n=128 dim=512 ring=0 splits=1 us=5435.791
+synthetic_kernel median_us=5534.262 scratch_bytes=0; model_speed=NOT_RUN
+COMMAND flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx /tmp/g4-fast-attention-wmma-test --wmma-bench 4223 128 512 0 0
+host validation PASS
+backend=wmma_dual_half experimental=1 global_scratch_bytes=0
+oracle PASS storage=f16 n=128 kd=512 vd=512 kvh=2 bound=4223 pos=4095 window=0 ring=0 splits=1 max_abs=5.84e-08
+synthetic_kernel trial=1 bound=4223 n=128 dim=512 ring=0 splits=1 us=2134.634
+synthetic_kernel trial=2 bound=4223 n=128 dim=512 ring=0 splits=1 us=2162.542
+synthetic_kernel trial=3 bound=4223 n=128 dim=512 ring=0 splits=1 us=2145.110
+synthetic_kernel trial=4 bound=4223 n=128 dim=512 ring=0 splits=1 us=2136.014
+synthetic_kernel trial=5 bound=4223 n=128 dim=512 ring=0 splits=1 us=2107.587
+synthetic_kernel median_us=2136.014 scratch_bytes=0; model_speed=NOT_RUN

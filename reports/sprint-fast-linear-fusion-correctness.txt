@@ -1,0 +1,11 @@
+host_validation=PASS cases=16 finite_half_oracle_cases=63488
+host_exact_weight_gate=PASS
+multi_projection=PASS count=3 rows=5,19,7 cols=96 batch=3 stride=99 packed4_max_abs=0 cpu_max_abs=2.83736e-06
+multi_projection=PASS count=2 rows=17,3,0 cols=704 batch=4 stride=0 packed4_max_abs=0 cpu_max_abs=3.07779e-06
+multi_projection=PASS count=3 rows=4096,2048,2048 cols=2816 batch=1 stride=2816 packed4_max_abs=0 cpu_max_abs=3.06986e-05
+multi_projection=PASS count=2 rows=8192,1024,0 cols=2816 batch=1 stride=2816 packed4_max_abs=0 cpu_max_abs=2.88582e-05
+multi_projection=PASS count=2 rows=2112,2112,0 cols=2816 batch=4 stride=2816 packed4_max_abs=0 cpu_max_abs=3.08196e-05
+gate_up_fusion=PASS rows=17 cols=96 batch=3 stride=99 packed4_gelu_max_abs=0 cpu_max_abs=9.53674e-07
+gate_up_fusion=PASS rows=19 cols=704 batch=3 stride=0 packed4_gelu_max_abs=0 cpu_max_abs=7.62939e-06
+gate_up_fusion=PASS rows=2112 cols=2816 batch=1 stride=2816 packed4_gelu_max_abs=0 cpu_max_abs=0.000183105
+gate_up_fusion=PASS rows=2112 cols=2816 batch=4 stride=2816 packed4_gelu_max_abs=0 cpu_max_abs=0.000244141

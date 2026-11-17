@@ -1,0 +1,7 @@
+{
+  "status": "STOPPED_AFTER_ONE_COMPLETE_TRIAL_FOR_PROFILING",
+  "complete_measured_trials": 1,
+  "acceptance": false,
+  "reason": "New user-authorized 30-minute C2 optimization sprint; preserve completed full P10k/G10k measurement and prioritize profiling",
+  "profiler_attach": "Unavailable: target was not started with ROCP_TOOL_ATTACH=1; no profiling data collected"
+}

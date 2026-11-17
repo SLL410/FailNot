@@ -1,0 +1,8 @@
+Internal ctest changing into directory: /home/user/바탕화면/gemma4-optimize/build
+Test project /home/user/바탕화면/gemma4-optimize/build
+    Start 13: local_model_prefill_contract
+1/1 Test #13: local_model_prefill_contract .....   Passed    0.07 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =   0.07 sec

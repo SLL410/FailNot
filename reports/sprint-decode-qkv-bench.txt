@@ -1,0 +1,102 @@
+host validation PASS
+bitwise PASS dim=256 batch=1 ring=1 shared=0 weighted=1 offsets=0 inplace=0 cache_only=0 storage=f16
+timing dim=256 batch=1 graph=0 fused=0 trial=1 us=29.278679
+timing dim=256 batch=1 graph=0 fused=0 trial=2 us=18.711439
+timing dim=256 batch=1 graph=0 fused=0 trial=3 us=17.365835
+timing dim=256 batch=1 graph=0 fused=0 trial=4 us=17.371441
+timing dim=256 batch=1 graph=0 fused=0 trial=5 us=17.413435
+median dim=256 batch=1 graph=0 fused=0 us=17.413435
+timing dim=256 batch=1 graph=0 fused=1 trial=1 us=3.829260
+timing dim=256 batch=1 graph=0 fused=1 trial=2 us=3.744215
+timing dim=256 batch=1 graph=0 fused=1 trial=3 us=3.704410
+timing dim=256 batch=1 graph=0 fused=1 trial=4 us=3.780410
+timing dim=256 batch=1 graph=0 fused=1 trial=5 us=3.745015
+median dim=256 batch=1 graph=0 fused=1 us=3.745015
+timing dim=256 batch=1 graph=1 fused=0 trial=1 us=20.302275
+timing dim=256 batch=1 graph=1 fused=0 trial=2 us=20.312077
+timing dim=256 batch=1 graph=1 fused=0 trial=3 us=20.306261
+timing dim=256 batch=1 graph=1 fused=0 trial=4 us=20.311861
+timing dim=256 batch=1 graph=1 fused=0 trial=5 us=20.309666
+median dim=256 batch=1 graph=1 fused=0 us=20.309666
+timing dim=256 batch=1 graph=1 fused=1 trial=1 us=6.762820
+timing dim=256 batch=1 graph=1 fused=1 trial=2 us=6.758220
+timing dim=256 batch=1 graph=1 fused=1 trial=3 us=6.770215
+timing dim=256 batch=1 graph=1 fused=1 trial=4 us=6.762020
+timing dim=256 batch=1 graph=1 fused=1 trial=5 us=6.757420
+median dim=256 batch=1 graph=1 fused=1 us=6.762020
+bitwise PASS dim=256 batch=4 ring=1 shared=0 weighted=1 offsets=0 inplace=0 cache_only=0 storage=f16
+timing dim=256 batch=4 graph=0 fused=0 trial=1 us=32.797035
+timing dim=256 batch=4 graph=0 fused=0 trial=2 us=29.296036
+timing dim=256 batch=4 graph=0 fused=0 trial=3 us=27.587234
+timing dim=256 batch=4 graph=0 fused=0 trial=4 us=27.293835
+timing dim=256 batch=4 graph=0 fused=0 trial=5 us=27.541649
+median dim=256 batch=4 graph=0 fused=0 us=27.587234
+timing dim=256 batch=4 graph=0 fused=1 trial=1 us=3.781605
+timing dim=256 batch=4 graph=0 fused=1 trial=2 us=3.803610
+timing dim=256 batch=4 graph=0 fused=1 trial=3 us=3.770205
+timing dim=256 batch=4 graph=0 fused=1 trial=4 us=3.769610
+timing dim=256 batch=4 graph=0 fused=1 trial=5 us=3.770605
+median dim=256 batch=4 graph=0 fused=1 us=3.770605
+timing dim=256 batch=4 graph=1 fused=0 trial=1 us=28.308853
+timing dim=256 batch=4 graph=1 fused=0 trial=2 us=28.312056
+timing dim=256 batch=4 graph=1 fused=0 trial=3 us=28.434856
+timing dim=256 batch=4 graph=1 fused=0 trial=4 us=28.465855
+timing dim=256 batch=4 graph=1 fused=0 trial=5 us=28.575850
+median dim=256 batch=4 graph=1 fused=0 us=28.434856
+timing dim=256 batch=4 graph=1 fused=1 trial=1 us=6.828210
+timing dim=256 batch=4 graph=1 fused=1 trial=2 us=6.815010
+timing dim=256 batch=4 graph=1 fused=1 trial=3 us=6.826615
+timing dim=256 batch=4 graph=1 fused=1 trial=4 us=6.824215
+timing dim=256 batch=4 graph=1 fused=1 trial=5 us=6.821010
+median dim=256 batch=4 graph=1 fused=1 us=6.824215
+bitwise PASS dim=512 batch=1 ring=0 shared=1 weighted=1 offsets=0 inplace=0 cache_only=0 storage=f16
+timing dim=512 batch=1 graph=0 fused=0 trial=1 us=20.838039
+timing dim=512 batch=1 graph=0 fused=0 trial=2 us=19.607040
+timing dim=512 batch=1 graph=0 fused=0 trial=3 us=19.374636
+timing dim=512 batch=1 graph=0 fused=0 trial=4 us=19.452440
+timing dim=512 batch=1 graph=0 fused=0 trial=5 us=19.505640
+median dim=512 batch=1 graph=0 fused=0 us=19.505640
+timing dim=512 batch=1 graph=0 fused=1 trial=1 us=3.537005
+timing dim=512 batch=1 graph=0 fused=1 trial=2 us=3.540210
+timing dim=512 batch=1 graph=0 fused=1 trial=3 us=3.562005
+timing dim=512 batch=1 graph=0 fused=1 trial=4 us=3.550210
+timing dim=512 batch=1 graph=0 fused=1 trial=5 us=3.574005
+median dim=512 batch=1 graph=0 fused=1 us=3.550210
+timing dim=512 batch=1 graph=1 fused=0 trial=1 us=21.201233
+timing dim=512 batch=1 graph=1 fused=0 trial=2 us=20.948046
+timing dim=512 batch=1 graph=1 fused=0 trial=3 us=20.974640
+timing dim=512 batch=1 graph=1 fused=0 trial=4 us=21.182243
+timing dim=512 batch=1 graph=1 fused=0 trial=5 us=21.183441
+median dim=512 batch=1 graph=1 fused=0 us=21.182243
+timing dim=512 batch=1 graph=1 fused=1 trial=1 us=6.165815
+timing dim=512 batch=1 graph=1 fused=1 trial=2 us=6.156010
+timing dim=512 batch=1 graph=1 fused=1 trial=3 us=6.158215
+timing dim=512 batch=1 graph=1 fused=1 trial=4 us=6.154610
+timing dim=512 batch=1 graph=1 fused=1 trial=5 us=6.163215
+median dim=512 batch=1 graph=1 fused=1 us=6.158215
+bitwise PASS dim=512 batch=4 ring=0 shared=1 weighted=1 offsets=0 inplace=0 cache_only=0 storage=f16
+timing dim=512 batch=4 graph=0 fused=0 trial=1 us=47.396095
+timing dim=512 batch=4 graph=0 fused=0 trial=2 us=36.539680
+timing dim=512 batch=4 graph=0 fused=0 trial=3 us=32.117466
+timing dim=512 batch=4 graph=0 fused=0 trial=4 us=29.946865
+timing dim=512 batch=4 graph=0 fused=0 trial=5 us=28.583660
+median dim=512 batch=4 graph=0 fused=0 us=32.117466
+timing dim=512 batch=4 graph=0 fused=1 trial=1 us=3.525210
+timing dim=512 batch=4 graph=0 fused=1 trial=2 us=3.540405
+timing dim=512 batch=4 graph=0 fused=1 trial=3 us=3.588410
+timing dim=512 batch=4 graph=0 fused=1 trial=4 us=3.548805
+timing dim=512 batch=4 graph=0 fused=1 trial=5 us=3.584610
+median dim=512 batch=4 graph=0 fused=1 us=3.548805
+timing dim=512 batch=4 graph=1 fused=0 trial=1 us=28.502060
+timing dim=512 batch=4 graph=1 fused=0 trial=2 us=28.323860
+timing dim=512 batch=4 graph=1 fused=0 trial=3 us=28.400660
+timing dim=512 batch=4 graph=1 fused=0 trial=4 us=28.375851
+timing dim=512 batch=4 graph=1 fused=0 trial=5 us=28.590855
+median dim=512 batch=4 graph=1 fused=0 us=28.400660
+timing dim=512 batch=4 graph=1 fused=1 trial=1 us=6.156810
+timing dim=512 batch=4 graph=1 fused=1 trial=2 us=6.164010
+timing dim=512 batch=4 graph=1 fused=1 trial=3 us=6.155615
+timing dim=512 batch=4 graph=1 fused=1 trial=4 us=6.154810
+timing dim=512 batch=4 graph=1 fused=1 trial=5 us=6.159210
+median dim=512 batch=4 graph=1 fused=1 us=6.156810
+decode QKV PASS; real_model=NOT_RUN decode200=NOT_RUN

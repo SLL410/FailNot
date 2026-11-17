@@ -1,0 +1,17 @@
+*.gguf
+vendor/
+build/
+build-*/
+.codegraph/
+.rocprofv3/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+reports/quality/**/*.f32
+reports/profiles/*.pftrace
+reports/profiles/*.db
+reports/profiles/**/*_trace.csv
+reports/profiles/**/*.pftrace
+reports/profiles/**/*.db
+reports/native-c2-p10k-g10k-thermal-baseline*.jsonl

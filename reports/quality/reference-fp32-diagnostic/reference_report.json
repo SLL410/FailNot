@@ -1,0 +1,3206 @@
+{
+  "schema_version": 1,
+  "tokens": [
+    2,
+    100
+  ],
+  "google_revision": "9e1f74131ba9d45e5fe6ae7bb3941d9f2abb39c3",
+  "ggml_revision": "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab",
+  "header_sha256": "96e3aae03397d30635a8ad5334b418237d05055482134245956bf43a9b16f660",
+  "inspector_sha256": "b9c3fe5aa70c0a7b4dc6e9ad718f404d7ebab404e53af8a0007a60bb01b0c775",
+  "checkpoint": "/home/user/\ubc14\ud0d5\ud654\uba74/gemma4-optimize/gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf",
+  "checkpoint_bytes": 14249045568,
+  "data_offset": 15822464,
+  "precision": "FP32 weights/activations",
+  "kv_dtype": "float32",
+  "thresholds": {
+    "atol": 0.001,
+    "rtol": 0.001,
+    "topk": 10
+  },
+  "reference_forward": "PASS",
+  "numerical_gate": {
+    "status": "PASS",
+    "checks": {
+      "token_0/layer_0.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.3855438232421875e-05,
+        "max_rel": 0.005331252615482913,
+        "rmse": 1.3981609547797544e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          321,
+          2572,
+          2413,
+          127,
+          503,
+          890,
+          2499,
+          587,
+          1700,
+          2015
+        ],
+        "actual_topk": [
+          321,
+          2572,
+          2413,
+          127,
+          503,
+          890,
+          2499,
+          587,
+          1700,
+          2015
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "4288bf8543ca44374c45a11b5a3e06c438eb6400a4ad0affab1eeda2affd75d6",
+        "native_sha256": "c5dc859c2144d55498968f6b14d9fe4f8540ffadaeb9cf6c8fa2b5a3d2da0606"
+      },
+      "token_0/layer_1.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 1.049041748046875e-05,
+        "max_rel": 0.012329931972789115,
+        "rmse": 7.69969163778668e-07,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          321,
+          2119,
+          1559,
+          416,
+          2245,
+          2665,
+          57,
+          1452,
+          973,
+          1844
+        ],
+        "actual_topk": [
+          321,
+          2119,
+          1559,
+          416,
+          2245,
+          2665,
+          57,
+          1452,
+          973,
+          1844
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "5bb79ea23c84dd7bc082d6e57d8ef399a4a82ef354d6d42ce325ec4c2a6a6c9f",
+        "native_sha256": "be78adaf51968eadd3e83fcabb30a95de092a6c7f534f4e2f0b60ee02027d45c"
+      },
+      "token_0/layer_2.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.47955322265625e-05,
+        "max_rel": 0.00028041445256088497,
+        "rmse": 8.126608756378452e-07,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          321,
+          1559,
+          2119,
+          1050,
+          1844,
+          2715,
+          2245,
+          1659,
+          2665,
+          2395
+        ],
+        "actual_topk": [
+          321,
+          1559,
+          2119,
+          1050,
+          1844,
+          2715,
+          2245,
+          1659,
+          2665,
+          2395
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "3de9edbba605ca36edcfbd3790c6fbf955c22f1a46b35f328a8e09dfbabe9638",
+        "native_sha256": "51d9a500248c5bbb83517a6f129681f868671d745eaaafdf3d3467004c704919"
+      },
+      "token_0/layer_3.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.0517578125e-05,
+        "max_rel": 0.002145922746781116,
+        "rmse": 1.0917125011501379e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          321,
+          1559,
+          2715,
+          1050,
+          528,
+          2119,
+          2550,
+          2720,
+          416,
+          2395
+        ],
+        "actual_topk": [
+          321,
+          1559,
+          2715,
+          1050,
+          528,
+          2119,
+          2550,
+          2720,
+          416,
+          2395
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "e98879dbb7911851705e57c3a882d0055a91786335881f3d34c33345600c4d01",
+        "native_sha256": "7fbbc0ca2e413d93ecd3d6f9e7b4dd548c337098b5df45c63deda625b8b71e97"
+      },
+      "token_0/layer_4.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.814697265625e-05,
+        "max_rel": 0.002366052672312761,
+        "rmse": 1.4900292678702032e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          321,
+          1559,
+          2715,
+          528,
+          1050,
+          2550,
+          2119,
+          973,
+          2720,
+          175
+        ],
+        "actual_topk": [
+          321,
+          1559,
+          2715,
+          528,
+          1050,
+          2550,
+          2119,
+          973,
+          2720,
+          175
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "a44c30118d948a39d2d889ecb86d45122485fbb09de535419098af606efa6032",
+        "native_sha256": "945cf1af14c38e0f2810fcdc2baac82e4cb1eebfb6fcf7f90641d9b524d7d59d"
+      },
+      "token_0/layer_5.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.0517578125e-05,
+        "max_rel": 0.0011013861061314398,
+        "rmse": 1.320526924792467e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          321,
+          1559,
+          1050,
+          2715,
+          528,
+          973,
+          175,
+          2550,
+          2119,
+          2572
+        ],
+        "actual_topk": [
+          321,
+          1559,
+          1050,
+          2715,
+          528,
+          973,
+          175,
+          2550,
+          2119,
+          2572
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "05f4628e5236b2d330bb63f2c6c3194454559765664983d670fc9cd11080cf8e",
+        "native_sha256": "18bad7b15110059251571cfa58de7ac904133b5d8367c2503f9fd6f3e36aff39"
+      },
+      "token_0/layer_6.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.288818359375e-05,
+        "max_rel": 0.032818532818532815,
+        "rmse": 1.1180745534700453e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          321,
+          2715,
+          1559,
+          1050,
+          973,
+          175,
+          528,
+          2550,
+          1520,
+          2119
+        ],
+        "actual_topk": [
+          321,
+          2715,
+          1559,
+          1050,
+          973,
+          175,
+          528,
+          2550,
+          1520,
+          2119
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "559454d75d6a1a87d2ef7a023ca3a3fa07cce72aad03e7dca85953313304e0cf",
+        "native_sha256": "f87b2319cc4fc4a389b0928e1b0f36cf5b35301733e8d5ac31027340471138aa"
+      },
+      "token_0/layer_7.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 4.57763671875e-05,
+        "max_rel": 0.03045230631437528,
+        "rmse": 1.351742251995657e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          321,
+          1520,
+          973,
+          1050,
+          2550,
+          175,
+          1559,
+          528,
+          2295
+        ],
+        "actual_topk": [
+          2715,
+          321,
+          1520,
+          973,
+          1050,
+          2550,
+          175,
+          1559,
+          528,
+          2295
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "f028089d8065d4662a110adf6ac2b8b77fdd11216fb7711d0045113da91ae9ac",
+        "native_sha256": "f30d959e6637c13e09675418a43e4a7bd86372640832908ec3dc157236e3aae2"
+      },
+      "token_0/layer_8.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.288818359375e-05,
+        "max_rel": 0.0019741617070692407,
+        "rmse": 1.086402062461936e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          1520,
+          321,
+          973,
+          1050,
+          2550,
+          175,
+          1559,
+          528,
+          1690
+        ],
+        "actual_topk": [
+          2715,
+          1520,
+          321,
+          973,
+          1050,
+          2550,
+          175,
+          1559,
+          528,
+          1690
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "54054c5c873a6b7a49902c2f794c90ba145a0677e375831677df70a470fbc711",
+        "native_sha256": "ec658bd5ee74fe62b6575f34ca6569c05722e10734dc68b21e871bc4eca16e84"
+      },
+      "token_0/layer_9.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.288818359375e-05,
+        "max_rel": 0.0034462269756387405,
+        "rmse": 1.5738748373578864e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          1520,
+          973,
+          321,
+          1050,
+          2550,
+          336,
+          175,
+          1690,
+          528
+        ],
+        "actual_topk": [
+          2715,
+          1520,
+          973,
+          321,
+          1050,
+          2550,
+          336,
+          175,
+          1690,
+          528
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "e6a9c68f574d2f9977204c16330b011e10054e3e5b79b08e15d25fbc23b6ec03",
+        "native_sha256": "4465eaaf4baec69c5993712685b7f0e2feb9ed71135b98b3f064df05e4e1542e"
+      },
+      "token_0/layer_10.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.288818359375e-05,
+        "max_rel": 0.0009825845361523344,
+        "rmse": 1.4311173002178948e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          1520,
+          973,
+          336,
+          1050,
+          2550,
+          137,
+          2587,
+          321,
+          2332
+        ],
+        "actual_topk": [
+          2715,
+          1520,
+          973,
+          336,
+          1050,
+          2550,
+          137,
+          2587,
+          321,
+          2332
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "4582ceeefb68aa5a300eaa323938eefe954de935dc5a4869ce384fb27f9b9772",
+        "native_sha256": "7e8d316fa11c9b0bc668015caee1edc0824305093fc039af2aa59a293525bb08"
+      },
+      "token_0/layer_11.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 1.8596649169921875e-05,
+        "max_rel": 0.00036425047186992946,
+        "rmse": 1.3785582747251827e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          973,
+          1520,
+          336,
+          2550,
+          1050,
+          2332,
+          321,
+          2587,
+          2653
+        ],
+        "actual_topk": [
+          2715,
+          973,
+          1520,
+          336,
+          2550,
+          1050,
+          2332,
+          321,
+          2587,
+          2653
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "3e80e43b498060a1796bcbade1bb4155ba2964ed2e006bd8a950b3d2ce35db07",
+        "native_sha256": "37768f65611c4bb33a59a973d7f492fbbb961e068076ed9bd9611b46f3c86864"
+      },
+      "token_0/layer_12.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.86102294921875e-05,
+        "max_rel": 0.006574559313959028,
+        "rmse": 1.4867762261750062e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          336,
+          973,
+          1520,
+          2720,
+          425,
+          216,
+          2550,
+          137,
+          679
+        ],
+        "actual_topk": [
+          2715,
+          336,
+          973,
+          1520,
+          2720,
+          425,
+          216,
+          2550,
+          137,
+          679
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "872d025e173bdccd52ed76ea78e1945c6d90152092136f03662e0bd25b3b39d9",
+        "native_sha256": "3422b0275210259de08af1091612477abdd011a9943f320fcd3334b991df7fba"
+      },
+      "token_0/layer_13.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 1.9073486328125e-05,
+        "max_rel": 0.002563206338110218,
+        "rmse": 1.382183629872262e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          336,
+          137,
+          973,
+          2720,
+          216,
+          1520,
+          425,
+          679,
+          2675
+        ],
+        "actual_topk": [
+          2715,
+          336,
+          137,
+          973,
+          2720,
+          216,
+          1520,
+          425,
+          679,
+          2675
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "3e52ae0f40364a3423205af8ed385c33e02a8d06749f17fc2026f85f3f1eb342",
+        "native_sha256": "4631ad0cda42cc3c8a4a50dbc93da74e9b722d684854976d01d4e766e1bd3acd"
+      },
+      "token_0/layer_14.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.00011944770812988281,
+        "max_rel": 0.0008663814372098723,
+        "rmse": 3.1268247209457976e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          2720,
+          336,
+          679,
+          137,
+          216,
+          862,
+          2550,
+          425,
+          881
+        ],
+        "actual_topk": [
+          2715,
+          2720,
+          336,
+          679,
+          137,
+          216,
+          862,
+          2550,
+          425,
+          881
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "5eddfc6d1b6ffb5e7cde03eac53f5dc2158d2606a73ac6f5f1c9bf0003f361ab",
+        "native_sha256": "fa1e962ca3e91668d0b9a31b37af335802408f66200e7e74f17864098b3a35f5"
+      },
+      "token_0/layer_15.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 7.43865966796875e-05,
+        "max_rel": 0.049079754601226995,
+        "rmse": 2.641407660060851e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          137,
+          2720,
+          862,
+          679,
+          1113,
+          2371,
+          157,
+          610,
+          2332
+        ],
+        "actual_topk": [
+          2715,
+          137,
+          2720,
+          862,
+          679,
+          1113,
+          2371,
+          157,
+          610,
+          2332
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "8e5bd82320397478c1d6e54d046f47dfff5299241b3695862ecc55a1f96c5db4",
+        "native_sha256": "7c99bd8a1976274fcdd03b586a283167b7dce6de23071b2963e6e1c86c7a34b8"
+      },
+      "token_0/layer_16.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.4332275390625e-05,
+        "max_rel": 0.0012273251675298854,
+        "rmse": 1.9635543948356273e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          862,
+          679,
+          137,
+          2371,
+          1113,
+          157,
+          2560,
+          2720,
+          610
+        ],
+        "actual_topk": [
+          2715,
+          862,
+          679,
+          137,
+          2371,
+          1113,
+          157,
+          2560,
+          2720,
+          610
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "8cfbfdcbdc0737d1f3d29778c8c90d745fa5f9563204065383e601f3b6c13ace",
+        "native_sha256": "d504e13844309416d888075d3b90a64ea7296770ebe37cbbdeef09f56f4406ea"
+      },
+      "token_0/layer_17.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.814697265625e-05,
+        "max_rel": 0.013872374157748711,
+        "rmse": 1.9144928387733594e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          679,
+          1345,
+          2088,
+          259,
+          2720,
+          1379,
+          862,
+          8,
+          990
+        ],
+        "actual_topk": [
+          2715,
+          679,
+          1345,
+          2088,
+          259,
+          2720,
+          1379,
+          862,
+          8,
+          990
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "d126185cc6538ab6cec12f4306d6099e521c6d7f8a7002b0307f0a8eb9f50c7f",
+        "native_sha256": "d7b8b7a13d628fcf39cc2248d3944b022e2843a4c6b2ebe9b532f2daf7bf736e"
+      },
+      "token_0/layer_18.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 4.38690185546875e-05,
+        "max_rel": 0.002813004380908462,
+        "rmse": 2.3158359875439054e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          679,
+          1345,
+          2088,
+          259,
+          8,
+          2587,
+          991,
+          1354,
+          990
+        ],
+        "actual_topk": [
+          2715,
+          679,
+          1345,
+          2088,
+          259,
+          8,
+          2587,
+          991,
+          1354,
+          990
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "af9a19913448d94749376546c0b3dd1b090ae9cd22979f6d40f7ddbf6d2214a3",
+        "native_sha256": "6c9f3aa409616e6a62414b4a200d89be4e9463321475e1861c99b85c8dc23f1b"
+      },
+      "token_0/layer_19.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 7.82012939453125e-05,
+        "max_rel": 0.0065040650406504065,
+        "rmse": 2.3816654200021226e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          679,
+          1345,
+          8,
+          1379,
+          259,
+          2088,
+          2572,
+          2587,
+          991
+        ],
+        "actual_topk": [
+          2715,
+          679,
+          1345,
+          8,
+          1379,
+          259,
+          2088,
+          2572,
+          2587,
+          991
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "ee07c3ed53dfcf779fee79356bc3793dbc77d9b7fab88685afae4901b2577957",
+        "native_sha256": "1c7d307de27140e679df16ee42f61047a77371a2478f76c705471a0bea28d7fc"
+      },
+      "token_0/layer_20.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 6.103515625e-05,
+        "max_rel": 0.02064693737095664,
+        "rmse": 2.280928638384843e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          679,
+          1345,
+          1379,
+          2587,
+          8,
+          2572,
+          188,
+          259,
+          1253
+        ],
+        "actual_topk": [
+          2715,
+          679,
+          1345,
+          1379,
+          2587,
+          8,
+          2572,
+          188,
+          259,
+          1253
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "bb4b48ce32e5011786d3a45793f38ef5caf5c2cf9b3de229202855064016e835",
+        "native_sha256": "a0bbb73788b0ef8ed6423080fb0ce5087e10f59e2c95dba7848846000e6bb2b5"
+      },
+      "token_0/layer_21.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 6.961822509765625e-05,
+        "max_rel": 0.0010036448153821773,
+        "rmse": 2.198000385642997e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          679,
+          1345,
+          8,
+          1379,
+          2572,
+          188,
+          2587,
+          1253,
+          259
+        ],
+        "actual_topk": [
+          2715,
+          679,
+          1345,
+          8,
+          1379,
+          2572,
+          188,
+          2587,
+          1253,
+          259
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "e68366e3dc3cab84ae72cf5adbd45136fbede4e32fab1e0c33311ec66604647b",
+        "native_sha256": "222a1f9afe4e0e021c77805ac6a89f905bd28a05768fe6e3da9291e956cb86f9"
+      },
+      "token_0/layer_22.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 4.00543212890625e-05,
+        "max_rel": 0.0008245083769211298,
+        "rmse": 1.9043051531219089e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          679,
+          1345,
+          188,
+          8,
+          2572,
+          1253,
+          1595,
+          437,
+          913
+        ],
+        "actual_topk": [
+          2715,
+          679,
+          1345,
+          188,
+          8,
+          2572,
+          1253,
+          1595,
+          437,
+          913
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "9125994465288c8e5f5e1943d16f600133ba69288716e3bf59a96287ebb1517e",
+        "native_sha256": "9722be7c88d79053a58e4b73e6a27a45fb539cc580089ce57ada5c57331755fe"
+      },
+      "token_0/layer_23.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.0517578125e-05,
+        "max_rel": 0.006926225207262042,
+        "rmse": 1.8130477570456339e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          679,
+          2715,
+          8,
+          641,
+          1345,
+          100,
+          1595,
+          188,
+          437,
+          1379
+        ],
+        "actual_topk": [
+          679,
+          2715,
+          8,
+          641,
+          1345,
+          100,
+          1595,
+          188,
+          437,
+          1379
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "137d2469c390d0c2900a6dd5cb043f0defdb41c89f3a3e14b7cf5344f9ffde4d",
+        "native_sha256": "2eb6e661cbca94708f96a024d95801bf59f1503c6bf09aa5b0eae0d8ee49541b"
+      },
+      "token_0/layer_24.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 1.1444091796875e-05,
+        "max_rel": 0.13314646110721795,
+        "rmse": 1.698191230600805e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          679,
+          8,
+          100,
+          641,
+          1345,
+          1807,
+          1595,
+          437,
+          188
+        ],
+        "actual_topk": [
+          2715,
+          679,
+          8,
+          100,
+          641,
+          1345,
+          1807,
+          1595,
+          437,
+          188
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "15cee3381e12c793c871e4222ed17b4e20eb2c0fa08167bbbdaf796caf955411",
+        "native_sha256": "5511ddc34b6c4b5c36e86cb31a5fc5be8e5e5a2a7488a84fad3e13c85c6302ff"
+      },
+      "token_0/layer_25.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 1.0013580322265625e-05,
+        "max_rel": 0.011669658886894075,
+        "rmse": 1.579498033745942e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          100,
+          2715,
+          8,
+          641,
+          955,
+          175,
+          679,
+          1807,
+          2720,
+          437
+        ],
+        "actual_topk": [
+          100,
+          2715,
+          8,
+          641,
+          955,
+          175,
+          679,
+          1807,
+          2720,
+          437
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "4bfd97c6df831eb11e984c8a1233f3641dc26f016734bb898fb83b1544147653",
+        "native_sha256": "8e039e46e1a1797dd90a62ba3f561ddb3a62a8eb2fbe54d0f0e54d221e902943"
+      },
+      "token_0/layer_26.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 8.58306884765625e-06,
+        "max_rel": 0.0009363295880149813,
+        "rmse": 1.538333451565927e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2715,
+          100,
+          8,
+          955,
+          1807,
+          679,
+          1345,
+          2720,
+          641,
+          1379
+        ],
+        "actual_topk": [
+          2715,
+          100,
+          8,
+          955,
+          1807,
+          679,
+          1345,
+          2720,
+          641,
+          1379
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "2f40077c0ae9d90a063c0132817346509f6c9dbfd274c2adfad97a96beefcd0d",
+        "native_sha256": "c7275e5d5d2629ee5ff73bf59e926f26091a172a7762e8665f4667333c0090a2"
+      },
+      "token_0/layer_27.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 1.0728836059570312e-05,
+        "max_rel": 0.010101010101010102,
+        "rmse": 1.6666868766546914e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2240,
+          641,
+          679,
+          100,
+          1595,
+          8,
+          391,
+          2720,
+          2222,
+          2142
+        ],
+        "actual_topk": [
+          2240,
+          641,
+          679,
+          100,
+          1595,
+          8,
+          391,
+          2720,
+          2222,
+          2142
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "912053f5a00511a970eed3dceb88196e5bcda140efe79c934ebf497463afd896",
+        "native_sha256": "228aeeb5a900d392ac261fe6bd332d33e92f0ecea6169b0c37c7dd4537bc30a6"
+      },
+      "token_0/layer_28.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 1.0967254638671875e-05,
+        "max_rel": 0.11195445920303605,
+        "rmse": 2.3668957027427145e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2240,
+          26,
+          1623,
+          1214,
+          679,
+          188,
+          975,
+          2715,
+          1405,
+          2257
+        ],
+        "actual_topk": [
+          2240,
+          26,
+          1623,
+          1214,
+          679,
+          188,
+          975,
+          2715,
+          1405,
+          2257
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "42e8c8b5b2b4d372b48f1c2183bc1edbe2ec23b107df76bc1c827468faded6ea",
+        "native_sha256": "9b91dea922762ff9fbd3d856ae84afd5dee0a6c1c4d41c7c94cdf35bf70a8b72"
+      },
+      "token_0/layer_29.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.288818359375e-05,
+        "max_rel": 0.026053488601598736,
+        "rmse": 1.9329050159496733e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          679,
+          1352,
+          2664,
+          1422,
+          2126,
+          160,
+          1212,
+          1081,
+          2603,
+          937
+        ],
+        "actual_topk": [
+          679,
+          1352,
+          2664,
+          1422,
+          2126,
+          160,
+          1212,
+          1081,
+          2603,
+          937
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "c1cec3ed844f3867bd3d0bab6a4794b056eaca5dd26ad9d9313b8802a1accd86",
+        "native_sha256": "54363c8fbfd93f64af91689fa9b78f5321bf71a11947fbdcb8dc4a13e06c4fc3"
+      },
+      "token_0/raw_logits.f32": {
+        "reference_shape": [
+          262144
+        ],
+        "actual_shape": [
+          262144
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 7.081031799316406e-05,
+        "max_rel": 2.2606966935952277,
+        "rmse": 2.861129103128787e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          236770,
+          537,
+          236810,
+          236825,
+          236778,
+          236812,
+          236771,
+          107,
+          236800,
+          236832
+        ],
+        "actual_topk": [
+          236770,
+          537,
+          236810,
+          236825,
+          236778,
+          236812,
+          236771,
+          107,
+          236800,
+          236832
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "c969a20d8a7988975682a3f6531563bc077f4b4e37d1072e460c89b307ffce48",
+        "native_sha256": "f0df2e88a8a7fef51efcb8900d4717f144cc75356644597ce32c400fa04fe9d8"
+      },
+      "token_0/logits.f32": {
+        "reference_shape": [
+          262144
+        ],
+        "actual_shape": [
+          262144
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 7.05718994140625e-05,
+        "max_rel": 2.2606966935952277,
+        "rmse": 2.8347457437077595e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          236770,
+          537,
+          236810,
+          236825,
+          236778,
+          236812,
+          236771,
+          107,
+          236800,
+          236832
+        ],
+        "actual_topk": [
+          236770,
+          537,
+          236810,
+          236825,
+          236778,
+          236812,
+          236771,
+          107,
+          236800,
+          236832
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "bbcea9dd5c0712a01b5a2c36e73f0a3b8d146823ad8c5c10d9e5a248ba52c12c",
+        "native_sha256": "6397e5e92e2128a1c345ecb1678da5463e1f334308b8f4eb0a79f8d1b92aa6e9"
+      },
+      "token_0/final_hidden.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.000156402587890625,
+        "max_rel": 0.0260536113954892,
+        "rmse": 9.279338863265819e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          1345,
+          320,
+          1352,
+          216,
+          610,
+          1816,
+          973,
+          1595,
+          2753,
+          188
+        ],
+        "actual_topk": [
+          1345,
+          320,
+          1352,
+          216,
+          610,
+          1816,
+          973,
+          1595,
+          2753,
+          188
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "5909bd364520a84d2173e39fdc01abac6bcc7a58197e7df073b55bc029561933",
+        "native_sha256": "224cb0c53595d4a6e36ee3fdbcd198ad8b9fab7431bd0d0682c7f7114aea0d56"
+      },
+      "token_1/layer_0.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 1.52587890625e-05,
+        "max_rel": 0.002705981151441635,
+        "rmse": 9.194456368240997e-07,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          1918,
+          2604,
+          1059,
+          1050,
+          679,
+          1379,
+          581,
+          503,
+          188,
+          1076
+        ],
+        "actual_topk": [
+          1918,
+          2604,
+          1059,
+          1050,
+          679,
+          1379,
+          581,
+          503,
+          188,
+          1076
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "9a2f66ee46ed2a55e8ea82aca35ea6db97e315e562c9de6023a8af1baeb26340",
+        "native_sha256": "9455d64a568c65911156a133a37610e6fc36b0e1a5be72bd41958ba5d2c7063b"
+      },
+      "token_1/layer_1.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 1.33514404296875e-05,
+        "max_rel": 0.0011729059354461766,
+        "rmse": 7.801141567541342e-07,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          679,
+          581,
+          249,
+          1546,
+          81,
+          403,
+          958,
+          1379,
+          1452,
+          1509
+        ],
+        "actual_topk": [
+          679,
+          581,
+          249,
+          1546,
+          81,
+          403,
+          958,
+          1379,
+          1452,
+          1509
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "20324f6e41c595102f4cfa9385200b1625bfd47ef1618cf17bbf891640b02ee3",
+        "native_sha256": "7f0d99d7e64a333f6482e1a1ebf07f2fe64fb5eb4c2a3a829d5b446611010732"
+      },
+      "token_1/layer_2.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.86102294921875e-05,
+        "max_rel": 0.004495078663876618,
+        "rmse": 9.10847871583251e-07,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          1059,
+          247,
+          2772,
+          887,
+          21,
+          1764,
+          679,
+          2278,
+          2648,
+          2346
+        ],
+        "actual_topk": [
+          1059,
+          247,
+          2772,
+          887,
+          21,
+          1764,
+          679,
+          2278,
+          2648,
+          2346
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "dc3e348870f1b029e10577071dbb2deb3370f5e567d19f7057a9ed8d16dc90fe",
+        "native_sha256": "abc6185ca50f277e52f43479bb344b4c31d852a645d7f184d89f059f3a756068"
+      },
+      "token_1/layer_3.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.4332275390625e-05,
+        "max_rel": 0.009537037037037037,
+        "rmse": 1.2500254766284554e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          528,
+          247,
+          2772,
+          1059,
+          973,
+          1559,
+          146,
+          599,
+          21,
+          47
+        ],
+        "actual_topk": [
+          528,
+          247,
+          2772,
+          1059,
+          973,
+          1559,
+          146,
+          599,
+          21,
+          47
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "61e909a129c4f34d4fadca6d96d4f8cca94d7c15444fc0707427a1fb852ba507",
+        "native_sha256": "15b104b0de0fd4d68da31c8e78970b60cabe291cc4c542885dc2358906b7161a"
+      },
+      "token_1/layer_4.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.765655517578125e-05,
+        "max_rel": 0.009018958218295601,
+        "rmse": 1.394169938865114e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          528,
+          1559,
+          2772,
+          247,
+          599,
+          2720,
+          1059,
+          1190,
+          1159,
+          78
+        ],
+        "actual_topk": [
+          528,
+          1559,
+          2772,
+          247,
+          599,
+          2720,
+          1059,
+          1190,
+          1159,
+          78
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "ac696bcb3949d9b17b28b1a71d22e4fb644e68e3e234ed1c8c2cb5f4b5139fb9",
+        "native_sha256": "f11734d08969643c19edeacf190668b03805e8ca2e489ab1b1cf2dcb1926a718"
+      },
+      "token_1/layer_5.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.956390380859375e-05,
+        "max_rel": 0.031840796019900496,
+        "rmse": 1.4196385663976498e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          528,
+          247,
+          1539,
+          2772,
+          2720,
+          1749,
+          78,
+          2648,
+          1190,
+          1559
+        ],
+        "actual_topk": [
+          528,
+          247,
+          1539,
+          2772,
+          2720,
+          1749,
+          78,
+          2648,
+          1190,
+          1559
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "c31d63abf07ea07c0c1af39fc6031fe830d49b7f67449100892011a17471dab4",
+        "native_sha256": "39e2e4e8563580def98bd45747a151e2b02ea60b710e40f709805ea67f827c3e"
+      },
+      "token_1/layer_6.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.9921531677246094e-05,
+        "max_rel": 0.002454371011647106,
+        "rmse": 1.4891343860925727e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          1520,
+          973,
+          528,
+          1749,
+          2772,
+          247,
+          1539,
+          2720,
+          913,
+          1076
+        ],
+        "actual_topk": [
+          1520,
+          973,
+          528,
+          1749,
+          2772,
+          247,
+          1539,
+          2720,
+          913,
+          1076
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "2a803165468fbf231eb2d0ee6a4dd5150032dc493feed9f69babaa6e1252c938",
+        "native_sha256": "ade24096ef7ae9c3e472a263d5171d5ed65f31197ef8d59834314ba3cbbf2d60"
+      },
+      "token_1/layer_7.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.4318695068359375e-05,
+        "max_rel": 0.003604847369228409,
+        "rmse": 1.5471331705842378e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          973,
+          1520,
+          277,
+          321,
+          2675,
+          1539,
+          528,
+          1050,
+          913,
+          2772
+        ],
+        "actual_topk": [
+          973,
+          1520,
+          277,
+          321,
+          2675,
+          1539,
+          528,
+          1050,
+          913,
+          2772
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "f100de73cbb49effbefdce2908a2cfd7a9ba1e637769b9eab88b1cfbd8395e19",
+        "native_sha256": "ce1162ae1f865bb502b12f9e160cb29b4cad09af350d0a73d41b5d58d69a3cb0"
+      },
+      "token_1/layer_8.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.24249267578125e-05,
+        "max_rel": 0.05774419859686994,
+        "rmse": 1.7309783303569342e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          1520,
+          973,
+          277,
+          1050,
+          321,
+          679,
+          913,
+          1378,
+          1439,
+          2772
+        ],
+        "actual_topk": [
+          1520,
+          973,
+          277,
+          1050,
+          321,
+          679,
+          913,
+          1378,
+          1439,
+          2772
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "a75742055e64f2779cb66cca2a8722522ca85efa200115cd7d3345838bef9660",
+        "native_sha256": "32d96212ddc570fbf1c92137742b60ab7c3abff53cd1e66b186969d5bc8a5ec9"
+      },
+      "token_1/layer_9.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.86102294921875e-05,
+        "max_rel": 0.011673313393153872,
+        "rmse": 2.430671708619548e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          973,
+          1520,
+          277,
+          1692,
+          1050,
+          1378,
+          913,
+          679,
+          890,
+          1412
+        ],
+        "actual_topk": [
+          973,
+          1520,
+          277,
+          1692,
+          1050,
+          1378,
+          913,
+          679,
+          890,
+          1412
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "d070ce4abd02096e409a2ee4e3c5a5e2be5d3663b5b8fcfffc7f5865df57ebdb",
+        "native_sha256": "8b02f0e6ee0cc8ffeef573f7a2a1836ad86f06ecaf2631ee78818c8f51fa4214"
+      },
+      "token_1/layer_10.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 3.695487976074219e-05,
+        "max_rel": 0.026674937965260544,
+        "rmse": 2.5941139800757825e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          277,
+          1520,
+          1559,
+          1692,
+          973,
+          2295,
+          679,
+          2332,
+          2793,
+          1126
+        ],
+        "actual_topk": [
+          277,
+          1520,
+          1559,
+          1692,
+          973,
+          2295,
+          679,
+          2332,
+          2793,
+          1126
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "c2eda65beebbce82350b7547a7378849a603a1de34209b69fe66451688b46c65",
+        "native_sha256": "5b1caaa5f1521bac03245d327512a763a2522595379274c7eb53cfcd1181d99a"
+      },
+      "token_1/layer_11.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 2.47955322265625e-05,
+        "max_rel": 0.022056869519000797,
+        "rmse": 2.5182467754962955e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          277,
+          1520,
+          679,
+          1559,
+          2295,
+          2332,
+          973,
+          2145,
+          425,
+          2675
+        ],
+        "actual_topk": [
+          277,
+          1520,
+          679,
+          1559,
+          2295,
+          2332,
+          973,
+          2145,
+          425,
+          2675
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "95550fbab1be6a9de9219edf5a6f99aa0f523e8b105ec09edae03562d22d3a77",
+        "native_sha256": "9fec2b89579f6f59d898ae8594c7f627544654255658836a77ec3c71041ab2a5"
+      },
+      "token_1/layer_12.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 6.008148193359375e-05,
+        "max_rel": 0.027814831283039375,
+        "rmse": 3.796110105091491e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          277,
+          1520,
+          679,
+          2332,
+          2145,
+          1559,
+          186,
+          2587,
+          2295,
+          425
+        ],
+        "actual_topk": [
+          277,
+          1520,
+          679,
+          2332,
+          2145,
+          1559,
+          186,
+          2587,
+          2295,
+          425
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "d9f6e025eaa515bd40c898125dab0d48d1383d93f42883cc40c24cff68f682e5",
+        "native_sha256": "111f05df406584a9b5c3882bd35060837b80b8250ef323819914ebea291fd50b"
+      },
+      "token_1/layer_13.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.0001010894775390625,
+        "max_rel": 0.00571828684794025,
+        "rmse": 6.135922827118288e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          679,
+          425,
+          1520,
+          277,
+          2587,
+          1559,
+          175,
+          2332,
+          186,
+          973
+        ],
+        "actual_topk": [
+          679,
+          425,
+          1520,
+          277,
+          2587,
+          1559,
+          175,
+          2332,
+          186,
+          973
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "9f05ba4fe74698692f35bbffcbdd41853ee6ff7a10b97e5629bc8e3bbe810f29",
+        "native_sha256": "ed22c92322563c18d5c6824ddfe1fc59b867d39106022bb792f15504d8315fe7"
+      },
+      "token_1/layer_14.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.0001049041748046875,
+        "max_rel": 0.061555891238670696,
+        "rmse": 6.984135931432224e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          679,
+          175,
+          425,
+          1520,
+          1559,
+          186,
+          2587,
+          137,
+          168,
+          2332
+        ],
+        "actual_topk": [
+          679,
+          175,
+          425,
+          1520,
+          1559,
+          186,
+          2587,
+          137,
+          168,
+          2332
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "3362748236ad287134e18cd5bc9cf44de1c792d6a2ec0f0d2f91156350b7512b",
+        "native_sha256": "86d9111f1e4e90a86f10f2efbf3d10481f1b379cfdbd2cd4046ff042436b1d5f"
+      },
+      "token_1/layer_15.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 6.341934204101562e-05,
+        "max_rel": 0.010208798828877418,
+        "rmse": 7.211116361184798e-06,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          175,
+          2715,
+          1807,
+          1126,
+          679,
+          1520,
+          186,
+          1559,
+          216,
+          1133
+        ],
+        "actual_topk": [
+          175,
+          2715,
+          1807,
+          1126,
+          679,
+          1520,
+          186,
+          1559,
+          216,
+          1133
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "32434feebab6fa75cbb8a4282c1fb1a680c4798422b5ade3b879763ff5aa03cb",
+        "native_sha256": "24ea0e17263a10662b144f0e8f074d0058c7a053e9c2619fbb792204f0ec572d"
+      },
+      "token_1/layer_16.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.00010418891906738281,
+        "max_rel": 0.06031904287138584,
+        "rmse": 1.0845885293919445e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          175,
+          787,
+          2715,
+          2572,
+          2002,
+          1807,
+          216,
+          136,
+          259,
+          1664
+        ],
+        "actual_topk": [
+          175,
+          787,
+          2715,
+          2572,
+          2002,
+          1807,
+          216,
+          136,
+          259,
+          1664
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "281e37b62a5d8bccde5491a813909da5a2515e2c53d9e66cae41f55c6954ab93",
+        "native_sha256": "803dca498bf3b68148b3aafbc6d565bb2fab022089b0e39efc26313a3b89eb6d"
+      },
+      "token_1/layer_17.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.00010013580322265625,
+        "max_rel": 0.012851173425139945,
+        "rmse": 1.2643921710522497e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2240,
+          787,
+          136,
+          1664,
+          8,
+          2362,
+          2715,
+          2262,
+          259,
+          188
+        ],
+        "actual_topk": [
+          2240,
+          787,
+          136,
+          1664,
+          8,
+          2362,
+          2715,
+          2262,
+          259,
+          188
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "70a04ec9fb5fd8ffa11de48c71115bb772964269bd8379816d9cf167bf7fdf63",
+        "native_sha256": "3b34127d9aa711d5421417259aa7f30681efe9c52d556b6fa659e00be4871181"
+      },
+      "token_1/layer_18.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.00014066696166992188,
+        "max_rel": 0.0733892760631489,
+        "rmse": 1.4282955889679422e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          787,
+          2362,
+          136,
+          1664,
+          862,
+          2715,
+          2262,
+          1692,
+          259,
+          1544
+        ],
+        "actual_topk": [
+          787,
+          2362,
+          136,
+          1664,
+          862,
+          2715,
+          2262,
+          1692,
+          259,
+          1544
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "5381d1db0517494b53f57306b7a67f41bd7081bfdfcfe11408182afbbec93d38",
+        "native_sha256": "4a85de4da884b7c714ccfa466a5305228f68c293e26dafbc071f1aa398999531"
+      },
+      "token_1/layer_19.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 9.773671627044678e-05,
+        "max_rel": 0.008703427719821162,
+        "rmse": 1.4961239552086636e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          787,
+          188,
+          425,
+          8,
+          610,
+          2262,
+          2587,
+          2715,
+          1664,
+          2362
+        ],
+        "actual_topk": [
+          787,
+          188,
+          425,
+          8,
+          610,
+          2262,
+          2587,
+          2715,
+          1664,
+          2362
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "390ef7802af2e21a1436e5a46b852cf9ee31f915aed304425afdea8e78c69814",
+        "native_sha256": "baacc314481790ace727d1ec2b3642394374f60228408a22afb9fd0fbb6338cb"
+      },
+      "token_1/layer_20.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.00011324882507324219,
+        "max_rel": 0.045602034552310794,
+        "rmse": 1.5049126651509782e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          787,
+          8,
+          188,
+          2587,
+          2572,
+          2262,
+          425,
+          610,
+          2575,
+          259
+        ],
+        "actual_topk": [
+          787,
+          8,
+          188,
+          2587,
+          2572,
+          2262,
+          425,
+          610,
+          2575,
+          259
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "f7f6cf5911829debe1589d1829e3faf9c88e3c524f842bc89e9e36eda58d3d81",
+        "native_sha256": "7b807c9f63f370a610cd7cb31a6643fdfa8404ade76b0160e32e4eb4da3a9f9b"
+      },
+      "token_1/layer_21.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 9.632110595703125e-05,
+        "max_rel": 0.02744081752683429,
+        "rmse": 1.5022896295763021e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          787,
+          2572,
+          188,
+          2587,
+          8,
+          2395,
+          259,
+          610,
+          2262,
+          1879
+        ],
+        "actual_topk": [
+          787,
+          2572,
+          188,
+          2587,
+          8,
+          2395,
+          259,
+          610,
+          2262,
+          1879
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "10231c80a62bed6b797e66e87ea1674e72f8b572c17a22f8a59ec03e0fcdaa4f",
+        "native_sha256": "8b2c2e10943500a95ba3f1143608da78823c7a67a1fde0bfb5442572bac79375"
+      },
+      "token_1/layer_22.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 6.961822509765625e-05,
+        "max_rel": 0.010726261637473184,
+        "rmse": 1.5855613342940618e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          787,
+          259,
+          2572,
+          1692,
+          188,
+          8,
+          2587,
+          936,
+          758,
+          136
+        ],
+        "actual_topk": [
+          787,
+          259,
+          2572,
+          1692,
+          188,
+          8,
+          2587,
+          936,
+          758,
+          136
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "5503561efed75d5302de01f37fc3b87182a2b86ec0ea18da52cf705d37862f06",
+        "native_sha256": "38ecf6d3338d468618ac3eff8f6749e2a25d9458db8635d571b18615968f3fac"
+      },
+      "token_1/layer_23.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.0001125335693359375,
+        "max_rel": 0.03649043139798897,
+        "rmse": 1.7439802657093257e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          787,
+          2720,
+          913,
+          188,
+          1126,
+          1931,
+          8,
+          2262,
+          1793,
+          1370
+        ],
+        "actual_topk": [
+          787,
+          2720,
+          913,
+          188,
+          1126,
+          1931,
+          8,
+          2262,
+          1793,
+          1370
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "f92bdd3f07a11605581c47d42bea82deec9effe2074a5c20e6c008dd0313e499",
+        "native_sha256": "1dbf4881f29f9168014a88b91c62d526f0f9783353fe65a487c2b3d6789edd7e"
+      },
+      "token_1/layer_24.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 8.368492126464844e-05,
+        "max_rel": 0.03530882333990541,
+        "rmse": 1.9697015942930598e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          188,
+          787,
+          2720,
+          1931,
+          1126,
+          427,
+          2262,
+          1793,
+          685,
+          2217
+        ],
+        "actual_topk": [
+          188,
+          787,
+          2720,
+          1931,
+          1126,
+          427,
+          2262,
+          1793,
+          685,
+          2217
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "16780acbd84705601789ab11d56656c921ce101824fcfe00fd7efc9bdfd14e70",
+        "native_sha256": "930a1bce1f469b0d1d3432afea76f61151f46cfc2a66bc3e5ad23c0139e9f177"
+      },
+      "token_1/layer_25.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 9.250640869140625e-05,
+        "max_rel": 1.0683229813664596,
+        "rmse": 2.0099411475228248e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          188,
+          2720,
+          787,
+          911,
+          1901,
+          120,
+          427,
+          1370,
+          1126,
+          266
+        ],
+        "actual_topk": [
+          188,
+          2720,
+          787,
+          911,
+          1901,
+          120,
+          427,
+          1370,
+          1126,
+          266
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "17df0ff00c7ef9af5244add2be40fbed729760f1fc09249e84e3ca14d66cc5ce",
+        "native_sha256": "3163e8888bcf26ae3bdfd1fbf2ceabd554d526416041dc2bbc229e3072cedf71"
+      },
+      "token_1/layer_26.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 7.289648056030273e-05,
+        "max_rel": 0.13204401467155719,
+        "rmse": 1.9426267972652216e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          188,
+          1692,
+          911,
+          2720,
+          1901,
+          2286,
+          427,
+          2522,
+          1749,
+          430
+        ],
+        "actual_topk": [
+          188,
+          1692,
+          911,
+          2720,
+          1901,
+          2286,
+          427,
+          2522,
+          1749,
+          430
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "0bdb5a27c777de23d0dddad9825675b3bf7372a86b28285ef1fa14d9511b6b1e",
+        "native_sha256": "06f5a054609d2157a0d41f3f8189890e6b4604b292c27c552355f0a8e08a60dc"
+      },
+      "token_1/layer_27.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.00010073184967041016,
+        "max_rel": 0.13531278331822302,
+        "rmse": 1.856205997912601e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          2720,
+          334,
+          911,
+          188,
+          2395,
+          521,
+          1926,
+          427,
+          2242,
+          1692
+        ],
+        "actual_topk": [
+          2720,
+          334,
+          911,
+          188,
+          2395,
+          521,
+          1926,
+          427,
+          2242,
+          1692
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "f0766eae15ca985aef65482c582abc0d9daf66548c5310d4d73d0971924876b9",
+        "native_sha256": "5a2e377242c407f4fd86f5ea229cb166ebe1312c46e47832375bbf11d093fa67"
+      },
+      "token_1/layer_28.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 9.40561294555664e-05,
+        "max_rel": 0.040007922360863535,
+        "rmse": 2.139221072827588e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          26,
+          2522,
+          2791,
+          11,
+          973,
+          2720,
+          2780,
+          911,
+          1346,
+          632
+        ],
+        "actual_topk": [
+          26,
+          2522,
+          2791,
+          11,
+          973,
+          2720,
+          2780,
+          911,
+          1346,
+          632
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "1f7c0cf43da8d7ce96a69b17444bf0b879696a83cd8e1faab1957968b8bc9654",
+        "native_sha256": "ea6103df1cffd1dd67bfc4d1f99ad9814648c452175ba99414458fcab10f3720"
+      },
+      "token_1/layer_29.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 9.34600830078125e-05,
+        "max_rel": 0.12051116143642834,
+        "rmse": 1.0127230853293492e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          679,
+          1352,
+          1126,
+          2119,
+          2603,
+          1050,
+          2664,
+          603,
+          2107,
+          1595
+        ],
+        "actual_topk": [
+          679,
+          1352,
+          1126,
+          2119,
+          2603,
+          1050,
+          2664,
+          603,
+          2107,
+          1595
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "b380a3875b645be3809724ad37ee69816c936ea62d64590151fd558a061b750b",
+        "native_sha256": "168898840e1337467f9b9d10a4165fb284a4396faca1b964e47df3ea3ee16736"
+      },
+      "token_1/raw_logits.f32": {
+        "reference_shape": [
+          262144
+        ],
+        "actual_shape": [
+          262144
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.00023627281188964844,
+        "max_rel": 20.678965198644903,
+        "rmse": 5.87389012595985e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          236800,
+          236812,
+          45518,
+          101,
+          236771,
+          236810,
+          236770,
+          236832,
+          236828,
+          236825
+        ],
+        "actual_topk": [
+          236800,
+          236812,
+          45518,
+          101,
+          236771,
+          236810,
+          236770,
+          236832,
+          236828,
+          236825
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "0dd94cc40341d3fe369827bd0902e7a0615b3a45c3bc84114dabf591ddaae443",
+        "native_sha256": "47966c2f518526e9baf17faeab7d34a79daae8393d904695dd0a0c341b27e00c"
+      },
+      "token_1/logits.f32": {
+        "reference_shape": [
+          262144
+        ],
+        "actual_shape": [
+          262144
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.0002353191375732422,
+        "max_rel": 20.67896299881209,
+        "rmse": 5.831672543828789e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          236800,
+          236812,
+          45518,
+          101,
+          236771,
+          236810,
+          236770,
+          236832,
+          236828,
+          236825
+        ],
+        "actual_topk": [
+          236800,
+          236812,
+          45518,
+          101,
+          236771,
+          236810,
+          236770,
+          236832,
+          236828,
+          236825
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "526979cff4add3d4824d8c9335bfa7709c72277a89bd9729fc0331ef97989f96",
+        "native_sha256": "e0f8fb2dcd94e8dca589b6aa292ac50fea2c6c6781f0c4ddf3cf6543ec79f364"
+      },
+      "token_1/final_hidden.f32": {
+        "reference_shape": [
+          2816
+        ],
+        "actual_shape": [
+          2816
+        ],
+        "atol": 0.001,
+        "rtol": 0.001,
+        "reference_nan": 0,
+        "actual_nan": 0,
+        "reference_inf": 0,
+        "actual_inf": 0,
+        "pass": true,
+        "max_abs": 0.0002936720848083496,
+        "max_rel": 0.12051084998030928,
+        "rmse": 4.7947064958765214e-05,
+        "failed_elements": 0,
+        "nonfinite_elements": 0,
+        "reference_topk": [
+          216,
+          2575,
+          1352,
+          259,
+          24,
+          679,
+          1595,
+          1336,
+          1126,
+          2647
+        ],
+        "actual_topk": [
+          216,
+          2575,
+          1352,
+          259,
+          24,
+          679,
+          1595,
+          1336,
+          1126,
+          2647
+        ],
+        "topk_overlap": 10,
+        "top1_match": true,
+        "reference_sha256": "5de4f19d318bca17ac3d032e2e82d62117c290f7a7342533004e706ea52ef5ae",
+        "native_sha256": "7450b8294b1d7c28fac5955ff63d44d76b4baf4160e3461b2fca4a05791509a4"
+      }
+    },
+    "routing_status": "NOT_RUN",
+    "routing": {}
+  },
+  "translation_quality": "NOT_RUN",
+  "diagnostic_native_kv": null,
+  "independent_reference": true,
+  "torch_version": "2.16.0a0+rocm10.2.0a20261022",
+  "hip_version": "7.17.26422",
+  "device": "cuda",
+  "native_dump_directory": "/home/user/\ubc14\ud0d5\ud654\uba74/gemma4-optimize/reports/quality/native-fp32-diagnostic",
+  "comparison_started_utc": "2026-11-17T09:04:10.179315+00:00",
+  "comparison_finished_utc": "2026-11-17T09:04:10.344553+00:00"
+}

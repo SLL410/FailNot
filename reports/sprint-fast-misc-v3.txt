@@ -1,0 +1,55 @@
+TIMINGS_INVALID_OVERLAP: correctness completed, but some timing trials overlapped an initial model probe. Do not use timing numbers as adoption evidence.
+PASS invalid host arguments
+PASS top8: exact original IDs/weight bits; batch 1..512, ties, NaN/Inf
+PASS argmax: exact original IDs/value bits; saturation, boundaries, nonfinite, batch 512
+PASS RMSNorm: original tolerance atol=3e-6 rtol=3e-6; max_abs=7.15255737e-07 max_rel=3.38750226e-07
+PASS ordered H2816 RMSNorm/router fusion: original output bits (NaNs by classification), in-place, FP32 boundaries
+PASS ordered norm/residual/device-scale: original output bits (NaNs by classification), all alias combinations
+PASS reusable RoPE tables/QK: original bits, dims 256/512, batch 1..512, uint32 positions, factors, capture replay
+TIMING top8_batch1 original_us= 53.8087 49.1485 46.2143 46.1323 45.9959 candidate_us= 4.5746 4.5821 4.5525 4.5498 4.5454 median_speedup=10.1513
+TIMING top8_batch4 original_us= 46.2023 46.2175 46.2723 46.2287 46.1591 candidate_us= 4.7045 6.5124 4.3106 4.2814 4.5278 median_speedup=10.2076
+TIMING top8_batch128 original_us= 47.3370 47.0106 47.1694 47.1970 47.3570 candidate_us= 4.3086 4.2718 4.2830 4.3590 4.2690 median_speedup=11.0197
+TIMING top8_batch512 original_us= 190.4912 190.2492 190.4816 189.9288 189.8764 candidate_us= 4.5862 4.5693 4.5338 4.5890 4.5017 median_speedup=41.6359
+TIMING rms_1x256 original_us= 3.3730 3.4510 3.4330 3.4922 3.3546 candidate_us= 3.4518 4.1514 3.5078 3.4406 3.4810 median_speedup=0.9862
+TIMING rms_32x256 original_us= 3.3882 3.3634 3.3318 3.4018 3.3838 candidate_us= 3.3902 3.4098 3.3942 3.3978 3.4150 median_speedup=0.9959
+TIMING rms_512x256 original_us= 3.8618 3.8262 4.0638 3.8506 3.8466 candidate_us= 3.5738 3.5554 3.5302 3.5890 3.4574 median_speedup=1.0830
+TIMING rms_1x512 original_us= 3.3386 3.3522 3.3946 3.3954 3.3162 candidate_us= 4.0822 4.0378 3.9910 3.9834 3.9422 median_speedup=0.8399
+TIMING rms_32x512 original_us= 3.3926 3.3526 3.4166 3.4034 3.3974 candidate_us= 3.9934 3.9942 4.0906 4.0102 4.0162 median_speedup=0.8472
+TIMING rms_512x512 original_us= 4.3586 4.4234 4.2534 4.2698 4.3514 candidate_us= 4.5062 4.5441 4.5549 4.5261 4.5570 median_speedup=0.9576
+TIMING rms_1x2816 original_us= 5.4873 5.4165 5.4433 5.4485 5.4305 candidate_us= 3.6202 3.5822 3.6166 3.6054 3.6122 median_speedup=1.5069
+TIMING rms_32x2816 original_us= 5.4045 5.3981 6.3121 5.5797 5.5141 candidate_us= 3.8486 3.8270 3.8538 3.8070 3.7414 median_speedup=1.4408
+TIMING rms_512x2816 original_us= 12.0045 11.9777 11.9969 11.7698 11.7570 candidate_us= 9.2019 8.9123 8.9371 8.7055 8.8315 median_speedup=1.3440
+TIMING argmax_262144_batch1 original_us= 237.7634 243.2731 235.0008 241.3456 237.5986 candidate_us= 7.6588 7.6972 7.6468 7.5736 7.6852 median_speedup=31.0445
+TIMING argmax_262144_batch4 original_us= 911.9086 230.8154 222.0011 214.4351 214.6427 candidate_us= 9.5863 9.6379 9.6495 9.7779 9.5871 median_speedup=23.0342
+TIMING ordered_head_norm_1x256 original_us= 2.7874 2.7898 2.7826 2.7795 2.7806 candidate_us= 2.5039 2.4931 2.5279 2.5067 2.5063 median_speedup=1.1103
+TIMING ordered_head_norm_16x256 original_us= 2.8043 2.8067 2.8014 2.8118 2.7998 candidate_us= 2.5291 2.5115 2.5035 2.5071 2.4999 median_speedup=1.1185
+TIMING ordered_head_norm_32x256 original_us= 2.8047 2.7962 2.7986 2.7958 2.7966 candidate_us= 2.5103 2.5003 2.5251 2.5239 2.5159 median_speedup=1.1116
+TIMING ordered_head_norm_512x256 original_us= 3.6822 3.6738 3.6746 3.6742 3.6802 candidate_us= 3.1322 21.9640 13.4041 20.6405 20.9261 median_speedup=0.1780
+TIMING ordered_head_norm_1x512 original_us= 4.4966 4.4246 4.5150 4.6441 4.6041 candidate_us= 3.4406 3.4778 3.4578 3.4686 3.4870 median_speedup=1.3017
+TIMING ordered_head_norm_16x512 original_us= 4.7185 4.7657 4.4182 18.2202 14.0076 candidate_us= 9.7391 12.0993 4.5814 3.6154 4.0010 median_speedup=1.0402
+TIMING ordered_head_norm_32x512 original_us= 5.2269 5.2473 5.3193 5.1809 5.1341 candidate_us= 3.4926 3.6486 3.8674 3.8602 3.8630 median_speedup=1.3541
+TIMING ordered_head_norm_512x512 original_us= 26.0202 21.1768 13.4805 17.1587 16.7203 candidate_us= 7.5500 9.5447 9.3675 7.6516 23.2671 median_speedup=1.8317
+TIMING ordered_rms_1x2816 original_us= 11.0130 9.3407 9.4847 9.3459 9.2995 candidate_us= 5.2529 4.5882 4.9333 4.9125 4.8693 median_speedup=1.9025
+TIMING fused_router_input_1x2816 original_us= 21.6732 13.5617 13.4017 13.2437 13.2109 candidate_us= 4.7465 4.7541 4.7629 4.6965 4.8385 median_speedup=2.8189
+TIMING fused_norm_residual_1x2816 original_us= 13.9740 24.8486 11.6770 11.8750 11.9482 candidate_us= 6.4297 6.5636 6.6008 6.6348 6.5500 median_speedup=1.8204
+TIMING fused_norm_residual_scale_1x2816 original_us= 14.9552 14.8408 14.6748 14.7228 13.6377 candidate_us= 17.5879 18.1870 17.6694 16.7367 13.0789 median_speedup=0.8371
+TIMING ordered_rms_4x2816 original_us= 9.4035 9.2023 9.3723 8.2028 8.7959 candidate_us= 17.3531 12.7873 13.5781 16.6635 10.6802 median_speedup=0.6777
+TIMING fused_router_input_4x2816 original_us= 20.8233 27.4849 57.1769 35.0473 22.1352 candidate_us= 5.1449 5.0313 4.4626 4.8881 4.9225 median_speedup=5.5835
+TIMING fused_norm_residual_4x2816 original_us= 27.7321 11.9405 12.5213 12.3653 11.9713 candidate_us= 6.8184 6.7132 6.6080 6.8240 9.1507 median_speedup=1.8135
+TIMING fused_norm_residual_scale_4x2816 original_us= 20.9165 15.9383 15.6907 15.8519 15.6700 candidate_us= 10.8274 19.6453 21.8416 19.5893 18.6222 median_speedup=0.8092
+TIMING ordered_rms_32x2816 original_us= 10.3314 10.4594 10.2510 10.0562 9.7027 candidate_us= 5.5309 5.5717 5.6633 21.6944 14.0276 median_speedup=1.8101
+TIMING fused_router_input_32x2816 original_us= 124.2300 151.8749 151.8533 118.6151 122.5721 candidate_us= 14.0000 11.1978 11.2946 5.2225 5.6329 median_speedup=11.0942
+TIMING fused_norm_residual_32x2816 original_us= 13.6736 13.8589 14.0228 30.0812 42.6533 candidate_us= 7.8664 7.9240 7.9476 7.8988 7.6448 median_speedup=1.7753
+TIMING fused_norm_residual_scale_32x2816 original_us= 48.1482 48.5550 19.2498 19.4561 19.0470 candidate_us= 8.6367 8.6027 14.8596 21.9488 23.2355 median_speedup=1.3093
+TIMING ordered_rms_128x2816 original_us= 17.9054 17.6458 16.3699 11.1530 15.7815 candidate_us= 22.2080 18.5378 12.1733 12.8997 8.1388 median_speedup=1.2690
+TIMING fused_router_input_128x2816 original_us= 464.3687 469.1752 463.0152 463.2848 463.6948 candidate_us= 6.5592 6.3717 6.1885 6.7352 6.4332 median_speedup=72.0778
+TIMING fused_norm_residual_128x2816 original_us= 16.3667 16.5679 21.3324 16.9151 16.6343 candidate_us= 13.5821 9.2931 9.0475 9.5011 9.6051 median_speedup=1.7508
+TIMING fused_norm_residual_scale_128x2816 original_us= 22.8284 27.0329 22.5192 22.2240 26.5914 candidate_us= 10.1382 10.1399 10.2898 14.3920 10.1822 median_speedup=2.2420
+TIMING ordered_rms_512x2816 original_us= 20.0365 20.0917 19.7781 24.3579 20.1161 candidate_us= 12.5677 12.2241 17.4011 12.2937 12.5005 median_speedup=1.6073
+TIMING fused_router_input_512x2816 original_us= 1230.9747 1234.8341 1230.8035 1231.7059 1276.1936 candidate_us= 14.9820 13.6693 12.4189 11.6466 11.0970 median_speedup=99.1798
+TIMING fused_norm_residual_512x2816 original_us= 23.5987 23.3239 22.5812 21.9544 21.7804 candidate_us= 12.6881 12.8141 12.4817 12.9513 12.9409 median_speedup=1.7622
+TIMING fused_norm_residual_scale_512x2816 original_us= 30.9611 30.6099 30.5467 30.8935 30.6907 candidate_us= 14.6236 14.6560 14.5884 14.9708 14.7176 median_speedup=2.0941
+TIMING rope_stack30_including_prepare_batch1 original_us= 333.0547 333.1699 333.2183 332.8595 332.9679 candidate_us= 78.3597 78.0386 78.1613 78.5189 78.6845 median_speedup=4.2503
+TIMING rope_stack30_including_prepare_batch4 original_us= 418.9137 419.1589 419.1265 419.2833 419.2421 candidate_us= 78.7313 78.1018 78.0550 78.4358 78.7437 median_speedup=5.3440
+TIMING rope_stack30_including_prepare_batch128 original_us= 5880.6343 5880.8652 5878.7627 5880.2461 5879.3281 candidate_us= 158.1619 156.9556 156.4456 157.6767 158.0519 median_speedup=37.2931
+PASS fast_misc synthetic GPU correctness; real-model and end-to-end gates NOT_RUN

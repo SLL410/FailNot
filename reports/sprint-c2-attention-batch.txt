@@ -1,0 +1,17 @@
+PASS attention batch host validation
+PASS attention batch=2 storage=F32 kd=256 vd=256 ring=0 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=2 storage=F32 kd=512 vd=512 ring=1 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=2 storage=F32 kd=512 vd=256 ring=0 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=2 storage=F32 kd=256 vd=512 ring=0 splits=1 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=2 storage=F16 kd=256 vd=256 ring=0 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=2 storage=F16 kd=512 vd=512 ring=1 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=2 storage=F16 kd=512 vd=256 ring=0 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=2 storage=F16 kd=256 vd=512 ring=0 splits=1 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=4 storage=F32 kd=256 vd=256 ring=0 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=4 storage=F32 kd=512 vd=512 ring=1 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=4 storage=F32 kd=512 vd=256 ring=0 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=4 storage=F32 kd=256 vd=512 ring=0 splits=1 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=4 storage=F16 kd=256 vd=256 ring=0 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=4 storage=F16 kd=512 vd=512 ring=1 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=4 storage=F16 kd=512 vd=256 ring=0 splits=32 reversed_rows=true bitwise=true prefetch=0,4,8
+PASS attention batch=4 storage=F16 kd=256 vd=512 ring=0 splits=1 reversed_rows=true bitwise=true prefetch=0,4,8

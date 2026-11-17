@@ -1,0 +1,48 @@
+[
+  {
+    "source": "/home/user/\ubc14\ud0d5\ud654\uba74/gemma4-optimize/reports/bench-prefill-sequential-v3/c1-wave32.jsonl",
+    "backend": "wave32",
+    "concurrency": 1,
+    "prefill_backend": "sequential",
+    "native_prefill_chunk": 128,
+    "kv_format": "f32",
+    "prompt_tokens": 128,
+    "decode_steps": 16,
+    "context": 256,
+    "execution": "batched_decode",
+    "eos_suppressed": true,
+    "decode_tokens_s": {
+      "median": 59.100444762982704,
+      "minimum": 59.074554132772,
+      "stddev": 0.013630819090834953,
+      "samples": [
+        59.09631757917844,
+        59.100444762982704,
+        59.074554132772,
+        59.11614935226638,
+        59.10446750463528
+      ]
+    },
+    "prefill_tokens_s": {
+      "median": 69.49934825085805,
+      "minimum": 69.4764075874312,
+      "stddev": 0.013234306582472783,
+      "samples": [
+        69.48489681575607,
+        69.49934825085805,
+        69.51035626706583,
+        69.50830335032482,
+        69.4764075874312
+      ]
+    },
+    "host_completion_interval_ms": {
+      "p50": 16.909689999999998,
+      "p95": 17.33255965,
+      "p99": 17.38904883
+    },
+    "speed_acceptance": "PENDING_INPUT",
+    "translation_quality": "NOT_RUN",
+    "model_sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "sources_hash": "cd4cd65c60dc9e0404eb11bd7a3f7a29c82b1142ad000372d9662625122e4b70"
+  }
+]

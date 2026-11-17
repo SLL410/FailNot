@@ -1,0 +1,14 @@
+{
+  "upstream": "https://github.com/ggml-org/llama.cpp",
+  "revision": "054a1babf3f57074b0f63f415fc34bdf13435a64",
+  "license": "MIT",
+  "build": "ROCm10.2 gfx1100 GGML_HIP=ON GGML_HIP_GRAPHS=ON",
+  "operator": "ggml_cuda_mul_mat_q",
+  "scope": "prefill operator only; native scheduler, model, KV, decode",
+  "sha256": {
+    "src/ggml_prefill.hip": "2763703f6e36dca00c4ca3e10ff0ef4c5fb16778a38bf94d70d787cd79985ff2",
+    "include/g4/ggml_prefill.hpp": "34ddda91305c1d903a63e61cbdc09efdaadb3ed31b6f5f70b0301527be6e5c0f",
+    "/tmp/g4-llama-build/bin/libggml-hip.so": "c8c49be407d2f20e61828295a0744e4f5d9f594aebaac92ef948e0ce76dabccf",
+    "/tmp/g4-llama-build/bin/libggml-base.so": "20a08a611028a67a11dc5d309cdd1bd56d440be543eb5e8ca55172308382bb40"
+  }
+}

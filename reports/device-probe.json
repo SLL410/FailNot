@@ -1,0 +1,1 @@
+{"hip_driver_version":71726422,"hip_runtime_version":71726422,"devices":[{"index":0,"name":"AMD Radeon RX 7900 XTX","gfx_target":"gfx1100","pci":"0000:03:00.0","total_bytes":25753026560,"free_bytes":25715277824,"compute_units":48,"warp_size":32}]}

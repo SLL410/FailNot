@@ -1,0 +1,19 @@
+Ordered dense-down/router candidate: READY, opt-in API fast_q4_down_router_ordered.
+Existing fast_q4_down_router and fast_q4_matvec dispatch defaults unchanged. Repack default remains false in main; no worker dispatcher changes.
+Correctness: five cases PASS; finite outputs bitwise equal to packed4 Q4 plus actual native f32_matvec_batch baseline, including partial rows, padded/shared inputs and batch 1/4. NaN/Inf classification PASS.
+CPU double reference maximum absolute errors: Q4 2.49579e-5, F32 router 2.65485e-6 (below 1e-3).
+Router preserves each logical thread's dot/FMA order and the original binary summation tree; one shared-memory barrier followed by ordered wave reduction replaces eight reduction barriers.
+Timing: actual HIP GPU events in captured graphs, 30 iterations, five trials, warmed at least 500 iterations and 100 ms. Synthetic repeated weights, same executable. No compile-time timing claims.
+C1 [down 2816x2112, router 128x2816]: separate median 15.3726 us; original mixed 11.5311 us; ordered mixed 11.2631 us. Ordered vs separate 1.36486x; vs original mixed 1.02380x. Incremental ordered reduction saving 0.2680 us/call; 30 calls imply 0.00804 ms before overlap effects.
+C4: separate median 26.4703 us; original mixed 21.8581 us; ordered mixed 21.5021 us. Ordered vs separate 1.23106x; vs original mixed 1.01656x. Incremental saving 0.3560 us/call.
+Whole-model validation/performance for ordered API: NOT_RUN by worker; main is integrating with post-attention preload. Mixed launch may affect overlap with parallel dense FFN; serial microbenchmark savings are not additive model claims.
+No additional GPU work requested or pending. GPU lock released after completed test.
+Reproduction (source toolchain first):
+source /opt/gemma4-rocm10.2/env.sh
+hipcc -O3 -std=c++20 --offload-arch=gfx1100 -Wall -Wextra -Iinclude tests/fast_linear_test.hip src/fast_linear.hip src/kernels.hip src/batch_kernels.hip -o /tmp/g4-fast-linear/fast_linear_test_mixed_ordered
+flock /tmp/g4-gpu-sprint.lock /opt/gemma4-rocm10.2/run-7900xtx timeout 60s /tmp/g4-fast-linear/fast_linear_test_mixed_ordered --down-router-only
+Source SHA256 at report time:
+949e627b3698b72ecbd96706b0dd66dc2892ee5b1b3a3412177e1ddcd9868965  src/fast_linear.hip
+9a8d679a547de1eaca8e88b7799f0bee683c2795203238b5546fefc01efe5ad8  include/g4/fast_linear.hpp
+7631ba3193752c8603a7f3eb80a51283976ceb66acddfa00cd058942346238ca  tests/fast_linear_test.hip
+c2baf2f643ee7ce09090ed2c8686ea873e47571b1bb4778b6f7b22ae82b05c45  tools/fast_linear_bench.hip

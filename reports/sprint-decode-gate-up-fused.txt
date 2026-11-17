@@ -1,0 +1,4 @@
+PASS gate_up_gelu rows=17 cols=32 selected=3 max_abs=0
+PASS gate_up_gelu rows=35 cols=96 selected=3 max_abs=0
+PASS gate_up_gelu rows=704 cols=2816 selected=8 max_abs=0
+{"evidence":"synthetic_C1_graph","candidate":"gate_up_gelu","reference_ms":0.0266044,"fused_ms":0.0223369,"speedup":1.19105,"max_abs":0,"trials":5,"iterations":64,"samples_ms":[0.0237551,0.0233063,0.0218488,0.0223069,0.0223369],"model_gate":"NOT_RUN","decode_200":"NOT_RUN"}

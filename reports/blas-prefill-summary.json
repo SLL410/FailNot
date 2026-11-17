@@ -1,0 +1,126 @@
+{
+  "scope": "synthetic dense projection only; not whole-model prefill",
+  "library": "rocBLAS 5.8.0.d8756483",
+  "precision": "Q4_0 decoded exactly to FP32, FP32 SGEMM; no activation downcast",
+  "workspace_bytes": 67108864,
+  "trials": 5,
+  "candidate": "4096-row tiled dequantization + native rocblas_sgemm",
+  "decision": "CANDIDATE_NOT_MODEL_INTEGRATED",
+  "results": [
+    {
+      "N": 32,
+      "M": 4096,
+      "K": 2816,
+      "backend": "rocblas_sgemm",
+      "tile_rows": 4096,
+      "workspace_bytes": 67108864,
+      "dequant_tile_bytes": 46137344,
+      "cpu_subset": "PASS",
+      "cpu_samples": 97,
+      "oracle_atol": 2e-05,
+      "oracle_sumabs_factor": 2e-06,
+      "events_ms": [
+        0.432886004,
+        0.399165004,
+        0.402644992,
+        0.383805007,
+        0.388844997
+      ],
+      "median_ms": 0.399165004,
+      "best_baseline": "wave32",
+      "speedup_vs_best_baseline": 1.32037127
+    },
+    {
+      "N": 128,
+      "M": 4096,
+      "K": 2816,
+      "backend": "rocblas_sgemm",
+      "tile_rows": 4096,
+      "workspace_bytes": 67108864,
+      "dequant_tile_bytes": 46137344,
+      "cpu_subset": "PASS",
+      "cpu_samples": 97,
+      "oracle_atol": 2e-05,
+      "oracle_sumabs_factor": 2e-06,
+      "events_ms": [
+        0.281322986,
+        0.229562998,
+        0.229083002,
+        0.228882,
+        0.229721993
+      ],
+      "median_ms": 0.229562998,
+      "best_baseline": "wave32",
+      "speedup_vs_best_baseline": 8.03483582
+    },
+    {
+      "N": 512,
+      "M": 4096,
+      "K": 2816,
+      "backend": "rocblas_sgemm",
+      "tile_rows": 4096,
+      "workspace_bytes": 67108864,
+      "dequant_tile_bytes": 46137344,
+      "cpu_subset": "PASS",
+      "cpu_samples": 97,
+      "oracle_atol": 2e-05,
+      "oracle_sumabs_factor": 2e-06,
+      "events_ms": [
+        0.664128006,
+        0.651928008,
+        0.652566969,
+        0.650166988,
+        0.653768003
+      ],
+      "median_ms": 0.652566969,
+      "best_baseline": "wave32",
+      "speedup_vs_best_baseline": 9.21669292
+    },
+    {
+      "N": 32,
+      "M": 262144,
+      "K": 2816,
+      "backend": "rocblas_sgemm",
+      "tile_rows": 4096,
+      "workspace_bytes": 67108864,
+      "dequant_tile_bytes": 46137344,
+      "cpu_subset": "PASS",
+      "cpu_samples": 97,
+      "oracle_atol": 2e-05,
+      "oracle_sumabs_factor": 2e-06,
+      "events_ms": [
+        15.0215368,
+        15.3510208,
+        15.2894602,
+        14.9659357,
+        14.9918165
+      ],
+      "median_ms": 15.0215368,
+      "best_baseline": "wave32",
+      "speedup_vs_best_baseline": 2.3823328
+    },
+    {
+      "N": 128,
+      "M": 262144,
+      "K": 2816,
+      "backend": "rocblas_sgemm",
+      "tile_rows": 4096,
+      "workspace_bytes": 67108864,
+      "dequant_tile_bytes": 46137344,
+      "cpu_subset": "PASS",
+      "cpu_samples": 97,
+      "oracle_atol": 2e-05,
+      "oracle_sumabs_factor": 2e-06,
+      "events_ms": [
+        15.6749077,
+        15.8623495,
+        15.8239098,
+        15.6883879,
+        15.664628
+      ],
+      "median_ms": 15.6883879,
+      "best_baseline": "wave32",
+      "speedup_vs_best_baseline": 9.08431816
+    }
+  ]
+}

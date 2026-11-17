@@ -1,0 +1,186 @@
+{
+  "0:logits": {
+    "reference_shape": [
+      262144
+    ],
+    "actual_shape": [
+      262144
+    ],
+    "atol": 0.001,
+    "rtol": 0.001,
+    "reference_nan": 0,
+    "actual_nan": 0,
+    "reference_inf": 0,
+    "actual_inf": 0,
+    "pass": true,
+    "max_abs": 6.67572021484375e-05,
+    "max_rel": 1.971378281933301,
+    "rmse": 2.343741922201576e-05,
+    "failed_elements": 0,
+    "nonfinite_elements": 0,
+    "reference_topk": [
+      236770,
+      537,
+      236810,
+      236825,
+      236778,
+      236812,
+      236771,
+      107,
+      236800,
+      236832
+    ],
+    "actual_topk": [
+      236770,
+      537,
+      236810,
+      236825,
+      236778,
+      236812,
+      236771,
+      107,
+      236800,
+      236832
+    ],
+    "topk_overlap": 10,
+    "top1_match": true
+  },
+  "0:hidden": {
+    "reference_shape": [
+      2816
+    ],
+    "actual_shape": [
+      2816
+    ],
+    "atol": 0.001,
+    "rtol": 0.001,
+    "reference_nan": 0,
+    "actual_nan": 0,
+    "reference_inf": 0,
+    "actual_inf": 0,
+    "pass": true,
+    "max_abs": 0.0001621246337890625,
+    "max_rel": 0.025658958498507828,
+    "rmse": 9.504690505722195e-06,
+    "failed_elements": 0,
+    "nonfinite_elements": 0,
+    "reference_topk": [
+      1345,
+      320,
+      1352,
+      216,
+      610,
+      1816,
+      973,
+      1595,
+      2753,
+      188
+    ],
+    "actual_topk": [
+      1345,
+      320,
+      1352,
+      216,
+      610,
+      1816,
+      973,
+      1595,
+      2753,
+      188
+    ],
+    "topk_overlap": 10,
+    "top1_match": true
+  },
+  "1:logits": {
+    "reference_shape": [
+      262144
+    ],
+    "actual_shape": [
+      262144
+    ],
+    "atol": 0.001,
+    "rtol": 0.001,
+    "reference_nan": 0,
+    "actual_nan": 0,
+    "reference_inf": 0,
+    "actual_inf": 0,
+    "pass": true,
+    "max_abs": 0.00024712085723876953,
+    "max_rel": 22.769404725240882,
+    "rmse": 6.25296908039945e-05,
+    "failed_elements": 0,
+    "nonfinite_elements": 0,
+    "reference_topk": [
+      236800,
+      236812,
+      45518,
+      101,
+      236771,
+      236810,
+      236770,
+      236832,
+      236828,
+      236825
+    ],
+    "actual_topk": [
+      236800,
+      236812,
+      45518,
+      101,
+      236771,
+      236810,
+      236770,
+      236832,
+      236828,
+      236825
+    ],
+    "topk_overlap": 10,
+    "top1_match": true
+  },
+  "1:hidden": {
+    "reference_shape": [
+      2816
+    ],
+    "actual_shape": [
+      2816
+    ],
+    "atol": 0.001,
+    "rtol": 0.001,
+    "reference_nan": 0,
+    "actual_nan": 0,
+    "reference_inf": 0,
+    "actual_inf": 0,
+    "pass": true,
+    "max_abs": 0.00028514862060546875,
+    "max_rel": 0.10691656390849226,
+    "rmse": 4.9326136426123215e-05,
+    "failed_elements": 0,
+    "nonfinite_elements": 0,
+    "reference_topk": [
+      216,
+      2575,
+      1352,
+      259,
+      24,
+      679,
+      1595,
+      1336,
+      1126,
+      2647
+    ],
+    "actual_topk": [
+      216,
+      2575,
+      1352,
+      259,
+      24,
+      679,
+      1595,
+      1336,
+      1126,
+      2647
+    ],
+    "topk_overlap": 10,
+    "top1_match": true
+  }
+}

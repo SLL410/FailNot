@@ -1,0 +1,99 @@
+#pragma once
+#include "g4/gguf.hpp"
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace g4 {
+enum class KvFormat { f16, f32 };
+// Explicit experimental prefill; sequential remains the release default.
+enum class PrefillBackend { sequential, rocblas, wmma, ggml };
+struct ModelOptions {
+    uint32_t context = 200000;
+    uint32_t sessions = 4;
+    uint64_t reserve_bytes = 256ull << 20;
+    std::string diagnostic_name;
+    std::string dump_dir;
+    KvFormat kv_format = KvFormat::f16;
+    PrefillBackend prefill_backend = PrefillBackend::sequential;
+    uint32_t prefill_chunk = 128; // rocBLAS <=128; WMMA <=512.
+    int prefill_passes = 3;
+    bool decode_graph = false;
+    bool fast_attention = false;
+    bool parallel_ffn = false;
+    bool fused_ffn_dag = false;
+    bool repack_global_output = false;
+    int decode_rows_per_wave = 1;
+    int local_attention_splits = 16;
+    int global_attention_splits = 32;
+};
+struct ModelInspection {
+    // Explicit device buffers only: configured BLAS workspace is included;
+    // driver/rocBLAS handle internals are unmeasured and consume reserve headroom.
+    uint64_t weight_bytes = 0, kv_bytes = 0, workspace_bytes = 0, reserve_bytes = 0;
+    uint64_t total_bytes() const;
+    uint32_t context = 0, sessions = 0;
+};
+// Inspection validates the checkpoint without touching a GPU or allocating weights/KV.
+ModelInspection inspect_model(const GgufReader&, const ModelOptions& = {});
+void require_memory(const ModelInspection&, uint64_t available_bytes);
+void validate_request(uint32_t context, std::span<const uint32_t> prompt, uint32_t max_output);
+struct DecodeInput {
+    uint32_t session, token;
+};
+struct GenerationResult {
+    std::vector<uint32_t> tokens;
+    double prefill_seconds = 0, decode_seconds = 0;
+    bool stopped_eos = false;
+};
+// One shared execution workspace: calls must be serialized across sessions.
+// All Q4_0/F32 weights stay packed on device; KV defaults to FP16 with native local rings; FP32 requires a named diagnostic.
+class Model {
+public:
+    explicit Model(const GgufReader&, ModelOptions = {});
+    ~Model();
+    Model(Model&&) noexcept;
+    Model& operator=(Model&&) noexcept;
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
+    const ModelInspection& inspection() const;
+    void reset(uint32_t session);
+    // Number of successfully consumed tokens, excluding an unconsumed successor.
+    uint32_t position(uint32_t session) const;
+    bool is_stop(uint32_t token) const noexcept;
+    // Appends exactly one target-model token and returns its greedy successor.
+    uint32_t step(uint32_t session, uint32_t token);
+    // Consumes one token per distinct session in input order (1..configured sessions).
+    // Mixed positions are supported. Preflight rejection changes no state; GPU
+    // failure invalidates every participating session until reset. Positions commit
+    // together after one completion/readback (diagnostic dumps read back separately).
+    std::vector<uint32_t> step_batch(std::span<const DecodeInput> inputs);
+    // Explicit fixed-length diagnostic: GPU autoregression, EOS suppressed,
+    // one readback after all steps. This does not measure streamed token latency.
+    std::vector<uint32_t> decode_fixed(uint32_t session,uint32_t input_token,uint32_t steps);
+    // Raw [last batch size, vocabulary] logits in the last input order. Valid only
+    // after a completed batch, until another execution or any session reset.
+    std::vector<float> batch_logits() const;
+    // Appends a nonempty prompt using the explicit prefill backend. rocBLAS uses
+    // exact Q4-to-FP32 weights and FP32 SGEMM; accumulation order can differ.
+    // Chunks contain at most prefill_chunk rows. Runs the LM head only on
+    // its last token, then completes once and returns that token's successor.
+    // Debug layer dumps still read back per layer; intermediate logits are absent.
+    // Validation failures leave the session intact. Execution failures do not
+    // advance position and require reset before reusing possibly overwritten KV.
+    uint32_t prefill(uint32_t session, std::span<const uint32_t> tokens);
+    // Resets the session; the final returned output token has not yet entered KV.
+    GenerationResult generate(uint32_t session, std::span<const uint32_t> prompt,
+                              uint32_t max_output);
+    // Diagnostic readback; logits are raw, before the monotonic final softcap.
+    std::vector<float> logits() const;
+    std::vector<float> forward_logits(uint32_t session, uint32_t token);
+    // Last post-output-norm hidden vector, the tied LM-head input.
+    std::vector<float> final_hidden() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+}

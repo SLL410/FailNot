@@ -1,0 +1,42 @@
+{
+  "decision": "CANDIDATE_PASS_READY_FOR_C1_MODEL_GATE",
+  "api": "g4::gpu::decode_q4_expert_gate_up",
+  "correctness": "PASS; zero max absolute error vs packed4 then GELU",
+  "selected": 8,
+  "hidden": 704,
+  "cols": 2816,
+  "invalid_ids": "PASS_NaN_outputs",
+  "graph_trials": 5,
+  "results": [
+    {
+      "evidence": "synthetic_C1_graph",
+      "candidate": "gate_up_gelu",
+      "reference_ms": 0.0266044,
+      "fused_ms": 0.0223369,
+      "speedup": 1.19105,
+      "max_abs": 0,
+      "trials": 5,
+      "iterations": 64,
+      "samples_ms": [
+        0.0237551,
+        0.0233063,
+        0.0218488,
+        0.0223069,
+        0.0223369
+      ],
+      "model_gate": "NOT_RUN",
+      "decode_200": "NOT_RUN"
+    }
+  ],
+  "static_resources": {
+    "vgpr": 50,
+    "sgpr": 22,
+    "lds_bytes": 0,
+    "scratch_bytes": 0,
+    "vgpr_spills": 0
+  },
+  "model_gate": "NOT_RUN",
+  "decode_200": "NOT_RUN",
+  "down_integration": "DO_NOT_USE; main finish_experts owns scale/reduce/norm and needs raw exdown",
+  "gpu_released": true
+}

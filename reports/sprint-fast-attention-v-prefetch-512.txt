@@ -1,0 +1,85 @@
+host validation PASS
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=512 pos=511 window=1024 ring=1 splits=32 max_abs=2.65e-08
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=512 pos=511 window=1024 ring=1 splits=32 max_abs=2.65e-08
+oracle PASS storage=f16 n=1 kd=256 vd=256 kvh=8 bound=512 pos=511 window=1024 ring=1 splits=32 max_abs=2.65e-08
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=0 trial=1 us=16.795403
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=4 trial=1 us=17.468618
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=8 trial=1 us=17.447016
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=4 trial=2 us=17.375416
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=8 trial=2 us=17.240852
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=0 trial=2 us=16.598995
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=8 trial=3 us=17.154207
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=0 trial=3 us=16.411308
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=4 trial=3 us=17.105808
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=0 trial=4 us=16.604593
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=4 trial=4 us=17.278130
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=8 trial=4 us=17.271090
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=4 trial=5 us=17.259249
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=8 trial=5 us=17.282049
+v_prefetch storage=f16 dim=256 length=512 splits=32 rows=0 trial=5 us=16.641714
+v_prefetch_median storage=f16 dim=256 length=512 splits=32 rows=0 us=16.604593
+v_prefetch_median storage=f16 dim=256 length=512 splits=32 rows=4 us=17.278130
+v_prefetch_median storage=f16 dim=256 length=512 splits=32 rows=8 us=17.271090
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=512 pos=511 window=0 ring=0 splits=32 max_abs=3.69e-08
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=512 pos=511 window=0 ring=0 splits=32 max_abs=3.69e-08
+oracle PASS storage=f16 n=1 kd=512 vd=512 kvh=2 bound=512 pos=511 window=0 ring=0 splits=32 max_abs=3.69e-08
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=0 trial=1 us=22.711872
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=4 trial=1 us=23.048201
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=8 trial=1 us=23.017483
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=4 trial=2 us=22.880039
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=8 trial=2 us=22.843637
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=0 trial=2 us=22.448748
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=8 trial=3 us=22.947081
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=0 trial=3 us=22.558266
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=4 trial=3 us=22.964518
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=0 trial=4 us=22.568508
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=4 trial=4 us=22.957958
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=8 trial=4 us=22.961477
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=4 trial=5 us=22.964676
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=8 trial=5 us=22.964998
+v_prefetch storage=f16 dim=512 length=512 splits=32 rows=0 trial=5 us=22.582027
+v_prefetch_median storage=f16 dim=512 length=512 splits=32 rows=0 us=22.568508
+v_prefetch_median storage=f16 dim=512 length=512 splits=32 rows=4 us=22.964518
+v_prefetch_median storage=f16 dim=512 length=512 splits=32 rows=8 us=22.961477
+oracle PASS storage=f32 n=1 kd=256 vd=256 kvh=8 bound=512 pos=511 window=1024 ring=1 splits=32 max_abs=2.19e-08
+oracle PASS storage=f32 n=1 kd=256 vd=256 kvh=8 bound=512 pos=511 window=1024 ring=1 splits=32 max_abs=2.19e-08
+oracle PASS storage=f32 n=1 kd=256 vd=256 kvh=8 bound=512 pos=511 window=1024 ring=1 splits=32 max_abs=2.19e-08
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=0 trial=1 us=16.495632
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=4 trial=1 us=16.970764
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=8 trial=1 us=16.615475
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=4 trial=2 us=16.977083
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=8 trial=2 us=16.811958
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=0 trial=2 us=16.652355
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=8 trial=3 us=17.456694
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=0 trial=3 us=17.760704
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=4 trial=3 us=18.587767
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=0 trial=4 us=18.104471
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=4 trial=4 us=18.740971
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=8 trial=4 us=18.530804
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=4 trial=5 us=18.811131
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=8 trial=5 us=18.655371
+v_prefetch storage=f32 dim=256 length=512 splits=32 rows=0 trial=5 us=18.318804
+v_prefetch_median storage=f32 dim=256 length=512 splits=32 rows=0 us=17.760704
+v_prefetch_median storage=f32 dim=256 length=512 splits=32 rows=4 us=18.587767
+v_prefetch_median storage=f32 dim=256 length=512 splits=32 rows=8 us=17.456694
+oracle PASS storage=f32 n=1 kd=512 vd=512 kvh=2 bound=512 pos=511 window=0 ring=0 splits=32 max_abs=2.46e-08
+oracle PASS storage=f32 n=1 kd=512 vd=512 kvh=2 bound=512 pos=511 window=0 ring=0 splits=32 max_abs=2.46e-08
+oracle PASS storage=f32 n=1 kd=512 vd=512 kvh=2 bound=512 pos=511 window=0 ring=0 splits=32 max_abs=2.46e-08
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=0 trial=1 us=22.040098
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=4 trial=1 us=21.090553
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=8 trial=1 us=21.156475
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=4 trial=2 us=21.224478
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=8 trial=2 us=21.107756
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=0 trial=2 us=23.165726
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=8 trial=3 us=21.547365
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=0 trial=3 us=23.255650
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=4 trial=3 us=21.791372
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=0 trial=4 us=23.495499
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=4 trial=4 us=21.616968
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=8 trial=4 us=21.882490
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=4 trial=5 us=21.803450
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=8 trial=5 us=21.684965
+v_prefetch storage=f32 dim=512 length=512 splits=32 rows=0 trial=5 us=23.575018
+v_prefetch_median storage=f32 dim=512 length=512 splits=32 rows=0 us=23.255650
+v_prefetch_median storage=f32 dim=512 length=512 splits=32 rows=4 us=21.616968
+v_prefetch_median storage=f32 dim=512 length=512 splits=32 rows=8 us=21.547365
