@@ -54,6 +54,91 @@ void fast_attention(const float *q, const float *k, const float *v,
                     const uint32_t *positions, float *out, void *scratch,
                     size_t scratch_bytes, const FastAttention &a,
                     hipStream_t stream = nullptr);
+// Opt-in local decode: D256 QH16 KVH8, fixed S32, ring capacity 1535.
+// C1/2/4; C2/4 require independent caches. Same FP32 scratch/output bits
+// and reduction order as fast_attention. V and session offsets must be
+// half2 aligned. No default dispatch change, allocation or synchronization.
+void fast_attention_local32(const float* q, const __half* k, const __half* v,
+                            const uint32_t* positions, float* out, void* scratch,
+                            size_t bytes, const FastAttention& a,
+                            hipStream_t stream = nullptr);
+// Single-launch local SWA decode: D256 QH16 KVH8 W1024, B=1..4, splits 1..32.
+// Uses 128-bit coalesced uint4 K/V loads, per-wave online softmax (zero intra-loop
+// barriers), 4-wave LDS merge, and lock-free agent-scope last-block merge across
+// splits to eliminate the separate merge_attention dispatch.
+// counters[queries * 8] must be zeroed ONCE before first use/capture; the last
+// finishing split for each (row, kv_head) merges both query heads and resets its
+// counter to 0 (safe for HIP Graph replay). Requires 16-byte aligned K/V bases
+// and cache_row_offsets divisible by 8. All arithmetic and outputs are FP32.
+// QK uses a lane*8+d dimension order and per-wave online softmax, so results
+// are NOT bitwise equal to fast_attention; gate on FP64-oracle tolerance.
+void fast_attention_local_single(const float* q, const __half* k, const __half* v,
+                                 const uint32_t* positions, float* out, void* scratch,
+                                 size_t bytes, const FastAttention& a,
+                                 uint32_t* counters, hipStream_t stream = nullptr);
+// Zero-LDS, zero-inner-barrier 2-wave-per-KV-head local SWA decode (D=256,
+// QH=16, KVH=8, W=1024, B=1..4, splits 1..32). Both query heads sharing 1 KV
+// head execute on the same CU (64 threads, 0 B LDS, 0 barriers, ~48 VGPRs,
+// 16 waves/SIMD) with coalesced 128-bit uint4 K/V loads and 4-key FP32 online
+// softmax, followed by merge_attention<256> when splits>1. Identical per-head
+// FP32 math across B=1..4 preserves B=1==B=4 and graph==eager bitwise parity.
+void fast_attention_local_wave2(const float* q, const __half* k, const __half* v,
+                                const uint32_t* positions, float* out, void* scratch,
+                                size_t bytes, const FastAttention& a,
+                                hipStream_t stream = nullptr);
+// Vectorized uint4-K / 8-key-V local32 decode (D=256, QH=16, KVH=8, W=1024,
+// S=32, B=1..4). Keeps the proven local32_partial 128-thread, 4-wave, 528 B
+// LDS, 16 waves/SIMD, 1-expf/key layout while upgrading K loads to coalesced
+// 128-bit uint4 (8x fewer K load instructions, 4-key prefetch, dual-issue FMAs),
+// V loads to 8-key half2 prefetch, and a hoisted contiguous non-wrap fast path.
+// Identical per-head FP32 math across B=1..4 preserves B=1==B=4 and graph==eager
+// bitwise parity.
+void fast_attention_local32_u4(const float* q, const __half* k, const __half* v,
+                               const uint32_t* positions, float* out, void* scratch,
+                               size_t bytes, const FastAttention& a,
+                               hipStream_t stream = nullptr);
+
+// Wave 6 resident-CTA persistent Attention mega-kernel: collapses all 5 decode
+// attention stages per layer (QKV Q4_0 proj -> QK-RMSNorm + NeoX RoPE + FP16 KV
+// scatter -> Local32 / Global GQA partial -> Split Merge -> Attn Output Q4_0 proj)
+// into ONE launch per layer (-120 dispatches/step across 30 layers).
+// Fixed Gemma 4 26B-A4B dimensions: H=2816, QH=16, batch=1..4;
+// Local (full=false): D=256, KVH=8, W=1024, ring=true, splits=32;
+// Global (full=true): D=512, KVH=2, W=0, ring=false, shared V=K, splits=1..128 (default 96).
+// grid_sync points to 2 device uint32_t words initialized to 0 ONCE by caller
+// (monotonic epoch + self-resetting arrival counter; HIP Graph replay safe).
+struct PersistentAttnParams {
+  const float *norm_in = nullptr;         // [B, 2816]
+  const void *q_w = nullptr;              // Q4_0 [16*D, 2816]
+  const void *k_w = nullptr;              // Q4_0 [KVH*D, 2816]
+  const void *v_w = nullptr;              // Q4_0 [KVH*D, 2816] (nullptr when full=true)
+  const void *out_w = nullptr;            // Q4_0 [2816, 16*D]
+  const float *q_norm_w = nullptr;        // F32 [D]
+  const float *k_norm_w = nullptr;        // F32 [D]
+  const uint32_t *positions = nullptr;    // [B]
+  const float *rope_tables = nullptr;     // [B, 768]
+  float *q_buf = nullptr;                 // [B, 16*D]
+  float *k_buf = nullptr;                 // [B, KVH*D]
+  float *v_buf = nullptr;                 // [B, KVH*D] (unused when full=true)
+  __half *cache_k = nullptr;              // FP16 KV cache base (min session)
+  __half *cache_v = nullptr;              // FP16 KV cache base (min session)
+  float *att_buf = nullptr;               // [B, 16*D]
+  float *scratch = nullptr;               // FP32 [B, 16, splits, D+2]
+  size_t scratch_bytes = 0;
+  float *out = nullptr;                   // [B, 2816]
+  uint32_t *grid_sync = nullptr;          // 2 zero-initialized device uint32_t words
+  uint64_t cache_row_offsets[4] = {};     // element offsets when separate_caches
+  int batch = 1;
+  bool full = false;
+  bool separate_caches = false;
+  uint32_t capacity = 0;
+  uint32_t position_upper_bound = 0;
+  uint32_t kv_begin = 0;
+  int splits = 0;                         // 0 -> 32 (local) or 96 (global)
+  float eps = 1e-6f;
+};
+void decode_persistent_attn_layer(const PersistentAttnParams &params,
+                                  hipStream_t stream = nullptr);
 // Explicit ordered V-prefetch experiment, rows is 4 or 8. Same layouts,
 // workspace, FP32 expressions, and split order as fast_attention. Preloads V
 // rows into registers, then applies their FMAs in original ascending key order.

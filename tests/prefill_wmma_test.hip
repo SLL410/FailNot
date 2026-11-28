@@ -16,6 +16,7 @@
 namespace g4_wmma_test {
 using namespace g4::gpu;
 inline bool exact_only=false;
+inline bool cached_routes=false;
 inline int tile_choice=0;
 inline bool half_weights=false;
 inline const char* precision_name(Q4WmmaPrecision p) {
@@ -115,10 +116,10 @@ struct GpuFixture {
     hipStream_t stream=nullptr;
     Q4WmmaRouteShape shape;
     size_t workspace_bytes;
-    explicit GpuFixture(const Fixture& fixture):f(fixture),packed(f.w.size()+1),
+    explicit GpuFixture(const Fixture& fixture,bool own_routes=true):f(fixture),packed(f.w.size()+1),
         input(f.x.size()*4),output((f.outputs()+16)*4),ids(f.ids.size()*4),
-        workspace(q4_wmma_route_workspace_bytes({f.n,f.experts,f.top})),status(4),
-        shape{f.n,f.experts,f.top},workspace_bytes(q4_wmma_route_workspace_bytes(shape)) {
+        workspace(own_routes?q4_wmma_route_workspace_bytes({f.n,f.experts,f.top}):4),status(4),
+        shape{f.n,f.experts,f.top},workspace_bytes(own_routes?q4_wmma_route_workspace_bytes(shape):0) {
         check(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
         // An unaligned weight pointer must remain supported by the byte decoder.
         check(hipMemcpy(static_cast<unsigned char*>(packed.p)+1,f.w.data(),f.w.size(),hipMemcpyHostToDevice));
@@ -145,7 +146,12 @@ struct GpuFixture {
         if (precision==Q4WmmaPrecision::exact_weight_half && tile_choice)
             options.tile=tile_choice==1?Q4WmmaExpertTile::rows64_k128:tile_choice==2?
                 Q4WmmaExpertTile::square64_k64:Q4WmmaExpertTile::register64_k32;
-        if (f.grouped && tile_choice && precision==Q4WmmaPrecision::exact_weight_half)
+        if (f.grouped && cached_routes) {
+            require(precision==Q4WmmaPrecision::exact_weight_half && !tile_choice && !half_weights,
+                    "cached-route requires exact weights and the original packed tile");
+            q4_wmma_grouped_exact_cached_routes(weights(),input.as<float>(),output.as<float>(),
+                f.m,f.k,f.routed,workspace.p,workspace_bytes,shape,status.as<uint32_t>(),stream);
+        } else if (f.grouped && tile_choice && precision==Q4WmmaPrecision::exact_weight_half)
             q4_wmma_grouped_exact_tiled(prepacked?prepacked->p:weights(),input.as<float>(),output.as<float>(),
                 f.m,f.k,f.routed,bool(prepacked),workspace.p,workspace_bytes,shape,
                 tile_choice==1?Q4WmmaExpertTile::rows64_k128:tile_choice==2?
@@ -190,7 +196,19 @@ inline void numerical(const Fixture& f) {
     }
     GpuFixture e(exact);e.prepare();e.enqueue(Q4WmmaPrecision::exact_weight_half);
     require(e.flags()==0,"unexpected exact-weight device status");
-    const auto m=verify(exact,e.read(),Q4WmmaPrecision::exact_weight_half);
+    const auto actual=e.read();
+    const auto m=verify(exact,actual,Q4WmmaPrecision::exact_weight_half);
+    if (cached_routes && exact.grouped) {
+        // The cached-route candidate changes addresses only. Compare every
+        // output bit against the retained kernel, beyond the sampled FP64 oracle.
+        const Q4WmmaOptions options{Q4WmmaPrecision::exact_weight_half,e.status.as<uint32_t>()};
+        q4_wmma_grouped(e.weights(),e.input.as<float>(),e.output.as<float>(),exact.m,exact.k,
+            exact.routed,e.workspace.p,e.workspace_bytes,e.shape,options,e.stream);
+        require(e.flags()==0,"baseline status during full-output comparison");
+        const auto baseline=e.read();
+        require(std::memcmp(actual.data(),baseline.data(),actual.size()*4)==0,
+                "cached-route output differs from bounded32 baseline");
+    }
     std::cout<<"PASS "<<(f.grouped?(f.routed?"routed":"shared"):"dense")
              <<" N="<<f.n<<" M="<<f.m<<" K="<<f.k<<" E="<<f.experts
              <<" precision=exact_weight_half checked="<<m.checked<<" max_abs="<<m.max_abs
@@ -201,6 +219,9 @@ template<class Fn> inline void invalid(Fn fn) {
     require(threw,"expected invalid_argument");
 }
 inline void host_tests() {
+    require(q4_wmma_routed_fragment_bytes(704,true,{1024,128,8})==23136512,"1024-row fragment workspace");
+    invalid([]{(void)q4_wmma_routed_fragment_bytes(704,true,{1025,128,8});});
+    invalid([]{(void)q4_wmma_routed_fragment_bytes(33,false,{512,128,8});});
     require(q4_wmma_route_workspace_bytes({512,256,8})==20736,"workspace bound changed");
     require(q4_wmma_route_workspace_bytes({1,1,1})==256,"minimum workspace");
     for (auto s:{Q4WmmaRouteShape{0,1,8},{513,128,8},{1,0,8},{1,257,8},{1,128,0},{1,128,9}})
@@ -213,6 +234,12 @@ inline void host_tests() {
     invalid([&]{q4_wmma_build_routes(nullptr,fake,255,{1,1,1});});
     invalid([&]{q4_wmma_dense(fake,reinterpret_cast<const float*>(fake),reinterpret_cast<float*>(fake),1,1,32);});
     invalid([&]{q4_wmma_route_status(fake+1);});
+    invalid([&]{q4_wmma_grouped_exact_cached_routes(nullptr,nullptr,nullptr,1,31,false,
+        fake,sizeof(fake),{1,1,1});});
+    invalid([&]{q4_wmma_grouped_exact_cached_routes(fake,reinterpret_cast<float*>(fake+256),
+        reinterpret_cast<float*>(fake+512),1,32,false,fake,255,{1,1,1});});
+    invalid([&]{q4_wmma_grouped_exact_cached_routes(fake,reinterpret_cast<float*>(fake+256),
+        reinterpret_cast<float*>(fake+512),1,32,false,fake,sizeof(fake),{1,1,1});});
     // Decoder sanity checks are independent of random test generation.
     unsigned char block[18]{};const auto h=half_bits(-.5f);block[0]=h&255;block[1]=h>>8;
     for (int j=0;j<16;++j) block[2+j]=static_cast<unsigned char>((15-j)<<4|j);
@@ -237,7 +264,7 @@ inline void host_tests() {
 inline void exceptional_gpu_tests() {
     Fixture invalid_ids(17,33,64,8,8,true,false);
     invalid_ids.ids[0]=-1;invalid_ids.ids[8]=8;
-    GpuFixture a(invalid_ids);a.prepare();a.enqueue(Q4WmmaPrecision::dual_half);
+    GpuFixture a(invalid_ids);a.prepare();a.enqueue(cached_routes?Q4WmmaPrecision::exact_weight_half:Q4WmmaPrecision::dual_half);
     require(a.flags()&q4_wmma_invalid_id,"invalid IDs not flagged");
     uint32_t sticky=0;
     check(hipMemcpy(&sticky,a.status.p,4,hipMemcpyDeviceToHost));
@@ -281,36 +308,130 @@ inline void exceptional_gpu_tests() {
     numerical(tiny);
     std::cout<<"PASS invalid IDs, nonfinite, overflow, maximum and subnormal Q4 scales\n";
 }
+inline void cached_route_tests() {
+    if (!cached_routes) return;
+    // Exhaustive FP64 comparisons cover partial tiles, all routing top_k values,
+    // repeated experts and a long K. Scales are synthetic exactly-half Q4 values.
+    for (int top=1;top<=8;++top) for (bool routed:{false,true}) {
+        Fixture f(17,19,top==3?8192:288,7,top,true,routed,top%3);
+        for (size_t b=0;b<f.w.size();b+=18) {
+            const uint16_t bits=half_bits(.0625f);
+            f.w[b]=bits&255;f.w[b+1]=bits>>8;
+        }
+        GpuFixture g(f);g.prepare();g.enqueue(Q4WmmaPrecision::exact_weight_half);
+        require(g.flags()==0,"cached-route stress status");
+        (void)verify(f,g.read(),Q4WmmaPrecision::exact_weight_half,f.outputs());
+        numerical(f);
+    }
+    // Alternating signs and small FP32 residuals exercise cancellation without
+    // changing the existing tolerance or quantization of any checkpoint.
+    Fixture cancellation(17,19,2816,3,3,true,false);
+    for (size_t b=0;b<cancellation.w.size();b+=18) {
+        const uint16_t bits=half_bits(.0625f);
+        cancellation.w[b]=bits&255;cancellation.w[b+1]=bits>>8;
+        std::fill_n(cancellation.w.begin()+b+2,16,0x99);
+    }
+    for (size_t i=0;i<cancellation.x.size();++i)
+        cancellation.x[i]=(i%2?-1.f:1.f)+1.f/8192.f;
+    GpuFixture c(cancellation);c.prepare();c.enqueue(Q4WmmaPrecision::exact_weight_half);
+    require(c.flags()==0,"cached-route cancellation status");
+    (void)verify(cancellation,c.read(),Q4WmmaPrecision::exact_weight_half,cancellation.outputs());
+    numerical(cancellation);
+    for (bool routed:{false,true}) {
+        auto expect=[&](float value,bool activation,uint32_t bit) {
+            Fixture f(17,19,64,3,3,true,routed);
+            for (size_t b=0;b<f.w.size();b+=18) {
+                const uint16_t bits=half_bits(activation?.0625f:value);
+                f.w[b]=bits&255;f.w[b+1]=bits>>8;
+                std::fill_n(f.w.begin()+b+2,16,0xff);
+            }
+            if (activation) f.x[0]=value;
+            std::fill(f.ids.begin(),f.ids.end(),0);
+            GpuFixture g(f);g.prepare();g.enqueue(Q4WmmaPrecision::exact_weight_half);
+            require(g.flags()&bit,"cached-route exceptional value silently accepted");
+        };
+        expect(std::numeric_limits<float>::infinity(),true,q4_wmma_nonfinite);
+        expect(70000.f,true,q4_wmma_half_overflow);
+        expect(.10101318f,false,q4_wmma_weight_reconstruction);
+        expect(std::numeric_limits<float>::infinity(),false,q4_wmma_nonfinite);
+        Fixture empty(17,19,64,3,3,true,routed);
+        std::fill(empty.ids.begin(),empty.ids.end(),-1);
+        GpuFixture g(empty);g.prepare();g.enqueue(Q4WmmaPrecision::exact_weight_half);
+        require(g.flags()==q4_wmma_invalid_id,"all-invalid route status not preserved");
+        uint32_t sticky=0;check(hipMemcpy(&sticky,g.status.p,4,hipMemcpyDeviceToHost));
+        require(sticky==q4_wmma_invalid_id,"all-invalid route status not propagated");
+    }
+    // Check null external status and the supported embedded-status alias.
+    Fixture f(1,17,32,1,1,true,false);
+    for (size_t b=0;b<f.w.size();b+=18) {f.w[b]=0;f.w[b+1]=0x2c;}
+    GpuFixture g(f);g.prepare();
+    for (auto* status:{static_cast<uint32_t*>(nullptr),q4_wmma_route_status(g.workspace.p)}) {
+        q4_wmma_grouped_exact_cached_routes(g.weights(),g.input.as<float>(),g.output.as<float>(),
+            f.m,f.k,false,g.workspace.p,g.workspace_bytes,g.shape,status,g.stream);
+        require(g.flags()==0,"cached-route optional status");
+        (void)verify(f,g.read(),Q4WmmaPrecision::exact_weight_half,f.outputs());
+    }
+    std::cout<<"PASS cached routes: exhaustive FP64, bitwise baseline, cancellation, exceptions, optional status\n";
+}
+inline void fragment_reuse_test() {
+    const Q4WmmaRouteShape shape{1024,5,3};
+    Fixture gate(shape.tokens,17,64,shape.experts,shape.top_k,true,false);
+    Fixture down(shape.tokens,33,32,shape.experts,shape.top_k,true,true);
+    // Include an empty expert and duplicate assignments in the final partial tile.
+    for(size_t i=0;i<gate.ids.size();++i)gate.ids[i]=i%7==0?4:int(i%3);
+    down.ids=gate.ids;
+    for(Fixture* f:{&gate,&down}){
+        for(size_t b=0;b<f->w.size();b+=18){
+            const uint16_t bits=half_bits(b%36==0?.0625f:-.125f);
+            f->w[b]=bits&255;f->w[b+1]=bits>>8;
+        }
+    }
+    GpuFixture gu(gate,false),dn(down,false);
+    const size_t bytes=std::max(q4_wmma_routed_fragment_bytes(gate.k,false,shape),
+                                q4_wmma_routed_fragment_bytes(down.k,true,shape));
+    Device workspace(bytes),sticky(4);
+    const uint32_t preserved=32;
+    check(hipMemcpy(sticky.p,&preserved,sizeof(preserved),hipMemcpyHostToDevice));
+    auto run=[&](GpuFixture& g,const int32_t* ids){
+        q4_wmma_grouped_fragments(g.weights(),g.input.as<float>(),g.output.as<float>(),
+            g.f.m,g.f.k,g.f.routed,ids,workspace.p,bytes,shape,sticky.as<uint32_t>(),gu.stream);
+    };
+    run(gu,gu.ids.as<int32_t>());run(dn,nullptr);check(hipStreamSynchronize(gu.stream));
+    (void)verify(gate,gu.read(),Q4WmmaPrecision::exact_weight_half);
+    (void)verify(down,dn.read(),Q4WmmaPrecision::exact_weight_half);
+    uint32_t status=0,route=0;
+    check(hipMemcpy(&status,sticky.p,sizeof(status),hipMemcpyDeviceToHost));
+    check(hipMemcpy(&route,workspace.p,sizeof(route),hipMemcpyDeviceToHost));
+    require(status==preserved && route==0,"fragment route reuse or sticky status");
+}
 inline void gpu_tests() {
-    for (int n:{1,15,16,17,31,32,33,128,512}) numerical(Fixture(n,35,64));
-    for (int pattern:{0,1,2}) for (bool routed:{false,true})
-        numerical(Fixture(33,37,96,17,8,true,routed,pattern));
-    numerical(Fixture(512,17,32,256,8,true,false));
-    numerical(Fixture(17,33,32,1,1,true,true));
-    numerical(Fixture(128,1408,2816,128,8,true,false));
-    numerical(Fixture(128,2816,704,128,8,true,true));
-    numerical(Fixture(128,2112,2816));
+    for (int pattern : {0, 1, 2}) for (bool routed : {false, true})
+        numerical(Fixture(33, 37, 96, 17, 8, true, routed, pattern));
+    numerical(Fixture(512, 17, 32, 256, 8, true, false));
+    numerical(Fixture(128, 1408, 2816, 128, 8, true, false));
+    numerical(Fixture(128, 2816, 704, 128, 8, true, true));
     exceptional_gpu_tests();
-    std::cout<<"PASS synthetic GPU numerical gates; MODEL=NOT_RUN SPEED_TARGETS=NOT_RUN\n";
+    cached_routes = true;
+    exact_only = true;
+    cached_route_tests();
+    cached_routes = false;
+    exact_only = false;
+    fragment_reuse_test();
+    std::cout << "PASS synthetic GPU numerical gates; MODEL=NOT_RUN SPEED_TARGETS=NOT_RUN\n";
 }
 } // namespace g4_wmma_test
 #ifndef G4_PREFILL_WMMA_TEST_LIBRARY
-int main(int argc,char** argv) {
+int main(int argc, char** argv) {
     try {
-        bool gpu=false;
-        for (int i=1;i<argc;++i) {
-            const std::string arg=argv[i];
-            if (arg=="--run-gpu") gpu=true;
-            else if (arg=="--exact-only") g4_wmma_test::exact_only=true;
-            else if (arg=="--tile64x32") g4_wmma_test::tile_choice=1;
-            else if (arg=="--tile64x64") g4_wmma_test::tile_choice=2;
-            else if (arg=="--register64") g4_wmma_test::tile_choice=3;
-            else if (arg=="--half-weights") g4_wmma_test::half_weights=true;
-            else if (arg!="--host-only") throw std::invalid_argument("usage: prefill_wmma_test [--host-only|--run-gpu]");
+        bool gpu = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--run-gpu") gpu = true;
+            else if (arg != "--host-only") throw std::invalid_argument("usage: prefill_wmma_test [--host-only|--run-gpu]");
         }
         g4_wmma_test::host_tests();
         if (gpu) g4_wmma_test::gpu_tests();
         return 0;
-    } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
+    } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
 #endif

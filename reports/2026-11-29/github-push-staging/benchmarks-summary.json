@@ -1,0 +1,154 @@
+{
+  "date": "2026-11-29",
+  "device": "AMD Radeon RX 7900 XTX (gfx1100)",
+  "rocm_toolchain": "10.2.0a20261022",
+  "checkpoint": {
+    "filename": "gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf",
+    "sha256": "2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd",
+    "draft_enabled": false,
+    "mtp_tensors": 0
+  },
+  "ctest_default_mode0": {
+    "passed": 25,
+    "failed": 0,
+    "skipped": 1,
+    "skipped_tests": ["memory (no checkpoint arg; local_memory passed)"]
+  },
+  "short_prefix_8tok_vs_pytorch_fp16_oracle": {
+    "llama_cpp_rocm": {
+      "revision": "054a1babf3f57074b0f63f415fc34bdf13435a64",
+      "kv_bit_match_pct": 1.37,
+      "kv_max_abs": 3.174805,
+      "logits_softcap_max_abs": 5.256362,
+      "logits_softcap_rmse": 1.219296,
+      "top1_match": false,
+      "top10_overlap": 6
+    },
+    "vllm_0_34_triton": {
+      "version": "0.34.0",
+      "gguf_plugin_rev": "497542d12327a67f806345438238ea702cadd824",
+      "skipped_tensors": ["rope_freqs.weight"],
+      "kv_bit_match_pct": 19.40,
+      "kv_max_abs": 0.101563,
+      "logits_softcap_max_abs": 0.181389,
+      "logits_softcap_rmse": 0.037722,
+      "top1_match": true,
+      "top10_overlap": 10
+    },
+    "native_skip3_both_hi": {
+      "note": "n=8 < 257 uses 2-pass MoE; Dense uses 1-pass hi",
+      "kv_bit_match_pct": 48.02,
+      "kv_max_abs": 0.0156,
+      "logits_softcap_max_abs": 0.02590,
+      "logits_softcap_rmse": 0.00573,
+      "top1_match": true,
+      "top10_overlap": 10
+    },
+    "native_skip0_2pass_both": {
+      "kv_bit_match_pct": 85.92,
+      "kv_max_abs": 0.01270,
+      "logits_softcap_max_abs": 0.01562,
+      "logits_softcap_rmse": 0.00352,
+      "top1_match": true,
+      "top10_overlap": 10
+    },
+    "native_mode0_default": {
+      "kv_bit_match_pct": 100.0,
+      "kv_max_abs": 0.0,
+      "logits_softcap_max_abs": 0.0,
+      "logits_softcap_rmse": 0.0,
+      "top1_match": true,
+      "top10_overlap": 10
+    }
+  },
+  "long_prefix_5000tok_en_ko_b1_diagnostic": {
+    "prompt_source": "tools/fixtures/translation_en_ko_p10k/01_tls_networking.txt (first 5000 chat_user tokens)",
+    "reference": "native_mode0_default (chunk=512 vs chunk=1024 max_abs=0.0)",
+    "entries": {
+      "llama_cpp_rocm": {
+        "cold_prefill_tok_s": 3939.4,
+        "warm_prefill_tok_s": 4543.8,
+        "decode_b1_tok_s": 83.4,
+        "logits_softcap_max_abs": 3.289047,
+        "logits_softcap_rmse": 0.929859,
+        "top1_match": true,
+        "top10_overlap": 9,
+        "greedy_65tok_prefix_match": 65
+      },
+      "vllm_0_34_triton": {
+        "warm_prefill_tok_s": 1396.5,
+        "decode_b1_tok_s": 12.2,
+        "logits_softcap_max_abs": 1.650811,
+        "logits_softcap_rmse": 0.286566,
+        "top1_match": true,
+        "top10_overlap": 9,
+        "greedy_65tok_prefix_match": 28,
+        "caveats": ["VLLM_GGUF_USE_CUDA=0 Triton fallback", "enforce_eager=True", "rope_freqs.weight not loaded"]
+      },
+      "native_mode0_default": {
+        "cold_prefill_tok_s": 1966.5,
+        "warm_prefill_tok_s": 1953.8,
+        "decode_b1_tok_s": 222.7,
+        "logits_softcap_max_abs": 0.0,
+        "logits_softcap_rmse": 0.0,
+        "top1_match": true,
+        "top10_overlap": 10,
+        "greedy_65tok_prefix_match": 65
+      },
+      "native_skip0_2pass_both": {
+        "env": {"G4_FP16_PREFILL_FAST_WMMA": 1, "G4_FAST_WMMA_SKIP_LO": 0},
+        "cold_prefill_tok_s": 3781.4,
+        "warm_prefill_tok_s": 3784.6,
+        "decode_b1_tok_s": 222.7,
+        "logits_softcap_max_abs": 1.2685,
+        "logits_softcap_rmse": 0.2361,
+        "top1_match": true,
+        "top10_overlap": 10,
+        "greedy_65tok_prefix_match": 65
+      },
+      "native_skip2_moe_hi": {
+        "env": {"G4_FP16_PREFILL_FAST_WMMA": 1, "G4_FAST_WMMA_SKIP_LO": 2},
+        "cold_prefill_tok_s": 4353.0,
+        "warm_prefill_tok_s": 4359.4,
+        "decode_b1_tok_s": 222.4,
+        "logits_softcap_max_abs": 1.0039,
+        "logits_softcap_rmse": 0.1980,
+        "top1_match": true,
+        "top10_overlap": 10,
+        "greedy_65tok_prefix_match": 65
+      },
+      "native_skip3_both_hi": {
+        "env": {"G4_FP16_PREFILL_FAST_WMMA": 1, "G4_FAST_WMMA_SKIP_LO": 3},
+        "cold_prefill_tok_s": 5493.4,
+        "warm_prefill_tok_s": 5493.0,
+        "decode_b1_tok_s": 223.1,
+        "logits_softcap_max_abs": 1.3368,
+        "logits_softcap_rmse": 0.2730,
+        "top1_match": true,
+        "top10_overlap": 10,
+        "greedy_65tok_prefix_match": 65
+      }
+    }
+  },
+  "p10000_en_ko_five_trial_skip0_2pass_both": {
+    "env": {"G4_FP16_PREFILL_FAST_WMMA": 1, "G4_FAST_WMMA_SKIP_LO": 0},
+    "chunk": 1024,
+    "context": 16384,
+    "generated_tokens": 64,
+    "warmup": 1,
+    "repetitions": 5,
+    "b1": {"cold_prefill_tok_s": 3616.9, "warm_prefill_median_tok_s": 3605.5, "warm_prefill_min_tok_s": 3602.2, "warm_prefill_max_tok_s": 3612.8, "warm_decode_median_tok_s": 216.1},
+    "b2": {"cold_prefill_tok_s": 3598.8, "warm_prefill_median_tok_s": 3589.9, "warm_prefill_min_tok_s": 3582.2, "warm_prefill_max_tok_s": 3597.4, "warm_decode_median_tok_s": 320.9},
+    "b4": {"cold_prefill_tok_s": 3582.0, "warm_prefill_median_tok_s": 3561.1, "warm_prefill_min_tok_s": 3552.3, "warm_prefill_max_tok_s": 3571.7, "warm_decode_median_tok_s": 440.1}
+  },
+  "p10000_en_ko_single_trial_additional_modes": {
+    "skip2_moe_hi_b1": {"cold_prefill_tok_s": 4142.6, "warm_prefill_tok_s": 4139.0},
+    "skip3_both_hi_b1": {"cold_prefill_tok_s": 5095.0, "warm_prefill_tok_s": 5104.1}
+  },
+  "unexecuted_gates": {
+    "official_p10k_g5k_five_trial": "NOT_RUN",
+    "four_simultaneous_200k_sessions": "NOT_RUN",
+    "skip2_skip3_five_trial_b2_b4": "NOT_RUN",
+    "skip3_all_4_p10k_documents_output_agreement": "NOT_RUN"
+  }
+}

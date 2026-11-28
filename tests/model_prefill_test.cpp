@@ -1,6 +1,7 @@
 #include "g4/model.hpp"
 #include "g4/blas.hpp"
 #include "g4/prefill_kernels.hpp"
+#include "g4/fast_attention.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -16,13 +17,13 @@ namespace {
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 template<class F>void rejects(F fn){bool caught=false;try{fn();}catch(const std::exception&){caught=true;}require(caught,"expected rejection");}
 uint64_t align256(uint64_t n){return (n+255)/256*256;}
-uint64_t prefill_activations(){
+uint64_t prefill_activations(unsigned rows=128){
     uint64_t result=0;
-    // All N=128 activation regions, excluding vocabulary logits. IDs and upload
+    // All per-token activation regions, excluding vocabulary logits. IDs and upload
     // arrays have the same four-byte element size as FP32 activations.
     for(uint64_t n:{2816ull,2816ull,8192ull,2048ull,2048ull,8192ull,2816ull,2816ull,
                    2112ull,2112ull,128ull,8ull,8ull*1408,8ull*704,8ull*2816,2816ull,8ull,1ull,1ull,1ull})
-        result+=align256(n*128*4);
+        result+=align256(n*rows*4);
     return result;
 }
 void inspection(const g4::GgufReader& r){
@@ -39,17 +40,30 @@ void inspection(const g4::GgufReader& r){
     require(attention==uint64_t(128)*16*64*514*4,"exact attention workspace");
     // Each prompt row retains local/global sine and cosine tables (768 FP32 values).
     const uint64_t rope_tables=align256(128ull*768*4);
-    require(chunk.workspace_bytes-serial.workspace_bytes==g4::gpu::Q4Blas::workspace_bytes+prefill_activations()+rope_tables+align256(attention),"prefill workspace accounting");
+    const uint64_t probability_bytes=uint64_t(o.context)*16*sizeof(float);
+    require(chunk.workspace_bytes-serial.workspace_bytes==g4::gpu::Q4Blas::workspace_bytes+prefill_activations()+rope_tables+align256(probability_bytes),"FP16 prefill workspace accounting");
     g4::require_memory(chunk,chunk.total_bytes());
     rejects([&]{g4::require_memory(chunk,chunk.total_bytes()-1);});
     for(auto n:{0u,129u,UINT32_MAX}){o.prefill_chunk=n;rejects([&]{g4::inspect_model(r,o);});}
     o.prefill_chunk=1;auto one=g4::inspect_model(r,o);
     require(one.kv_bytes==serial.kv_bytes,"chunk1 ring capacity");
+    require(one.workspace_bytes<chunk.workspace_bytes,"single-row workspace charged a full chunk");
+    o.prefill_chunk=128;o.fast_attention=true;
+    const auto fast=g4::inspect_model(r,o);
+    o.prefill_backend=g4::PrefillBackend::sequential;
+    const auto fast_serial=g4::inspect_model(r,o);
+    const auto tail=g4::gpu::fast_attention_workspace_bytes(2,16,512,o.context);
+    require(tail>0 && fast.workspace_bytes-fast_serial.workspace_bytes>=
+        g4::gpu::Q4Blas::workspace_bytes+prefill_activations()+rope_tables+tail,
+        "fast attention omitted short final chunk workspace");
+    o.fast_attention=false;
     o.prefill_backend=static_cast<g4::PrefillBackend>(99);rejects([&]{g4::inspect_model(r,o);});
     o.prefill_backend=g4::PrefillBackend::rocblas;o.prefill_chunk=128;
     o.kv_format=g4::KvFormat::f32;rejects([&]{g4::inspect_model(r,o);});
     o.diagnostic_name="prefill-f32-memory";auto fp32=g4::inspect_model(r,o);
-    require(fp32.kv_bytes==2*chunk.kv_bytes && fp32.workspace_bytes==chunk.workspace_bytes,"FP32 diagnostic accounting");
+    require(fp32.kv_bytes==2*chunk.kv_bytes &&
+        fp32.workspace_bytes==chunk.workspace_bytes-align256(probability_bytes)+align256(attention),
+        "FP32 diagnostic accounting");
     // A short context clamps both cache capacities rather than charging a full ring.
     o.context=32;o.sessions=1;const auto short_chunk=g4::inspect_model(r,o);
     o.prefill_backend=g4::PrefillBackend::sequential;const auto short_serial=g4::inspect_model(r,o);

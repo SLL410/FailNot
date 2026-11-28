@@ -12,6 +12,7 @@ namespace g4 {
 class GgufReader;
 using TokenId = std::int32_t;
 enum class InputModality { text, image, audio, video };
+enum class DecodePolicy { text, all_special, tool_calls };
 
 // Owns its vocabulary; the source reader may be destroyed after construction.
 // Thread-safe const operations. Raw user text never parses special spellings.
@@ -26,9 +27,11 @@ public:
 
     std::vector<TokenId> encode(std::string_view text, bool add_bos = true,
                                InputModality modality = InputModality::text) const;
+    // Replaces malformed or truncated UTF-8 with U+FFFD after joining pieces.
+    std::string decode(std::span<const TokenId> ids, bool skip_special = true) const;
+    std::string decode(std::span<const TokenId> ids, DecodePolicy policy) const;
     // Returns raw bytes, including partial UTF-8 for a single byte-fallback token.
     // Concatenate pieces before decoding UTF-8 in streaming consumers.
-    std::string decode(std::span<const TokenId> ids, bool skip_special = true) const;
     std::string token_piece(TokenId id, bool skip_special = true) const;
     // Only the template renderer should insert these IDs, never raw user text.
     TokenId special_token(std::string_view spelling) const;

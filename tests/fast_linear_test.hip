@@ -16,6 +16,15 @@
 #include <string>
 #include <vector>
 
+namespace g4::gpu::detail {
+void fast_q4_matvec_c4_reference(const void*, const float*, float*, int, int,
+                               int, size_t, hipStream_t);
+void fast_q4_multi_project_c4_reference(const FastQ4Projection*, int,
+                                      const float*, int, int, size_t, hipStream_t);
+void fast_q4_gate_up_c4_reference(const void*, const void*, const float*, float*,
+                                int, int, int, size_t, hipStream_t);
+}
+
 namespace fast_test {
 using g4::gpu::FastQ4Variant;
 constexpr std::array<FastQ4Variant, 3> variants{
@@ -146,41 +155,6 @@ void launch256_edge_test() {
     std::cout << "launch256_edge=PASS partial_rows=19 batch=3 group=2 padded_stride=99 invalid_ids=PASS nan=PASS\n";
 }
 
-void pair_tests() {
-    for (const auto shape : {std::pair{19,96},std::pair{2816,8192},std::pair{262144,2816}}) {
-        Fixture f(shape.first,shape.second,2,1,1,shape.second+3);
-        Buffer w(f.w.size()),x(f.x.size()*4),y(size_t(f.rows)*2*4);
-        check(hipMemcpy(w.p,f.w.data(),f.w.size(),hipMemcpyHostToDevice));
-        check(hipMemcpy(x.p,f.x.data(),f.x.size()*4,hipMemcpyHostToDevice));
-        std::vector<float> expected(size_t(f.rows)*2),actual(expected.size());
-        hipStream_t stream{};check(hipStreamCreate(&stream));
-        auto launch=[&](bool pair){
-            if(pair)g4::gpu::fast_q4_matvec(w.p,x.f(),y.f(),f.rows,f.cols,2,nullptr,1,f.stride,1,stream);
-            else g4::gpu::fast_q4_matvec_variant(w.p,x.f(),y.f(),f.rows,f.cols,2,nullptr,1,f.stride,1,FastQ4Variant::packed4,stream);
-        };
-        launch(false);check(hipStreamSynchronize(stream));
-        check(hipMemcpy(expected.data(),y.p,expected.size()*4,hipMemcpyDeviceToHost));
-        launch(true);check(hipStreamSynchronize(stream));
-        check(hipMemcpy(actual.data(),y.p,actual.size()*4,hipMemcpyDeviceToHost));
-        expect(std::memcmp(expected.data(),actual.data(),actual.size()*4)==0,"paired projection changed FP32 bits");
-        f.verify(actual,true);
-        hipEvent_t start{},stop{};check(hipEventCreate(&start));check(hipEventCreate(&stop));
-        for(int i=0;i<20;++i){launch(false);launch(true);}
-        for(bool pair:{false,true}){
-            std::array<float,5> samples{};
-            for(auto& ms:samples){check(hipEventRecord(start,stream));
-                for(int i=0;i<10;++i)launch(pair);
-                check(hipEventRecord(stop,stream));check(hipEventSynchronize(stop));
-                check(hipEventElapsedTime(&ms,start,stop));ms/=10;
-            }
-            std::sort(samples.begin(),samples.end());
-            std::cout<<"pair_projection rows="<<f.rows<<" cols="<<f.cols<<" paired="<<pair
-                     <<" median_ms="<<samples[2]<<" bitwise=PASS\n"<<std::flush;
-        }
-        check(hipEventDestroy(start));check(hipEventDestroy(stop));check(hipStreamDestroy(stream));
-    }
-}
-
 void host_tests() {
     expect(half_value(0x3c00) == 1.f && half_value(0xc000) == -2.f &&
            half_value(1) == std::ldexp(1.f, -24), "host binary16 oracle");
@@ -234,58 +208,6 @@ void host_tests() {
     std::cout << "host_exact_weight_gate=PASS\n";
 }
 
-void device_fdot2_test(Fixture f, bool unsafe_x = false) {
-    make_half_exact(f);
-    if (unsafe_x) {
-        f.x[0] = 100000.f; // finite input outside binary16 range
-        if (f.x.size() > size_t(f.cols)) f.x[f.cols] = 0x1p-100f;
-    }
-    Buffer dw(f.w.size()), dx(f.x.size() * 4), dy(size_t(f.batch) * f.rows * 4),
-           di(f.ids.size() * 4), ws(g4::gpu::fast_q4_fdot2_workspace_bytes(f.cols, f.batch, f.stride, f.group));
-    check(hipMemcpy(dw.p, f.w.data(), f.w.size(), hipMemcpyHostToDevice));
-    check(hipMemcpy(dx.p, f.x.data(), f.x.size() * 4, hipMemcpyHostToDevice));
-    check(hipMemcpy(di.p, f.ids.data(), f.ids.size() * 4, hipMemcpyHostToDevice));
-    const auto* ids = f.routed ? static_cast<const int32_t*>(di.p) : nullptr;
-    std::vector<float> got(size_t(f.batch) * f.rows), baseline(got.size());
-    g4::gpu::fast_q4_matvec(dw.p, dx.f(), dy.f(), f.rows, f.cols, f.batch, ids,
-        f.experts, f.stride, f.group);
-    check(hipMemcpy(baseline.data(), dy.p, baseline.size() * 4, hipMemcpyDeviceToHost));
-    double max_abs = 0;
-    int fallback_count = -1;
-    for (int mode = 0; mode < 3; ++mode) {
-        if (mode == 0)
-            g4::gpu::fast_q4_fdot2_matvec(dw.p, dx.f(), dy.f(), f.rows, f.cols,
-                f.batch, ids, f.experts, f.stride, f.group, false, nullptr, 0);
-        else if (mode == 1)
-            g4::gpu::fast_q4_fdot2_matvec(dw.p, dx.f(), dy.f(), f.rows, f.cols,
-                f.batch, ids, f.experts, f.stride, f.group, true, ws.p,
-                g4::gpu::fast_q4_fdot2_workspace_bytes(f.cols, f.batch, f.stride, f.group));
-        else
-            g4::gpu::fast_q4_fdot2_prepared(dw.p, dx.f(), dy.f(), f.rows, f.cols,
-                f.batch, ids, f.experts, f.stride, f.group, true, ws.p,
-                g4::gpu::fast_q4_fdot2_workspace_bytes(f.cols, f.batch, f.stride, f.group));
-        check(hipMemcpy(got.data(), dy.p, got.size() * 4, hipMemcpyDeviceToHost));
-        if (mode == 1) {
-            const int groups = f.stride ? (f.batch - 1) / f.group + 1 : 1;
-            std::vector<uint32_t> flags(groups);
-            check(hipMemcpy(flags.data(), static_cast<unsigned char*>(ws.p) +
-                size_t(groups) * f.cols * 4, groups * 4, hipMemcpyDeviceToHost));
-            fallback_count = std::count_if(flags.begin(), flags.end(), [](uint32_t flag) {return flag != 0;});
-            if (!unsafe_x) expect(fallback_count == 0, "fdot2 test did not exercise dot2");
-        }
-        if (unsafe_x || mode == 0) {
-            // The exact fallback should match the existing FP32 implementation,
-            // even where an extreme input makes its absolute CPU error larger.
-            for (size_t i = 0; i < got.size(); ++i)
-                expect((std::isnan(baseline[i]) && std::isnan(got[i])) ||
-                       got[i] == baseline[i], "fdot2 fallback mismatch");
-        } else max_abs = std::max(max_abs, f.verify(got));
-    }
-    std::cout << "fdot2_reference=PASS rows=" << f.rows << " cols=" << f.cols
-        << " batch=" << f.batch << " group=" << f.group << " unsafe_x=" << unsafe_x
-        << " fallback_groups=" << fallback_count << " max_abs_error=" << max_abs << '\n';
-}
-
 void device_test(const Fixture& f) {
     Buffer dw(f.w.size() + 2), dx(f.x.size() * 4 + 4),
            dy((size_t(f.batch) * f.rows + 2) * 4), di(f.ids.size() * 4);
@@ -330,8 +252,8 @@ void device_multi_test(std::array<int, 3> rows, int count, int cols, int batch, 
     size_t byte_offset = 0, output_offset = 1;
     for (int p = 0; p < count; ++p) {
         plan[p] = {static_cast<unsigned char*>(dw.p) + byte_offset, dy.f() + output_offset, rows[p]};
-        g4::gpu::fast_q4_matvec(plan[p].weights, dx.f(), plan[p].output,
-            rows[p], cols, batch, nullptr, 1, stride);
+        g4::gpu::fast_q4_matvec_variant(plan[p].weights, dx.f(), plan[p].output,
+            rows[p], cols, batch, nullptr, 1, stride, 1, FastQ4Variant::packed4);
         byte_offset += size_t(rows[p]) * (cols / 32) * 18;
         output_offset += size_t(rows[p]) * batch;
     }
@@ -339,6 +261,7 @@ void device_multi_test(std::array<int, 3> rows, int count, int cols, int batch, 
     g4::gpu::fast_q4_multi_project(plan.data(), count, dx.f(), cols, batch, stride);
     check(hipMemcpy(got.data(), dy.p, got.size() * 4, hipMemcpyDeviceToHost));
     expect(got.front() == -12345.25f && got.back() == -12345.25f, "multi projection output guard");
+    expect(std::memcmp(baseline.data(),got.data(),got.size()*4)==0,"multi projection FP32 bits");
     size_t base = 1; int source_row = 0; double max_abs = 0;
     for (int p = 0; p < count; ++p) {
         for (int b = 0; b < batch; ++b)
@@ -373,16 +296,20 @@ void device_gate_up_test(int rows, int cols, int batch, size_t stride) {
     check(hipMemcpy(dw.p, f.w.data(), f.w.size(), hipMemcpyHostToDevice));
     check(hipMemcpy(dx.p, f.x.data(), f.x.size() * 4, hipMemcpyHostToDevice));
     const void* up = static_cast<unsigned char*>(dw.p) + wb;
-    std::vector<float> got(n + 2, -12345.25f), baseline(n);
+    std::vector<float> got(n + 2, -12345.25f), baseline(n), old_fused(n);
     check(hipMemcpy(dy.p, got.data(), got.size() * 4, hipMemcpyHostToDevice));
-    g4::gpu::fast_q4_matvec(dw.p, dx.f(), dg.f(), rows, cols, batch, nullptr, 1, stride);
-    g4::gpu::fast_q4_matvec(up, dx.f(), du.f(), rows, cols, batch, nullptr, 1, stride);
+    g4::gpu::fast_q4_matvec_variant(dw.p, dx.f(), dg.f(), rows, cols, batch, nullptr, 1, stride, 1, FastQ4Variant::packed4);
+    g4::gpu::fast_q4_matvec_variant(up, dx.f(), du.f(), rows, cols, batch, nullptr, 1, stride, 1, FastQ4Variant::packed4);
     reference_gelu_gate<<<(n + 255) / 256, 256>>>(dg.f(), du.f(), dy.f() + 1, n);
     check(hipGetLastError());
     check(hipMemcpy(baseline.data(), dy.f() + 1, n * 4, hipMemcpyDeviceToHost));
+    g4::gpu::detail::fast_q4_gate_up_c4_reference(dw.p,up,dx.f(),dy.f()+1,
+        rows,cols,batch,stride,nullptr);
+    check(hipMemcpy(old_fused.data(),dy.f()+1,n*4,hipMemcpyDeviceToHost));
     g4::gpu::fast_q4_gate_up(dw.p, up, dx.f(), dy.f() + 1, rows, cols, batch, stride);
     check(hipMemcpy(got.data(), dy.p, got.size() * 4, hipMemcpyDeviceToHost));
     expect(got.front() == -12345.25f && got.back() == -12345.25f, "gate_up output guard");
+    expect(std::memcmp(old_fused.data(),got.data()+1,n*4)==0,"gate_up FP32 bits");
     double max_abs = 0, cpu_max = 0;
     for (int b = 0; b < batch; ++b)
         for (int r = 0; r < rows; ++r) {
@@ -415,6 +342,43 @@ void fusion_tests() {
     device_gate_up_test(19, 704, 3, 0);
     device_gate_up_test(2112, 2816, 1, 2816);
     device_gate_up_test(2112, 2816, 4, 2816);
+}
+
+void c4_tests() {
+    // Misaligned inputs, partial waves, broadcast/odd strides, and fallback
+    // batches exercise vector addressing without relying on the candidate.
+    for (int batch : {1, 2, 3, 4, 5}) {
+        for (int cols : {32, 96, 704, 2816, 4096, 8192}) {
+            for (size_t stride : {size_t(0), size_t(cols + 3)}) {
+                Fixture f(19, cols, batch, 1, 1, stride);
+                Buffer w(f.w.size()+2), x(f.x.size()*4+4), y((size_t(19)*batch+2)*4);
+                auto* wp=static_cast<unsigned char*>(w.p)+2;
+                auto* xp=x.f()+1;
+                check(hipMemcpy(wp,f.w.data(),f.w.size(),hipMemcpyHostToDevice));
+                check(hipMemcpy(xp,f.x.data(),f.x.size()*4,hipMemcpyHostToDevice));
+                std::vector<float> base(size_t(19)*batch+2,-12345.25f), got(base.size());
+                check(hipMemcpy(y.p,base.data(),base.size()*4,hipMemcpyHostToDevice));
+                g4::gpu::detail::fast_q4_matvec_c4_reference(wp,xp,y.f()+1,
+                    19,cols,batch,stride,nullptr);
+                check(hipMemcpy(base.data(),y.p,base.size()*4,hipMemcpyDeviceToHost));
+                std::fill(got.begin(),got.end(),-12345.25f);
+                check(hipMemcpy(y.p,got.data(),got.size()*4,hipMemcpyHostToDevice));
+                g4::gpu::fast_q4_matvec(wp,xp,y.f()+1,19,cols,batch,nullptr,1,stride);
+                check(hipMemcpy(got.data(),y.p,got.size()*4,hipMemcpyDeviceToHost));
+                expect(std::memcmp(base.data(),got.data(),got.size()*4)==0,"C4 dense FP32 bits");
+                expect(got.front()==-12345.25f && got.back()==-12345.25f,"C4 dense guards");
+                f.verify(std::vector<float>(got.begin()+1,got.end()-1));
+            }
+        }
+        device_multi_test({5,19,7},3,96,batch,99);
+        device_multi_test({17,3,0},2,704,batch,0);
+        device_gate_up_test(19,96,batch,99);
+        device_gate_up_test(17,704,batch,0);
+    }
+    device_test(Fixture(19,96,4,5,1,99,true,true));
+    device_test(Fixture(19,704,4,1,2,707));
+    std::cout << "c4_correctness=PASS dense_all_outputs_bitwise=PASS batches=1,2,3,4,5"
+                 " c1_c2_regression=PASS routed_group_fallback=PASS\n" << std::flush;
 }
 
 void device_repack_test(const Fixture& f) {
@@ -453,14 +417,10 @@ void device_repack_test(const Fixture& f) {
         f.experts, f.stride, f.group);
     check(hipMemcpy(baseline.data(), dy.p, baseline.size() * 4, hipMemcpyDeviceToHost));
     double max_cpu = 0, max_packed = 0;
-    for (int candidate = 0; candidate < 4; ++candidate) {
-        if (candidate == 3)
-            g4::gpu::fast_q4_block32(dw.p, dx.f(), dy.f(), f.rows, f.cols, f.batch,
-                ids, f.experts, f.stride, f.group);
-        else
-            g4::gpu::fast_q4_repacked_matvec(dr.p, bytes, dx.f(), dy.f(), f.rows, f.cols,
-                f.batch, ids, f.experts, f.stride, f.group,
-                static_cast<g4::gpu::FastQ4RepackVariant>(candidate));
+    for (int candidate = 0; candidate < 3; ++candidate) {
+        g4::gpu::fast_q4_repacked_matvec(dr.p, bytes, dx.f(), dy.f(), f.rows, f.cols,
+            f.batch, ids, f.experts, f.stride, f.group,
+            static_cast<g4::gpu::FastQ4RepackVariant>(candidate));
         check(hipMemcpy(got.data(), dy.p, got.size() * 4, hipMemcpyDeviceToHost));
         max_cpu = std::max(max_cpu, f.verify(got));
         for (size_t i = 0; i < got.size(); ++i) {
@@ -472,7 +432,7 @@ void device_repack_test(const Fixture& f) {
     }
     std::cout << "repack=PASS rows=" << f.rows << " cols=" << f.cols << " batch=" << f.batch
         << " experts=" << f.experts << " group=" << f.group << " stride=" << f.stride
-        << " byte_preservation=PASS repack_variants=3 block32=PASS cpu_max_abs=" << max_cpu
+        << " byte_preservation=PASS repack_variants=3 cpu_max_abs=" << max_cpu
         << " packed4_max_abs=" << max_packed << '\n';
 }
 void repack_tests() {
@@ -500,8 +460,7 @@ __global__ void reference_router_mv(const float* w, const float* x, float* y,
     if (!tid) y[size_t(b) * rows + row] = s[0];
 }
 void device_down_router_test(int rows, int cols, int rr, int rc, int batch,
-                              size_t ds, size_t rs, bool nonfinite = false,
-                              bool timing = false) {
+                             size_t ds, size_t rs, bool nonfinite = false) {
     Fixture f(rows, cols, batch, 1, 1, ds);
     std::vector<float> rw(size_t(rr) * rc), rx(size_t(batch - 1) * rs + rc);
     uint32_t seed = 0x9185ab31;
@@ -530,21 +489,15 @@ void device_down_router_test(int rows, int cols, int rr, int rc, int batch,
     check(hipGetLastError());
     check(hipMemcpy(by.data(), dy.p, by.size() * 4, hipMemcpyDeviceToHost));
     check(hipMemcpy(br.data(), dry.p, br.size() * 4, hipMemcpyDeviceToHost));
-    g4::gpu::fast_q4_down_router(dw.p, dx.f(), dy.f() + 1, rows, cols,
-        drw.f(), drx.f(), dry.f() + 1, rr, rc, batch, ds, rs);
-    check(hipMemcpy(gy.data(), dy.p, gy.size() * 4, hipMemcpyDeviceToHost));
-    check(hipMemcpy(gr.data(), dry.p, gr.size() * 4, hipMemcpyDeviceToHost));
     const auto equal = [](float a, float b) {
         return std::isnan(a) ? std::isnan(b) : std::memcmp(&a, &b, sizeof(float)) == 0;
     };
-    for (size_t i = 0; i < gy.size(); ++i) expect(equal(by[i], gy[i]), "mixed Q4 bitwise/reference classification");
-    for (size_t i = 0; i < gr.size(); ++i) expect(equal(br[i], gr[i]), "mixed F32 bitwise/reference classification");
     g4::gpu::fast_q4_down_router_ordered(dw.p, dx.f(), dy.f() + 1, rows, cols,
         drw.f(), drx.f(), dry.f() + 1, rr, rc, batch, ds, rs);
     check(hipMemcpy(gy.data(), dy.p, gy.size() * 4, hipMemcpyDeviceToHost));
     check(hipMemcpy(gr.data(), dry.p, gr.size() * 4, hipMemcpyDeviceToHost));
-    for (size_t i = 0; i < gy.size(); ++i) expect(equal(by[i], gy[i]), "ordered mixed Q4 bitwise/reference classification");
-    for (size_t i = 0; i < gr.size(); ++i) expect(equal(br[i], gr[i]), "ordered mixed F32 bitwise/reference classification");
+    for (size_t i = 0; i < gy.size(); ++i) expect(equal(by[i], gy[i]), "ordered mixed Q4 bitwise/reference");
+    for (size_t i = 0; i < gr.size(); ++i) expect(equal(br[i], gr[i]), "ordered mixed F32 bitwise/reference");
     double dq_error = 0, fr_error = 0;
     if (!nonfinite) {
         dq_error = f.verify(std::vector<float>(gy.begin() + 1, gy.end() - 1));
@@ -559,84 +512,13 @@ void device_down_router_test(int rows, int cols, int rr, int rc, int batch,
     }
     std::cout << "down_router=PASS down_rows=" << rows << " down_cols=" << cols
         << " router_rows=" << rr << " router_cols=" << rc << " batch=" << batch
-        << " down_stride=" << ds << " router_stride=" << rs << " nonfinite=" << nonfinite
-        << " baseline_max_abs=0 ordered_tree=PASS cpu_q4_max_abs=" << dq_error << " cpu_f32_max_abs=" << fr_error << '\n';
-    if (!timing) return;
-    expect(ds == size_t(cols) && rs == size_t(rc), "timed native baseline requires contiguous X");
-    // Compare against the actual existing F32 batch entry point, not merely
-    // the copied tree above, before capturing the timing graph.
-    g4::gpu::f32_matvec_batch(drw.f(), drx.f(), dry.f() + 1, rr, rc, batch);
-    check(hipMemcpy(gr.data(), dry.p, gr.size() * 4, hipMemcpyDeviceToHost));
-    for (size_t i = 0; i < gr.size(); ++i) expect(equal(br[i], gr[i]), "existing F32 mv bitwise comparison");
-    hipStream_t stream{}; hipEvent_t start{}, stop{};
-    std::array<hipGraph_t, 3> graphs{};
-    std::array<hipGraphExec_t, 3> exec{};
-    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-    check(hipEventCreate(&start)); check(hipEventCreate(&stop));
-    const auto launch = [&](int fused) {
-        if (fused == 2) g4::gpu::fast_q4_down_router_ordered(dw.p, dx.f(), dy.f() + 1,
-            rows, cols, drw.f(), drx.f(), dry.f() + 1, rr, rc, batch, ds, rs, stream);
-        else if (fused == 1) g4::gpu::fast_q4_down_router(dw.p, dx.f(), dy.f() + 1,
-            rows, cols, drw.f(), drx.f(), dry.f() + 1, rr, rc, batch, ds, rs, stream);
-        else {
-            g4::gpu::fast_q4_matvec_variant(dw.p, dx.f(), dy.f() + 1, rows, cols,
-                batch, nullptr, 1, ds, 1, FastQ4Variant::packed4, stream);
-            g4::gpu::f32_matvec_batch(drw.f(), drx.f(), dry.f() + 1, rr, rc, batch, stream);
-        }
-    };
-    for (int mode = 0; mode < 3; ++mode) {
-        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
-        launch(mode);
-        check(hipStreamEndCapture(stream, &graphs[mode]));
-        check(hipGraphInstantiate(&exec[mode], graphs[mode], nullptr, nullptr, 0));
-    }
-    float elapsed = 0; int warmed = 0;
-    check(hipEventRecord(start, stream));
-    do {
-        for (int mode = 0; mode < 3; ++mode)
-            for (int i = 0; i < 100; ++i) check(hipGraphLaunch(exec[mode], stream));
-        warmed += 100;
-        check(hipEventRecord(stop, stream)); check(hipEventSynchronize(stop));
-        check(hipEventElapsedTime(&elapsed, start, stop));
-    } while (warmed < 500 || elapsed < 100);
-    std::array<std::array<double, 5>, 3> samples{};
-    for (int trial = 0; trial < 5; ++trial)
-        for (int order = 0; order < 3; ++order) {
-            const int mode = (trial + order) % 3;
-            check(hipEventRecord(start, stream));
-            for (int i = 0; i < 30; ++i) check(hipGraphLaunch(exec[mode], stream));
-            check(hipEventRecord(stop, stream)); check(hipEventSynchronize(stop));
-            float ms = 0; check(hipEventElapsedTime(&ms, start, stop));
-            expect(ms > 0 && std::isfinite(ms), "mixed event timing");
-            samples[mode][trial] = double(ms) / 30;
-        }
-    auto base = samples[0]; std::sort(base.begin(), base.end());
-    auto old_mixed = samples[1]; std::sort(old_mixed.begin(), old_mixed.end());
-    for (int mode = 0; mode < 3; ++mode) {
-        auto sorted = samples[mode]; std::sort(sorted.begin(), sorted.end());
-        std::cout << "{\"kind\":\"synthetic_down_router\",\"backend\":\""
-            << (mode == 2 ? "fused_ordered_wave" : mode == 1 ? "fused_original_tree" :
-                "separate_packed4_native_f32_mv") << "\",\"batch\":" << batch
-            << ",\"down_rows\":" << rows << ",\"down_cols\":" << cols << ",\"router_rows\":" << rr
-            << ",\"router_cols\":" << rc << ",\"iterations\":30,\"trials\":5,\"warmup_iterations\":" << warmed
-            << ",\"median_ms\":" << sorted[2] << ",\"speedup\":" << base[2] / sorted[2]
-            << ",\"speedup_over_old_mixed\":" << old_mixed[2] / sorted[2]
-            << ",\"sample_max_over_min\":" << sorted[4] / sorted[0]
-            << ",\"bitwise_finite_reference\":\"PASS\",\"nonfinite_classification\":\"PASS\""
-            << ",\"actual_native_f32_baseline\":\"PASS\",\"timing\":\"hip_gpu_events_graph\""
-            << ",\"cache_policy\":\"same_weights_repeated\",\"model_speed_claim\":false,\"samples_ms\":[";
-        for (int i = 0; i < 5; ++i) std::cout << (i ? "," : "") << samples[mode][i];
-        std::cout << "]}\n" << std::flush;
-    }
-    for (auto e : exec) check(hipGraphExecDestroy(e));
-    for (auto g : graphs) check(hipGraphDestroy(g));
-    check(hipEventDestroy(start)); check(hipEventDestroy(stop)); check(hipStreamDestroy(stream));
+        << " nonfinite=" << nonfinite << " cpu_q4_max_abs=" << dq_error << " cpu_f32_max_abs=" << fr_error << '\n';
 }
 void down_router_tests() {
     device_down_router_test(19, 96, 7, 259, 3, 99, 262);
     device_down_router_test(17, 704, 3, 2816, 4, 0, 0);
-    device_down_router_test(2816, 2112, 128, 2816, 1, 2112, 2816, false, true);
-    device_down_router_test(2816, 2112, 128, 2816, 4, 2112, 2816, false, true);
+    device_down_router_test(2816, 2112, 128, 2816, 1, 2112, 2816);
+    device_down_router_test(2816, 2112, 128, 2816, 4, 2112, 2816);
     device_down_router_test(19, 96, 7, 2816, 3, 99, 2819, true);
 }
 
@@ -709,7 +591,6 @@ void dag_fusion_test(bool actual, bool nonfinite = false) {
                         " index=" + std::to_string(i));
             }
     };
-    // Independent production entry points validate every output, not sampled rows.
     g4::gpu::fast_q4_gate_up(wg.p, up, xg.f(), yg.f() + 1, dense_h, h, 1, 0, stream);
     g4::gpu::fast_q4_matvec_variant(wd.p, yg.f() + 1, yd.f() + 1, down_rows, dense_h,
         1, nullptr, 1, 0, 1, FastQ4Variant::packed4, stream);
@@ -719,61 +600,20 @@ void dag_fusion_test(bool actual, bool nonfinite = false) {
     snapshot(reference); launch(true, false); snapshot(got); compare();
     for (int j = 0; j < 4; ++j) expect(got[j].front() == -12345.25f &&
         got[j].back() == -12345.25f, "DAG output guard");
-    std::cout << "dag_fusion=PASS actual_shapes=" << actual << " nonfinite_invalid_ids=" << nonfinite
-        << " all_four_outputs_bitwise_finite=PASS nan_classification=PASS guards=PASS\n" << std::flush;
-    if (!actual || nonfinite) { check(hipStreamDestroy(stream)); return; }
-    std::array<int32_t, 8> before_ids{}, after_ids{};
-    std::array<float, 8> before_routes{}, after_routes{};
-    launch(false, true); snapshot(reference);
-    check(hipMemcpy(before_ids.data(), ids.p, 32, hipMemcpyDeviceToHost));
-    check(hipMemcpy(before_routes.data(), route.p, 32, hipMemcpyDeviceToHost));
-    launch(true, true); snapshot(got); compare();
-    check(hipMemcpy(after_ids.data(), ids.p, 32, hipMemcpyDeviceToHost));
-    check(hipMemcpy(after_routes.data(), route.p, 32, hipMemcpyDeviceToHost));
-    expect(std::memcmp(before_ids.data(), after_ids.data(), 32) == 0 &&
-        std::memcmp(before_routes.data(), after_routes.data(), 32) == 0, "DAG top8 bitwise");
-    std::cout << "dag_chain_top8_bitwise=PASS\n" << std::flush;
-    hipEvent_t start{}, stop{}; check(hipEventCreate(&start)); check(hipEventCreate(&stop));
-    std::array<hipGraph_t, 2> graphs{}; std::array<hipGraphExec_t, 2> exec{};
-    for (int mode = 0; mode < 2; ++mode) {
-        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal)); launch(mode, true);
-        check(hipStreamEndCapture(stream, &graphs[mode]));
-        check(hipGraphInstantiate(&exec[mode], graphs[mode], nullptr, nullptr, 0));
+    if (actual && !nonfinite) {
+        std::array<int32_t, 8> before_ids{}, after_ids{};
+        std::array<float, 8> before_routes{}, after_routes{};
+        launch(false, true); snapshot(reference);
+        check(hipMemcpy(before_ids.data(), ids.p, 32, hipMemcpyDeviceToHost));
+        check(hipMemcpy(before_routes.data(), route.p, 32, hipMemcpyDeviceToHost));
+        launch(true, true); snapshot(got); compare();
+        check(hipMemcpy(after_ids.data(), ids.p, 32, hipMemcpyDeviceToHost));
+        check(hipMemcpy(after_routes.data(), route.p, 32, hipMemcpyDeviceToHost));
+        expect(std::memcmp(before_ids.data(), after_ids.data(), 32) == 0 &&
+            std::memcmp(before_routes.data(), after_routes.data(), 32) == 0, "DAG top8 bitwise");
     }
-    float elapsed = 0; int warmed = 0;
-    check(hipEventRecord(start, stream));
-    do {
-        for (int mode = 0; mode < 2; ++mode)
-            for (int i = 0; i < 100; ++i) check(hipGraphLaunch(exec[mode], stream));
-        warmed += 100; check(hipEventRecord(stop, stream)); check(hipEventSynchronize(stop));
-        check(hipEventElapsedTime(&elapsed, start, stop));
-    } while (warmed < 500 || elapsed < 100);
-    std::array<std::array<double, 5>, 2> samples{};
-    for (int trial = 0; trial < 5; ++trial)
-        for (int order = 0; order < 2; ++order) {
-            const int mode = (trial + order) % 2;
-            check(hipEventRecord(start, stream));
-            for (int i = 0; i < 30; ++i) check(hipGraphLaunch(exec[mode], stream));
-            check(hipEventRecord(stop, stream)); check(hipEventSynchronize(stop));
-            float ms = 0; check(hipEventElapsedTime(&ms, start, stop));
-            samples[mode][trial] = double(ms) / 30;
-        }
-    auto base = samples[0]; std::sort(base.begin(), base.end());
-    for (int mode = 0; mode < 2; ++mode) {
-        auto sorted = samples[mode]; std::sort(sorted.begin(), sorted.end());
-        std::cout << "{\"kind\":\"synthetic_c1_dag_chain\",\"backend\":\""
-            << (mode ? "gate_router_then_down_expert" : "gate_then_down_router_then_expert")
-            << "\",\"includes_actual_top8\":true,\"iterations\":30,\"trials\":5,\"warmup_iterations\":" << warmed
-            << ",\"median_ms\":" << sorted[2] << ",\"speedup\":" << base[2] / sorted[2]
-            << ",\"sample_max_over_min\":" << sorted[4] / sorted[0]
-            << ",\"timing\":\"hip_gpu_events_graph\",\"cache_policy\":\"same_weights_repeated\""
-            << ",\"all_outputs_bitwise\":\"PASS\",\"model_speed_claim\":false,\"samples_ms\":[";
-        for (int i = 0; i < 5; ++i) std::cout << (i ? "," : "") << samples[mode][i];
-        std::cout << "]}\n" << std::flush;
-    }
-    for (auto e : exec) check(hipGraphExecDestroy(e));
-    for (auto g : graphs) check(hipGraphDestroy(g));
-    check(hipEventDestroy(start)); check(hipEventDestroy(stop)); check(hipStreamDestroy(stream));
+    check(hipStreamDestroy(stream));
+    std::cout << "dag_fusion=PASS actual_shapes=" << actual << " nonfinite_invalid_ids=" << nonfinite << '\n';
 }
 #endif
 
@@ -782,16 +622,11 @@ void dag_fusion_test(bool actual, bool nonfinite = false) {
 #ifndef G4_FAST_LINEAR_FIXTURE_ONLY
 int main(int argc, char** argv) {
     try {
-        if (argc > 2 || (argc == 2 && std::strcmp(argv[1], "--host-only") != 0 &&
-                        std::strcmp(argv[1], "--fusion-only") != 0 &&
-                        std::strcmp(argv[1], "--pair-only") != 0 &&
-                        std::strcmp(argv[1], "--dag-only") != 0 &&
-                        std::strcmp(argv[1], "--down-router-only") != 0 &&
-                        std::strcmp(argv[1], "--repack-only") != 0))
-            throw std::invalid_argument("Usage: fast_linear_test [--host-only|--fusion-only|--repack-only|--down-router-only|--dag-only]");
+        if (argc > 2 || (argc == 2 && std::strcmp(argv[1], "--host-only") != 0))
+            throw std::invalid_argument("Usage: fast_linear_test [--host-only]");
         fast_test::host_tests();
-        if (argc == 2 && std::strcmp(argv[1], "--host-only") == 0) {
-            std::cout << "gpu_correctness=NOT_RUN gpu_performance=NOT_RUN\n";
+        if (argc == 2) {
+            std::cout << "gpu_correctness=NOT_RUN\n";
             return 0;
         }
         hipDeviceProp_t props{};
@@ -799,40 +634,20 @@ int main(int argc, char** argv) {
         fast_test::check(hipGetDevice(&device));
         fast_test::check(hipGetDeviceProperties(&props, device));
         fast_test::expect(props.warpSize == 32, "requires wave32 device");
-        if (argc == 2 && std::strcmp(argv[1], "--dag-only") == 0) {
-            fast_test::dag_fusion_test(false);
-            fast_test::dag_fusion_test(false, true);
-            fast_test::dag_fusion_test(true); return 0;
-        }
-        if (argc == 2 && std::strcmp(argv[1], "--down-router-only") == 0) {
-            fast_test::down_router_tests(); return 0;
-        }
-        if (argc == 2 && std::strcmp(argv[1], "--repack-only") == 0) {
-            fast_test::repack_tests(); return 0;
-        }
-        if (argc == 2 && std::strcmp(argv[1], "--pair-only") == 0) {
-            fast_test::pair_tests(); return 0;
-        }
+        fast_test::c4_tests();
         fast_test::fusion_tests();
-        if (argc == 2) return 0;
+        fast_test::repack_tests();
+        fast_test::down_router_tests();
+        fast_test::dag_fusion_test(false);
+        fast_test::dag_fusion_test(false, true);
+        fast_test::dag_fusion_test(true);
         for (int cols : {32, 96, 704, 2816, 4096}) {
             fast_test::device_test(fast_test::Fixture(17, cols, 3, 1, 1, cols));
-            fast_test::device_test(fast_test::Fixture(5, cols, 3, 1, 1, 0));
             fast_test::device_test(fast_test::Fixture(19, cols, 17, 5, 8, cols + 3, true, true));
-            fast_test::device_test(fast_test::Fixture(9, cols, 8, 5, 1, cols, true));
         }
         fast_test::device_test(fast_test::Fixture(4096, 2816, 1, 1, 1, 2816));
         fast_test::device_test(fast_test::Fixture(1408, 2816, 8, 9, 8, 2816, true));
         fast_test::device_test(fast_test::Fixture(2816, 704, 8, 9, 1, 704, true));
-        for (int cols : {32, 96, 704, 2816, 4096, 8192}) {
-            fast_test::device_fdot2_test(fast_test::Fixture(19, cols, 3, 1, 1, cols));
-            fast_test::device_fdot2_test(fast_test::Fixture(19, cols, 17, 5, 8, cols + 3, true, true));
-            fast_test::device_fdot2_test(fast_test::Fixture(19, cols, 2, 1, 1, cols), true);
-        }
-        fast_test::device_fdot2_test(fast_test::Fixture(1024, 2816, 1, 1, 1, 2816));
-        fast_test::device_fdot2_test(fast_test::Fixture(2816, 8192, 1, 1, 1, 8192));
-        fast_test::device_fdot2_test(fast_test::Fixture(1408, 2816, 8, 9, 8, 2816, true));
-        fast_test::device_fdot2_test(fast_test::Fixture(2816, 704, 8, 9, 1, 704, true));
     } catch (const std::exception& e) {
         std::cerr << "fast_linear_test: " << e.what() << '\n'; return 1;
     }

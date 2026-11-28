@@ -128,29 +128,57 @@ __device__ void route_wave_sort(float& value, int& id, int lane) {
   }
 }
 template<bool Hierarchical>
-__global__ void route_sort128(const float* x, int32_t* ids, float* weights) {
+__global__ __launch_bounds__(128) void route_sort128(
+    const float* __restrict__ x, int32_t* __restrict__ ids,
+    float* __restrict__ weights) {
   __shared__ float values[128];
   __shared__ int indices[128], invalid[4];
-  int t = threadIdx.x, lane = t & 31, wave = t / 32;
-  size_t row = blockIdx.x;
+  const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+  const size_t row = blockIdx.x;
   float value = x[row * 128 + t];
   int id = t;
-  int bad = __any(!isfinite(value));
+  const int bad = __any(!isfinite(value));
   if (!lane) invalid[wave] = bad;
-  __syncthreads();
-  if (invalid[0] || invalid[1] || invalid[2] || invalid[3]) {
-    if (t < 8) { ids[row * 8 + t] = -1; weights[row * 8 + t] = NAN; }
-    return;
-  }
   if constexpr (Hierarchical) {
+    // Single-barrier hierarchical merge: sort each wave while publishing its
+    // finite flag, write odd waves reversed so pairs form 16-element bitonic
+    // sequences, then run only the 9-stage bitonic merge (vs 15-stage full sort).
     route_wave_sort(value, id, lane);
-    if (lane < 8) { values[wave * 8 + lane] = value; indices[wave * 8 + lane] = id; }
+    if (lane < 8) {
+      const int dst = wave * 8 + ((wave & 1) ? (7 - lane) : lane);
+      values[dst] = value;
+      indices[dst] = id;
+    }
     __syncthreads();
     if (wave) return;
+    if (invalid[0] | invalid[1] | invalid[2] | invalid[3]) {
+      if (lane < 8) { ids[row * 8 + lane] = -1; weights[row * 8 + lane] = NAN; }
+      return;
+    }
     value = values[lane];
     id = indices[lane];
-    route_wave_sort(value, id, lane);
+    // Merge 0..15 descending and 16..31 ascending (width=16, 4 stages).
+    #pragma unroll
+    for (int stride = 8; stride; stride >>= 1) {
+      const float other = __shfl_xor(value, stride, 32);
+      const int oid = __shfl_xor(id, stride, 32);
+      const bool keep_best = ((lane & stride) == 0) == ((lane & 16) == 0);
+      route_compare(value, id, other, oid, keep_best);
+    }
+    // Merge bitonic 0..31 descending (width=32, 5 stages).
+    #pragma unroll
+    for (int stride = 16; stride; stride >>= 1) {
+      const float other = __shfl_xor(value, stride, 32);
+      const int oid = __shfl_xor(id, stride, 32);
+      const bool keep_best = (lane & stride) == 0;
+      route_compare(value, id, other, oid, keep_best);
+    }
   } else {
+    __syncthreads();
+    if (invalid[0] | invalid[1] | invalid[2] | invalid[3]) {
+      if (t < 8) { ids[row * 8 + t] = -1; weights[row * 8 + t] = NAN; }
+      return;
+    }
     #pragma unroll
     for (int width = 2; width <= 128; width *= 2) {
       #pragma unroll
@@ -173,17 +201,89 @@ __global__ void route_sort128(const float* x, int32_t* ids, float* weights) {
     if (wave) return;
   }
   // Only wave0 remains, holding the exact top8 in descending/lower-ID order.
-  float maximum = __shfl(value, 0, 32);
-  float exponential = lane < 8 ? expf(value - maximum) : 0.f;
+  const float maximum = __shfl(value, 0, 32);
+  const float exponential = lane < 8 ? expf(value - maximum) : 0.f;
+  // Exact left-to-right FP32 summation across all lanes eliminates final broadcast.
   float denominator = 0.f;
   #pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    float term = __shfl(exponential, k, 32);
-    if (!lane) denominator += term;
-  }
-  denominator = __shfl(denominator, 0, 32);
+  for (int k = 0; k < 8; ++k)
+    denominator += __shfl(exponential, k, 32);
   if (lane < 8) {
     ids[row * 8 + lane] = id;
+    weights[row * 8 + lane] = denominator ? exponential / denominator : NAN;
+  }
+}
+
+// Zero-LDS, zero-barrier single-wave top-8 routing for 128 experts.
+// Each 32-thread CTA owns 1 row: loads 4 contiguous floats (float4), locally
+// sorts its 4 elements descending (5 compare-swaps), then runs 8 wave_max
+// selections with pure register shift on the winning lane. Eliminates all
+// cross-wave LDS traffic and __syncthreads() barriers (especially when running
+// concurrently with dense_stream on B=4) while preserving 100% bitwise parity.
+template<bool Vec4>
+__global__ __launch_bounds__(32) void route_top8_wave32(
+    const float* __restrict__ x, int32_t* __restrict__ ids,
+    float* __restrict__ weights) {
+  const int lane = threadIdx.x;
+  const size_t row = blockIdx.x;
+  const float* __restrict__ xr = x + row * 128;
+  float v0, v1, v2, v3;
+  if constexpr (Vec4) {
+    const float4 f = reinterpret_cast<const float4*>(xr)[lane];
+    v0 = f.x; v1 = f.y; v2 = f.z; v3 = f.w;
+  } else {
+    v0 = xr[lane * 4];
+    v1 = xr[lane * 4 + 1];
+    v2 = xr[lane * 4 + 2];
+    v3 = xr[lane * 4 + 3];
+  }
+  const int bad = __any(!isfinite(v0) || !isfinite(v1) || !isfinite(v2) || !isfinite(v3));
+  if (bad) {
+    if (lane < 8) {
+      ids[row * 8 + lane] = -1;
+      weights[row * 8 + lane] = NAN;
+    }
+    return;
+  }
+  int i0 = lane * 4, i1 = i0 + 1, i2 = i0 + 2, i3 = i0 + 3;
+  auto cmp_swap = [](float& a, int& ia, float& b, int& ib) {
+    if (b > a || (b == a && ib < ia)) {
+      const float tv = a; a = b; b = tv;
+      const int ti = ia; ia = ib; ib = ti;
+    }
+  };
+  cmp_swap(v0, i0, v1, i1);
+  cmp_swap(v2, i2, v3, i3);
+  cmp_swap(v0, i0, v2, i2);
+  cmp_swap(v1, i1, v3, i3);
+  cmp_swap(v1, i1, v2, i2);
+
+  float sel_v = 0.f;
+  int sel_id = -1;
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    Partial p = wave_max({v0, i0, 0});
+    const float win_v = __shfl(p.value, 0, 32);
+    const int win_id = __shfl(p.id, 0, 32);
+    if (lane == k) {
+      sel_v = win_v;
+      sel_id = win_id;
+    }
+    if (i0 == win_id) {
+      v0 = v1; i0 = i1;
+      v1 = v2; i1 = i2;
+      v2 = v3; i2 = i3;
+      v3 = -INFINITY; i3 = -1;
+    }
+  }
+  const float maximum = __shfl(sel_v, 0, 32);
+  const float exponential = lane < 8 ? expf(sel_v - maximum) : 0.f;
+  float denominator = 0.f;
+  #pragma unroll
+  for (int k = 0; k < 8; ++k)
+    denominator += __shfl(exponential, k, 32);
+  if (lane < 8) {
+    ids[row * 8 + lane] = sel_id;
     weights[row * 8 + lane] = denominator ? exponential / denominator : NAN;
   }
 }
@@ -440,95 +540,137 @@ __global__ void post_attention_norm_three(const float* att_raw,
   }
 }
 template<int Schedule>
-__global__ void post_attention_preload(const float* att_raw, const float* residual,
-                                       const float* post_weight,
-                                       const float* dense_weight,
-                                       const float* moe_weight,
-                                       const float* router_scale,
-                                       float* residual_out, float* dense_out,
-                                       float* moe_out, float* router_out,
-                                       int cols, float eps, float factor) {
-  __shared__ float partial[threads];
-  int t=threadIdx.x;
-  size_t base=size_t(blockIdx.x)*cols;
-  float v[11],r[11],p[11],d[11],m[11],router[11],total=0.f;
+__global__ __launch_bounds__(256) void post_attention_preload(
+    const float* att_raw, const float* residual,
+    const float* __restrict__ post_weight,
+    const float* __restrict__ dense_weight,
+    const float* __restrict__ moe_weight,
+    const float* __restrict__ router_scale,
+    float* residual_out, float* dense_out,
+    float* moe_out, float* router_out,
+    int cols, float eps, float factor) {
+  __shared__ float partial0[threads], partial1[threads];
+  const int t = threadIdx.x;
+  const size_t base = size_t(blockIdx.x) * cols;
+  float v[11], r[11], p[11], d[11], m[11], router[11], total = 0.f;
   // Cache inputs in registers before their dependent inverse RMS is available.
   // Every value and arithmetic operation retains the original FP32 boundaries.
   #pragma unroll
-  for(int j=0;j<11;++j) {
-    int col=j*threads+t;
-    v[j]=att_raw[base+col];
-    r[j]=residual[base+col];
-    p[j]=post_weight[col];
-    if constexpr(Schedule==0) {
-      d[j]=dense_weight[col];
-      m[j]=moe_weight[col];
-      router[j]=router_scale[col];
+  for (int j = 0; j < 11; ++j) {
+    const int col = j * threads + t;
+    v[j] = att_raw[base + col];
+    r[j] = residual[base + col];
+    p[j] = post_weight[col];
+    if constexpr (Schedule == 0) {
+      d[j] = dense_weight[col];
+      m[j] = moe_weight[col];
+      router[j] = router_scale[col];
     }
-    total=fmaf(v[j],v[j],total);
+    total = fmaf(v[j], v[j], total);
   }
-  partial[t]=total;
+  partial0[t] = total;
   __syncthreads();
-  if(t<32) {
-    total=ordered_tree_root(partial);
-    if(!t)partial[0]=rsqrtf(total/cols+eps);
+  if (t < 32) {
+    total = ordered_tree_root(partial0);
+    if (!t) partial0[0] = rsqrtf(total / cols + eps);
   }
   __syncthreads();
-  float inv=partial[0];
-  total=0.f;
-  #pragma unroll
-  for(int j=0;j<11;++j) {
-    #pragma clang fp contract(off)
-    int col=j*threads+t;
-    if constexpr(Schedule==1) {
-      d[j]=dense_weight[col];
-      m[j]=moe_weight[col];
-      router[j]=router_scale[col];
+  float inv = partial0[0];
+  total = 0.f;
+  // Preload triple weights before residual stores so __restrict__ weight loads
+  // issue in one burst and overlap with residual stores + second RMS reduction.
+  if constexpr (Schedule == 1) {
+    #pragma unroll
+    for (int j = 0; j < 11; ++j) {
+      const int col = j * threads + t;
+      d[j] = dense_weight[col];
+      m[j] = moe_weight[col];
+      router[j] = router_scale[col];
     }
-    float normalized=v[j]*inv;
-    float weighted=normalized*p[j];
-    v[j]=r[j]+weighted;
-    residual_out[base+col]=v[j];
-    total=fmaf(v[j],v[j],total);
   }
-  __syncthreads();
-  partial[t]=total;
-  __syncthreads();
-  if(t<32) {
-    total=ordered_tree_root(partial);
-    if(!t)partial[0]=rsqrtf(total/cols+eps);
-  }
-  __syncthreads();
-  inv=partial[0];
   #pragma unroll
-  for(int j=0;j<11;++j) {
+  for (int j = 0; j < 11; ++j) {
     #pragma clang fp contract(off)
-    int col=j*threads+t;
-    float normalized=v[j]*inv;
-    dense_out[base+col]=normalized*d[j];
-    moe_out[base+col]=normalized*m[j];
-    float scaled=normalized*factor;
-    router_out[base+col]=scaled*router[j];
+    const int col = j * threads + t;
+    const float normalized = v[j] * inv;
+    const float weighted = normalized * p[j];
+    v[j] = r[j] + weighted;
+    residual_out[base + col] = v[j];
+    total = fmaf(v[j], v[j], total);
+  }
+  // Separate partial1 buffer eliminates the pre-reuse __syncthreads().
+  partial1[t] = total;
+  __syncthreads();
+  if (t < 32) {
+    total = ordered_tree_root(partial1);
+    if (!t) partial1[0] = rsqrtf(total / cols + eps);
+  }
+  __syncthreads();
+  inv = partial1[0];
+  #pragma unroll
+  for (int j = 0; j < 11; ++j) {
+    #pragma clang fp contract(off)
+    const int col = j * threads + t;
+    const float normalized = v[j] * inv;
+    dense_out[base + col] = normalized * d[j];
+    moe_out[base + col] = normalized * m[j];
+    const float scaled = normalized * factor;
+    router_out[base + col] = scaled * router[j];
   }
 }
 
-__global__ void scale_reduce_experts(const float* exdown, const int32_t* ids,
-                                     const float* scales, const float* route,
-                                     float* moe, int experts) {
+__global__ void scale_reduce_experts(const float* __restrict__ exdown,
+                                     const int32_t* __restrict__ ids,
+                                     const float* __restrict__ scales,
+                                     const float* __restrict__ route,
+                                     float* __restrict__ moe, int experts) {
   #pragma clang fp contract(off)
-  int col = blockIdx.x * threads + threadIdx.x;
-  size_t row = blockIdx.y;
+  const int col = blockIdx.x * threads + threadIdx.x;
+  const size_t row = blockIdx.y;
   float acc = 0.f;
   #pragma unroll
   for (int e = 0; e < 8; ++e) {
-    int id = ids[row * 8 + e];
+    const int id = ids[row * 8 + e];
     // Preserve the first kernel's rounded multiply before the second kernel's
     // FMA. Do not combine the expert scale with the routing probability.
-    float scaled = id >= 0 && id < experts ?
+    const float scaled = id >= 0 && id < experts ?
         exdown[(row * 8 + e) * 2816 + col] * scales[id] : NAN;
     acc = fmaf(route[row * 8 + e], scaled, acc);
   }
   moe[row * 2816 + col] = acc;
+}
+
+// Vectorized float4 (128-bit) scale_reduce_experts for 16-byte aligned buffers
+// (4x fewer global load/store instructions; loads 8 expert IDs/scales/routes
+// uniformly once; preserves exact FP32 rounding boundary bitwise).
+__global__ __launch_bounds__(64) void scale_reduce_experts_vec4(
+    const float* __restrict__ exdown, const int32_t* __restrict__ ids,
+    const float* __restrict__ scales, const float* __restrict__ route,
+    float* __restrict__ moe, int experts) {
+  #pragma clang fp contract(off)
+  const int col4 = blockIdx.x * 64 + threadIdx.x; // 11 * 64 = 704 float4s = 2816 floats
+  const size_t row = blockIdx.y;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  const float4* __restrict__ ex4 = reinterpret_cast<const float4*>(exdown);
+  #pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const int id = ids[row * 8 + e];
+    const float rt = route[row * 8 + e];
+    if (id >= 0 && id < experts) {
+      const float sc = scales[id];
+      const float4 v = ex4[(row * 8 + e) * 704 + col4];
+      a0 = fmaf(rt, v.x * sc, a0);
+      a1 = fmaf(rt, v.y * sc, a1);
+      a2 = fmaf(rt, v.z * sc, a2);
+      a3 = fmaf(rt, v.w * sc, a3);
+    } else {
+      a0 = fmaf(rt, NAN, a0);
+      a1 = fmaf(rt, NAN, a1);
+      a2 = fmaf(rt, NAN, a2);
+      a3 = fmaf(rt, NAN, a3);
+    }
+  }
+  reinterpret_cast<float4*>(moe)[row * 704 + col4] = make_float4(a0, a1, a2, a3);
 }
 template<bool Experts, bool Next = false>
 __global__ void ffn_finish(const float* dense_raw, const float* moe_raw,
@@ -634,81 +776,99 @@ __global__ void ffn_finish(const float* dense_raw, const float* moe_raw,
 }
 
 template<int Schedule>
-__global__ void ffn_next_preload(const float* dense_raw, const float* moe_raw,
-                                 const float* residual, const float* dense_weight,
-                                 const float* moe_weight, const float* final_weight,
-                                 const float* layer_scale, const float* next_weight,
-                                 float* out, float* next_norm, int cols, float eps) {
-  __shared__ float dp[threads],mp[threads];
-  int t=threadIdx.x;
-  size_t base=size_t(blockIdx.x)*cols;
-  float d[11],m[11],dw[11],mw[11],fw[11],r[11],nw[11];
-  float ds=0.f,ms=0.f;
-  float scale=layer_scale[0];
+__global__ __launch_bounds__(256) void ffn_next_preload(
+    const float* dense_raw, const float* moe_raw, const float* residual,
+    const float* __restrict__ dense_weight,
+    const float* __restrict__ moe_weight,
+    const float* __restrict__ final_weight,
+    const float* __restrict__ layer_scale,
+    const float* __restrict__ next_weight,
+    float* out, float* next_norm, int cols, float eps) {
+  // next_norm stays non-restrict: the API contract only guarantees it is
+  // disjoint from out/weights, not from dense_raw/moe_raw/residual.
+  // Separate reduction buffers eliminate 2 redundant __syncthreads() barriers.
+  __shared__ float dp[threads], mp[threads], p2[threads], p3[threads];
+  const int t = threadIdx.x;
+  const size_t base = size_t(blockIdx.x) * cols;
+  float d[11], m[11], dw[11], mw[11], fw[11], r[11], nw[11];
+  float ds = 0.f, ms = 0.f;
+  const float scale = layer_scale[0];
   #pragma unroll
-  for(int j=0;j<11;++j) {
-    int col=j*threads+t;
-    d[j]=dense_raw[base+col];m[j]=moe_raw[base+col];
-    dw[j]=dense_weight[col];mw[j]=moe_weight[col];
-    if constexpr(Schedule==0) {
-      r[j]=residual[base+col];fw[j]=final_weight[col];nw[j]=next_weight[col];
+  for (int j = 0; j < 11; ++j) {
+    const int col = j * threads + t;
+    d[j] = dense_raw[base + col]; m[j] = moe_raw[base + col];
+    dw[j] = dense_weight[col]; mw[j] = moe_weight[col];
+    if constexpr (Schedule == 0) {
+      r[j] = residual[base + col]; fw[j] = final_weight[col]; nw[j] = next_weight[col];
     }
-    ds=fmaf(d[j],d[j],ds);ms=fmaf(m[j],m[j],ms);
+    ds = fmaf(d[j], d[j], ds); ms = fmaf(m[j], m[j], ms);
   }
-  dp[t]=ds;mp[t]=ms;
+  dp[t] = ds; mp[t] = ms;
   __syncthreads();
-  if(t<32) {
-    ds=ordered_tree_root(dp);ms=ordered_tree_root(mp);
-    if(!t){dp[0]=rsqrtf(ds/cols+eps);mp[0]=rsqrtf(ms/cols+eps);}
+  if (t < 32) {
+    ds = ordered_tree_root(dp); ms = ordered_tree_root(mp);
+    if (!t) { dp[0] = rsqrtf(ds / cols + eps); mp[0] = rsqrtf(ms / cols + eps); }
   }
   __syncthreads();
-  float di=dp[0],mi=mp[0],sum=0.f;
+  const float di = dp[0], mi = mp[0];
+  float sum = 0.f;
   #pragma unroll
-  for(int j=0;j<11;++j) {
+  for (int j = 0; j < 11; ++j) {
     #pragma clang fp contract(off)
-    int col=j*threads+t;
-    if constexpr(Schedule==1) {
-      r[j]=residual[base+col];fw[j]=final_weight[col];nw[j]=next_weight[col];
+    const int col = j * threads + t;
+    const float dn = d[j] * di, dweighted = dn * dw[j];
+    const float mn = m[j] * mi, mweighted = mn * mw[j];
+    d[j] = dweighted + mweighted;
+    sum = fmaf(d[j], d[j], sum);
+  }
+  // Stage residual & final_weight loads here (after m/dw/mw die, cutting peak
+  // VGPR pressure from 77+ down to ~44 while overlapping loads with reduction #2).
+  if constexpr (Schedule == 1) {
+    #pragma unroll
+    for (int j = 0; j < 11; ++j) {
+      const int col = j * threads + t;
+      r[j] = residual[base + col];
+      fw[j] = final_weight[col];
     }
-    float dn=d[j]*di,dweighted=dn*dw[j];
-    float mn=m[j]*mi,mweighted=mn*mw[j];
-    d[j]=dweighted+mweighted;
-    sum=fmaf(d[j],d[j],sum);
   }
+  p2[t] = sum;
   __syncthreads();
-  dp[t]=sum;
+  if (t < 32) { sum = ordered_tree_root(p2); if (!t) p2[0] = rsqrtf(sum / cols + eps); }
   __syncthreads();
-  if(t<32){sum=ordered_tree_root(dp);if(!t)dp[0]=rsqrtf(sum/cols+eps);}
-  __syncthreads();
-  float inv=dp[0];sum=0.f;
-  #pragma unroll
-  for(int j=0;j<11;++j) {
-    #pragma clang fp contract(off)
-    int col=j*threads+t;
-    float normalized=d[j]*inv;
-    float weighted=normalized*fw[j];
-    float added=r[j]+weighted;
-    d[j]=added*scale;
-    out[base+col]=d[j];
-    sum=fmaf(d[j],d[j],sum);
+  float inv = p2[0]; sum = 0.f;
+  // Preload next_weight before out stores so __restrict__ loads overlap with reduction #3.
+  if constexpr (Schedule == 1) {
+    #pragma unroll
+    for (int j = 0; j < 11; ++j) nw[j] = next_weight[j * threads + t];
   }
-  __syncthreads();
-  dp[t]=sum;
-  __syncthreads();
-  if(t<32){sum=ordered_tree_root(dp);if(!t)dp[0]=rsqrtf(sum/cols+eps);}
-  __syncthreads();
-  inv=dp[0];
   #pragma unroll
-  for(int j=0;j<11;++j) {
+  for (int j = 0; j < 11; ++j) {
     #pragma clang fp contract(off)
-    int col=j*threads+t;
-    float normalized=d[j]*inv;
-    next_norm[base+col]=normalized*nw[j];
+    const int col = j * threads + t;
+    const float normalized = d[j] * inv;
+    const float weighted = normalized * fw[j];
+    const float added = r[j] + weighted;
+    d[j] = added * scale;
+    out[base + col] = d[j];
+    sum = fmaf(d[j], d[j], sum);
+  }
+  p3[t] = sum;
+  __syncthreads();
+  if (t < 32) { sum = ordered_tree_root(p3); if (!t) p3[0] = rsqrtf(sum / cols + eps); }
+  __syncthreads();
+  inv = p3[0];
+  #pragma unroll
+  for (int j = 0; j < 11; ++j) {
+    #pragma clang fp contract(off)
+    const int col = j * threads + t;
+    const float normalized = d[j] * inv;
+    next_norm[base + col] = normalized * nw[j];
   }
 }
 
-__global__ void rope_tables(const uint32_t* positions, float* tables,
-                            const float* full_factors, int local_dim,
+__global__ __launch_bounds__(256) void rope_tables(const uint32_t* __restrict__ positions,
+                            float* __restrict__ tables,
+                            const float* __restrict__ full_factors, int local_dim,
                             int full_dim, double local_base, double full_base) {
   bool full = blockIdx.x != 0;
   int dim = full ? full_dim : local_dim;
@@ -726,7 +886,8 @@ __global__ void rope_tables(const uint32_t* positions, float* tables,
     tables[off + 1] = cs;
   }
 }
-__global__ void qk_rope_table(float* q, float* k, const float* tables,
+__global__ __launch_bounds__(256) void qk_rope_table(float* __restrict__ q, float* __restrict__ k,
+                             const float* __restrict__ tables,
                              int query_heads, int kv_heads, int dim) {
   bool query = int(blockIdx.x) < query_heads;
   int head = query ? int(blockIdx.x) : int(blockIdx.x) - query_heads;
@@ -758,7 +919,7 @@ void top8_batch_sort_candidate(const float* x, int experts, int32_t* ids,
 }
 void top8_batch_fast(const float* x, int experts, int32_t* ids, float* weights,
                      int batch, hipStream_t s) {
-  require(x && ids && weights && experts == 128 && batch > 0 && batch <= 512);
+  require(x && ids && weights && experts == 128 && batch > 0 && batch <= 1024);
   route128<<<(batch + 3) / 4, 128, 0, s>>>(x, ids, weights, batch);
   checked();
 }
@@ -860,7 +1021,7 @@ void fast_post_attention_norm_three_candidate(
           router_scale && residual_out && dense_out && moe_out && router_out &&
           residual_out!=dense_out && residual_out!=moe_out && residual_out!=router_out &&
           dense_out!=moe_out && dense_out!=router_out && moe_out!=router_out &&
-          rows>0 && rows<=512 && eps>0.f && std::isfinite(eps) && std::isfinite(factor) &&
+          rows>0 && rows<=1024 && eps>0.f && std::isfinite(eps) && std::isfinite(factor) &&
           (variant==0 || variant==1));
   if(variant==0)post_attention_preload<0><<<rows,threads,0,s>>>(att_raw,residual,
       post_weight,dense_weight,moe_weight,router_scale,residual_out,dense_out,moe_out,router_out,2816,eps,factor);
@@ -904,7 +1065,7 @@ void fast_ffn_finish_next_norm_candidate(
     hipStream_t s) {
   require(dense_raw && moe_raw && residual && dense_weight && moe_weight &&
           final_weight && layer_scale && next_weight && out && next_norm &&
-          out!=next_norm && rows>0 && rows<=512 && cols==2816 &&
+          out!=next_norm && rows>0 && rows<=1024 && cols==2816 &&
           eps>0.f && std::isfinite(eps) && (variant==0 || variant==1));
   if(variant==0)ffn_next_preload<0><<<rows,threads,0,s>>>(dense_raw,moe_raw,residual,
       dense_weight,moe_weight,final_weight,layer_scale,next_weight,out,next_norm,cols,eps);
@@ -932,9 +1093,15 @@ void fast_scale_reduce_experts(const float* exdown_raw, const int32_t* ids,
                                 const float* scales, const float* route_weights,
                                 float* moe_raw, int rows, int experts, hipStream_t s) {
   require(exdown_raw && ids && scales && route_weights && moe_raw &&
-          exdown_raw != moe_raw && rows > 0 && rows <= 512 && experts > 0);
-  scale_reduce_experts<<<dim3(11, rows), threads, 0, s>>>(
-      exdown_raw, ids, scales, route_weights, moe_raw, experts);
+          exdown_raw != moe_raw && rows > 0 && rows <= 1024 && experts > 0);
+  if ((reinterpret_cast<uintptr_t>(exdown_raw) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(moe_raw) & 15) == 0) {
+    scale_reduce_experts_vec4<<<dim3(11, rows), 64, 0, s>>>(
+        exdown_raw, ids, scales, route_weights, moe_raw, experts);
+  } else {
+    scale_reduce_experts<<<dim3(11, rows), threads, 0, s>>>(
+        exdown_raw, ids, scales, route_weights, moe_raw, experts);
+  }
   checked();
 }
 void fast_norm_residual(const float* x, const float* weight, const float* residual,
@@ -947,7 +1114,7 @@ void fast_norm_residual(const float* x, const float* weight, const float* residu
   checked();
 }
 size_t rope_tables_workspace_bytes(int batch) {
-  require(batch > 0 && batch <= 512);
+  require(batch > 0 && batch <= 1024);
   return size_t(batch) * 768 * sizeof(float);
 }
 void prepare_rope_tables(const uint32_t* positions, int batch, float* sincos,
@@ -960,11 +1127,16 @@ void prepare_rope_tables(const uint32_t* positions, int batch, float* sincos,
 }
 void fast_qk_rope(float* q, float* k, int batch, int query_heads, int kv_heads,
                    int head_dim, const float* sincos, hipStream_t s) {
-  require(q && k && sincos && q != k && batch > 0 && batch <= 512 &&
+  require(q && k && sincos && q != k && batch > 0 && batch <= 1024 &&
           query_heads > 0 && query_heads <= 65535 && kv_heads > 0 && kv_heads <= 65535 &&
           (head_dim == 256 || head_dim == 512));
   qk_rope_table<<<dim3(query_heads + kv_heads, batch), head_dim / 2, 0, s>>>(
       q, k, sincos, query_heads, kv_heads, head_dim);
+  checked();
+}
+void prefill_key_rope(float* k,int batch,int heads,int dim,const float* tables,hipStream_t stream) {
+  require(k && tables && batch>0 && batch<=1024 && heads>0 && heads<=65535 && (dim==256 || dim==512));
+  qk_rope_table<<<dim3(heads,batch),dim/2,0,stream>>>(nullptr,k,tables,0,heads,dim);
   checked();
 }
 } // namespace g4::gpu

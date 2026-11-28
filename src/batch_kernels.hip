@@ -61,6 +61,256 @@ __global__ void mv(const void *w, const float *x, float *y, int r, int c,
   if (threadIdx.x == 0)
     y[size_t(b) * r + row] = v;
 }
+// Batched F32 matvec for decode MoE router (M=128, K=2816, B=1..4).
+// 128 CTAs x 256 threads (16 waves/SIMD, 1..4 KB LDS, 1 barrier): reads the
+// 1.44 MB weight matrix ONCE across all B tokens with coalesced stride-256
+// loads and exact binary-tree reduction, preserving 100% bitwise parity with
+// mv and fast_q4_down_router (fixes fast_linear_test dag_fusion & B=1==B=4).
+template<int Batch>
+__global__ __launch_bounds__(256) void router_matvec_batch(
+    const float* __restrict__ weights, const float* __restrict__ inputs,
+    float* __restrict__ outputs) {
+  constexpr int width = 2816, experts = 128;
+  const int row = blockIdx.x;
+  const int t = threadIdx.x;
+  const float* __restrict__ w_row = weights + size_t(row) * width;
+  float acc[Batch]{};
+  auto step4 = [&](int base_j) {
+    const float w0 = w_row[base_j];
+    const float w1 = w_row[base_j + 256];
+    const float w2 = w_row[base_j + 512];
+    const float w3 = w_row[base_j + 768];
+    #pragma unroll
+    for (int b = 0; b < Batch; ++b) {
+      const float* __restrict__ xb = inputs + size_t(b) * width;
+      acc[b] += xb[base_j] * w0;
+      acc[b] += xb[base_j + 256] * w1;
+      acc[b] += xb[base_j + 512] * w2;
+      acc[b] += xb[base_j + 768] * w3;
+    }
+  };
+  step4(t);
+  step4(t + 1024);
+  {
+    const int base_j = t + 2048;
+    const float w0 = w_row[base_j];
+    const float w1 = w_row[base_j + 256];
+    const float w2 = w_row[base_j + 512];
+    #pragma unroll
+    for (int b = 0; b < Batch; ++b) {
+      const float* __restrict__ xb = inputs + size_t(b) * width;
+      acc[b] += xb[base_j] * w0;
+      acc[b] += xb[base_j + 256] * w1;
+      acc[b] += xb[base_j + 512] * w2;
+    }
+  }
+  __shared__ float s[Batch][256];
+  #pragma unroll
+  for (int b = 0; b < Batch; ++b) s[b][t] = acc[b];
+  __syncthreads();
+  if (t < 32) {
+    #pragma unroll
+    for (int b = 0; b < Batch; ++b) {
+      const float a = s[b][t] + s[b][t + 128];
+      const float bb = s[b][t + 64] + s[b][t + 192];
+      const float c = s[b][t + 32] + s[b][t + 160];
+      const float d = s[b][t + 96] + s[b][t + 224];
+      float total = (a + bb) + (c + d);
+      #pragma unroll
+      for (int delta = 16; delta; delta >>= 1)
+        total += __shfl_down(total, delta, 32);
+      if (!t) outputs[size_t(b) * experts + row] = total;
+    }
+  }
+}
+
+// High-BW 128-bit float4 batched F32 matvec for decode MoE router (M=128, K=2816, B=2..4).
+// 128 CTAs x 256 threads (16 waves/SIMD, 128 B LDS, 1 barrier): issues all 3 float4 W loads
+// (704 float4s = 2816 floats) up-front to saturate GDDR6 BW while X hits L0/L1.
+template<int Batch>
+__global__ __launch_bounds__(256) void router_matvec_batch_vec4(
+    const float* __restrict__ weights, const float* __restrict__ inputs,
+    float* __restrict__ outputs) {
+  constexpr int width4 = 704, experts = 128;
+  const int row = blockIdx.x;
+  const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+  const float4* __restrict__ w4 =
+      reinterpret_cast<const float4*>(weights) + size_t(row) * width4;
+  const float4 w0 = w4[t];
+  const float4 w1 = w4[t + 256];
+  const float4 w2 = (t < 192) ? w4[t + 512] : make_float4(0.f, 0.f, 0.f, 0.f);
+  #if defined(__HIP_DEVICE_COMPILE__)
+  __builtin_amdgcn_sched_barrier(0);
+  #endif
+  float acc[Batch];
+  #pragma unroll
+  for (int b = 0; b < Batch; ++b) {
+    const float4* __restrict__ x4 =
+        reinterpret_cast<const float4*>(inputs) + size_t(b) * width4;
+    const float4 x0 = x4[t];
+    const float4 x1 = x4[t + 256];
+    float s0 = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, fmaf(x0.z, w0.z, x0.w * w0.w)));
+    float s1 = fmaf(x1.x, w1.x, fmaf(x1.y, w1.y, fmaf(x1.z, w1.z, x1.w * w1.w)));
+    float s = s0 + s1;
+    if (t < 192) {
+      const float4 x2 = x4[t + 512];
+      s += fmaf(x2.x, w2.x, fmaf(x2.y, w2.y, fmaf(x2.z, w2.z, x2.w * w2.w)));
+    }
+    #pragma unroll
+    for (int delta = 16; delta; delta >>= 1) s += __shfl_down(s, delta, 32);
+    acc[b] = s;
+  }
+  __shared__ float ws[Batch][8];
+  if (!lane) {
+    #pragma unroll
+    for (int b = 0; b < Batch; ++b) ws[b][wave] = acc[b];
+  }
+  __syncthreads();
+  if (t < 8) {
+    #pragma unroll
+    for (int b = 0; b < Batch; ++b) {
+      float total = ws[b][t];
+      #pragma unroll
+      for (int delta = 4; delta; delta >>= 1) total += __shfl_down(total, delta, 32);
+      if (!t) outputs[size_t(b) * experts + row] = total;
+    }
+  }
+}
+
+// High-efficiency double-buffered FP32 SGEMM for prefill MoE router (M=128, K=2816, N>=16).
+// 32x32 output tile, BK=32 (88 exact K-steps), 256 threads/CTA = 4 K-slices x 2 M-halves.
+// Uses only 16 KB LDS (co-resident with 48 KB hipBLASLt CTAs), halves X global reads
+// vs 16x32, has 0-way bank-conflict XOR-swizzled LDS stores & ds_load_b128 loads,
+// prefetches next-k LDS vectors behind 16 FMAs, and reduces across 4 K-slices with
+// all 256 threads active in deterministic FP32 order.
+template<bool Vec4>
+__global__ __launch_bounds__(256, 2) void router_gemm_32x32_k32(
+    const float* __restrict__ weights, const float* __restrict__ inputs,
+    float* __restrict__ outputs, int tokens) {
+  constexpr int width = 2816, experts = 128, steps = width / 32;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int k_slice = wave >> 1;
+  const int m_half = wave & 1;
+  const int expert0 = blockIdx.x * 32;
+  const int token0 = blockIdx.y * 32;
+
+  const int lrow = tid >> 3;        // 0..31
+  const int lcol4 = tid & 7;        // 0..7
+  const int lcol = lcol4 * 4;       // 0, 4, ..., 28
+  const int swiz = lrow ^ (lcol4 << 2);
+
+  const int e_chunk = m_half * 4 + (lane & 3); // 0..7
+  const int t_chunk = lane >> 2;               // 0..7
+  const int k_wave = k_slice * 8;
+  const int k4_0 = k_slice * 2;
+  const int k4_1 = k4_0 + 1;
+  const int w_off0 = (e_chunk ^ k4_0) * 4;
+  const int x_off0 = (t_chunk ^ k4_0) * 4;
+  const int w_off1 = (e_chunk ^ k4_1) * 4;
+  const int x_off1 = (t_chunk ^ k4_1) * 4;
+
+  union alignas(16) Shared {
+    struct {
+      float w[2][32][32];
+      float x[2][32][32];
+    } pipe;
+    float red[4][32][32];
+  };
+  __shared__ Shared lds;
+
+  auto load4 = [](const float* p) -> float4 {
+    if constexpr (Vec4) return *reinterpret_cast<const float4*>(p);
+    return make_float4(p[0], p[1], p[2], p[3]);
+  };
+
+  const float* w_row = weights + size_t(expert0 + lrow) * width + lcol;
+  const bool valid_x = token0 + lrow < tokens;
+  const float* x_row = inputs + size_t(valid_x ? (token0 + lrow) : 0) * width + lcol;
+
+  auto store_tile = [&](int buf, float4 wv, float4 xv) {
+    lds.pipe.w[buf][lcol + 0][swiz] = wv.x;
+    lds.pipe.w[buf][lcol + 1][swiz] = wv.y;
+    lds.pipe.w[buf][lcol + 2][swiz] = wv.z;
+    lds.pipe.w[buf][lcol + 3][swiz] = wv.w;
+    lds.pipe.x[buf][lcol + 0][swiz] = xv.x;
+    lds.pipe.x[buf][lcol + 1][swiz] = xv.y;
+    lds.pipe.x[buf][lcol + 2][swiz] = xv.z;
+    lds.pipe.x[buf][lcol + 3][swiz] = xv.w;
+  };
+
+  {
+    const float4 wv = load4(w_row);
+    const float4 xv = valid_x ? load4(x_row) : make_float4(0.f, 0.f, 0.f, 0.f);
+    store_tile(0, wv, xv);
+  }
+  __syncthreads();
+
+  float acc[4][4]{};
+  auto fma_4x4 = [&](float4 wv, float4 xv) {
+    acc[0][0] = fmaf(xv.x, wv.x, acc[0][0]); acc[0][1] = fmaf(xv.x, wv.y, acc[0][1]);
+    acc[0][2] = fmaf(xv.x, wv.z, acc[0][2]); acc[0][3] = fmaf(xv.x, wv.w, acc[0][3]);
+    acc[1][0] = fmaf(xv.y, wv.x, acc[1][0]); acc[1][1] = fmaf(xv.y, wv.y, acc[1][1]);
+    acc[1][2] = fmaf(xv.y, wv.z, acc[1][2]); acc[1][3] = fmaf(xv.y, wv.w, acc[1][3]);
+    acc[2][0] = fmaf(xv.z, wv.x, acc[2][0]); acc[2][1] = fmaf(xv.z, wv.y, acc[2][1]);
+    acc[2][2] = fmaf(xv.z, wv.z, acc[2][2]); acc[2][3] = fmaf(xv.z, wv.w, acc[2][3]);
+    acc[3][0] = fmaf(xv.w, wv.x, acc[3][0]); acc[3][1] = fmaf(xv.w, wv.y, acc[3][1]);
+    acc[3][2] = fmaf(xv.w, wv.z, acc[3][2]); acc[3][3] = fmaf(xv.w, wv.w, acc[3][3]);
+  };
+
+  for (int step = 0; step < steps; ++step) {
+    const int cur = step & 1;
+    const int nxt = cur ^ 1;
+    float4 w_next{}, x_next{};
+    if (step + 1 < steps) {
+      const int k_off = (step + 1) * 32;
+      w_next = load4(w_row + k_off);
+      x_next = valid_x ? load4(x_row + k_off) : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    float4 wv_c = *reinterpret_cast<const float4*>(&lds.pipe.w[cur][k_wave][w_off0]);
+    float4 xv_c = *reinterpret_cast<const float4*>(&lds.pipe.x[cur][k_wave][x_off0]);
+    #pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+      float4 wv_n{}, xv_n{};
+      if (kk < 7) {
+        const int kn = k_wave + kk + 1;
+        const int wo = (kk + 1 < 4) ? w_off0 : w_off1;
+        const int xo = (kk + 1 < 4) ? x_off0 : x_off1;
+        wv_n = *reinterpret_cast<const float4*>(&lds.pipe.w[cur][kn][wo]);
+        xv_n = *reinterpret_cast<const float4*>(&lds.pipe.x[cur][kn][xo]);
+      }
+      fma_4x4(wv_c, xv_c);
+      if (kk < 7) { wv_c = wv_n; xv_c = xv_n; }
+    }
+    if (step + 1 < steps) {
+      store_tile(nxt, w_next, x_next);
+      __syncthreads();
+    }
+  }
+
+  __syncthreads();
+  #pragma unroll
+  for (int ti = 0; ti < 4; ++ti) {
+    *reinterpret_cast<float4*>(&lds.red[k_slice][t_chunk * 4 + ti][e_chunk * 4]) =
+        make_float4(acc[ti][0], acc[ti][1], acc[ti][2], acc[ti][3]);
+  }
+  __syncthreads();
+
+  const int out_tok = tid >> 3;
+  const int out_ec = tid & 7;
+  if (token0 + out_tok < tokens) {
+    float4 sum = *reinterpret_cast<const float4*>(&lds.red[0][out_tok][out_ec * 4]);
+    #pragma unroll
+    for (int s = 1; s < 4; ++s) {
+      const float4 p = *reinterpret_cast<const float4*>(&lds.red[s][out_tok][out_ec * 4]);
+      sum.x += p.x; sum.y += p.y; sum.z += p.z; sum.w += p.w;
+    }
+    float* dst = outputs + size_t(token0 + out_tok) * experts + expert0 + out_ec * 4;
+    if constexpr (Vec4) *reinterpret_cast<float4*>(dst) = sum;
+    else { dst[0] = sum.x; dst[1] = sum.y; dst[2] = sum.z; dst[3] = sum.w; }
+  }
+}
 // Each physical wave32 owns a row. Two groups of 16 lanes consume adjacent
 // quant blocks; each lane reuses one packed byte and scale for both halves.
 // Odd block counts (e.g. cols=704) are masked without a partial-wave reduction.
@@ -181,6 +431,21 @@ __global__ void reduce_ex(const float *x, const float *w, float *y, int k,
     y[i] = v;
   }
 }
+__global__ void reduce_ex_vec4(const float * __restrict__ x, const float * __restrict__ w,
+                               float * __restrict__ y, int r4) {
+  const int i = blockIdx.x * T + threadIdx.x;
+  if (i >= r4) return;
+  const float4 *x4 = reinterpret_cast<const float4 *>(x + size_t(blockIdx.y) * 8 * (r4 * 4));
+  const float *ww = w + size_t(blockIdx.y) * 8;
+  float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const float s = ww[j];
+    const float4 a = x4[size_t(j) * r4 + i];
+    v.x += s * a.x; v.y += s * a.y; v.z += s * a.z; v.w += s * a.w;
+  }
+  reinterpret_cast<float4 *>(y + size_t(blockIdx.y) * (r4 * 4))[i] = v;
+}
 __global__ void scale_expert_rows(const float* x,const float* scales,
                                   const int32_t* ids,float* out,int experts,int hidden) {
   const size_t row=blockIdx.y;
@@ -189,6 +454,18 @@ __global__ void scale_expert_rows(const float* x,const float* scales,
     const int expert=ids[row];
     out[row*hidden+i]=expert>=0 && expert<experts ? x[row*hidden+i]*scales[expert] : NAN;
   }
+}
+__global__ void scale_expert_rows_vec4(const float* x,const float* __restrict__ scales,
+                                       const int32_t* __restrict__ ids,float* out,
+                                       int experts,int hidden4) {
+  const size_t row=blockIdx.y;
+  const size_t i=size_t(blockIdx.x)*T+threadIdx.x;
+  if(i>=size_t(hidden4)) return;
+  const int expert=ids[row];
+  const float s=expert>=0 && expert<experts ? scales[expert] : NAN;
+  const float4 a=reinterpret_cast<const float4*>(x+row*size_t(hidden4)*4)[i];
+  reinterpret_cast<float4*>(out+row*size_t(hidden4)*4)[i]=
+      expert>=0 && expert<experts ? make_float4(a.x*s,a.y*s,a.z*s,a.w*s) : make_float4(NAN,NAN,NAN,NAN);
 }
 template <bool RejectNonfinite>
 __global__ void maximum(const float *x, int n, int32_t *idx, float *val,
@@ -257,7 +534,20 @@ __global__ void gelu_rows(const float *x, float *y, int width) {
         (a+0.044715f*a*a*a)))*x[size_t(row)*2*width+width+j];
   }
 }
-void batch_shape(int n) { require(n > 0 && n <= 512); }
+__global__ void gelu_rows_vec4(const float * __restrict__ x, float * __restrict__ y, int width4) {
+  const int row = blockIdx.y;
+  const size_t j = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (j >= size_t(width4)) return;
+  const size_t width = size_t(width4) * 4;
+  const float4 a = reinterpret_cast<const float4 *>(x + size_t(row) * 2 * width)[j];
+  const float4 b = reinterpret_cast<const float4 *>(x + size_t(row) * 2 * width + width)[j];
+  auto f = [](float v, float u) {
+    return 0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v))) * u;
+  };
+  reinterpret_cast<float4 *>(y + size_t(row) * width)[j] =
+      make_float4(f(a.x, b.x), f(a.y, b.y), f(a.z, b.z), f(a.w, b.w));
+}
+void batch_shape(int n) { require(n > 0 && n <= 1024); }
 } // namespace
 void embedding_batch_q4(const void *w, const uint32_t *ids, float *out,
                         int vocab, int cols, int n, hipStream_t s) {
@@ -276,7 +566,32 @@ void rope_batch_neox(const float *x,float *out,int n,int heads,int hd,int rd,
 void f32_matvec_batch(const float *w,const float *x,float *out,int r,int c,
                       int n,hipStream_t s) {
   batch_shape(n); shape(r,c); require(w && x && out);
-  mv<<<dim3(r,n),T,0,s>>>(w,x,out,r,c,false,nullptr,0,false); checked();
+  if(r==128 && c==2816 && n>=1 && n<=4) {
+    const bool vec4=((reinterpret_cast<uintptr_t>(w)|reinterpret_cast<uintptr_t>(x))&15)==0;
+    if(n==1 || !vec4) {
+      switch(n) {
+        case 1: router_matvec_batch<1><<<128,256,0,s>>>(w,x,out); break;
+        case 2: router_matvec_batch<2><<<128,256,0,s>>>(w,x,out); break;
+        case 3: router_matvec_batch<3><<<128,256,0,s>>>(w,x,out); break;
+        case 4: router_matvec_batch<4><<<128,256,0,s>>>(w,x,out); break;
+      }
+    } else {
+      switch(n) {
+        case 2: router_matvec_batch_vec4<2><<<128,256,0,s>>>(w,x,out); break;
+        case 3: router_matvec_batch_vec4<3><<<128,256,0,s>>>(w,x,out); break;
+        case 4: router_matvec_batch_vec4<4><<<128,256,0,s>>>(w,x,out); break;
+      }
+    }
+  } else if(r==128 && c==2816 && n>=16) {
+    const bool vec4=((reinterpret_cast<uintptr_t>(w)|reinterpret_cast<uintptr_t>(x)|
+                      reinterpret_cast<uintptr_t>(out))&15)==0;
+    const dim3 grid(4,(n+31)/32);
+    if(vec4) router_gemm_32x32_k32<true><<<grid,256,0,s>>>(w,x,out,n);
+    else router_gemm_32x32_k32<false><<<grid,256,0,s>>>(w,x,out,n);
+  } else {
+    mv<<<dim3(r,n),T,0,s>>>(w,x,out,r,c,false,nullptr,0,false);
+  }
+  checked();
 }
 void top8_batch(const float *x,int e,int32_t *ids,float *w,int n,hipStream_t s) {
   batch_shape(n); require(x && ids && w && e>=8);
@@ -298,7 +613,14 @@ void expert_batch_q4(const void *w,const float *x,const int32_t *ids,float *out,
 }
 void gelu_expert(const float *x,float *out,int n,int width,hipStream_t s) {
   batch_shape(n); require(x && out && width>0);
-  gelu_rows<<<dim3((uint64_t(width)+T-1)/T,n*8),T,0,s>>>(x,out,width); checked();
+  if((width&3)==0 && ((reinterpret_cast<uintptr_t>(x)|reinterpret_cast<uintptr_t>(out))&15)==0) {
+    const int width4=width/4;
+    const int threads=width4<T?((width4+31)&~31):T;
+    gelu_rows_vec4<<<dim3((uint64_t(width4)+threads-1)/threads,n*8),threads,0,s>>>(x,out,width4);
+  } else {
+    gelu_rows<<<dim3((uint64_t(width)+T-1)/T,n*8),T,0,s>>>(x,out,width);
+  }
+  checked();
 }
 void scale_gather_batch(const float *w,const float *scales,const int32_t *ids,
                          float *out,int e,int n,hipStream_t s) {
@@ -306,12 +628,23 @@ void scale_gather_batch(const float *w,const float *scales,const int32_t *ids,
 }
 void reduceexpert(const float *x,const float *w,float *out,int n,int h,hipStream_t s) {
   batch_shape(n); require(x && w && out && h>0);
-  reduce_ex<<<dim3((uint64_t(h)+T-1)/T,n),T,0,s>>>(x,w,out,8,h); checked();
+  if((h&3)==0 && ((reinterpret_cast<uintptr_t>(x)|reinterpret_cast<uintptr_t>(out))&15)==0) {
+    const int h4=h/4;
+    reduce_ex_vec4<<<dim3((uint64_t(h4)+T-1)/T,n),T,0,s>>>(x,w,out,h4);
+  } else {
+    reduce_ex<<<dim3((uint64_t(h)+T-1)/T,n),T,0,s>>>(x,w,out,8,h);
+  }
+  checked();
 }
 void scale_expert_outputs(const float* x,const float* scales,const int32_t* ids,
                           float* out,int experts,int n,int hidden,hipStream_t s) {
   batch_shape(n);require(x && scales && ids && out && experts>0 && hidden>0);
-  scale_expert_rows<<<dim3((uint64_t(hidden)+T-1)/T,n*8),T,0,s>>>(x,scales,ids,out,experts,hidden);
+  if((hidden&3)==0 && ((reinterpret_cast<uintptr_t>(x)|reinterpret_cast<uintptr_t>(out))&15)==0) {
+    const int h4=hidden/4;
+    scale_expert_rows_vec4<<<dim3((uint64_t(h4)+T-1)/T,n*8),T,0,s>>>(x,scales,ids,out,experts,h4);
+  } else {
+    scale_expert_rows<<<dim3((uint64_t(hidden)+T-1)/T,n*8),T,0,s>>>(x,scales,ids,out,experts,hidden);
+  }
   checked();
 }
 void argmax_batch_checked(const float *x,int v,int32_t *ids,int n,float *values,

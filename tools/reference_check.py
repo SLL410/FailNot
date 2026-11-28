@@ -146,12 +146,22 @@ def rope(x, positions, base, factors=None):
     return torch.cat((a * angles.cos() - b * angles.sin(), b * angles.cos() + a * angles.sin()), dim=-1)
 
 
-def forward(cp, tokens, output, device, kv_dtype="float32", diagnostic_native_kv=None):
+def token_rms(x, weight=None, eps=1e-6):
+    import torch
+    # Pin the reduction shape to the original two-token GPU reference, including
+    # the head dimension. Changing the row count can change the FP32 sum tree.
+    return torch.cat([rms(torch.cat((row, row)), weight, eps)[:1] for row in x.split(1)])
+
+
+def forward(cp, tokens, output, device, kv_dtype="float32", diagnostic_native_kv=None,
+            rms_schedule=None):
     import torch
     import torch.nn.functional as F
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.set_float32_matmul_precision('highest')
     m = cp.metadata
+    schedule = rms_schedule or ('fixed-token' if kv_dtype == 'float16' else 'whole-prompt')
+    normalize = {'fixed-token': token_rms, 'whole-prompt': rms}[schedule]
     if m['gemma4.attention.shared_kv_layers'] or m['gemma4.embedding_length_per_layer_input']:
         raise ValueError('Shared KV/PLE unsupported by this checkpoint-specific oracle')
     def w(name, **kw):
@@ -159,14 +169,14 @@ def forward(cp, tokens, output, device, kv_dtype="float32", diagnostic_native_kv
     def linear(x, name, **kw):
         return F.linear(x, w(name, **kw))
     def norm(x, name):
-        return rms(x, w(name), m['gemma4.attention.layer_norm_rms_epsilon'])
+        return normalize(x, w(name), m['gemma4.attention.layer_norm_rms_epsilon'])
     def gelu(x):
         # Explicit tanh-GELU equation; no activation runtime from another engine.
         return .5 * x * (1 + torch.tanh(math.sqrt(2 / math.pi) * (x + .044715 * x**3)))
     hidden = m['gemma4.embedding_length']
     vocab = cp.tensors['token_embd.weight']['dims'][1]
-    if not tokens or len(tokens) > 2 or any(t < 0 or t >= vocab for t in tokens):
-        raise ValueError('Reference accepts one or two in-vocabulary text token IDs')
+    if not 1 <= len(tokens) <= 8 or any(t < 0 or t >= vocab for t in tokens):
+        raise ValueError('Reference accepts one to eight in-vocabulary text token IDs')
     x = torch.cat([w('token_embd.weight', rows=(t, t+1)) for t in tokens]) * math.sqrt(hidden)
     pos = torch.arange(len(tokens), device=device, dtype=torch.float32)
     factors = w('rope_freqs.weight')
@@ -192,7 +202,7 @@ def forward(cp, tokens, output, device, kv_dtype="float32", diagnostic_native_kv
             q = norm(linear(a, p+'attn_q.weight').reshape(-1, nh, hd), p+'attn_q_norm.weight')
             k0 = linear(a, p+'attn_k.weight').reshape(-1, kv, hd)
             v0 = linear(a, p+'attn_v.weight').reshape(-1, kv, hd) if local else k0
-            v = rms(v0)
+            v = normalize(v0)
             k = norm(k0, p+'attn_k_norm.weight')
             base = m['gemma4.rope.freq_base_swa' if local else 'gemma4.rope.freq_base']
             q, k = rope(q, pos, base, None if local else factors), rope(k, pos, base, None if local else factors)
@@ -228,7 +238,7 @@ def forward(cp, tokens, output, device, kv_dtype="float32", diagnostic_native_kv
             dense = linear(gelu(linear(d, p+'ffn_gate.weight')) * linear(d, p+'ffn_up.weight'), p+'ffn_down.weight')
             dense = norm(dense, p+'post_ffw_norm_1.weight')
             expert_input = norm(r, p+'pre_ffw_norm_2.weight')
-            router = linear(rms(r) / math.sqrt(hidden) * w(p+'ffn_gate_inp.scale'), p+'ffn_gate_inp.weight')
+            router = linear(normalize(r) / math.sqrt(hidden) * w(p+'ffn_gate_inp.scale'), p+'ffn_gate_inp.weight')
             # Stable descending order fixes router ties to ascending expert ID.
             ids = router.argsort(dim=-1, descending=True, stable=True)[:, :m['gemma4.expert_used_count']]
             weights = router.softmax(-1).gather(-1, ids)
@@ -272,13 +282,22 @@ def forward(cp, tokens, output, device, kv_dtype="float32", diagnostic_native_kv
         dump('logits', cap * torch.tanh(logits / cap))
 
 
-def compare_dumps(reference, native, tokens, layers, hidden, vocab, atol, rtol, topk):
+def compare_dumps(reference, native, tokens, layers, hidden, vocab, atol, rtol, topk,
+                  native_layout='all-token-heads'):
+    if native_layout not in ('all-token-heads', 'last-token-heads'):
+        raise ValueError('Unknown native dump layout: '+native_layout)
+    if not tokens or min(layers, hidden, vocab) <= 0:
+        raise ValueError('Dump comparison requires tokens and positive tensor dimensions')
     checks = {}
     for t in range(len(tokens)):
-        names = [(f'layer_{l}', hidden) for l in range(layers)] + [('raw_logits', vocab), ('logits', vocab)]
+        require_heads = native_layout == 'all-token-heads' or t == len(tokens)-1
+        names = [(f'layer_{l}', hidden) for l in range(layers)]
+        # Chunked prefill omits nonfinal heads; compare any it does provide.
+        names.extend((name, vocab) for name in ('raw_logits', 'logits')
+                     if require_heads or (native / f'token_{t}/{name}.f32').exists())
         hidden_names = [name for name in ('final_hidden', 'hidden')
                         if (native / f'token_{t}/{name}.f32').exists()]
-        names.extend((name, hidden) for name in (hidden_names or ['final_hidden']))
+        names.extend((name, hidden) for name in (hidden_names or (['final_hidden'] if require_heads else [])))
         for name, size in names:
             key = f'token_{t}/{name}.f32'
             reference_key = f'token_{t}/final_hidden.f32' if name == 'hidden' else key
@@ -312,6 +331,7 @@ def compare_dumps(reference, native, tokens, layers, hidden, vocab, atol, rtol, 
                     av = np.fromfile(native/fkey, dtype='<f4')
                     routing[key][kind] = compare_arrays(rv, av, atol, rtol, topk) if rv.size == av.size == size else {'pass': False, 'error': 'routing size mismatch'}
     return {'status': 'PASS' if all(c['pass'] for c in checks.values()) else 'FAIL',
+            'native_layout': native_layout,
             'checks': checks, 'routing_status': 'AVAILABLE' if routing else 'NOT_RUN',
             'routing': routing}
 
@@ -325,7 +345,12 @@ def main():
     parser.add_argument('--tokens', default='2')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--native', type=Path)
+    parser.add_argument('--native-layout', choices=['all-token-heads', 'last-token-heads'],
+                        default='all-token-heads',
+                        help='Require all layers at every token; require heads at every token (default) or only the last token')
     parser.add_argument('--compare-only', action='store_true')
+    parser.add_argument('--rms-schedule', choices=['fixed-token', 'whole-prompt'],
+                        help='RMS reduction schedule (default: fixed-token for new FP16 KV runs, whole-prompt for FP32)')
     parser.add_argument('--diagnostic-native-kv', type=Path,
                         help='Intervention only: inject native K/V before the declared cache rounding; cannot pass the independent numerical gate')
     parser.add_argument('--device', default='cuda')
@@ -350,6 +375,16 @@ def main():
                 'diagnostic_native_kv': str(args.diagnostic_native_kv.resolve()) if args.diagnostic_native_kv else None,
                 'independent_reference': args.diagnostic_native_kv is None}
     manifest_path = args.output/'reference_report.json'
+    default_schedule = 'fixed-token' if args.kv_dtype == 'float16' else 'whole-prompt'
+    if manifest_path.exists():
+        old = json.loads(manifest_path.read_text())
+        stored_schedule = old.get('rms_schedule', 'whole-prompt')
+        schedule = args.rms_schedule or (stored_schedule if args.compare_only else default_schedule)
+        if schedule != stored_schedule:
+            raise ValueError('Reference RMS schedule mismatch; use a separate output directory')
+    else:
+        schedule = args.rms_schedule or default_schedule
+    manifest['rms_schedule'] = schedule
     def timestamp():
         return datetime.now(timezone.utc).isoformat()
     if args.compare_only:
@@ -383,7 +418,7 @@ def main():
                             'TORCH_BLAS_PREFER_HIPBLASLT', 'ROCBLAS_USE_HIPBLASLT',
                             'NVIDIA_TF32_OVERRIDE')})
         try:
-            forward(cp, tokens, args.output, args.device, args.kv_dtype, args.diagnostic_native_kv)
+            forward(cp, tokens, args.output, args.device, args.kv_dtype, args.diagnostic_native_kv, schedule)
         except Exception as exc:
             manifest['reference_forward'] = 'FAIL'
             manifest['error'] = str(exc)
@@ -400,7 +435,8 @@ def main():
         m = cp.metadata
         manifest['numerical_gate'] = compare_dumps(args.output, args.native, tokens,
             m['gemma4.block_count'], m['gemma4.embedding_length'],
-            cp.tensors['token_embd.weight']['dims'][1], args.atol, args.rtol, args.topk)
+            cp.tensors['token_embd.weight']['dims'][1], args.atol, args.rtol, args.topk,
+            native_layout=args.native_layout)
         manifest['comparison_finished_utc'] = timestamp()
         if args.diagnostic_native_kv:
             manifest['intervention_comparison'] = manifest.pop('numerical_gate')

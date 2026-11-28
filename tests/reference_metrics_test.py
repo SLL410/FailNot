@@ -88,6 +88,20 @@ class ReferenceMetricsTest(unittest.TestCase):
         np.testing.assert_allclose(r.rms(x).numpy(), expected, rtol=1e-6)
         np.testing.assert_allclose(r.rms(x, torch.tensor([2., 0.])).numpy(), expected*[2, 0], rtol=1e-6)
 
+    def test_fixed_rms_uses_the_pinned_shape_for_each_token(self):
+        import torch
+        from unittest.mock import patch
+        x = torch.arange(8*2*32, dtype=torch.float32).reshape(8, 2, 32)
+        weights = torch.linspace(0.5, 2, 32)
+        with patch.object(r, 'rms', wraps=r.rms) as kernel:
+            actual = r.token_rms(x, weights)
+        self.assertEqual(len(kernel.call_args_list), 8)
+        for row, call in zip(x, kernel.call_args_list):
+            pair = call.args[0]
+            self.assertEqual(tuple(pair.shape), (2, 2, 32))
+            self.assertTrue(torch.equal(pair[0], row) and torch.equal(pair[1], row))
+        self.assertTrue(torch.equal(actual[:7], r.token_rms(x[:7], weights)))
+
     def test_dump_comparison_requires_all_files_and_sizes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -108,6 +122,71 @@ class ReferenceMetricsTest(unittest.TestCase):
             self.assertEqual(r.compare_dumps(a, b, [2], 1, 2, 3, 0, 0, 2)['status'], 'FAIL')
             (b/'token_0/raw_logits.f32').write_bytes(np.arange(3, dtype='<f4').tobytes()+b'x')
             self.assertEqual(r.compare_dumps(a, b, [2], 1, 2, 3, 0, 0, 2)['status'], 'FAIL')
+
+    def test_last_token_heads_layout_retains_required_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp)/'ref', Path(tmp)/'native'
+            sizes = {'layer_0': 2, 'layer_1': 2, 'final_hidden': 2,
+                     'raw_logits': 3, 'logits': 3}
+            for folder in (a, b):
+                for t in range(3):
+                    (folder/f'token_{t}').mkdir(parents=True)
+                    for name, size in sizes.items():
+                        if folder == a or t == 2 or name.startswith('layer_'):
+                            np.arange(size, dtype='<f4').tofile(folder/f'token_{t}/{name}.f32')
+
+            def compare(**kwargs):
+                return r.compare_dumps(a, b, [2, 3, 4], 2, 2, 3, 0, 0, 2, **kwargs)
+
+            self.assertEqual(compare()['status'], 'FAIL')
+            result = compare(native_layout='last-token-heads')
+            self.assertEqual(result['status'], 'PASS')
+            self.assertEqual(result['native_layout'], 'last-token-heads')
+            self.assertEqual(len(result['checks']), 9)
+            # Every required layer and final head must exist in both dumps.
+            for key in result['checks']:
+                for folder in (a, b):
+                    path = folder/key
+                    saved = path.read_bytes()
+                    path.unlink()
+                    failure = compare(native_layout='last-token-heads')
+                    self.assertEqual(failure['status'], 'FAIL', (folder, key))
+                    self.assertFalse(failure['checks'][key]['pass'])
+                    path.write_bytes(saved)
+            # Numerical, nonfinite, and byte-size failures remain fatal.
+            for key in result['checks']:
+                path = b/key
+                saved = path.read_bytes()
+                for bad in (np.full(len(saved)//4, 10, dtype='<f4').tobytes(),
+                            np.full(len(saved)//4, np.nan, dtype='<f4').tobytes(),
+                            saved[:-4], saved+b'x'):
+                    path.write_bytes(bad)
+                    self.assertEqual(compare(native_layout='last-token-heads')['status'], 'FAIL', key)
+                path.write_bytes(saved)
+            # Optional nonfinal heads cannot conceal failures when provided.
+            for name in ('raw_logits', 'logits', 'final_hidden', 'hidden'):
+                path = b/f'token_0/{name}.f32'
+                size = sizes['final_hidden' if name == 'hidden' else name]
+                np.arange(size, dtype='<f4').tofile(path)
+                self.assertEqual(compare(native_layout='last-token-heads')['status'], 'PASS')
+                np.full(size, np.inf, dtype='<f4').tofile(path)
+                self.assertEqual(compare(native_layout='last-token-heads')['status'], 'FAIL')
+                path.unlink()
+            (b/'token_2/final_hidden.f32').rename(b/'token_2/hidden.f32')
+            self.assertEqual(compare(native_layout='last-token-heads')['status'], 'PASS')
+
+    def test_dump_layout_validation_and_missing_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp)/'missing'
+            for layout in ('all-token-heads', 'last-token-heads'):
+                result = r.compare_dumps(missing, missing, [2, 3], 2, 2, 3, 0, 0, 2,
+                                         native_layout=layout)
+                self.assertEqual(result['status'], 'FAIL')
+                self.assertTrue(all(not check['pass'] for check in result['checks'].values()))
+            with self.assertRaises(ValueError):
+                r.compare_dumps(missing, missing, [2], 1, 2, 3, 0, 0, 2, native_layout='auto')
+            with self.assertRaises(ValueError):
+                r.compare_dumps(missing, missing, [], 1, 2, 3, 0, 0, 2)
 
 
 if __name__ == '__main__':

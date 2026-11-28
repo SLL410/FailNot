@@ -4,7 +4,7 @@
 namespace g4::gpu {
 // Native batched decode and prefill helpers. Device pointers only; enqueue without allocation,
 // host reads, or synchronization. Configure set_linear_backend before capture.
-// Batch is 1..128 for prefill; the decode model enforces at most 4 sessions. All buffers are disjoint unless explicitly allowed below.
+// Batch is 1..1024 for prefill; the decode model enforces at most 4 sessions. All buffers are disjoint unless explicitly allowed below.
 // Invalid host arguments throw invalid_argument; invalid device IDs yield NaN.
 // Embedding is unscaled, matching embedding_q4. ids[N], out[N,cols].
 void embedding_batch_q4(const void *w, const uint32_t *ids, float *out,

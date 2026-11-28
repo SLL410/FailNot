@@ -107,9 +107,27 @@ template<class S> struct Fixture {
         a.head_dim, a.batch, a.ring, a.value_from_key, weighted, use_offsets, inplace, cache_only,
         std::is_same_v<S, float> ? "f32" : "f16");
   }
+  void verify_batch_cache() {
+    reference();
+    DecodeCacheRows rows{};
+    std::copy(offsets.begin(), offsets.end(), rows.offsets);
+    fast_qkv_cache_batch(q.p, k.p, a.value_from_key ? nullptr : v.p,
+        ck.p, cv.p, dp.p, tables.p, qw.p, kw.p, a, rows,
+        std::is_same_v<S, float>, nullptr);
+    equal(rq.get(), q.get(), "batch cache Q");
+    equal(hk, k.get(), "batch cache K input");
+    equal(hv, v.get(), "batch cache V input");
+    equal(rck.get(), ck.get(), "batch cache K");
+    equal(rcv.get(), cv.get(), "batch cache V");
+  }
 };
 template<class S> void correctness() {
   for (int dim : {256, 512}) {
+    for (int batch : {2, 3, 4}) {
+      const bool ring = dim == 256;
+      Fixture<S> batched(dim, batch, ring, !ring, true, true, false, ring ? 1023 : 4093);
+      batched.verify_batch_cache();
+    }
     for (bool shared : {false, true}) for (bool ring : {false, true}) {
       Fixture<S> one(dim, 1, ring, shared, true, false, true, ring ? 200000 : 511); one.verify();
       Fixture<S> many(dim, 4, ring, shared, true, true, false, ring ? 1023 : 4093); many.verify();
@@ -142,40 +160,6 @@ void graph_replay() {
   check(hipGraphExecDestroy(exec)); check(hipGraphDestroy(graph)); check(hipStreamDestroy(stream));
   std::puts("dynamic position graph replay PASS");
 }
-void benchmark() {
-  for (int dim : {256, 512}) for (int batch : {1, 4}) {
-    Fixture<__half> f(dim, batch, dim == 256, dim == 512, true, false, false, 511);
-    f.verify();
-    hipStream_t stream; check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-    for (bool graph_mode : {false, true}) {
-      for (bool fused : {false, true}) {
-        hipGraph_t graph = nullptr; hipGraphExec_t exec = nullptr;
-        auto run = [&] { if (fused) f.fused(stream); else f.reference(stream); };
-        if (graph_mode) {
-          check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal)); run();
-          check(hipStreamEndCapture(stream, &graph)); check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-        }
-        auto launch = [&] { if (graph_mode) check(hipGraphLaunch(exec, stream)); else run(); };
-        for (int i = 0; i < 50; ++i) launch();
-        check(hipStreamSynchronize(stream));
-        hipEvent_t start, stop; check(hipEventCreate(&start)); check(hipEventCreate(&stop));
-        std::vector<float> trials;
-        for (int trial = 0; trial < 5; ++trial) {
-          check(hipEventRecord(start, stream));
-          for (int repeat = 0; repeat < 200; ++repeat) launch();
-          check(hipEventRecord(stop, stream)); check(hipEventSynchronize(stop));
-          float ms; check(hipEventElapsedTime(&ms, start, stop)); trials.push_back(ms * 5.f);
-          std::printf("timing dim=%d batch=%d graph=%d fused=%d trial=%d us=%.6f\n", dim, batch, graph_mode, fused, trial + 1, trials.back());
-        }
-        std::sort(trials.begin(), trials.end());
-        std::printf("median dim=%d batch=%d graph=%d fused=%d us=%.6f\n", dim, batch, graph_mode, fused, trials[2]);
-        check(hipEventDestroy(start)); check(hipEventDestroy(stop));
-        if (graph_mode) { check(hipGraphExecDestroy(exec)); check(hipGraphDestroy(graph)); }
-      }
-    }
-    check(hipStreamDestroy(stream));
-  }
-}
 void host_validation() {
   bool rejected = false;
   try { fast_qkv_transform(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -189,11 +173,11 @@ int main(int argc, char **argv) {
   try {
     host_validation();
     if (argc == 2 && std::strcmp(argv[1], "--host-only") == 0) return 0;
+    require(argc == 1, "usage: decode_qkv_test [--host-only]");
     hipDeviceProp_t props; check(hipGetDeviceProperties(&props, 0));
     require(props.warpSize == 32 && std::strncmp(props.gcnArchName, "gfx1100", 7) == 0, "requires gfx1100/wave32");
     check(hipSetDevice(0));
-    if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) benchmark();
-    else { correctness<__half>(); correctness<float>(); graph_replay(); }
-    std::puts("decode QKV PASS; real_model=NOT_RUN decode200=NOT_RUN"); return 0;
+    correctness<__half>(); correctness<float>(); graph_replay();
+    std::puts("decode QKV PASS; real_model=NOT_RUN"); return 0;
   } catch (const std::exception &e) { std::fprintf(stderr, "decode_qkv_test: %s\n", e.what()); return 1; }
 }

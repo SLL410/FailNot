@@ -1,0 +1,1042 @@
+Translate the following English accessibility software reference manual faithfully and completely into natural Korean. Preserve headings, feature explanations, and configuration guidance. Output only the Korean translation without omissions.
+
+BRLTTY Reference Manual
+  Access to the Console Screen for Blind Persons using Refreshable
+  Braille Displays
+  Nikhil Nair <nn201@cus.cam.ac.uk>
+
+Nicolas Pitre <nico@fluxnic.net>
+
+St�phane Doyon <s.doyon@videotron.ca>
+
+Dave Mielke <dave@mielke.cc>
+
+Version 6.6, July 2023
+
+Copyright � 1995-2023 by The BRLTTY Developers.  BRLTTY is free soft-
+  ware, and comes with ABSOLUTELY NO WARRANTY.  It is placed under the
+  terms of version 2 or later of The GNU General Public License as pub-
+  lished by The Free Software Foundation.
+
+______________________________________________________________________
+
+1. Formalities
+     1.1 License
+     1.2 Disclaimer
+     1.3 Contact Information
+
+2. Introduction
+     2.1 Feature Summary
+     2.2 System Requirements
+
+3. The Build Procedure
+     3.1 Installed File Hierarchy
+     3.2 Installing from a TAR Ball
+        3.2.1 Build Options
+           3.2.1.1 System Defaults
+           3.2.1.2 Directory Specification
+           3.2.1.3 Build Features
+           3.2.1.4 Miscellaneous Options
+        3.2.2 Make File Targets
+     3.3 Testing BRLTTY
+     3.4 Starting BRLTTY
+     3.5 Security Considerations
+     3.6 Build and Run-Time Restrictions
+     3.7 Installing from an RPM File
+     3.8 Other Utilities
+        3.8.1 brltty-config
+        3.8.2 brltty-install
+        3.8.3 brltest
+        3.8.4 spktest
+        3.8.5 scrtest
+        3.8.6 ttbtest
+        3.8.7 ctbtest
+        3.8.8 tunetest
+
+4. Using BRLTTY
+     4.1 Commands
+        4.1.1 Vertical Motion
+        4.1.2 Horizontal Motion
+        4.1.3 Implicit Motion
+        4.1.4 Feature Activation
+        4.1.5 Mode Selection
+        4.1.6 Preference Maintenance
+        4.1.7 Menu Navigation
+        4.1.8 Speech Controls
+        4.1.9 Speech Navigation
+        4.1.10 Virtual Terminal Switching
+        4.1.11 Other Commands
+        4.1.12 Character Commands
+        4.1.13 Base Commands
+     4.2 The Configuration File
+     4.3 Command Line Options
+
+5. Feature Descriptions
+     5.1 Cursor Routing
+     5.2 Cut and Paste
+     5.3 Pointer (Mouse) Support via GPM
+     5.4 Alert Tunes
+     5.5 Preferences Settings
+        5.5.1 The Preferences Menu
+           5.5.1.1 Navigating the Menu
+           5.5.1.2 The Menu Items
+     5.6 The Status Display
+        5.6.1 Displays with 21 Cells or More
+        5.6.2 Displays with 20 Cells or Less
+     5.7 Command Learn Mode
+
+6. Tables
+     6.1 Text Tables
+        6.1.1 Text Table Format
+        6.1.2 Text Table Directives
+     6.2 Attributes Tables
+        6.2.1 Attributes Table Format
+        6.2.2 Attributes Table Directives
+     6.3 Contraction Tables
+        6.3.1 Contraction Table Format
+        6.3.2 Contraction Table Operands
+        6.3.3 Opcodes
+           6.3.3.1 Table Administration
+           6.3.3.2 Special Symbol Definition
+           6.3.3.3 Character Translation
+           6.3.3.4 Character Classes
+     6.4 Key Tables
+        6.4.1 Key Table Directives
+           6.4.1.1 The Assign Directive
+           6.4.1.2 The Bind Directive
+           6.4.1.3 The Context Directive
+           6.4.1.4 The Hide Directive
+           6.4.1.5 The Hotkey Directive
+           6.4.1.6 The IfKey Directive
+           6.4.1.7 The Include Directive
+           6.4.1.8 The Ignore Directive
+           6.4.1.9 The Map Directive
+           6.4.1.10 The Note Directive
+           6.4.1.11 The Superimpose Directive
+           6.4.1.12 The Title Directive
+        6.4.2 Keyboard Properties
+
+7. Advanced Topics
+     7.1 Installing Multiple Versions
+     7.2 Installation/Rescue Root Disks for Linux
+     7.3 Future Enhancements
+     7.4 Known Bugs
+
+A. Supported Braille Displays
+  B. Supported Speech Synthesizers
+  C. Driver Identification Codes
+  D. Supported Screen Drivers
+  E. Operand Syntax
+     E.1 Driver Specification
+     E.2 Braille Device Specification
+     E.3 PCM Device Specification
+     E.4 MIDI Device Specification
+
+F. Standard Braille Dot Numbering Convention
+  G. North American Braille Computer Code
+  H. MIDI Instrument Table
+
+______________________________________________________________________
+
+This program is free software.  You may redistribute it and/or modify
+  it under the terms of The GNU Lesser General Public License as
+  published by The Free Software Foundation.  Version 2.1 (or any later
+  version) of the license may be used.
+
+You should have received a copy of the license along with this
+  program.  It should be in the file LICENSE-LGPL in the top-level
+  directory.  If not, write to the Free Software Foundation Inc., 675
+  Mass Ave, Cambridge, MA 02139, USA.
+
+This program is distributed in the hope that it will be useful, but
+  WITHOUT ANY WARRANTY - not even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  General Public License for more details.
+
+1.3.  Contact Information
+
+BRLTTY represents the work of a team.  For up-to-date information, see
+  BRLTTY's web page at [http://brltty.app/].  As of this writing, the
+  team includes:
+
+�  Dave Mielke (maintainer, active)
+
+Web
+        http://mielke.cc/
+
+E-Mail
+        <dave@mielke.cc>
+
+�  Samuel Thibault (active)
+
+Web
+        http://dept-info.labri.fr/~thibault/
+
+E-Mail
+        <samuel.thibault@ens-lyon.org>
+
+�  Mario Lang (active)
+
+Web
+        http://delysid.org/
+
+E-Mail
+        <mlang@delysid.org>
+
+Web
+        http://www.fluxnic.net/
+
+E-Mail
+        <nico@fluxnic.net>
+
+Web
+        http://pages.infinit.net/sdoyon/
+
+E-Mail
+        <s.doyon@videotron.ca>
+
+�  Nikhil Nair (author)
+
+E-Mail
+        <nn201@cus.cam.ac.uk>
+
+Questions, comments, suggestions, criticisms, and contributions are
+  all welcome.  Even though our e-mail addresses are listed above, the
+  best way to contact us is via BRLTTY's mailing list.  You can post to
+  the list by sending e-mail to <BRLTTY@mielke.cc>.  If you aren't
+  subscribed to the list then your posts will be held for moderator
+  approval.  To subscribe, unsubscribe, change settings, view archives,
+  etc, go to the list's information page at
+  http://mielke.cc/mailman/listinfo/brltty.
+
+BRLTTY gives a braille user access to the text consoles of a
+  Linux/Unix system.  It runs as a background process (daemon) which
+  operates a refreshable braille display, and can be started very early
+  in the system boot sequence.  It enables a braille user, therefore, to
+  easily independently handle aspects of system administration such as
+  single user mode entry, file system recovery, and boot problem
+  analysis.  It even greatly eases such routine tasks as logging in.
+
+BRLTTY reproduces a rectangular portion of the screen (referred to
+  within this document as `the window') as braille text on the display.
+  Controls on the display can be used to move the window around on the
+  screen, to enable and disable various viewing options, and to perform
+  special functions.
+
+2.1.  Feature Summary
+
+BRLTTY provides the following capabilities:
+
+�  Full implementation of the usual screen review facilities.
+
+�  Choice between block, underline, or no cursor.
+
+�  Optional underline to indicate specially highlighted text.
+
+�  Optional use of blinking (rates individually settable) for cursor,
+     special highlighting underline, and/or capital letters.
+
+�  Screen freezing for leisurely review.
+
+�  Intelligent cursor routing, allowing easy fetching of cursor within
+     text editors, web browsers, etc., without moving ones hands from
+     the braille display.
+
+�  A cut-and-paste function (linear or rectangular) which is
+     particularly useful for copying long file names, copying text
+     between virtual terminals, entering complicated commands, etc.
+
+�  Table driven in-line contracted braille (English and French
+     provided).
+
+�  Support for multiple braille codes.
+
+�  Ability to identify an unknown character.
+
+�  Ability to inspect character highlighting.
+
+�  An on-line help facility for braille display commands.
+
+�  A preferences menu.
+
+�  Basic speech support.
+
+�  Modular design allowing relatively easy addition of drivers for
+     other braille displays and speech synthesizers.
+
+�  An Application Programming Interface.
+
+2.2.  System Requirements
+
+To date, BRLTTY runs under Linux, Solaris, OpenBSD, FreeBSD, NetBSD,
+  and Windows.  While ports to other Unix-like operating systems aren't
+  currently planned, we do welcome any interest in such projects.
+
+Linux
+        This software has been tested on a variety of Linux systems:
+
+�  Desktops, laptops, and some PDAs.
+
+�  Processors from a 386SX20 to a Pentium.
+
+�  A huge range of memory sizes.
+
+�  Several distributions including Debian, Red Hat, Slackware,
+           and SuSE.
+
+�  Many kernels, including 1.2.13, 2.0, 2.2, and 2.4.
+
+Solaris
+        This software has been tested on the following Solaris systems:
+
+�  The Sparc architecture (releases 7, 8, and 9).
+
+�  The Intel architecture (release 9).
+
+OpenBSD
+        This software has been tested on the following OpenBSD systems:
+
+�  The Intel architecture (release 3.4).
+
+FreeBSD
+        This software has been tested on the following FreeBSD systems:
+
+�  The Intel architecture (release 5.1).
+
+NetBSD
+        This software has been tested on the following NetBSD systems:
+
+�  The Intel architecture (release 1.6).
+
+Windows
+        This software has been tested on Windows 95, 98, and XP.
+
+On Linux, BRLTTY can inspect the content of the screen completely
+  independently of any logged in user.  It does this by using a special
+  device which provides easy access to the contents of the current
+  virtual console.  This device was introduced in version 1.1.92 of the
+  Linux kernel, and is normally called either /dev/vcsa or /dev/vcsa0
+  (on systems with devfs it's called /dev/vcc/a).  For this reason,
+  Linux kernel 1.1.92 or later is required if BRLTTY is to be used in
+  this way.  This capability:
+
+�  Allows BRLTTY to be started very early in the system boot sequence.
+
+�  Enables the braille display to be fully operational during the
+     login prompt.
+
+�  Makes it much easier for a braille user to perform boot-time system
+     administration tasks.
+
+A patch for the screen program is provided (see the Patches
+  subdirectory).  It allows BRLTTY to access screen's screen image via
+  shared memory, and, therefore, allows BRLTTY to be used quite
+  effectively on platforms which don't have their own screen content
+  inspection facility.  The main weakness of the screen approach is that
+  BRLTTY can't be started until the user has logged in.
+
+BRLTTY only works with text-based consoles and applications.  It can
+  be used with curses-based applications, but not with any application
+  which either uses special VGA features or requires a graphics console
+  (like the X Window system).
+
+You must also, of course, possess a supported refreshable braille
+  display (see section ``Supported Braille Displays'' for the complete
+  list).  We hope that additional displays will be supported in the
+  future, so, if you have any vaguely technical programming information
+  for a device which you'd like to see supported, then please let us
+  know (see section ``Contact Information'').
+
+Finally, you need tools to build the executable from its source: make,
+  C and C++ compilers, yacc, awk, etc.  The development tools provided
+  with standard Unix distributions should suffice.  If you have
+  problems, then contact us and we'll compile a binary for you.
+
+3.  The Build Procedure
+
+BRLTTY can be downloaded from its web site (see section ``Contact
+  Information'' for its location).  All releases are provided as
+  compressed ``tar balls''.  Newer releases are also provided as ``RPM''
+  (RedHat Package Manager) files.
+
+That tidbit of information has probably peaked your curiosity, and now
+  you just can't wait to get started.  It's a good idea, though, to
+  first become familiar with the files which will ultimately be
+  installed.
+
+3.1.  Installed File Hierarchy
+
+The build procedure should result in the installation of the following
+  files:
+
+brltty
+           The BRLTTY program.
+
+``brltty-install''
+           A utility for copying BRLTTY's ``installed file hierarchy''
+           from one location to another.
+
+``brltty-config''
+           A utility which sets a number of environment variables to
+           values which reflect the current installation of BRLTTY.
+
+libbrlapi.a
+           Static archive of the Application Programming Interface.
+
+libbrlapi.so
+           Dynamically loadable object for the Application Programming
+           Interface.
+
+/lib/brltty/
+        Your installation of BRLTTY may not have all of the following
+        types of files.  They're only created as needed based on the
+        build options you select (see ``Build Options'').
+
+brltty-brl.lst
+           A list of the braille display drivers which have been built
+           as dynamically loadable shared objects, and, therefore, which
+           can be selected at run-time.  Each line consists of the two-
+           letter identification code for a driver, a tab character, and
+           a description of the braille display which that driver is
+           for.
+
+libbrlttybdriver.so.1
+           The dynamically loadable driver for a braille display, where
+           driver is the two-letter ``driver identification code''.
+
+brltty-spk.lst
+           A list of the speech synthesizer drivers which have been
+           built as dynamically loadable shared objects, and, therefore,
+           which can be selected at run-time.  Each line consists of the
+           two-letter identification code for a driver, a tab character,
+           and a description of the speech synthesizer which that driver
+           is for.
+
+libbrlttysdriver.so.1
+           The dynamically loadable driver for a speech synthesizer,
+           where driver is the two-letter ``driver identification
+           code''.
+
+/lib/brltty/rw/
+        Files created at run-time, e.g. needed but missing system
+        resources.
+
+brltty.conf
+           System defaults for BRLTTY.
+
+brlapi.key
+           The access key for BrlAPI.
+
+/etc/brltty/
+        Your installation of BRLTTY may not have all of the following
+        types of files.  They're only created as needed based on the
+        build options you select (see ``Build Options'').
+
+*.conf
+           Driver-specific configuration data.  Their names look more or
+           less like brltty-driver.conf, where driver is the two-letter
+           ``driver identification code''.
+
+*.atb
+           Attributes tables (see section ``Attributes Tables'' for
+           details).  Their names look like name.atb.
+
+*.ati
+           Include files for attributes tables.
+
+*.ctb
+           Contraction tables (see section ``Contraction Tables'' for
+           details).  Their names look like language-country-level.ctb.
+
+*.cti
+           Include files for contraction tables.
+
+*.ktb
+           Key tables (see section ``Key Tables'' for details).  Their
+           names look like name.ktb.
+
+*.kti
+           Include files for key tables.
+
+*.ttb
+           Text tables (see section ``Text Tables'' for details).  Their
+           names look like language.ttb.
+
+*.tti
+           Include files for text tables.
+
+*.hlp
+           Driver-specific help pages.  Their names look more or less
+           like brltty-driver.hlp, where driver is the two-letter
+           ``driver identification code''.
+
+/var/lib/BrlAPI/
+        Local sockets for connecting to the Application Programming
+        Interface.
+
+/include/
+        C header files for the Application Programming Interface.  Their
+        names look like brlapi-function.h.  The main header is brlapi.h.
+
+/include/brltty/
+        C header files for accessing braille hardware.  Their names look
+        like brldefs-driver.h (where driver is the two-letter ``driver
+        identification code'').  The headers brldefs.h and api.h are
+        provided for backward compatibility and shouldn't be used.
+
+/man/
+        Man pages.
+
+man1/name.1
+           Man pages for BRLTTY-related user commands.
+
+man3/name.3
+           Man pages for Application Programming Interface library
+           routines.
+
+Some optional files which you should be aware of, although they aren't
+  part of the installed file hierarchy, are:
+
+/etc/brltty.conf
+        The system defaults configuration file.  It's created by the
+        system administrator.  See ``The Configuration File'' for
+        details.
+
+/etc/brltty-driver.prefs
+        The saved preferences settings file (driver is a two-letter
+        ``driver identification code'').  It's created by the
+        ``PREFSAVE'' command.  See ``Preferences Settings'' for details.
+
+3.2.  Installing from a TAR Ball
+
+Here's what to do if you just want to install BRLTTY as quickly as
+  possible, trusting that all of our defaults are correct.
+
+1. Download the source.  It'll be a file named brltty-release.tar.gz,
+     e.g. brltty-3.0.tar.gz.
+
+2. Unpack the source into its native hierarchical structure.
+
+tar xzf brltty-release.tar.gz
+
+This should create the directory brltty-release.
+
+3. Change to the source directory, configure, compile, and install
+     BRLTTY.
+
+cd brltty-release
+       ./configure
+       make install
+
+This should be done as root.
+
+To uninstall BRLTTY, do:
+
+cd brltty-release
+       make uninstall
+
+That's all there's to it.  Now, for those who really want to know
+  what's going on, here are the details.
+
+3.2.1.  Build Options
+
+The first step in building BRLTTY is to configure it for your system
+  and/or for your personal needs.  This is done by running the configure
+  script in BRLTTY's top-level directory.  We've tried to make the
+  defaults fit the most common case, so, assuming that you're not
+  attempting to do anything out of the ordinary, you may not need to do
+  anything more complicated than invoke this script without specifying
+  any options at all.
+
+If, however, you have some special requirements, or even if you're
+  just adventurous, you should find out what your choices are.
+
+You should also check out the README file in the subdirectory contain-
+  ing the driver for your braille display for any additional display-
+  specific instructions.
+
+3.2.1.1.  System Defaults
+
+--with-braille-driver=driver
+        Specify the braille display drivers which are to be linked into
+        the BRLTTY binary.  Those drivers which aren't listed via this
+        option are built as dynamically loadable shared objects and can
+        still be selected at run-time.  Each driver must be identified
+        either by its two-letter ``driver identification code'' or by
+        its proper name (full or abbreviated).  The driver identifiers
+        must be separated from one another by a single comma.  If a
+        driver identifier is prefixed by a minus sign (-), then that
+        driver is excluded from the build.  Any of the following words
+        can also be used as the operand of this option:
+
+all
+           Link all of the drivers into the binary.  Don't build any of
+           them as dynamically loadable shared objects.  This word may
+           also be specified as the final element of a driver list.
+           This is how to specify the default driver when all the
+           drivers are to be linked in.
+
+-all
+           Only build those drivers which have been explicitly included
+           via this option.
+
+no Don't build any drivers at all.  This is equivalent to
+           specifying --without-braille-driver.
+
+yes
+           Build all of the drivers as dynamically loadable shared
+           objects.  Don't link any of them into the binary.  This is
+           equivalent to specifying --with-braille-driver.
+
+See the ``braille-driver'' configuration file directive and the
+        ``-b'' command line option for run-time selection.
+
+--with-braille-parameters=[driver:]name=value,...
+        Specify the default parameter settings for the braille display
+        drivers.  If the same parameter is specified more than once,
+        then its rightmost assignment is used.  If a parameter name is
+        qualified by a driver (see section ``Driver Identification
+        Codes'') then that setting only applies to that driver; if it
+        isn't then it applies to all drivers.  For a description of the
+        parameters accepted by a specific driver, please see the
+        documentation for that driver.  See the ``braille-parameters''
+        configuration file directive and the ``-B'' command line option
+        for run-time selection.
+
+--with-braille-device=device,...
+        Specify the default device to which the braille display is
+        connected (see section ``Braille Device Specification'').  If
+        this option isn't specified then usb: is assumed if USB support
+        is available, bluetooth: is assumed if Bluetooth support is
+        available, and usb:,bluetooth: is assumed if both are available.
+        If neither USB nor Bluetooth support is available then an
+        operating system appropriate path for the primary (first) serial
+        port (device) is assumed.  See the ``braille-device''
+        configuration file directive and the ``-d'' command line option
+        for run-time selection.
+
+--with-libbraille=directory
+        Specify the installed location of the Libbraille package, and
+        build the Libbraille braille display driver (see ``Build
+        Restrictions'').  Any of the following words can also be used as
+        the operand of this option:
+
+no Don't build the driver.  This is equivalent to specifying
+           --without-libbraille.
+
+yes
+           Build the driver if the package can be found in /usr,
+           /usr/local, /usr/local/Libbraille, /usr/local/libbraille,
+           /opt/Libbraille, or /opt/libbraille.  This is equivalent to
+           specifying --with-libbraille.
+
+--with-text-table=file
+        Specify the built-in (fallback) text table (see section ``Text
+        Tables'' for details).  The specified table is linked into the
+        BRLTTY binary, and is used either if locale-based autoselection
+        fails or if the requested table can't be loaded.  The absolute
+        path to a table outside the source tree may be specified.  The
+        .ttb extension is optional.  If this option isn't specified,
+        then en-nabcc, a commonly (in North America) used 8-dot variant
+        of the ``North American Braille Computer Code'', is assumed.
+        See the ``text-table'' configuration file directive and the
+        ``-t'' command line option for run-time selection.  This setting
+        can be changed with the ``Text Table'' preference.
+
+--with-attributes-table=file
+        Specify the built-in (fallback) attributes table (see section
+        ``Attributes Translation'' for details).  The specified table is
+        linked into the BRLTTY binary, and is used if the requested
+        table can't be loaded.  The absolute path to a table outside the
+        source tree may be specified.  The .atb extension is optional.
+        If this option isn't specified, then left_right is assumed.
+        Change it to invleft_right if you'd like it done the old way.
+        See the ``attributes-table'' configuration file directive and
+        the ``-a'' command line option for run-time selection.  This
+        setting can be changed with the ``Attributes Table'' preference.
+
+--with-speech-driver=driver
+        Specify the speech synthesizer drivers which are to be linked
+        into the BRLTTY binary.  Those drivers which aren't listed via
+        this option are built as dynamically loadable shared objects and
+        can still be selected at run-time.  Each driver must be
+        identified either by its two-letter ``driver identification
+        code'' or by its proper name (full or abbreviated).  The driver
+        identifiers must be separated from one another by a single
+        comma.  If a driver identifier is prefixed by a minus sign (-),
+        then that driver is excluded from the build.  Any of the
+        following words can also be used as the operand of this option:
+
+all
+           Link all of the drivers into the binary.  Don't build any of
+           them as dynamically loadable shared objects.  This word may
+           also be specified as the final element of a driver list.
+           This is how to specify the default driver when all the
+           drivers are to be linked in.
+
+-all
+           Only build those drivers which have been explicitly included
+           via this option.
+
+no Don't build any drivers at all.  This is equivalent to
+           specifying --without-speech-driver.
+
+yes
+           Build all of the drivers as dynamically loadable shared
+           objects.  Don't link any of them into the binary.  This is
+           equivalent to specifying --with-speech-driver.
+
+See the ``speech-driver'' configuration file directive and the
+        ``-s'' command line option for run-time selection.
+
+--with-speech-parameters=[driver:]name=value,...
+        Specify the default parameter settings for the speech
+        synthesizer drivers.  If the same parameter is specified more
+        than once, then its rightmost assignment is used.  If a
+        parameter name is qualified by a driver (see section ``Driver
+        Identification Codes'') then that setting only applies to that
+        driver; if it isn't then it applies to all drivers.  For a
+        description of the parameters accepted by a specific driver,
+        please see the documentation for that driver.  See the ``speech-
+        parameters'' configuration file directive and the ``-S'' command
+        line option for run-time selection.
+
+--with-flite=directory
+        Specify the installed location of the FestivalLite text-to-
+        speech package, and build the FestivalLite speech synthesizer
+        driver (see ``Build Restrictions'').  Any of the following words
+        can also be used as the operand of this option:
+
+no Don't build the driver.  This is equivalent to specifying
+           --without-flite.
+
+yes
+           Build the driver if the package can be found in /usr,
+           /usr/local, /usr/local/FestivalLite, /usr/local/flite,
+           /opt/FestivalLite, or /opt/flite.  This is equivalent to
+           specifying --with-flite.
+
+--with-flite-language=language
+        Specify the language which the FestivalLite text to speech
+        engine is to use.  The default language is usenglish.
+
+--with-flite-lexicon=lexicon
+        Specify the lexicon which the FestivalLite text to speech engine
+        is to use.  The default lexicon is cmulex.
+
+--with-flite-voice=voice
+        Specify the voice which the FestivalLite text to speech engine
+        is to use.  The default voice is cmu_us_kal16.
+
+--with-mikropuhe=directory
+        Specify the installed location of the Mikropuhe text-to-speech
+        package, and build the Mikropuhe speech synthesizer driver (see
+        ``Build Restrictions'').  Any of the following words can also be
+        used as the operand of this option:
+
+no Don't build the driver.  This is equivalent to specifying
+           --without-mikropuhe.
+
+yes
+           Build the driver if the package can be found in /usr,
+           /usr/local, /usr/local/Mikropuhe, /usr/local/mikropuhe,
+           /opt/Mikropuhe, or /opt/mikropuhe.  This is equivalent to
+           specifying --with-mikropuhe.
+
+--with-speechd=directory
+        Specify the installed location of the speech-dispatcher text-to-
+        speech package, and build the speech-dispatcher speech
+        synthesizer driver.  Any of the following words can also be used
+        as the operand of this option:
+
+no Don't build the driver.  This is equivalent to specifying
+           --without-speechd.
+
+yes
+           Build the driver if the package can be found in /usr,
+           /usr/local, /usr/local/speech-dispatcher, /usr/local/speechd,
+           /opt/speech-dispatcher, or /opt/speechd.  This is equivalent
+           to specifying --with-speechd.
+
+--with-swift=directory
+        Specify the installed location of the Swift text-to-speech
+        package, and build the Swift speech synthesizer driver.  Any of
+        the following words can also be used as the operand of this
+        option:
+
+no Don't build the driver.  This is equivalent to specifying
+           --without-swift.
+
+yes
+           Build the driver if the package can be found in /usr,
+           /usr/local, /usr/local/Swift, /usr/local/swift, /opt/Swift,
+           or /opt/swift.  This is equivalent to specifying --with-
+           swift.
+
+--with-theta=directory
+        Specify the installed location of the Theta text-to-speech
+        package, and build the Theta speech synthesizer driver (see
+        ``Build Restrictions'').  Any of the following words can also be
+        used as the operand of this option:
+
+no Don't build the driver.  This is equivalent to specifying
+           --without-theta.
+
+yes
+           Build the driver if the package can be found in /usr,
+           /usr/local, /usr/local/Theta, /usr/local/theta, /opt/Theta,
+           or /opt/theta.  This is equivalent to specifying --with-
+           theta.
+
+--with-screen-driver=driver
+        Specify the screen drivers which are to be linked into the
+        BRLTTY binary.  Those drivers which aren't listed via this
+        option are built as dynamically loadable shared objects and can
+        still be selected at run-time.  Each driver must be identified
+        either by its two-letter driver identification code (see section
+        ``Supported Screen Drivers'') or by its proper name (full or
+        abbreviated).  The driver identifiers must be separated from one
+        another by a single comma.  If a driver identifier is prefixed
+        by a minus sign (-), then that driver is excluded from the
+        build.  Any of the following words can also be used as the
+        operand of this option:
+
+all
+           Link all of the drivers into the binary.  Don't build any of
+           them as dynamically loadable shared objects.  This word may
+           also be specified as the final element of a driver list.
+           This is how to specify the default driver when all the
+           drivers are to be linked in.
+
+-all
+           Only build those drivers which have been explicitly included
+           via this option.
+
+no Don't build any drivers at all.  This is equivalent to
+           specifying --without-screen-driver.
+
+yes
+           Build all of the drivers as dynamically loadable shared
+           objects.  Don't link any of them into the binary.  This is
+           equivalent to specifying --with-screen-driver.
+
+The first non-excluded driver becomes the default driver.  If
+        this option isn't specified, or if no driver is specifically in-
+        cluded, then an operating system appropriate default is se-
+        lected.  If a native driver for the current operating system is
+        available, then that driver is selected; if not, then sc is se-
+        lected.  See the ``screen-driver'' configuration file directive
+        and the ``-x'' command line option for run-time selection.
+
+--with-screen-parameters=[driver:]name=value,...
+        Specify the default parameter settings for the screen drivers.
+        If the same parameter is specified more than once, then its
+        rightmost assignment is used.  If a parameter name is qualified
+        by a driver (see section ``Supported Screen Drivers'') then that
+        setting only applies to that driver; if it isn't then it applies
+        to all drivers.  For a description of the parameters accepted by
+        a specific driver, please see the documentation for that driver.
+        See the ``screen-parameters'' configuration file directive and
+        the ``-X'' command line option for run-time selection.
+
+--with-usb-package=package,...
+        Specify the package which is to be used for USB I/O.  The
+        package names must be separated from one another by a single
+        comma, and are processed from left to right.  The first one
+        which is installed on the system is selected.  The following
+        packages are supported:
+
+Any of the following words can also be used as the operand of
+        this option:
+
+no Don't support USB I/O.  This is equivalent to specifying
+           --without-usb-package.
+
+yes
+           Use native support for USB I/O.  If native support isn't
+           available for the current platform then use the first
+           available supported package (as per the order specified
+           above).  This is equivalent to specifying --with-usb-package.
+
+--with-bluetooth-package=package,...
+        Specify the package which is to be used for Bluetooth I/O.  The
+        package names must be separated from one another by a single
+        comma, and are processed from left to right.  The first one
+        which is installed on the system is selected.  The following
+        packages are supported:
+
+1. (no packages are currently supported)
+
+Any of the following words can also be used as the operand of
+        this option:
+
+no Don't support Bluetooth I/O.  This is equivalent to
+           specifying --without-bluetooth-package.
+
+yes
+           Use native support for Bluetooth I/O.  If native support
+           isn't available for the current platform then use the first
+           available supported package (as per the order specified
+           above).  This is equivalent to specifying --with-bluetooth-
+           package.
+
+3.2.1.2.  Directory Specification
+
+--with-execute-root=directory
+        Specify the directory at which the ``installed file hierarchy''
+        is to be rooted at run-time.  The absolute path should be
+        supplied.  If this option isn't specified, then the system's
+        root directory is assumed.  Use this option if you need to
+        install BRLTTY's run-time files in a non-standard location.  You
+        need to use this feature, for example, if you'd like to have
+        more than one version of BRLTTY installed at the same time (see
+        section ``Installing Multiple Versions'' for an example of how
+        to do this).
+
+--with-install-root=directory
+        Specify the directory beneath which the ``installed file
+        hierarchy'' is to be installed.  The absolute path should be
+        supplied.  If this option isn't specified, then the run-time
+        package root (see the ``--with-execute-root'' build option) is
+        assumed.  This directory is only used by ``make install'' and
+        ``make uninstall''.  Use this option if you need to install
+        BRLTTY in a different location than the one from which it'll
+        ultimately be executed.  You need to use this feature, for
+        example, if you're building BRLTTY on one system for use on
+        another.
+
+--prefix=directory
+        Specify the directory within the ``installed file hierarchy''
+        where the default directories for the architecture-independent
+        files are to be rooted.  These directories include:
+
+�  the ``writable directory''
+
+�  the ``data directory''
+
+�  the ``configuration directory''
+
+�  the ``manpage directory''
+
+�  the ``include directory''
+
+The absolute path should be supplied.  If this option isn't
+        specified, then the system's root directory is assumed.  This
+        directory is rooted at the directory specified by the ``--with-
+        execute-root'' build option.
+
+--exec-prefix=directory
+        Specify the directory within the ``installed file hierarchy''
+        where the default directories for the architecture-dependent
+        files are to be rooted.  These directories include:
+
+�  the ``program directory''
+
+�  the ``library directory''
+
+�  the ``API directory''
+
+The absolute path should be supplied.  If this option isn't
+        specified, then the directory specified via the ``--prefix''
+        build option is assumed.  This directory is rooted at the direc-
+        tory specified by the ``--with-execute-root'' build option.
+
+--libdir=directory
+        Specify the directory within the ``installed file hierarchy''
+        where the static archive and the dynamically loadable object for
+        the Application Programming Interface are to be installed.  The
+        absolute path should be supplied.  If this option isn't
+        specified, then the directory specified via the standard
+        configure option --libdir (which defaults to /lib rooted at the
+        directory specified by the ``--exec-prefix'' build option) is
+        assumed.  The directory is created if it doesn't exist.
+
+--sysconfdir=directory
+        Specify the directory within the ``installed file hierarchy''
+        where the configuration files are to be installed.  The absolute
+        path should be supplied.  If this option isn't specified, then
+        the directory specified via the standard configure option
+        --sysconfdir (which defaults to /etc rooted at the directory
+        specified by the ``--prefix'' build option) is assumed.  The
+        directory is created if it doesn't exist.
+
+--with-program-directory=directory
+        Specify the directory within the ``installed file hierarchy''
+        where the runnable programs (binaries, executables) are to be
+        installed.  The absolute path should be supplied.  If this
+        option isn't specified, then the directory specified via the
+        standard configure option --bindir (which defaults to /bin
+        rooted at the directory specified by the ``--exec-prefix'' build
+        option) is assumed.  The directory is created if it doesn't
+        exist.
+
+--with-library-directory=directory
+        Specify the directory within the ``installed file hierarchy''
+        where the drivers and other architecture-dependent files are to
+        be installed.  The absolute path should be supplied.  If this
+        option isn't specified, then the brltty subdirectory of the
+        directory specified via the standard configure option --libdir
+        (which defaults to /lib rooted at the directory specified by the
+        ``--exec-prefix'' build option) is assumed.  The directory is
+        created if it doesn't exist.
+
+--with-writable-directory=directory
+        Specify the directory within the ``installed file hierarchy''
+        which may be written to.  The absolute path should be supplied.
+        Any of the following words can also be used as the operand of
+        this option:
+
+no Don't define a writable directory.  This is equivalent to
+           specifying --without-writable-directory.
+
+yes
+           Use the default location.  This is equivalent to specifying
+           --with-writable-directory.
+
+If this option isn't specified, then the rw subdirectory of the
+        directory specified via the ``--with-library-directory'' build
+        option is assumed.  The directory is created if it doesn't ex-
+        ist.
+
+--with-data-directory=directory
+        Specify the directory within the ``installed file hierarchy''
+        where the tables, help pages, and other architecture-independent
+        files are to be installed.  The absolute path should be
+        supplied.  If this option isn't specified, then the brltty
+        subdirectory of the directory specified via the standard
+        configure option --sysconfdir (which defaults to /etc rooted at
+        the directory specified by the ``--prefix'' build option) is
+        assumed.  The directory is created if it doesn't exist.
+
+--with-manpage-directory=directory
+        Specify the directory within the ``installed file hierarchy''
+        where the man pages are to be installed.  The absolute path
+        should be supplied.  If this option isn't specified, then the
+        directory specified via the standard configure option --mandir
+        (which defaults to /man rooted at the directory specified by the
+        ``--prefix'' build option) is assumed.  The directory is created
+        if it doesn't exist.
+
+--with-include-directory=directory
+        Specify the directory within the ``installed file hierarchy''
+        where the C header files for the Application Programming
+        Interface are to be installed.  The absolute path should be
+        supplied.  If this option isn't specified, then the brltty
+        subdirectory of the directory specified via the standard
+        configure option --includedir (which defaults to /include rooted
+        at the directory specified by the ``--prefix'' build option) is
+        assumed.  The directory is created if it doesn't exist.
+
+3.2.1.3.  Build Features
+
+These options are primarily useful when building BRLTTY for use on a
+  boot disk.
+
+--enable-standalone-programs
+        Create statically linked, rather than dynamically linked,
+        programs.  This option removes all dependencies on shared
+        objects at run-time.  Only the default drivers (see the
+        ``--with-braille-driver'', ``--with-speech-driver'', and
+        ``--with-screen-driver'' build options) are compiled.
+
+Note: Translate all sections, headings, and options faithfully into Korean.

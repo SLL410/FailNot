@@ -7,7 +7,7 @@ namespace g4::gpu {
 // Native candidate kernels; all pointers are device pointers. No allocation or
 // synchronization. Invalid host arguments throw invalid_argument; launch errors
 // throw runtime_error. Disjoint buffers except RMSNorm permits x == out.
-// Routing supports exactly 128 experts and batch 1..512. Descending logits,
+// Routing supports exactly 128 experts and batch 1..1024 (sort candidate <=512). Descending logits,
 // lowest ID ties; any nonfinite row gives all IDs=-1 and weights=NaN.
 // Selected expf evaluation and FP32 summation retain the serial top8 order.
 void top8_fast(const float* logits, int experts, int32_t* ids, float* weights,
@@ -96,6 +96,7 @@ void fast_post_attention_norm_three(const float* att_raw, const float* residual,
 // variant 0: preload all six input vectors before the first reduction.
 // variant 1: preload raw/post/residual first, then triple weights before the
 // second reduction. Production fast_post_attention_norm_three stays unchanged.
+// Candidate prefill row range: 1..1024.
 void fast_post_attention_norm_three_candidate(
     const float* att_raw, const float* residual, const float* post_weight,
     const float* dense_weight, const float* moe_weight, const float* router_scale,
@@ -131,6 +132,7 @@ void fast_ffn_finish_next_norm(const float* dense_raw, const float* moe_raw,
 // 0: preload all input/weight vectors before initial RMS reductions.
 // 1: preload dense/MoE weights with their inputs, then residual/final/next
 // weights before the combined-vector reduction. Production API unchanged.
+// Candidate prefill row range: 1..1024.
 void fast_ffn_finish_next_norm_candidate(
     const float* dense_raw, const float* moe_raw, const float* residual,
     const float* dense_weight, const float* moe_weight, const float* final_weight,
@@ -157,7 +159,7 @@ void fast_ffn_finish_experts(const float* dense_raw, const float* exdown_raw,
 // [rows,8,2816] is UNSCALED; ids/route_weights[rows,8], scales[experts],
 // moe_raw[rows,2816]. Same rounded scaled product and fmaf chain as the original
 // two kernels. Buffers disjoint. Invalid IDs yield NaN without out-of-bounds
-// scale reads. rows 1..512; experts defaults to 128. No allocation/sync.
+// scale reads. rows 1..1024; experts defaults to 128. No allocation/sync.
 void fast_scale_reduce_experts(const float* exdown_raw, const int32_t* ids,
                                 const float* scales, const float* route_weights,
                                 float* moe_raw, int rows, int experts = 128,
@@ -178,7 +180,7 @@ void fast_norm_residual(const float* x, const float* weight,
 // stores {sin,cos}. Exactly the existing double position*pow(base,-2*j/dim)
 // /factor formula and float(sin/cos) casts; bases 10000/1000000, dims 256/512.
 // full_factors[256] is the checkpoint table (or null for no division factor).
-// Read device positions on every launch/replay. Batch 1..512; caller owns
+// Read device positions on every launch/replay. Batch 1..1024; caller owns
 // table memory and must preserve it through all consuming layer launches.
 size_t rope_tables_workspace_bytes(int batch);
 void prepare_rope_tables(const uint32_t* positions, int batch, float* sincos,
@@ -191,4 +193,6 @@ void prepare_rope_tables(const uint32_t* positions, int batch, float* sincos,
 void fast_qk_rope(float* q, float* k, int batch, int query_heads, int kv_heads,
                    int head_dim, const float* sincos,
                    hipStream_t stream = nullptr);
+// Rotate only K when the final layer's prefill output is unused.
+void prefill_key_rope(float* k,int batch,int heads,int dim,const float* tables,hipStream_t stream=nullptr);
 } // namespace g4::gpu

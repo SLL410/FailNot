@@ -1,4 +1,5 @@
 #include "g4/model.hpp"
+#include "g4/tokenizer.hpp"
 #include "g4/kernels.hpp"
 #include <filesystem>
 #include <fstream>
@@ -88,10 +89,53 @@ void run(const g4::GgufReader& reader,uint32_t count,g4::KvFormat format,bool fa
     auto old=count>1?model.position(1):0;
     rejects([&]{model.step_batch(inputs);});
     require(model.position(0)==options.context && (count==1 || model.position(1)==old),"overflow mutated positions");
+    std::vector<g4::GenerationRequest> requests;
+    std::vector<g4::GenerationResult> serial;
+    for(uint32_t row=0;row<count;++row){
+        const auto session=count-1-row;
+        const auto limit=count==1?3u:session+1;
+        requests.push_back({session,prefixes[session],limit});
+        serial.push_back(model.generate(session,prefixes[session],limit));
+    }
+    const auto generated=model.generate_batch(requests);
+    for(size_t row=0;row<serial.size();++row){
+        require(generated[row].tokens==serial[row].tokens &&
+                generated[row].stopped_eos==serial[row].stopped_eos,"batched generation changed successors");
+        require(model.position(requests[row].session)==
+                requests[row].prompt.size()+generated[row].tokens.size()-1,"batched generation position");
+    }
     std::cout<<"batch C="<<count<<" kv="<<(format==g4::KvFormat::f32?"f32":"f16")
              <<" max_abs="<<maximum<<" threshold=0.001 "<<" ids_equal="<<same_ids<<" "<<(maximum<=1e-3f && same_ids?"PASS":"FAIL")<<std::endl;
     require(same_ids,"batch successor mismatch");
     require(maximum<=1e-3f,"batch logits exceed original 1e-3 threshold");
+}
+void tool_response_stop(const g4::GgufReader& reader,g4::KvFormat format,bool fast){
+    g4::Tokenizer tokenizer(reader);
+    const auto chat=tokenizer.encode_chat_user("Use the lookup tool to get the weather in Seoul.");
+    std::vector<uint32_t> tool_prompt(chat.begin(),chat.end());
+    const auto call=tokenizer.encode("call:lookup{}",false);
+    tool_prompt.push_back(48);
+    tool_prompt.insert(tool_prompt.end(),call.begin(),call.end());
+    tool_prompt.push_back(49);
+    const std::array<uint32_t,2> peer_prompt{2,100};
+    g4::ModelOptions options;
+    options.sessions=2;
+    options.context=64;
+    options.kv_format=format;
+    options.decode_graph=fast;
+    options.fast_attention=fast;
+    options.diagnostic_name="batch-tool-response-stop";
+    g4::Model model(reader,options);
+    const auto peer=model.generate(1,peer_prompt,4);
+    const std::array<g4::GenerationRequest,2> requests{{{1,peer_prompt,4},{0,tool_prompt,4}}};
+    const auto results=model.generate_batch(requests);
+    require(results[1].tokens==std::vector<uint32_t>{50} && results[1].stopped_eos,
+            "tool-response token must stop the tool session");
+    require(model.position(0)==tool_prompt.size(),"stopped token entered the tool session cache");
+    require(results[0].tokens==peer.tokens && results[0].tokens.size()==4 && !results[0].stopped_eos,
+            "peer generation changed after the tool session stopped");
+    require(model.position(1)==peer_prompt.size()+3,"peer cache position after tool stop");
+    std::cout<<"mixed_batch_tool_response_stop PASS\n";
 }
 void dump_failure(const g4::GgufReader& reader,g4::KvFormat format){
     auto root=std::filesystem::temp_directory_path()/("g4-batch-failure-"+std::to_string(getpid()));
@@ -121,7 +165,14 @@ int main(int argc,char** argv){try{
     const bool fast=argc>5 && std::string(argv[5])=="--fast";
     if(fast)g4::gpu::set_linear_backend(g4::gpu::LinearBackend::packed4);
     else if(argc>5 && std::string(argv[5])=="--wave32")g4::gpu::set_linear_backend(g4::gpu::LinearBackend::wave32);
-    if(argc>4)run(reader,uint32_t(std::stoul(argv[4])),format,fast);
-    else {for(uint32_t count:{1u,2u,4u})run(reader,count,format);dump_failure(reader,format);}
+    if(argc>4){
+        const auto count=uint32_t(std::stoul(argv[4]));
+        run(reader,count,format,fast);
+        if(count==2)tool_response_stop(reader,format,fast);
+    }else {
+        for(uint32_t count:{1u,2u,4u})run(reader,count,format);
+        tool_response_stop(reader,format,false);
+        dump_failure(reader,format);
+    }
     std::cout<<"real_model_batch PASS; performance=NOT_RUN\n";return 0;
 }catch(const std::exception& e){std::cerr<<"model_batch FAIL: "<<e.what()<<'\n';return 1;}}

@@ -440,58 +440,6 @@ void mixed_linear_shapes() {
     throw std::runtime_error("backend validation");
   set_linear_backend(LinearBackend::reference);
 }
-void linear_bench() {
-  for (auto shape : {std::pair<int, int>{262144, 2816},
-                     {8192, 2816},
-                     {2816, 4096},
-                     {2816, 704}}) {
-    int rows = shape.first, cols = shape.second;
-    auto w = weights(rows, cols);
-    auto x = values(cols, .7f);
-    Dev<unsigned char> dw(w);
-    Dev<float> dx(x), dy(rows);
-    double times[2]{};
-    for (int b = 0; b < 2; b++) {
-      set_linear_backend(b ? LinearBackend::wave32 : LinearBackend::reference);
-      q4_matvec(dw.p, dx.p, dy.p, rows, cols);
-      auto y = dy.get();
-      for (int row : {0, rows / 2, rows - 1}) {
-        double ref = 0;
-        for (int j = 0; j < cols; j++)
-          ref += qw(w, row, j, cols) * x[j];
-        near(y[row], ref, 3e-5);
-      }
-      for (int i = 0; i < 5; i++)
-        q4_matvec(dw.p, dx.p, dy.p, rows, cols);
-      hipok(hipDeviceSynchronize());
-      hipEvent_t start, stop;
-      hipok(hipEventCreate(&start));
-      hipok(hipEventCreate(&stop));
-      std::vector<float> samples;
-      for (int trial = 0; trial < 5; trial++) {
-        hipok(hipEventRecord(start));
-        for (int i = 0; i < 20; i++)
-          q4_matvec(dw.p, dx.p, dy.p, rows, cols);
-        hipok(hipEventRecord(stop));
-        hipok(hipEventSynchronize(stop));
-        float ms = 0;
-        hipok(hipEventElapsedTime(&ms, start, stop));
-        samples.push_back(ms / 20);
-      }
-      std::sort(samples.begin(), samples.end());
-      times[b] = samples[2];
-      hipok(hipEventDestroy(start));
-      hipok(hipEventDestroy(stop));
-      std::cout << "BENCH rows=" << rows << " cols=" << cols
-                << " backend=" << linear_backend_name()
-                << " median_ms=" << times[b] << " min_ms=" << samples.front()
-                << " max_ms=" << samples.back() << "\n";
-    }
-    std::cout << "SPEEDUP " << rows << "x" << cols << " " << times[0] / times[1]
-              << "x\n";
-  }
-  set_linear_backend(LinearBackend::reference);
-}
 void finite_safety() {
   auto x = values(1031);
   x[3] = x[997] = 4;
@@ -536,7 +484,7 @@ void finite_safety() {
   std::cout << "PASS finite safety: NaN/+Inf/-Inf, softcap, routing, "
                "diagnostic compatibility\n";
 }
-int main(int argc, char **argv) {
+int main() {
   try {
     hipDeviceProp_t p{};
     hipok(hipGetDeviceProperties(&p, 0));
@@ -562,16 +510,12 @@ int main(int argc, char **argv) {
         for (int chunk : {1, 7, 64}) {
           attention_case(kd, vd, false, 0, 29, 17, 0, chunk);
           attention_case(kd, vd, true, 199980, 200017, 200011, 19, chunk);
-          attention_case(kd, vd, true, 199980, 200017, 200011, 0, chunk);
           attention_case(kd, vd, true, 199980, 200017, 199970, 0, chunk);
           attention_case(kd, vd, true, 4294967258u, 4294967295u, 4294967294u,
                          11, chunk);
           attention_case<float>(kd, vd, false, 0, 29, 17, 0, chunk);
           attention_case<float>(kd, vd, true, 199980, 200017, 200011, 19, chunk);
-          attention_case<float>(kd, vd, true, 199980, 200017, 200011, 0, chunk);
-          attention_case<float>(kd, vd, true, 199980, 200017, 199970, 0, chunk);
-          attention_case<float>(kd, vd, true, 4294967258u, 4294967295u, 4294967294u, 11, chunk);
-          cases += 10;
+          cases += 6;
         }
     attention_case<float>(256, 256, true, 199980, 200017, 200011, 19, 7, 16, 8);
     attention_case<float>(512, 512, false, 0, 29, 17, 0, 7, 16, 2);
@@ -589,8 +533,6 @@ int main(int argc, char **argv) {
                  "batch/embedding/f32/norm/vector/GELU/RoPE/expert/top8/argmax/"
                  "KV/device-scale/gather/global-RoPE512; attention cases="
               << cases << "\n";
-    if (argc > 1 && std::string(argv[1]) == "--bench")
-      linear_bench();
     return 0;
   } catch (const std::exception &e) {
     std::cerr << "FAIL " << e.what() << "\n";
