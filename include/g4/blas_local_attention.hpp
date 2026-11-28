@@ -10,6 +10,7 @@ struct BlasLocalAttentionConfig {
     size_t blas_workspace_bytes = 8ull << 20;
     bool native_pv = true;
     bool native_qk = true;
+    bool online_softmax = false;
 };
 
 // Opt-in local prefill: Q/out[N,16,256], K/V[capacity,8,256], N=1..512.
@@ -41,6 +42,13 @@ private:
 };
 
 namespace detail {
+struct LocalLtState;
+struct LocalLtDeleter { void operator()(LocalLtState*) const noexcept; };
+using LocalLtPtr = std::unique_ptr<LocalLtState, LocalLtDeleter>;
+LocalLtPtr create_local_lt(size_t blas_workspace_bytes);
+void warmup_local_lt(LocalLtState* lt, void* scratch, size_t scratch_bytes,
+                     void* blas_ws, size_t blas_ws_bytes, hipStream_t stream);
+
 struct BlasLocalAttentionLayout {
     size_t q, k, v, scores, acc, blas, total;
     explicit BlasLocalAttentionLayout(const BlasLocalAttentionConfig& config);
@@ -55,10 +63,12 @@ struct BlasLocalAttentionLayout {
 void blas_local_attention(rocblas_handle handle, const BlasLocalAttentionConfig& config,
     void* scratch, size_t bytes, hipStream_t stream, const float* q,
     const __half* k, const __half* v, float* out, const PrefillAttention& a,
-    hipFunction_t native_pv = nullptr, hipFunction_t native_qk = nullptr);
+    hipFunction_t native_pv = nullptr, hipFunction_t native_qk = nullptr,
+    LocalLtState* lt = nullptr, void* lt_ws = nullptr, size_t lt_ws_bytes = 0);
 void blas_local_attention(rocblas_handle handle, const BlasLocalAttentionConfig& config,
     void* scratch, size_t bytes, hipStream_t stream, const float* q,
     const float* k, const float* v, float* out, const PrefillAttention& a,
-    hipFunction_t native_pv = nullptr, hipFunction_t native_qk = nullptr);
+    hipFunction_t native_pv = nullptr, hipFunction_t native_qk = nullptr,
+    LocalLtState* lt = nullptr, void* lt_ws = nullptr, size_t lt_ws_bytes = 0);
 } // namespace detail
 } // namespace g4::gpu
