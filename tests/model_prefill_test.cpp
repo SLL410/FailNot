@@ -11,7 +11,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
+#endif
 
 namespace {
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}

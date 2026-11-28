@@ -3,7 +3,12 @@
 #include "g4/kernels.hpp"
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>

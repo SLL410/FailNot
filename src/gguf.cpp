@@ -4,14 +4,24 @@
 #include <bit>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <type_traits>
 #include <unistd.h>
+#endif
 
 namespace g4 {
 namespace {
@@ -127,16 +137,50 @@ TypeLayout ggml_type_layout(std::uint32_t t) {
 
 struct GgufReader::Impl {
     std::filesystem::path path;
+#ifdef _WIN32
+    HANDLE file_handle = INVALID_HANDLE_VALUE;
+    HANDLE map_handle = nullptr;
+    void* mapping = nullptr;
+#else
     void* mapping = MAP_FAILED;
+#endif
     std::size_t size = 0;
     Metadata meta;
     std::vector<TensorInfo> tensors;
     std::map<std::string_view, std::size_t, std::less<>> tensor_index;
     std::uint64_t data_start = 0, payload_bytes = 0;
     std::uint32_t align = 32;
-    ~Impl() { if (mapping != MAP_FAILED) ::munmap(mapping, size); }
+    ~Impl() {
+#ifdef _WIN32
+        if (mapping) ::UnmapViewOfFile(mapping);
+        if (map_handle) ::CloseHandle(map_handle);
+        if (file_handle != INVALID_HANDLE_VALUE) ::CloseHandle(file_handle);
+#else
+        if (mapping != MAP_FAILED) ::munmap(mapping, size);
+#endif
+    }
     void load(const std::filesystem::path& p) {
         path = std::filesystem::absolute(p);
+#ifdef _WIN32
+        file_handle = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (file_handle == INVALID_HANDLE_VALUE)
+            fail("CreateFileW " + path.string() + ": win32 error " + std::to_string(::GetLastError()));
+        LARGE_INTEGER file_size{};
+        if (!::GetFileSizeEx(file_handle, &file_size))
+            fail("GetFileSizeEx: win32 error " + std::to_string(::GetLastError()));
+        if (file_size.QuadPart < 24 ||
+            static_cast<std::uintmax_t>(file_size.QuadPart) > std::numeric_limits<std::size_t>::max() ||
+            static_cast<std::uintmax_t>(file_size.QuadPart) > static_cast<std::uintmax_t>(PTRDIFF_MAX))
+            fail("invalid file size");
+        size = static_cast<std::size_t>(file_size.QuadPart);
+        map_handle = ::CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!map_handle)
+            fail("CreateFileMappingW: win32 error " + std::to_string(::GetLastError()));
+        mapping = ::MapViewOfFile(map_handle, FILE_MAP_READ, 0, 0, 0);
+        if (!mapping)
+            fail("MapViewOfFile: win32 error " + std::to_string(::GetLastError()));
+#else
         int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) fail("open " + path.string() + ": " + std::strerror(errno));
         struct stat st{};
@@ -153,6 +197,7 @@ struct GgufReader::Impl {
         int error = errno;
         ::close(fd);
         if (mapping == MAP_FAILED) fail("mmap: " + std::string(std::strerror(error)));
+#endif
         Cursor c{{static_cast<const std::byte*>(mapping), size}};
         if (c.read<std::uint32_t>() != 0x46554747) fail("invalid magic (only little-endian GGUF supported)");
         if (c.read<std::uint32_t>() != 3) fail("only GGUF v3 supported");

@@ -1,0 +1,67 @@
+name: Build Windows Portable Bundle (gfx1100)
+
+on:
+  workflow_dispatch:
+    inputs:
+      hip_sdk_url:
+        description: "AMD HIP SDK / ROCm Windows installer URL (optional override)"
+        required: false
+        default: "https://download.amd.com/developer/eula/rocm-hub/AMD-Software-PRO-Edition-24.Q4-WinSvr2022-For-HIP.exe"
+      hip_arch:
+        description: "Target AMDGPU architecture"
+        required: false
+        default: "gfx1100"
+  push:
+    branches:
+      - gemma4-26b-a4b-windows
+
+jobs:
+  build-win64-portable:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python and Ninja
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ninja and ROCm Windows SDK (if available)
+        shell: pwsh
+        run: |
+          pip install --upgrade pip ninja
+          # Attempt to detect preinstalled AMD HIP SDK; otherwise install ROCm Windows SDK wheel or installer.
+          $existing = Get-ChildItem -Path "C:\Program Files\AMD\ROCm" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($existing) {
+            echo "HIP_PATH=$($existing.FullName)" >> $env:GITHUB_ENV
+            Write-Host "Found existing HIP SDK: $($existing.FullName)"
+          } else {
+            Write-Host "Installing AMD HIP SDK from ${{ inputs.hip_sdk_url || 'https://download.amd.com/developer/eula/rocm-hub/AMD-Software-PRO-Edition-24.Q4-WinSvr2022-For-HIP.exe' }}..."
+            $url = "${{ inputs.hip_sdk_url }}"
+            if (-not $url) {
+              $url = "https://download.amd.com/developer/eula/rocm-hub/AMD-Software-PRO-Edition-24.Q4-WinSvr2022-For-HIP.exe"
+            }
+            $installer = "$env:TEMP\amd_hip_sdk.exe"
+            Invoke-WebRequest -Uri $url -OutFile $installer
+            Start-Process -FilePath $installer -ArgumentList "/S" -Wait
+            $installed = Get-ChildItem -Path "C:\Program Files\AMD\ROCm" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+            if (-not $installed) {
+              throw "AMD HIP SDK installation did not populate C:\Program Files\AMD\ROCm. Supply a valid hip_sdk_url input or build locally via scripts/build_windows_portable.ps1."
+            }
+            echo "HIP_PATH=$($installed.FullName)" >> $env:GITHUB_ENV
+          }
+
+      - name: Build and package Windows portable ZIP
+        shell: pwsh
+        run: |
+          $arch = "${{ inputs.hip_arch }}"
+          if (-not $arch) { $arch = "gfx1100" }
+          .\scripts\build_windows_portable.ps1 -HipPath "$env:HIP_PATH" -HipArch $arch
+
+      - name: Upload portable Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemma4-26b-a4b-win64-portable
+          path: dist/gemma4-26b-a4b-win64-portable.zip
+          retention-days: 30

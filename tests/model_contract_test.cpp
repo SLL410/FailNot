@@ -13,7 +13,12 @@
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
+#endif
 namespace {
 void require(bool b){if(!b)throw std::runtime_error("contract test failed");}
 template<class F>void rejects(F f){bool caught=false;try{f();}catch(const std::exception&){caught=true;}require(caught);}

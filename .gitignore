@@ -2,6 +2,7 @@
 vendor/
 build/
 build-*/
+dist/
 .codegraph/
 .rocprofv3/
 __pycache__/
