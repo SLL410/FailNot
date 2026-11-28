@@ -41,6 +41,14 @@ void fast_qkv_transform(const float *q, const float *k, const float *v,
                          const float *q_weight, const float *k_weight,
                          const DecodeQkv &a, const uint64_t *cache_offsets = nullptr,
                          hipStream_t stream = nullptr);
+// Decode rows share one allocation. Offsets are element counts in input
+// order, copied into kernel arguments during graph capture.
+struct DecodeCacheRows { uint64_t offsets[4]{}; };
+void fast_qkv_cache_batch(float *q, const float *k, const float *v, void *cache_k, void *cache_v,
+                          const uint32_t *positions, const float *tables,
+                          const float *q_weight, const float *k_weight,
+                          const DecodeQkv &shape, const DecodeCacheRows &rows,
+                          bool fp32, hipStream_t stream);
 // Compact in-place integration; typed APIs above also support separate outputs
 // and device cache offsets. fp32 selects the existing cache storage format.
 void fast_qkv_transform(float *q, float *k, float *v, void *cache_k, void *cache_v,

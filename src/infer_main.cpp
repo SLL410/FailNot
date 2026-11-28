@@ -15,7 +15,7 @@ std::string json_string(const std::string& s){
     return out+'"';
 }
 int main(int argc,char** argv){try{
-    std::string path,text,dump_prefix;bool text_given=false,chat=false;g4::ModelOptions options;std::vector<uint32_t> tokens;uint32_t output=16;bool inspect=false;
+    std::string path,text,dump_prefix;bool text_given=false,chat=false;g4::ModelOptions options;std::vector<uint32_t> tokens;uint32_t output=16;bool inspect=false,prefill_chunk_given=false;
     auto backend=g4::gpu::LinearBackend::reference;
     for(int i=1;i<argc;++i){std::string a=argv[i];
         auto value=[&](){if(++i>=argc)throw std::invalid_argument("missing value for "+a);return std::string(argv[i]);};
@@ -33,13 +33,14 @@ int main(int argc,char** argv){try{
             else if(b=="ggml")options.prefill_backend=g4::PrefillBackend::ggml;
             else throw std::invalid_argument("unsupported prefill backend: "+b);}
         else if(a=="--decode-graph")options.decode_graph=true;
+        else if(a=="--tiled-prefill-attention") options.tiled_prefill_attention=true;
         else if(a=="--fast-attention")options.fast_attention=true;
         else if(a=="--parallel-ffn")options.parallel_ffn=true;
         else if(a=="--fused-ffn-dag")options.fused_ffn_dag=true;
         else if(a=="--repack-global-output")options.repack_global_output=true;
         else if(a=="--local-attention-splits")options.local_attention_splits=number(value());
         else if(a=="--global-attention-splits")options.global_attention_splits=number(value());
-        else if(a=="--prefill-chunk")options.prefill_chunk=number(value());
+        else if(a=="--prefill-chunk"){options.prefill_chunk=number(value());prefill_chunk_given=true;}
         else if(a=="--prefill-passes")options.prefill_passes=number(value());
         else if(a=="--dump-dir"){options.dump_dir=value();}
         else if(a=="--dump-prefix"){dump_prefix=value();}
@@ -53,11 +54,19 @@ int main(int argc,char** argv){try{
         else if(a=="--help"){std::cout<<"--model PATH [--inspect] [--tokens 2,123 | --text TEXT [--chat-user]] [--max-output 16]\n"
             "[--context N --diagnostic NAME] [--sessions 1..4] [--dump-dir DIR | --dump-prefix PATH]\n"
             "[--kv-format f16|f32 (f32 requires --diagnostic NAME)] [--backend reference|wave32|packed4]\n"
-            "[--prefill-backend sequential|rocblas|wmma|ggml] [--prefill-chunk N (rocblas<=128, wmma/ggml<=512)]\n"
-            "[--prefill-passes 1..3 (ggml)] [--decode-graph] [--fast-attention] [--local-attention-splits 2..128] [--global-attention-splits 2..128] [--parallel-ffn | --fused-ffn-dag] [--repack-global-output]\n";return 0;}
+            "[--prefill-backend sequential|rocblas|wmma|ggml] [--prefill-chunk N (rocblas<=128, wmma<=1024, ggml<=1024)]\n"
+            "[--prefill-passes 1..3 (ggml)] [--decode-graph] [--fast-attention] [--tiled-prefill-attention] [--local-attention-splits 2..128] [--global-attention-splits 2..128] [--parallel-ffn | --fused-ffn-dag] [--repack-global-output]\n";return 0;}
         else throw std::invalid_argument("unsupported feature or option: "+a);
     }
+    if(options.prefill_backend==g4::PrefillBackend::ggml && !prefill_chunk_given)options.prefill_chunk=512;
     if(path.empty())throw std::invalid_argument("--model is required");
+    if(!dump_prefix.empty()){
+        if(!options.dump_dir.empty())throw std::invalid_argument("choose --dump-dir or --dump-prefix");
+        if(options.prefill_backend!=g4::PrefillBackend::sequential)
+            throw std::invalid_argument("--dump-prefix uses per-token decode; requires --prefill-backend sequential");
+        if(options.diagnostic_name.empty())throw std::invalid_argument("--dump-prefix requires --diagnostic");
+        if(options.sessions!=1)throw std::invalid_argument("reference dump requires one session");
+    }
     const std::string kv_format=options.kv_format==g4::KvFormat::f32?"f32":"f16";
     const std::string prefill_backend=options.prefill_backend==g4::PrefillBackend::ggml?"ggml":options.prefill_backend==g4::PrefillBackend::wmma?"wmma":options.prefill_backend==g4::PrefillBackend::rocblas?"rocblas":"sequential";
     g4::GgufReader reader(path);auto plan=g4::inspect_model(reader,options);
@@ -70,17 +79,15 @@ int main(int argc,char** argv){try{
         for(auto id:encoded){if(id<0)throw std::runtime_error("negative tokenizer ID");tokens.push_back(uint32_t(id));}}
     g4::validate_request(options.context,tokens,(!options.dump_dir.empty() || !dump_prefix.empty())?0:output);
     g4::gpu::set_linear_backend(backend);g4::Model model(reader,options);
-    std::cout<<"{\"kind\":\"backend_dispatch\",\"backend\":"<<json_string(g4::gpu::linear_backend_name())<<",\"kv_format\":"<<json_string(kv_format)<<",\"prefill_backend\":"<<json_string(prefill_backend)<<",\"prefill_chunk\":"<<options.prefill_chunk<<",\"prefill_passes\":"<<options.prefill_passes<<",\"decode_graph\":"<<(options.decode_graph?"true":"false")<<",\"fast_attention\":"<<(options.fast_attention?"true":"false")<<",\"local_attention_splits\":"<<options.local_attention_splits<<",\"global_attention_splits\":"<<options.global_attention_splits<<",\"parallel_ffn\":"<<(options.parallel_ffn?"true":"false")<<",\"fused_ffn_dag\":"<<(options.fused_ffn_dag?"true":"false")<<",\"repack_global_output\":"<<(options.repack_global_output?"true":"false")<<",\"diagnostic\":"<<json_string(options.diagnostic_name)<<"}\n";
+    std::cout<<"{\"kind\":\"backend_dispatch\",\"backend\":"<<json_string(g4::gpu::linear_backend_name())<<",\"kv_format\":"<<json_string(kv_format)<<",\"prefill_backend\":"<<json_string(prefill_backend)<<",\"prefill_chunk\":"<<options.prefill_chunk<<",\"prefill_passes\":"<<options.prefill_passes<<",\"decode_graph\":"<<(options.decode_graph?"true":"false")<<",\"fast_attention\":"<<(options.fast_attention?"true":"false")<<",\"tiled_prefill_attention\":"<<(options.tiled_prefill_attention?"true":"false")<<",\"local_attention_splits\":"<<options.local_attention_splits<<",\"global_attention_splits\":"<<options.global_attention_splits<<",\"parallel_ffn\":"<<(options.parallel_ffn?"true":"false")<<",\"fused_ffn_dag\":"<<(options.fused_ffn_dag?"true":"false")<<",\"repack_global_output\":"<<(options.repack_global_output?"true":"false")<<",\"diagnostic\":"<<json_string(options.diagnostic_name)<<"}\n";
     if(!options.dump_dir.empty()){
         model.reset(0);
         if(options.prefill_backend!=g4::PrefillBackend::sequential)model.prefill(0,tokens);
         else for(auto token:tokens)model.step(0,token);
-        std::cout<<"{\"kind\":\"diagnostic_layer_dump\",\"steps\":"<<tokens.size()<<",\"format\":\"little_endian_f32\",\"logits\":\"after_softcap\",\"intermediate_logits_computed\":"<<(options.prefill_backend==g4::PrefillBackend::sequential?"true":"false")<<",\"reference_gate\":\"NOT_RUN\"}\n";
+        std::cout<<"{\"kind\":\"diagnostic_layer_dump\",\"steps\":"<<tokens.size()<<",\"format\":\"little_endian_f32\",\"cache_readback_format\":"<<(options.kv_format==g4::KvFormat::f16?"\"little_endian_f16\"":"null")<<",\"logits\":\"after_softcap\",\"intermediate_logits_computed\":"<<(options.prefill_backend==g4::PrefillBackend::sequential?"true":"false")<<",\"reference_gate\":\"NOT_RUN\"}\n";
         return 0;
     }
     if(!dump_prefix.empty()){
-        if(options.diagnostic_name.empty())throw std::invalid_argument("--dump-prefix requires --diagnostic");
-        if(options.sessions!=1)throw std::invalid_argument("reference dump requires one session");
         model.reset(0);
         for(size_t i=0;i<tokens.size();++i){
             auto logits=model.forward_logits(0,tokens[i]);auto hidden=model.final_hidden();
@@ -93,10 +100,13 @@ int main(int argc,char** argv){try{
         std::cout<<"{\"kind\":\"diagnostic_reference_dump\",\"steps\":"<<tokens.size()<<",\"logits_format\":\"raw_f32_native_endian_262144\",\"hidden_format\":\"post_output_norm_f32_2816\",\"reference_gate\":\"NOT_RUN\"}\n";
         return 0;
     }
-    for(uint32_t s=0;s<options.sessions;++s){auto r=model.generate(s,tokens,output);
-        std::cout<<"{\"kind\":\"prototype_generation\",\"session\":"<<s<<",\"execution\":\"sequential_sessions\",\"prefill\":"<<json_string(prefill_backend=="ggml"?"layerwise_ggml_mmq_chunked":prefill_backend=="wmma"?"layerwise_hipblaslt_wmma_chunked":prefill_backend=="rocblas"?"layerwise_rocblas_chunked":"chunked_sequential_last_head")<<",\"draft_enabled\":false,\"tokenizer_reference\":\"NOT_RUN\",\"numerical_reference\":\"NOT_RUN\",\"capacity_target\":\"NOT_RUN\",\"prefill_seconds\":"<<r.prefill_seconds<<",\"decode_seconds\":"<<r.decode_seconds<<",\"decode_timed_steps\":"<<(r.tokens.empty()?0:r.tokens.size()-1)<<",\"tokens\":[";
+    std::vector<g4::GenerationRequest> requests;
+    for(uint32_t s=0;s<options.sessions;++s)requests.push_back({s,tokens,output});
+    const auto results=model.generate_batch(requests);
+    for(uint32_t s=0;s<options.sessions;++s){const auto& r=results[s];
+        std::cout<<"{\"kind\":\"prototype_generation\",\"session\":"<<s<<",\"execution\":"<<json_string(options.sessions>1?"batched_decode":"single_session")<<",\"prefill\":"<<json_string(prefill_backend=="ggml"?"layerwise_ggml_mmq_chunked":prefill_backend=="wmma"?"layerwise_hipblaslt_wmma_chunked":prefill_backend=="rocblas"?"layerwise_rocblas_chunked":"chunked_sequential_last_head")<<",\"draft_enabled\":false,\"tokenizer_reference\":\"NOT_RUN\",\"numerical_reference\":\"NOT_RUN\",\"capacity_target\":\"NOT_RUN\",\"prefill_seconds\":"<<r.prefill_seconds<<",\"decode_seconds\":"<<r.decode_seconds<<",\"decode_timed_steps\":"<<(r.tokens.empty()?0:r.tokens.size()-1)<<",\"tokens\":[";
         for(size_t i=0;i<r.tokens.size();++i){if(i)std::cout<<',';std::cout<<r.tokens[i];}std::cout<<"]";
-        if(tokenizer){std::vector<g4::TokenId> ids(r.tokens.begin(),r.tokens.end());std::cout<<",\"text\":"<<json_string(tokenizer->decode(ids));}
+        if(tokenizer){std::vector<g4::TokenId> ids(r.tokens.begin(),r.tokens.end());std::cout<<",\"text\":"<<json_string(tokenizer->decode(ids,g4::DecodePolicy::tool_calls));}
         std::cout<<"}\n";
     }return 0;
 }catch(const std::exception& e){std::cerr<<"g4_infer: "<<e.what()<<'\n';return 1;}}

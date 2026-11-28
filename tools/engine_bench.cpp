@@ -71,13 +71,18 @@ struct Options {
     std::string execution="round_robin_unbatched";
     std::string prefill_backend="sequential";
     std::string kv_format="f16";
+    std::vector<std::string> prompt_files;
+    std::string prompt_dir, dump_output;
     uint32_t native_prefill_chunk=128;
     int prefill_passes=3;
     uint32_t concurrency=4, prompt=128, generated=16, repetitions=5, warmup=1, context=200000;
     uint32_t chunk=512;
+    bool chat_user=false;
+    bool check_prompts_only=false;
     bool ignore_eos=false;
     bool decode_graph=false;
     bool fast_attention=false;
+    bool tiled_prefill_attention=false;
     bool parallel_ffn=false;
     bool fused_ffn_dag=false;
     bool repack_global_output=false;
@@ -88,26 +93,32 @@ struct Options {
 void help() {
     std::cout<<"--model PATH [--concurrency 1..4] [--prompt-tokens N] [--generated-tokens N]\n"
         "[--repetitions 5] [--warmup 1] [--output PATH] [--backend reference|wave32|packed4]\n"
+        "[--prompt-file PATH (repeat concurrency times) | --prompt-dir DIR] [--chat-user] [--dump-output DIR] [--check-prompts-only]\n"
         "[--ignore-eos] [--prefill-chunk N] [--context N --diagnostic NAME]\n"
         "[--execution round_robin_unbatched|batched_decode]\n"
-        "[--prefill-backend sequential|rocblas|wmma|ggml] [--native-prefill-chunk N (rocblas<=128, wmma/ggml<=512)]\n"
-        "[--prefill-passes 1..3 (ggml)] [--decode-graph] [--fast-attention] [--local-attention-splits 2..128] [--global-attention-splits 2..128] [--parallel-ffn | --fused-ffn-dag]\n"
+        "[--prefill-backend sequential|rocblas|wmma|ggml] [--native-prefill-chunk N (rocblas<=128, wmma<=1024, ggml<=1024)]\n"
+        "[--prefill-passes 1..3 (ggml)] [--decode-graph] [--fast-attention] [--tiled-prefill-attention] [--local-attention-splits 2..128] [--global-attention-splits 2..128] [--parallel-ffn | --fused-ffn-dag]\n"
         "[--repack-global-output] [--rows-per-wave 1|2|4]\n"
         "[--kv-format f16|f32 (f32 requires --diagnostic)]\n"
         "[--model-sha256 EXPECTED] [--sources-hash HASH]\n";
 }
 Options parse(int argc,char** argv) {
-    Options o;
+    Options o;bool native_chunk_given=false,scheduler_chunk_given=false;
     for(int i=1;i<argc;++i) {
         std::string a=argv[i];
         auto value=[&]() { if(++i==argc) throw std::invalid_argument("missing value: "+a); return std::string(argv[i]); };
         if(a=="--model") o.model=value();
         else if(a=="--output") o.output=value();
+        else if(a=="--prompt-file") o.prompt_files.push_back(value());
+        else if(a=="--prompt-dir") o.prompt_dir=value();
+        else if(a=="--dump-output") o.dump_output=value();
+        else if(a=="--chat-user") o.chat_user=true;
+        else if(a=="--check-prompts-only") o.check_prompts_only=true;
         else if(a=="--backend") o.backend=value();
         else if(a=="--execution") o.execution=value();
         else if(a=="--prefill-backend") o.prefill_backend=value();
         else if(a=="--kv-format") o.kv_format=value();
-        else if(a=="--native-prefill-chunk") o.native_prefill_chunk=number(value());
+        else if(a=="--native-prefill-chunk"){o.native_prefill_chunk=number(value());native_chunk_given=true;}
         else if(a=="--prefill-passes")o.prefill_passes=number(value());
         else if(a=="--diagnostic") o.diagnostic=value();
         else if(a=="--model-sha256") o.expected_sha=value();
@@ -118,9 +129,10 @@ Options parse(int argc,char** argv) {
         else if(a=="--repetitions") o.repetitions=number(value());
         else if(a=="--warmup") o.warmup=number(value());
         else if(a=="--context") o.context=number(value());
-        else if(a=="--prefill-chunk") o.chunk=number(value());
+        else if(a=="--prefill-chunk"){o.chunk=number(value());scheduler_chunk_given=true;}
         else if(a=="--ignore-eos") o.ignore_eos=true;
         else if(a=="--decode-graph") o.decode_graph=true;
+        else if(a=="--tiled-prefill-attention") o.tiled_prefill_attention=true;
         else if(a=="--fast-attention") o.fast_attention=true;
         else if(a=="--parallel-ffn") o.parallel_ffn=true;
         else if(a=="--fused-ffn-dag") o.fused_ffn_dag=true;
@@ -130,24 +142,93 @@ Options parse(int argc,char** argv) {
         else if(a=="--global-attention-splits")o.global_attention_splits=number(value());
         else throw std::invalid_argument("unsupported option: "+a);
     }
+    if(o.prefill_backend=="ggml" && !native_chunk_given)o.native_prefill_chunk=512;
+    if(o.prefill_backend=="ggml" && !scheduler_chunk_given)o.chunk=std::max(o.chunk,o.native_prefill_chunk);
     if(o.model.empty() || o.concurrency<1 || o.concurrency>4 || !o.prompt || !o.generated || !o.chunk)
         throw std::invalid_argument("model and positive token counts required; concurrency must be 1..4");
-    if(o.repetitions!=5 || o.warmup!=1) throw std::invalid_argument("exactly five trials and one full warmup required");
+    if(!o.prompt_files.empty() && !o.prompt_dir.empty())
+        throw std::invalid_argument("choose either --prompt-file or --prompt-dir");
+    if(o.chat_user && o.prompt_files.empty() && o.prompt_dir.empty())
+        throw std::invalid_argument("--chat-user requires --prompt-file or --prompt-dir");
+    const bool standard_trials=(o.repetitions==5 && o.warmup==1);
+    const bool single_diag=(!o.diagnostic.empty() && o.repetitions==1 && o.warmup<=1);
+    if(!standard_trials && !single_diag)
+        throw std::invalid_argument("five trials + one warmup required (or --repetitions 1 --warmup 0|1 with --diagnostic)");
     if(!o.context || o.context>200000 || uint64_t(o.prompt)+o.generated+1>o.context)
         throw std::invalid_argument("prompt + generated + prime must fit context <= 200000");
     if(o.context!=200000 && o.diagnostic.empty()) throw std::invalid_argument("reduced context requires --diagnostic NAME");
     if(o.backend!="reference" && o.backend!="wave32" && o.backend!="packed4") throw std::invalid_argument("invalid backend");
     if(o.execution!="round_robin_unbatched" && o.execution!="batched_decode")
         throw std::invalid_argument("invalid execution mode");
-    if((o.prefill_backend!="sequential" && o.prefill_backend!="rocblas" && o.prefill_backend!="wmma" && o.prefill_backend!="ggml") || !o.native_prefill_chunk || o.native_prefill_chunk>((o.prefill_backend=="wmma" || o.prefill_backend=="ggml")?512u:128u))
+    if((o.prefill_backend!="sequential" && o.prefill_backend!="rocblas" && o.prefill_backend!="wmma" && o.prefill_backend!="ggml") || !o.native_prefill_chunk || o.native_prefill_chunk>(o.prefill_backend=="ggml"?1024u:o.prefill_backend=="wmma"?1024u:128u))
         throw std::invalid_argument("invalid prefill backend or chunk size");
     if(o.kv_format!="f16" && o.kv_format!="f32")throw std::invalid_argument("invalid KV format");
     if(!o.expected_sha.empty() && (o.expected_sha.size()!=64 || o.expected_sha.find_first_not_of("0123456789abcdef")!=std::string::npos))
         throw std::invalid_argument("expected SHA256 must be 64 lowercase hex digits");
     return o;
 }
-std::vector<std::vector<uint32_t>> prompts(const g4::Tokenizer& tokenizer,const Options& o) {
-    std::vector<std::vector<uint32_t>> result;
+struct PromptBundle {
+    std::vector<std::vector<uint32_t>> tokens;
+    std::vector<std::string> source_sha256;
+    std::string workload;
+};
+std::string read_text_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if(!in) throw std::runtime_error("cannot open prompt file: "+path);
+    std::ostringstream ss; ss<<in.rdbuf();
+    if(!in && !in.eof()) throw std::runtime_error("failed reading prompt file: "+path);
+    return ss.str();
+}
+std::vector<std::string> resolve_prompt_paths(const Options& o) {
+    if(!o.prompt_files.empty()) {
+        if(o.prompt_files.size()!=o.concurrency)
+            throw std::invalid_argument("--prompt-file count must equal --concurrency");
+        return o.prompt_files;
+    }
+    std::vector<std::string> files;
+    for(const auto& entry:std::filesystem::directory_iterator(o.prompt_dir)) {
+        if(!entry.is_regular_file()) continue;
+        const auto ext=entry.path().extension().string();
+        if(ext==".txt") files.push_back(entry.path().string());
+    }
+    std::sort(files.begin(),files.end());
+    if(files.size()<o.concurrency)
+        throw std::invalid_argument("--prompt-dir has fewer .txt files than --concurrency");
+    files.resize(o.concurrency);
+    return files;
+}
+PromptBundle load_prompts(const g4::Tokenizer& tokenizer,const Options& o) {
+    PromptBundle bundle;
+    if(!o.prompt_files.empty() || !o.prompt_dir.empty()) {
+        const auto paths=resolve_prompt_paths(o);
+        bool all_exact=true;
+        for(const auto& path:paths) {
+            const std::string text=read_text_file(path);
+            if(text.empty()) throw std::runtime_error("empty prompt file: "+path);
+            auto ids=o.chat_user ? tokenizer.encode_chat_user(text) : tokenizer.encode(text);
+            if(o.check_prompts_only) {
+                std::cout<<"{\"kind\":\"prompt_check\",\"file\":"; g4::json_string(std::cout,path);
+                std::cout<<",\"tokens\":"<<ids.size()<<",\"expected\":"<<o.prompt
+                    <<",\"chat_user\":"<<(o.chat_user?"true":"false")
+                    <<",\"exact_match\":"<<(ids.size()==o.prompt?"true":"false")<<"}\n";
+                if(ids.size()!=o.prompt) all_exact=false;
+                continue;
+            }
+            if(ids.size()!=o.prompt)
+                throw std::invalid_argument("prompt file "+path+" tokenized to "+std::to_string(ids.size())+
+                    " tokens, expected exact --prompt-tokens "+std::to_string(o.prompt));
+            std::vector<uint32_t> p; p.reserve(ids.size());
+            for(auto id:ids) { if(id<0) throw std::runtime_error("negative prompt token ID"); p.push_back(static_cast<uint32_t>(id)); }
+            if(std::find(bundle.tokens.begin(),bundle.tokens.end(),p)!=bundle.tokens.end())
+                throw std::runtime_error("prompt files are not distinct");
+            bundle.tokens.push_back(std::move(p));
+            bundle.source_sha256.push_back(sha256(path));
+        }
+        if(o.check_prompts_only && !all_exact)
+            throw std::invalid_argument("one or more prompt files did not match --prompt-tokens");
+        bundle.workload=o.chat_user?"prompt_files_chat_user_v1":"prompt_files_raw_v1";
+        return bundle;
+    }
     for(uint32_t s=0;s<o.concurrency;++s) {
         const std::string prefix="Independent session "+std::to_string(s+1)+". ";
         const std::string fixture="The morning light falls across the quiet library. A reader opens a book and considers how rivers connect distant towns. Clear notes preserve observations for another day. ";
@@ -162,10 +243,11 @@ std::vector<std::vector<uint32_t>> prompts(const g4::Tokenizer& tokenizer,const 
         }
         std::vector<uint32_t> p; p.reserve(ids.size());
         for(auto id:ids) { if(id<0) throw std::runtime_error("negative fixture token ID"); p.push_back(static_cast<uint32_t>(id)); }
-        if(std::find(result.begin(),result.end(),p)!=result.end()) throw std::runtime_error("tokenized prompts are not distinct");
-        result.push_back(std::move(p));
+        if(std::find(bundle.tokens.begin(),bundle.tokens.end(),p)!=bundle.tokens.end()) throw std::runtime_error("tokenized prompts are not distinct");
+        bundle.tokens.push_back(std::move(p));
     }
-    return result;
+    bundle.workload="synthetic_repeated_natural_language_token_fixture_v1";
+    return bundle;
 }
 struct Session {
     g4::SessionHandle handle;
@@ -173,8 +255,10 @@ struct Session {
     uint64_t prefilled{}, prefill_calls{};
     double prefill_engine{}, ttft{};
     bool eos=false;
+    int64_t first_stop_step=-1;
     Time last{}, finished{};
     std::vector<double> itl, prefill_round_seconds;
+    std::vector<uint32_t> generated_tokens;
 };
 struct Trial {
     std::vector<Session> sessions;
@@ -183,7 +267,7 @@ struct Trial {
     size_t active_admitted{}, active_decode{}, active_final{}, pages_final{};
     Memory before{}, after{};
 };
-Trial run(g4::Model& model,const Options& o,const std::vector<std::vector<uint32_t>>& input,bool warmup) {
+Trial run(g4::Model& model,const Options& o,const std::vector<std::vector<uint32_t>>& input,bool warmup,bool record_output=false) {
     g4::SchedulerConfig cfg;
     cfg.max_active_sessions=o.concurrency; cfg.max_queued_sessions=0; cfg.context_limit=o.context;
     cfg.prefill_chunk_tokens=o.chunk; cfg.prefill_budget_tokens=uint64_t(o.chunk)*o.concurrency;
@@ -193,6 +277,7 @@ Trial run(g4::Model& model,const Options& o,const std::vector<std::vector<uint32
     for(uint32_t s=0;s<o.concurrency;++s) {
         model.reset(s);
         if(model.position(s)!=0) throw std::runtime_error("reset did not clear position");
+        if(record_output) t.sessions[s].generated_tokens.reserve(size_t(o.generated)+1);
         // The prime is a real generated token even though timing excludes it.
         t.sessions[s].handle=scheduler.submit({o.prompt,uint64_t(o.generated)+1,false,{}});
         slots.emplace(t.sessions[s].handle.slot,s);
@@ -218,7 +303,12 @@ Trial run(g4::Model& model,const Options& o,const std::vector<std::vector<uint32
             state.prefill_engine+=elapsed; state.prefill_round_seconds.push_back(elapsed); ++state.prefill_calls;
             state.prefilled+=w.tokens;
             if(model.position(s)!=state.prefilled) throw std::runtime_error("prefill position mismatch");
-            if(state.prefilled==o.prompt) { state.ttft=seconds(start,end); state.eos=model.is_stop(state.next); }
+            if(state.prefilled==o.prompt) {
+                state.ttft=seconds(start,end);
+                state.eos=model.is_stop(state.next);
+                if(state.eos && state.first_stop_step<0) state.first_stop_step=0;
+                if(record_output) state.generated_tokens.push_back(state.next);
+            }
             completed.push_back(w.session);
         }
         if(completed.empty()) throw std::runtime_error("prefill made no progress");
@@ -275,8 +365,10 @@ Trial run(g4::Model& model,const Options& o,const std::vector<std::vector<uint32
             const auto end=o.execution=="batched_decode"?batch_end:Clock::now();
             state.itl.push_back(seconds(state.last,end)); state.last=state.finished=end;
             ++state.completed; ++t.tokens;
+            if(record_output) state.generated_tokens.push_back(state.next);
             if(model.position(s)!=uint64_t(o.prompt)+state.completed) throw std::runtime_error("decode position mismatch");
             state.eos=model.is_stop(state.next);
+            if(state.eos && state.first_stop_step<0) state.first_stop_step=static_cast<int64_t>(state.completed);
             completed.push_back(w.session);
             if(state.eos && !o.ignore_eos && !warmup) eos.push_back(w.session);
         }
@@ -286,6 +378,30 @@ Trial run(g4::Model& model,const Options& o,const std::vector<std::vector<uint32
     t.active_final=scheduler.active_sessions(); scheduler.collect(fence); t.pages_final=scheduler.free_pages();
     if(t.pages_final!=cfg.page_count) throw std::runtime_error("metadata pages were not released");
     t.after=memory(); return t;
+}
+void write_outputs(const g4::Tokenizer& tokenizer,const Trial& t,const std::string& dir) {
+    std::filesystem::create_directories(dir);
+    for(size_t i=0;i<t.sessions.size();++i) {
+        const auto& s=t.sessions[i];
+        std::vector<g4::TokenId> ids; ids.reserve(s.generated_tokens.size());
+        for(auto tok:s.generated_tokens) ids.push_back(static_cast<g4::TokenId>(tok));
+        const std::string text=tokenizer.decode(ids,g4::DecodePolicy::text);
+        const auto txt_path=std::filesystem::path(dir)/("session_"+std::to_string(i)+".txt");
+        std::ofstream txt(txt_path,std::ios::binary|std::ios::trunc);
+        if(!txt.write(text.data(),static_cast<std::streamsize>(text.size())))
+            throw std::runtime_error("failed writing decoded output: "+txt_path.string());
+        const auto json_path=std::filesystem::path(dir)/("session_"+std::to_string(i)+".json");
+        std::ofstream js(json_path,std::ios::out|std::ios::trunc);
+        js<<"{\"session\":"<<i<<",\"prefilled_tokens\":"<<s.prefilled
+            <<",\"actual_decode_tokens\":"<<s.completed
+            <<",\"generated_including_prime\":"<<s.generated_tokens.size()
+            <<",\"first_stop_step\":"<<s.first_stop_step
+            <<",\"last_successor_is_stop\":"<<(s.eos?"true":"false")
+            <<",\"tokens\":[";
+        for(size_t k=0;k<s.generated_tokens.size();++k) { if(k) js<<','; js<<s.generated_tokens[k]; }
+        js<<"]}\n";
+        if(!js) throw std::runtime_error("failed writing token output: "+json_path.string());
+    }
 }
 void array(std::ostream& out,const std::vector<double>& v) {
     out<<'['; for(size_t i=0;i<v.size();++i) { if(i) out<<','; out<<v[i]; } out<<']';
@@ -312,6 +428,7 @@ void emit(std::ostream& out,const Trial& t,const Options& o,uint32_t index) {
             <<",\"prefill_engine_seconds\":"<<s.prefill_engine<<",\"prefill_call_seconds\":";
         array(out,s.prefill_round_seconds);
         out<<",\"actual_decode_tokens\":"<<s.completed<<",\"final_position\":"<<s.prefilled+s.completed
+            <<",\"first_stop_step\":"<<s.first_stop_step
             <<",\"last_successor_is_stop\":"<<(s.eos?"true":"false")<<",\"tpot_seconds\":";
         const double elapsed=std::accumulate(s.itl.begin(),s.itl.end(),0.0);
         if(s.completed) out<<elapsed/s.completed; else out<<"null";
@@ -335,13 +452,20 @@ int main(int argc,char** argv) {
             if(!file) throw std::runtime_error("cannot open output: "+o.output);
             output=&file;
         }
+        if(!o.dump_output.empty()) {
+            if(std::filesystem::weakly_canonical(o.dump_output)==std::filesystem::weakly_canonical(o.model))
+                throw std::invalid_argument("dump-output aliases model checkpoint");
+        }
         auto& out=*output; out<<std::setprecision(17);
+        g4::GgufReader reader(o.model); g4::Tokenizer tokenizer(reader); auto bundle=load_prompts(tokenizer,o);
+        if(o.check_prompts_only) return 0;
         const auto hash=sha256(o.model);
         if(!o.expected_sha.empty() && o.expected_sha!=hash) throw std::runtime_error("model SHA256 mismatch: actual "+hash);
-        g4::GgufReader reader(o.model); g4::Tokenizer tokenizer(reader); auto input=prompts(tokenizer,o);
+        const auto& input=bundle.tokens;
         g4::ModelOptions mo; mo.context=o.context; mo.sessions=o.concurrency; mo.diagnostic_name=o.diagnostic;
         mo.prefill_backend=o.prefill_backend=="ggml"?g4::PrefillBackend::ggml:o.prefill_backend=="wmma"?g4::PrefillBackend::wmma:o.prefill_backend=="rocblas"?g4::PrefillBackend::rocblas:g4::PrefillBackend::sequential;
         mo.prefill_chunk=o.native_prefill_chunk;
+        mo.tiled_prefill_attention=o.tiled_prefill_attention;
         mo.prefill_passes=o.prefill_passes;
         mo.decode_graph=o.decode_graph;mo.fast_attention=o.fast_attention;mo.parallel_ffn=o.parallel_ffn;mo.decode_rows_per_wave=o.rows_per_wave;
         mo.repack_global_output=o.repack_global_output;
@@ -365,6 +489,7 @@ int main(int argc,char** argv) {
         out<<",\"prefill_passes\":"<<o.prefill_passes;
         out<<",\"decode_graph\":"<<(o.decode_graph?"true":"false");
         out<<",\"fast_attention\":"<<(o.fast_attention?"true":"false");
+        out<<",\"tiled_prefill_attention\":"<<(o.tiled_prefill_attention?"true":"false");
         out<<",\"parallel_ffn\":"<<(o.parallel_ffn?"true":"false");
         out<<",\"fused_ffn_dag\":"<<(o.fused_ffn_dag?"true":"false");
         out<<",\"repack_global_output\":"<<(o.repack_global_output?"true":"false");
@@ -374,9 +499,16 @@ int main(int argc,char** argv) {
         out<<",\"device\":"; g4::json_string(out,prop.name);
         out<<",\"device_index\":"<<device<<",\"context\":"<<o.context<<",\"resident_sessions\":"<<o.concurrency
             <<",\"prompt_tokens_per_session\":"<<o.prompt<<",\"requested_decode_steps_per_session\":"<<o.generated
-            <<",\"repetitions\":5,\"warmup_runs\":1,\"warmup_ignores_eos_to_cover_all_shapes\":true"
+            <<",\"repetitions\":"<<o.repetitions<<",\"warmup_runs\":"<<o.warmup
+            <<",\"acceptance_eligible\":"<<((o.repetitions==5 && o.warmup==1)?"true":"false")
+            <<",\"warmup_ignores_eos_to_cover_all_shapes\":true"
             <<",\"prefill_chunk_tokens\":"<<o.chunk<<",\"eos_suppressed\":"<<(o.ignore_eos?"true":"false")
-            <<",\"execution\":\""<<o.execution<<"\",\"workload\":\"synthetic_repeated_natural_language_token_fixture_v1\""
+            <<",\"chat_user\":"<<(o.chat_user?"true":"false")
+            <<",\"dump_output_enabled\":"<<(!o.dump_output.empty()?"true":"false")
+            <<",\"execution\":\""<<o.execution<<"\",\"workload\":"; g4::json_string(out,bundle.workload);
+        out<<",\"prompt_source_sha256\":[";
+        for(size_t i=0;i<bundle.source_sha256.size();++i) { if(i) out<<','; g4::json_string(out,bundle.source_sha256[i]); }
+        out<<"]"
             <<",\"quality_claim\":false,\"service_claim\":false,\"draft_enabled\":false"
             <<",\"prime_tokens_per_session\":1,\"prime_in_decode_count\":false"
             <<",\"prefill_throughput_scope\":\"all_prompt_tokens_including_BOS_no_padding_prime_is_output_not_input\""
@@ -388,26 +520,50 @@ int main(int argc,char** argv) {
             <<",\"capacity_target\":\"NOT_RUN\",\"speed_target\":\"NOT_RUN\""
             <<",\"required_device_bytes_estimate\":"<<inspection.total_bytes()<<",\"device_total_bytes\":"<<before.total
             <<",\"device_free_before_load\":"<<before.free<<"}\n"; out.flush();
-        g4::Model model(reader,mo); const auto loaded=memory();
-        auto warmup=run(model,o,input,true);
-        for(const auto& session:warmup.sessions)
-            if(session.completed!=o.generated) throw std::runtime_error("incomplete full-shape warmup");
-        size_t min_free=std::min({before.free,loaded.free,warmup.before.free,warmup.after.free});
+        const auto load_start=Clock::now();
+        g4::Model model(reader,mo);
+        const double model_load_seconds=seconds(load_start,Clock::now());
+        const auto loaded=memory();
+        size_t min_free=std::min(before.free,loaded.free);
+        if(o.warmup>0) {
+            auto warmup=run(model,o,input,true,false);
+            for(const auto& session:warmup.sessions)
+                if(session.completed!=o.generated) throw std::runtime_error("incomplete full-shape warmup");
+            out<<"{\"kind\":\"engine_cold_trial\",\"trial\":0,\"model_load_seconds\":"<<model_load_seconds
+                <<",\"actual_timed_decode_tokens\":"<<warmup.tokens
+                <<",\"decode_seconds\":"<<warmup.decode_wall<<",\"aggregate_decode_tokens_per_second\":";
+            ratio(out,static_cast<double>(warmup.tokens),warmup.decode_wall);
+            out<<",\"prefill_new_nonpadding_tokens\":"<<uint64_t(o.prompt)*o.concurrency
+                <<",\"prefill_seconds\":"<<warmup.prefill_wall<<",\"prefill_engine_seconds\":"<<warmup.prefill_engine
+                <<",\"prefill_tokens_per_second\":"; ratio(out,double(o.prompt)*o.concurrency,warmup.prefill_wall);
+            out<<",\"engine_seconds\":"<<warmup.engine_wall<<",\"sessions\":[";
+            for(size_t i=0;i<warmup.sessions.size();++i) {
+                const auto& s=warmup.sessions[i]; if(i) out<<',';
+                out<<"{\"gpu_session\":"<<i<<",\"prefilled_tokens\":"<<s.prefilled
+                    <<",\"ttft_seconds\":"<<s.ttft<<",\"actual_decode_tokens\":"<<s.completed
+                    <<",\"first_stop_step\":"<<s.first_stop_step
+                    <<",\"itl_seconds\":"; array(out,s.itl); out<<'}';
+            }
+            out<<"]}\n"; out.flush(); if(!out) throw std::runtime_error("JSONL cold trial write failed");
+            min_free=std::min({min_free,warmup.before.free,warmup.after.free});
+        }
         double total_seconds=0; uint64_t total_tokens=0;
         for(uint32_t i=1;i<=o.repetitions;++i) {
-            auto t=run(model,o,input,false); emit(out,t,o,i);
+            const bool record_out=!o.dump_output.empty() && i==o.repetitions;
+            auto t=run(model,o,input,false,record_out); emit(out,t,o,i);
+            if(record_out) write_outputs(tokenizer,t,o.dump_output);
             total_seconds+=t.decode_wall; total_tokens+=t.tokens;
             min_free=std::min({min_free,t.before.free,t.after.free});
         }
         const auto after=memory(); min_free=std::min(min_free,after.free);
-        out<<"{\"kind\":\"engine_benchmark_summary\",\"completed_trials\":5,\"actual_timed_decode_tokens\":"<<total_tokens
+        out<<"{\"kind\":\"engine_benchmark_summary\",\"completed_trials\":"<<o.repetitions<<",\"actual_timed_decode_tokens\":"<<total_tokens
             <<",\"total_decode_seconds\":"<<total_seconds<<",\"weighted_decode_tokens_per_second\":";
         ratio(out,static_cast<double>(total_tokens),total_seconds);
         out<<",\"device_free_after_load\":"<<loaded.free<<",\"device_free_after_trials\":"<<after.free
             <<",\"device_used_max_endpoint_sample_bytes\":"<<before.total-min_free
             <<",\"device_allocation_delta_load_bytes\":";
         if(before.free>=loaded.free) out<<before.free-loaded.free; else out<<"null";
-        out<<",\"memory_is_true_peak\":false,\"warmup_complete\":true,\"cache_reuse\":false"
+        out<<",\"memory_is_true_peak\":false,\"warmup_complete\":"<<(o.warmup>0?"true":"false")<<",\"cache_reuse\":false"
             <<",\"tokenizer_reference\":\"NOT_RUN\",\"numerical_reference\":\"NOT_RUN\""
             <<",\"capacity_target\":\"NOT_RUN\",\"speed_target\":\"NOT_RUN\"}\n";
         out.flush(); if(!out) throw std::runtime_error("JSONL output write failed");

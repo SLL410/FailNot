@@ -87,6 +87,65 @@ template<class Fn> float timed(Fn fn,hipStream_t stream,int iterations) {
     float ms=0;check(hipEventElapsedTime(&ms,start.e,end.e));return ms/iterations;
 }
 float median(std::array<float,5> values) {std::sort(values.begin(),values.end());return values[2];}
+void bench_cached_routes(const Fixture& fixture,int iterations) {
+    require(fixture.grouped && !tile_choice && !half_weights,"cached-route benchmark requires packed grouped inputs");
+    GpuFixture g(fixture);g.prepare();
+    auto enqueue=[&](bool candidate) {
+        cached_routes=candidate;g.enqueue(Q4WmmaPrecision::exact_weight_half);
+    };
+    enqueue(false);require(g.flags()==0,"baseline WMMA status failed");
+    const auto baseline_output=g.read();
+    const Metrics ref_metrics=verify(fixture,baseline_output,Q4WmmaPrecision::exact_weight_half);
+    enqueue(true);require(g.flags()==0,"cached-route status failed");
+    const auto candidate_output=g.read();
+    const Metrics metrics=verify(fixture,candidate_output,Q4WmmaPrecision::exact_weight_half);
+    require(std::memcmp(baseline_output.data(),candidate_output.data(),candidate_output.size()*4)==0,
+            "cached-route benchmark output differs from baseline");
+    for (int i=0;i<10;++i) {enqueue(false);enqueue(true);}
+    check(hipStreamSynchronize(g.stream));
+    std::array<float,5> reference{},candidate{},reference_total{},candidate_total{};
+    for (int trial=0;trial<5;++trial) {
+        auto a=[&] {
+            reference[trial]=timed([&]{enqueue(false);},g.stream,iterations);
+            reference_total[trial]=timed([&]{g.prepare();enqueue(false);},g.stream,iterations);
+        };
+        auto b=[&] {
+            candidate[trial]=timed([&]{enqueue(true);},g.stream,iterations);
+            candidate_total[trial]=timed([&]{g.prepare();enqueue(true);},g.stream,iterations);
+        };
+        if (trial&1) {b();a();} else {a();b();}
+        require(g.flags()==0,"device status changed during A/B timing");
+    }
+    enqueue(true);require(g.flags()==0,"post-timing cached-route status failed");
+    (void)verify(fixture,g.read(),Q4WmmaPrecision::exact_weight_half);
+    const float ref=median(reference_total),total=median(candidate_total);
+    int wins=0;
+    for (int i=0;i<5;++i) wins+=candidate_total[i]<reference_total[i];
+    // Reject noise-sized changes; down intentionally executes the same kernel.
+    const bool improved=!fixture.routed && wins>=4 && total<ref*.98f;
+    std::cout<<std::setprecision(9)
+        <<"{\"evidence\":\"synthetic_kernel_only\",\"candidate\":\"exact_cached_routes\",\"baseline\":\"exact_bounded32\",\"mode\":\""
+        <<(fixture.routed?"down":"gate_up")<<"\",\"implementation\":\""
+        <<(fixture.routed?"retained_bounded32":"cached_input_rows")<<"\",\"N\":"<<fixture.n<<",\"M\":"<<fixture.m
+        <<",\"K\":"<<fixture.k<<",\"experts\":"<<fixture.experts<<",\"trials\":5,\"iterations\":"<<iterations
+        <<",\"baseline_kernel_ms\":"<<median(reference)<<",\"candidate_kernel_ms\":"<<median(candidate)
+        <<",\"baseline_route_plus_kernel_ms\":"<<ref<<",\"candidate_route_plus_kernel_ms\":"<<total
+        <<",\"speedup\":"<<ref/total<<",\"baseline_relative_l2\":"<<ref_metrics.relative_l2
+        <<",\"relative_l2\":"<<metrics.relative_l2<<",\"max_abs\":"<<metrics.max_abs
+        <<",\"scaled_max\":"<<metrics.scaled_max<<",\"checked\":"<<metrics.checked
+        <<",\"bitwise_baseline\":true"
+        <<",\"paired_wins\":"<<wins
+        <<",\"candidate_gate\":\""<<(fixture.routed?"RETAINED_BASELINE":
+            improved?"IMPROVED":"NOT_IMPROVED")<<"\"";
+    auto array=[&](const char* name,const std::array<float,5>& values) {
+        std::cout<<",\""<<name<<"\":[";
+        for (int i=0;i<5;++i) {if (i) std::cout<<',';std::cout<<values[i];}
+        std::cout<<']';
+    };
+    array("baseline_kernel_trials_ms",reference);array("candidate_kernel_trials_ms",candidate);
+    array("baseline_trials_ms",reference_total);array("candidate_trials_ms",candidate_total);
+    std::cout<<",\"model_gate\":\"NOT_RUN\",\"speed_targets\":\"NOT_RUN\"}\n";
+}
 void bench(const Fixture& fixture,Q4WmmaPrecision precision,int iterations) {
     GpuFixture g(fixture);Baseline baseline(g);g.prepare();
     baseline.enqueue();check(hipStreamSynchronize(g.stream));
@@ -128,11 +187,12 @@ void bench(const Fixture& fixture,Q4WmmaPrecision precision,int iterations) {
 } // namespace
 int main(int argc,char** argv) {
     try {
-        bool run=false,all=false;int n=128,iterations=5;
+        bool run=false,all=false,compare_cached_routes=false;int n=128,iterations=5;
         Q4WmmaPrecision precision=Q4WmmaPrecision::dual_half;
         for (int i=1;i<argc;++i) {
             const std::string arg=argv[i];
             if (arg=="--run-gpu") run=true;
+            else if (arg=="--cached-routes-ab") {compare_cached_routes=true;precision=Q4WmmaPrecision::exact_weight_half;}
             else if (arg=="--all") all=true;
             else if (arg=="--fp16") precision=Q4WmmaPrecision::fp16;
             else if (arg=="--exact-weight-half") precision=Q4WmmaPrecision::exact_weight_half;
@@ -142,10 +202,12 @@ int main(int argc,char** argv) {
             else if (arg=="--half-weights") half_weights=true;
             else if (arg=="--tokens" && i+1<argc) n=std::stoi(argv[++i]);
             else if (arg=="--iterations" && i+1<argc) iterations=std::stoi(argv[++i]);
-            else throw std::invalid_argument("usage: prefill_wmma_bench --run-gpu [--tokens 128|512] [--iterations 5] [--fp16] [--all]");
+            else throw std::invalid_argument("usage: prefill_wmma_bench --run-gpu [--tokens 128|512] [--iterations 5] [--fp16] [--all] [--cached-routes-ab]");
         }
         require(n>0 && n<=512 && iterations>0 && iterations<=100,"invalid benchmark bound");
         if (!run) {std::cout<<"GPU=NOT_RUN; pass --run-gpu only after the GPU slot is granted\n";return 0;}
+        require(!compare_cached_routes || (!all && !tile_choice && !half_weights &&
+                precision==Q4WmmaPrecision::exact_weight_half),"invalid cached-route A/B combination");
         auto run_case=[&](Fixture f) {
             if (precision==Q4WmmaPrecision::exact_weight_half) {
                 for (size_t b=0;b<f.w.size();b+=18) {
@@ -153,7 +215,8 @@ int main(int argc,char** argv) {
                     f.w[b]=bits&255;f.w[b+1]=bits>>8;
                 }
             }
-            bench(f,precision,iterations);
+            if (compare_cached_routes) bench_cached_routes(f,iterations);
+            else bench(f,precision,iterations);
         };
         run_case(Fixture(n,1408,2816,128,8,true,false));
         run_case(Fixture(n,2816,704,128,8,true,true));

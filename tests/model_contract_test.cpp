@@ -72,7 +72,7 @@ void prefill_contract(g4::Model& model){
     const std::array<uint32_t,3> prefix{2,100,101};
     model.reset(0);model.reset(1);
     require(model.position(0)==0 && model.position(1)==0);
-    require(model.is_stop(1) && model.is_stop(106));
+    require(model.is_stop(1) && model.is_stop(50) && model.is_stop(106));
     require(!model.is_stop(2) && !model.is_stop(262144));
 
     model.step(0,prefix[0]);auto expected=model.step(0,prefix[1]);

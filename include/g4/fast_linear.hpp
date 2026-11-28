@@ -100,9 +100,79 @@ void fast_q4_down_router(const void* down_w, const float* down_x, float* down_y,
 void fast_q4_down_router_ordered(const void* down_w, const float* down_x,
                                   float* down_y, int down_rows, int down_cols,
                                   const float* router_w, const float* router_x,
-                                  float* router_y, int router_rows, int router_cols,
-                                  int batch = 1, size_t down_stride = 0,
+                                  float* router_y, int router_rows,
+                                  int router_cols, int batch = 1,
+                                  size_t down_stride = 0,
                                   size_t router_stride = 0, hipStream_t stream = nullptr);
+
+// Phase 2b fused entrypoint: one launch for dense Q4 FFN down, F32 router
+// projection (router_rows==128), and hierarchical wave32 top-8 routing sort.
+// sync_counter is a 4-byte device uint32_t initialized to 0 once by caller;
+// the last finishing router CTA resets it to 0 before exit (safe for graph
+// replay). router_y[batch,128], ids[batch,8], route_weights[batch,8] are
+// disjoint device outputs. Preserves bitwise parity with
+// fast_q4_down_router_ordered followed by top8_batch_sort_candidate(variant=1).
+void fast_q4_down_router_top8(const void* down_w, const float* down_x,
+                              float* down_y, int down_rows, int down_cols,
+                              const float* router_w, const float* router_x,
+                              float* router_y, int32_t* ids,
+                              float* route_weights, uint32_t* sync_counter,
+                              int router_rows, int router_cols, int batch = 1,
+                              size_t down_stride = 0, size_t router_stride = 0,
+                              hipStream_t stream = nullptr);
+
+// Wave 4b fused F32 router projection (128 x cols) + hierarchical wave32 top-8
+// sort for batch 1..4 (used by G4_PARALLEL_DENSE where dense down runs on
+// dense_stream). Reads router_w ONCE across all batch tokens (128 CTAs x 256
+// threads); sync_counter is 1 self-resetting uint32_t (HIP Graph safe).
+// Preserves bitwise parity with f32_matvec_batch + top8_batch_sort_candidate(1).
+void fast_f32_router_top8(const float* router_w, const float* router_x,
+                          float* router_y, int32_t* ids, float* route_weights,
+                          uint32_t* sync_counter, int router_rows,
+                          int router_cols, int batch = 1,
+                          size_t router_stride = 0,
+                          hipStream_t stream = nullptr);
+
+// Phase 2b fused entrypoint: one launch for QKV Q4 projections plus
+// QK-RMSNorm, NeoX RoPE, and FP16/FP32 KV cache scatter across batch 1..4.
+// head_counters points to 32 zero-initialized device uint32_t counters (self-
+// resetting per head, safe for graph replay). tmp_k/tmp_v hold intermediate
+// raw K/V [batch,kv_heads,head_dim] (tmp_v may be null when value_from_key).
+// Preserves bitwise parity with fast_q4_multi_project + fast_qkv_cache_batch.
+struct FastQ4QkvFusedParams {
+    int batch = 1;
+    int query_heads = 16;
+    int kv_heads = 8;
+    int head_dim = 256;
+    int cols = 2816;
+    uint32_t capacity = 0;
+    bool ring = false;
+    bool value_from_key = false;
+    bool kv_fp32 = false;
+    float eps = 1e-6f;
+    uint64_t cache_row_offsets[4]{};
+};
+void fast_q4_qkv_transform_fused(
+    const void* q_w, const void* k_w, const void* v_w, const float* x,
+    float* out_q, float* tmp_k, float* tmp_v, void* cache_k, void* cache_v,
+    const uint32_t* positions, const float* rope_tables,
+    const float* q_norm_weight, const float* k_norm_weight,
+    uint32_t* head_counters, const FastQ4QkvFusedParams& params,
+    hipStream_t stream = nullptr);
+
+// Phase 2c fused entrypoint: one launch for Attn Output Proj (rows==2816,
+// cols multiple of 32) plus H2816 post_attention_norm_three in the last CTA.
+// sync_counter is a 4-byte zero-initialized device uint32_t (self-resetting).
+// att_in may alias router_out, residual may alias residual_out, and
+// tmp_att_raw may alias moe_out (all phases separated by device fence).
+// Preserves bitwise parity with fast_q4_matvec + fast_post_attention_norm_three.
+void fast_q4_attn_out_post_norm(
+    const void* out_w, const float* att_in, float* tmp_att_raw,
+    int cols, const float* residual, const float* post_weight,
+    const float* dense_weight, const float* moe_weight,
+    const float* router_scale, float* residual_out, float* dense_out,
+    float* moe_out, float* router_out, uint32_t* sync_counter,
+    int batch, float eps, float router_scalar, hipStream_t stream = nullptr);
 
 // Opt-in C1 DAG fusion. All pointers are device pointers; buffers are disjoint.
 // First stage: dense GELU(gate)*up from x[cols], independently F32 router from

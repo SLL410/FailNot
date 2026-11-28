@@ -18,10 +18,11 @@ struct ModelOptions {
     std::string dump_dir;
     KvFormat kv_format = KvFormat::f16;
     PrefillBackend prefill_backend = PrefillBackend::sequential;
-    uint32_t prefill_chunk = 128; // rocBLAS <=128; WMMA <=512.
+    uint32_t prefill_chunk = 128; // rocBLAS <=128; WMMA <=1024; GGML <=1024 (opt-in).
     int prefill_passes = 3;
     bool decode_graph = false;
     bool fast_attention = false;
+    bool tiled_prefill_attention = false;
     bool parallel_ffn = false;
     bool fused_ffn_dag = false;
     bool repack_global_output = false;
@@ -36,12 +37,18 @@ struct ModelInspection {
     uint64_t total_bytes() const;
     uint32_t context = 0, sessions = 0;
 };
-// Inspection validates the checkpoint without touching a GPU or allocating weights/KV.
+// Host inspection returns the minimum admitted plan. Model::inspection() includes
+// a second prefill lane when the device can hold it in addition to the reserve.
 ModelInspection inspect_model(const GgufReader&, const ModelOptions& = {});
 void require_memory(const ModelInspection&, uint64_t available_bytes);
 void validate_request(uint32_t context, std::span<const uint32_t> prompt, uint32_t max_output);
 struct DecodeInput {
     uint32_t session, token;
+};
+struct GenerationRequest {
+    uint32_t session;
+    std::span<const uint32_t> prompt;
+    uint32_t max_output;
 };
 struct GenerationResult {
     std::vector<uint32_t> tokens;
@@ -85,6 +92,8 @@ public:
     // advance position and require reset before reusing possibly overwritten KV.
     uint32_t prefill(uint32_t session, std::span<const uint32_t> tokens);
     // Resets the session; the final returned output token has not yet entered KV.
+    // Reset and prefill each requested session, then decode active rows together.
+    std::vector<GenerationResult> generate_batch(std::span<const GenerationRequest> requests);
     GenerationResult generate(uint32_t session, std::span<const uint32_t> prompt,
                               uint32_t max_output);
     // Diagnostic readback; logits are raw, before the monotonic final softcap.

@@ -503,10 +503,146 @@ void bench_launch256(const char* name, std::array<int, 3> rows, int count, int c
         std::cout << "]}\n" << std::flush;
     }
 }
+void bench_c4(const char* name, std::array<int,3> rows, int count, int cols,
+              bool activation=false, int batch=4) {
+    const int total=rows[0]+rows[1]+rows[2];
+    Fixture f(total,cols,batch,1,1,cols);
+    if(activation)for(auto& v:f.x)v*=0.25f;
+    const size_t bytes=f.w.size();
+    const int copies=int(((256ull<<20)+bytes-1)/bytes);
+    const size_t elements=size_t(activation?rows[0]:total)*batch;
+    Buffer w(bytes*copies),x(f.x.size()*4),y((size_t(total)*batch+2)*4);
+    for(int phase=0;phase<copies;++phase)
+        check(hipMemcpy(static_cast<unsigned char*>(w.p)+bytes*phase,
+                        f.w.data(),bytes,hipMemcpyHostToDevice));
+    check(hipMemcpy(x.p,f.x.data(),f.x.size()*4,hipMemcpyHostToDevice));
+    Capture res;
+    const auto launch=[&](int mode,int phase){
+        auto* weights=static_cast<unsigned char*>(w.p)+bytes*phase;
+        if(count==1){
+            if(mode)g4::gpu::fast_q4_matvec(weights,x.f(),y.f()+1,rows[0],cols,
+                batch,nullptr,1,cols,1,res.stream);
+            else g4::gpu::detail::fast_q4_matvec_c4_reference(weights,x.f(),y.f()+1,
+                rows[0],cols,batch,cols,res.stream);
+        }else if(activation){
+            auto* up=weights+size_t(rows[0])*(cols/32)*18;
+            if(mode)g4::gpu::fast_q4_gate_up(weights,up,x.f(),y.f()+1,
+                rows[0],cols,batch,cols,res.stream);
+            else g4::gpu::detail::fast_q4_gate_up_c4_reference(weights,up,x.f(),y.f()+1,
+                rows[0],cols,batch,cols,res.stream);
+        }else{
+            std::array<g4::gpu::FastQ4Projection,3> p{};
+            size_t wb=0,out=1;
+            for(int i=0;i<count;++i){
+                p[i]={weights+wb,y.f()+out,rows[i]};
+                wb+=size_t(rows[i])*(cols/32)*18;out+=size_t(rows[i])*batch;
+            }
+            if(mode)g4::gpu::fast_q4_multi_project(p.data(),count,x.f(),cols,batch,cols,res.stream);
+            else g4::gpu::detail::fast_q4_multi_project_c4_reference(p.data(),count,
+                x.f(),cols,batch,cols,res.stream);
+        }
+    };
+    std::vector<float> base(size_t(total)*batch+2,-12345.25f),got(base.size());
+    check(hipMemcpy(y.p,base.data(),base.size()*4,hipMemcpyHostToDevice));
+    launch(0,0);check(hipStreamSynchronize(res.stream));
+    check(hipMemcpy(base.data(),y.p,base.size()*4,hipMemcpyDeviceToHost));
+    double cpu_error=0;
+    int source_row=0;size_t output=1;
+    for(int p=0;p<(activation?1:count);++p){
+        const std::array<int,7> sample{0,1,rows[p]/7,rows[p]/3,rows[p]/2,rows[p]-2,rows[p]-1};
+        for(int b=0;b<batch;++b)for(int r:sample){
+            double ref=f.reference(b,source_row+r);
+            if(activation){
+                const float a=float(ref),u=float(f.reference(b,rows[0]+r));
+                ref=0.5f*a*(1+std::tanh(0.7978845608028654f*(a+0.044715f*a*a*a)))*u;
+            }
+            double err=std::abs(base[output+size_t(b)*rows[p]+r]-ref);
+            expect(std::isfinite(ref)&&err<=1e-3,"C4 benchmark CPU subset");
+            cpu_error=std::max(cpu_error,err);
+        }
+        source_row+=rows[p];output+=size_t(rows[p])*batch;
+    }
+    for(int phase=0;phase<copies;++phase){
+        std::fill(got.begin(),got.end(),-12345.25f);
+        check(hipMemcpy(y.p,got.data(),got.size()*4,hipMemcpyHostToDevice));
+        launch(1,phase);check(hipStreamSynchronize(res.stream));
+        check(hipMemcpy(got.data(),y.p,got.size()*4,hipMemcpyDeviceToHost));
+        expect(std::memcmp(base.data(),got.data(),base.size()*4)==0,"C4 benchmark all-output bits");
+        expect(got.front()==-12345.25f&&got[elements+1]==-12345.25f,"C4 benchmark guards");
+    }
+    std::cout<<"c4_shape_correctness=PASS shape="<<name<<" batch="<<batch
+             <<" all_outputs_bitwise=PASS cpu_subset_max_abs="<<cpu_error<<'\n'<<std::flush;
+    for(int mode=0;mode<2;++mode){
+        check(hipStreamBeginCapture(res.stream,hipStreamCaptureModeThreadLocal));
+        for(int phase=0;phase<copies;++phase)launch(mode,phase);
+        check(hipStreamEndCapture(res.stream,&res.graph[mode]));
+        check(hipGraphInstantiate(&res.exec[mode],res.graph[mode],nullptr,nullptr,0));
+    }
+    float elapsed=0;int warm=0;
+    check(hipEventRecord(res.start,res.stream));
+    do{
+        for(int mode=0;mode<2;++mode)check(hipGraphLaunch(res.exec[mode],res.stream));
+        ++warm;check(hipEventRecord(res.stop,res.stream));check(hipEventSynchronize(res.stop));
+        check(hipEventElapsedTime(&elapsed,res.start,res.stop));
+    }while(elapsed<20);
+    constexpr int iterations=5;
+    std::array<std::array<double,5>,2> samples{};
+    for(int trial=0;trial<5;++trial)for(int order=0;order<2;++order){
+        const int mode=(trial+order)%2;
+        check(hipEventRecord(res.start,res.stream));
+        for(int i=0;i<iterations;++i)check(hipGraphLaunch(res.exec[mode],res.stream));
+        check(hipEventRecord(res.stop,res.stream));check(hipEventSynchronize(res.stop));
+        float ms=0;check(hipEventElapsedTime(&ms,res.start,res.stop));
+        expect(std::isfinite(ms)&&ms>0,"C4 event timing");
+        samples[mode][trial]=double(ms)/iterations/copies;
+    }
+    auto baseline=samples[0];std::sort(baseline.begin(),baseline.end());
+    for(int mode=0;mode<2;++mode){
+        auto sorted=samples[mode];std::sort(sorted.begin(),sorted.end());
+        std::cout<<std::setprecision(12)<<"{\"kind\":\"synthetic_q4_c4\",\"shape\":\""<<name
+            <<"\",\"backend\":\""<<(mode?"c4_candidate":"pre_c4_batch_grid")
+            <<"\",\"batch\":"<<batch<<",\"rows\":["<<rows[0]<<','<<rows[1]<<','<<rows[2]
+            <<"],\"cols\":"<<cols<<",\"copies\":"<<copies
+            <<",\"physical_weight_working_set_bytes\":"<<bytes*copies
+            <<",\"trials\":5,\"iterations_per_copy\":"<<iterations
+            <<",\"warmup_graph_pairs\":"<<warm<<",\"median_ms\":"<<sorted[2]
+            <<",\"speedup\":"<<baseline[2]/sorted[2]
+            <<",\"sample_max_over_min\":"<<sorted[4]/sorted[0]
+            <<",\"all_outputs_bitwise\":\"PASS\",\"cpu_subset_max_abs\":"<<cpu_error
+            <<",\"cache_policy\":\"physical_weight_rotation_min256MiB\""
+            <<",\"timing\":\"hip_gpu_events_graph\",\"hardware_counters\":\"NOT_RUN\""
+            <<",\"model_speed_claim\":false,\"samples_ms\":[";
+        for(int i=0;i<5;++i)std::cout<<(i?",":"")<<samples[mode][i];
+        std::cout<<"]}\n"<<std::flush;
+    }
+}
+
+void c4_bench_suite() {
+    hipDeviceProp_t props{};int device=0;
+    check(hipGetDevice(&device));check(hipGetDeviceProperties(&props,device));
+    expect(props.warpSize==32,"requires wave32");
+    c4_tests();
+    bench_c4("outputhead",{262144,0,0},1,2816);
+    bench_c4("projection4096",{4096,0,0},1,2816);
+    bench_c4("attention_out",{2816,0,0},1,4096);
+    bench_c4("shared_down",{2816,0,0},1,2112);
+    bench_c4("local_qkv",{4096,2048,2048},3,2816);
+    bench_c4("global_qk",{8192,1024,0},2,2816);
+    bench_c4("shared_gate_up",{2112,2112,0},2,2816,true);
+    for(int b:{1,2}){
+        bench_c4("projection4096",{4096,0,0},1,2816,false,b);
+        bench_c4("local_qkv",{4096,2048,2048},3,2816,false,b);
+        bench_c4("shared_gate_up",{2112,2112,0},2,2816,true,b);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--c4-reuse") == 0) {
+            c4_bench_suite(); return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--launch256") == 0) {
             hipDeviceProp_t props{}; int device = 0;
             check(hipGetDevice(&device)); check(hipGetDeviceProperties(&props, device));
@@ -526,7 +662,7 @@ int main(int argc, char** argv) {
             if (arg == "--help") {
                 std::cout << "Usage: fast_linear_bench [--shape NAME|small|all] [--tokens 1|2|4] "
                     "[--variant packed4|rows2|rows4|all|fdot2|repack] [--iterations N] "
-                    "[--warmup N] [--warmup-ms N] [--direct] [--fusion]\n";
+                    "[--warmup N] [--warmup-ms N] [--direct] [--fusion] | --c4-reuse\n";
                 return 0;
             }
             if (arg == "--direct") { direct = true; continue; }

@@ -29,13 +29,19 @@ __device__ __forceinline__ float ordered_inverse(float sum, int dim, float eps,
 template<class S> __device__ __forceinline__ S storage(float x) { return S(x); }
 template<> __device__ __forceinline__ __half storage(float x) { return __float2half_rn(x); }
 
-template<class S, int D, bool SharedValue>
+__device__ __forceinline__ size_t cache_offset(const uint64_t *offsets, int row, size_t stride) {
+  return offsets ? size_t(offsets[row]) : size_t(row) * stride;
+}
+__device__ __forceinline__ size_t cache_offset(const DecodeCacheRows &rows, int row, size_t) {
+  return rows.offsets[row];
+}
+template<class S, int D, bool SharedValue, class Offsets>
 __global__ __launch_bounds__(256) void transform(
     const float *q, const float *k, const float *v, float *out_q, float *out_k,
     float *out_v, S *__restrict__ cache_k, S *__restrict__ cache_v,
     const uint32_t *__restrict__ positions, const float *__restrict__ tables,
     const float *__restrict__ qw, const float *__restrict__ kw,
-    const uint64_t *__restrict__ offsets, int query_heads, int kv_heads,
+    Offsets offsets, int query_heads, int kv_heads,
     int dim, uint32_t capacity, bool ring, float eps) {
   __shared__ float partial[threads], normalized[D];
   const int t = threadIdx.x, group = blockIdx.x, row = blockIdx.y;
@@ -60,7 +66,7 @@ __global__ __launch_bounds__(256) void transform(
   if (!query) {
     p = positions[row]; resident = ring || p < capacity;
     const uint32_t slot = ring ? p % capacity : p;
-    const size_t offset = offsets ? size_t(offsets[row]) : size_t(row) * capacity * kv_heads * D;
+    const size_t offset = cache_offset(offsets, row, size_t(capacity) * kv_heads * D);
     cache_base = offset + (size_t(slot) * kv_heads + head) * D;
   }
   if (!query && !key) {
@@ -103,11 +109,11 @@ __global__ __launch_bounds__(256) void transform(
     }
   }
 }
-template<class S, int D>
+template<class S, int D, class Offsets>
 void dispatch(const float *q, const float *k, const float *v, float *oq, float *ok,
               float *ov, S *ck, S *cv, const uint32_t *p, const float *tables,
               const float *qw, const float *kw, const DecodeQkv &a,
-              const uint64_t *offsets, hipStream_t stream) {
+              Offsets offsets, hipStream_t stream) {
   const dim3 grid(a.query_heads + a.kv_heads * (a.value_from_key ? 1 : 2), a.batch);
   if (a.value_from_key)
     transform<S, D, true><<<grid, threads, 0, stream>>>(q, k, v, oq, ok, ov, ck, cv, p,
@@ -115,11 +121,11 @@ void dispatch(const float *q, const float *k, const float *v, float *oq, float *
   else transform<S, D, false><<<grid, threads, 0, stream>>>(q, k, v, oq, ok, ov, ck, cv, p,
         tables, qw, kw, offsets, a.query_heads, a.kv_heads, a.head_dim, a.capacity, a.ring, a.eps);
 }
-template<class S>
+template<class S, class Offsets>
 void run(const float *q, const float *k, const float *v, float *oq, float *ok,
          float *ov, S *ck, S *cv, const uint32_t *p, const float *tables,
          const float *qw, const float *kw, const DecodeQkv &a,
-         const uint64_t *offsets, hipStream_t stream) {
+         Offsets offsets, hipStream_t stream) {
   require(a.batch > 0 && a.batch <= 512 && a.query_heads > 0 && a.query_heads <= 64 &&
       a.kv_heads > 0 && a.kv_heads <= a.query_heads && a.query_heads % a.kv_heads == 0 &&
       (a.head_dim == 256 || a.head_dim == 512) && a.capacity &&
@@ -156,8 +162,21 @@ void fast_qkv_transform(float *q, float *k, float *v, void *ck, void *cv,
   DecodeQkv a; a.batch = batch; a.query_heads = qh; a.kv_heads = kh;
   a.head_dim = dim; a.capacity = capacity; a.ring = ring; a.value_from_key = shared;
   if (fp32) run(q, k, v, q, k, v, static_cast<float *>(ck), static_cast<float *>(cv),
-                p, tables, qw, kw, a, nullptr, stream);
+                p, tables, qw, kw, a, static_cast<const uint64_t*>(nullptr), stream);
   else run(q, k, v, q, k, v, static_cast<__half *>(ck), static_cast<__half *>(cv),
-           p, tables, qw, kw, a, nullptr, stream);
+           p, tables, qw, kw, a, static_cast<const uint64_t*>(nullptr), stream);
+}
+void fast_qkv_cache_batch(float *q, const float *k, const float *v, void *cache_k, void *cache_v,
+                          const uint32_t *positions, const float *tables,
+                          const float *q_weight, const float *k_weight,
+                          const DecodeQkv &shape, const DecodeCacheRows &rows,
+                          bool fp32, hipStream_t stream) {
+  require(shape.batch >= 1 && shape.batch <= 4, "QKV cache: expected one to four sessions");
+  if (fp32)
+    run(q, k, v, q, nullptr, nullptr, static_cast<float *>(cache_k), static_cast<float *>(cache_v),
+        positions, tables, q_weight, k_weight, shape, rows, stream);
+  else
+    run(q, k, v, q, nullptr, nullptr, static_cast<__half *>(cache_k), static_cast<__half *>(cache_v),
+        positions, tables, q_weight, k_weight, shape, rows, stream);
 }
 } // namespace g4::gpu

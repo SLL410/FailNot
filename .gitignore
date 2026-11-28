@@ -9,6 +9,7 @@ __pycache__/
 *.egg-info/
 .venv/
 reports/quality/**/*.f32
+reports/quality/**/*.f16
 reports/profiles/*.pftrace
 reports/profiles/*.db
 reports/profiles/**/*_trace.csv

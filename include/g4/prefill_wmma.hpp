@@ -31,7 +31,7 @@ struct Q4WmmaOptions {
     Q4WmmaExpertTile tile = Q4WmmaExpertTile::validated32;
 };
 struct Q4WmmaRouteShape {
-    int tokens = 0;  // 1..512
+    int tokens = 0;  // 1..512; grouped_fragments supports up to 1024
     int experts = 0; // 1..256
     int top_k = 8;   // 1..8; duplicate IDs are supported.
 };
@@ -77,6 +77,17 @@ void q4_wmma_grouped(const void* weights, const float* x, float* y,
                      void* workspace, size_t bytes, Q4WmmaRouteShape shape,
                      Q4WmmaOptions options = {}, hipStream_t stream = nullptr);
 
+// Optional exact-weight 32x32 grouped candidate. Hoists activation row pointers
+// into CTA-local LDS once per tile. Same packed weights, routes, status, output
+// layout, activation split and bounded 32-K FP32 reduction as q4_wmma_grouped
+// with exact_weight_half. Hoisting applies to shared inputs (gate/up); routed
+// inputs (down) use the retained kernel. No expansion, allocation or extra
+// caller workspace. Check numerical status before accepting output.
+void q4_wmma_grouped_exact_cached_routes(const void* weights, const float* x, float* y,
+                                        int rows, int cols, bool routed_input,
+                                        void* workspace, size_t bytes, Q4WmmaRouteShape shape,
+                                        uint32_t* status = nullptr, hipStream_t stream = nullptr);
+
 // Explicit exact-weight grouped candidates; the original entry points keep
 // their validated 32x32 tile. Both candidates use two activation terms and
 // bound FP32 WMMA accumulation to 32 K values before an ordinary FP32 sum.
@@ -95,5 +106,26 @@ void q4_wmma_grouped_exact_tiled(const void* weights, const float* x, float* y,
                                 bool half_weights, void* workspace, size_t bytes,
                                 Q4WmmaRouteShape shape, Q4WmmaExpertTile choice,
                                 uint32_t* status = nullptr, hipStream_t stream = nullptr);
+
+// Caller-owned workspace includes routes and two activation halves in WMMA
+// fragment order. Allocate the larger size when reusing it for gate/up and down.
+size_t q4_wmma_routed_fragment_bytes(int cols, bool routed_input, Q4WmmaRouteShape shape);
+// Same inputs, outputs and exact-weight status contract as q4_wmma_grouped.
+// Pass device ids[tokens,top_k] to build routes and clear workspace status.
+// Pass nullptr to reuse routes in the same workspace with the same shape.
+// Workspace is 256-byte aligned; other buffers must be disjoint. An optional
+// external status remains sticky and must be checked along with workspace status
+// (q4_wmma_route_status). Calls sharing a workspace must be stream-ordered.
+void q4_wmma_grouped_fragments(const void* weights, const float* x, float* y,
+    int rows, int cols, bool routed_input, const int32_t* ids, void* workspace,
+    size_t bytes, Q4WmmaRouteShape shape, uint32_t* status = nullptr,
+    hipStream_t stream = nullptr, bool skip_lo = false);
+
+// Opt-in 3-slice 16-K exact-flush FP16 WMMA grouped MoE GEMM (X = X0 + X1/256 + X2/65536,
+// exact FP16 Q4_0 weights, tokens 1..1024). Builds routes when ids != nullptr.
+void q4_wmma_grouped_3slice(const void* weights, const float* x, float* y,
+    int rows, int cols, bool routed_input, const int32_t* ids, void* workspace,
+    size_t bytes, Q4WmmaRouteShape shape, uint32_t* status = nullptr,
+    hipStream_t stream = nullptr);
 
 } // namespace g4::gpu

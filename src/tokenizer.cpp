@@ -25,6 +25,32 @@ namespace g4 {
 namespace {
 [[noreturn]] void fail(const std::string& s) { throw std::runtime_error("Tokenizer: " + s); }
 constexpr std::string_view space = "\xe2\x96\x81";
+bool tool_token(std::string_view s) {
+    return s=="<|tool_call>" || s=="<tool_call|>" ||
+           s=="<|tool_response>" || s=="<tool_response|>" || s=="<|\"|>";
+}
+std::string valid_utf8(std::string_view s) {
+    std::string out;
+    for(std::size_t p=0;p<s.size();) {
+        const auto b=static_cast<unsigned char>(s[p]);
+        const std::size_t n=b<0x80?1:b>=0xc2 && b<=0xdf?2:
+                            b>=0xe0 && b<=0xef?3:b>=0xf0 && b<=0xf4?4:0;
+        if(!n) {out+="\xef\xbf\xbd";++p;continue;}
+        std::size_t k=1;
+        for(;k<n && p+k<s.size();++k) {
+            const auto c=static_cast<unsigned char>(s[p+k]);
+            if(c<0x80 || c>0xbf || (k==1 &&
+               ((b==0xe0 && c<0xa0) || (b==0xed && c>0x9f) ||
+                (b==0xf0 && c<0x90) || (b==0xf4 && c>0x8f)))) break;
+        }
+        // Consume only the valid prefix of a malformed sequence, preserving
+        // the following character and replacing a truncated prefix once.
+        if(k==n) out.append(s.substr(p,n));
+        else out+="\xef\xbf\xbd";
+        p+=k;
+    }
+    return out;
+}
 std::uint64_t pair_key(TokenId a, TokenId b) {
     return (std::uint64_t(std::uint32_t(a)) << 32) | std::uint32_t(b);
 }
@@ -202,7 +228,17 @@ std::string Tokenizer::token_piece(TokenId id,bool skip) const {
     return out;
 }
 std::string Tokenizer::decode(std::span<const TokenId> ids,bool skip) const {
-    std::string out;for(auto id:ids) out+=token_piece(id,skip);return out;
+    return decode(ids,skip?DecodePolicy::text:DecodePolicy::all_special);
+}
+std::string Tokenizer::decode(std::span<const TokenId> ids,DecodePolicy policy) const {
+    std::string out;
+    for(auto id:ids) {
+        impl_->check(id);
+        const bool skip=policy!=DecodePolicy::all_special &&
+                        !(policy==DecodePolicy::tool_calls && tool_token(impl_->tokens[id]));
+        out+=token_piece(id,skip);
+    }
+    return valid_utf8(out);
 }
 TokenId Tokenizer::special_token(std::string_view s) const {
     auto it=impl_->ids.find(std::string(s));
@@ -213,7 +249,8 @@ TokenId Tokenizer::special_token(std::string_view s) const {
 }
 bool Tokenizer::is_special(TokenId id) const {impl_->check(id);return impl_->types[id]==3 || impl_->types[id]==4;}
 bool Tokenizer::is_end_of_generation(TokenId id) const {
-    impl_->check(id);return id==impl_->eos || impl_->tokens[id]=="<turn|>";
+    impl_->check(id);return id==impl_->eos || impl_->tokens[id]=="<turn|>" ||
+                           impl_->tokens[id]=="<|tool_response>";
 }
 std::size_t Tokenizer::vocab_size() const {return impl_->tokens.size();}
 TokenId Tokenizer::bos_id() const {return impl_->bos;}

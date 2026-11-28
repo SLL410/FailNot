@@ -1,7 +1,9 @@
 #include "g4/model.hpp"
+#include "reference_fp16.hpp"
 #include "g4/kernels.hpp"
 #include "g4/batch_kernels.hpp"
 #include "g4/blas.hpp"
+#include "g4/blas_attention.hpp"
 #include "g4/prefill_kernels.hpp"
 #include "g4/fast_misc.hpp"
 #include "g4/fast_attention.hpp"
@@ -9,12 +11,14 @@
 #include "g4/decode_control.hpp"
 #include "g4/fast_linear.hpp"
 #include "g4/decode_qkv.hpp"
+#include "g4/decode_gqa.hpp"
 #include "g4/decode_wmma.hpp"
 #include "g4/ggml_prefill.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -64,8 +68,18 @@ uint64_t activation_bytes(uint32_t batch, bool prefill=false) {
     }
     return bytes;
 }
+size_t expert_workspace(uint32_t rows) {
+    const int n=int(rows);
+    if(n>=257)return gpu::q4_wmma_routed_fragment_bytes(704,true,{n,128,8});
+    return gpu::q4_wmma_route_workspace_bytes({n,128,8});
+}
+bool can_overlap_chunks(const ModelOptions& o){
+    return o.prefill_backend==PrefillBackend::wmma && o.tiled_prefill_attention && o.dump_dir.empty() && o.context>=2*o.prefill_chunk && o.prefill_chunk>=256;
+}
 uint32_t local_capacity(const ModelOptions& o) {
-    return std::min(o.context,1024u+(o.prefill_backend!=PrefillBackend::sequential?o.prefill_chunk-1:0));
+    // KV writes complete attention one query subtile at a time. Later
+    // subtiles cannot overwrite keys still needed by an earlier subtile.
+    return std::min(o.context,1024u+(o.prefill_backend!=PrefillBackend::sequential?std::min(o.prefill_chunk,512u)-1:0));
 }
 gpu::PrefillAttention prefill_attention(const ModelOptions& o,bool full,uint32_t start,uint32_t n) {
     gpu::PrefillAttention a;
@@ -76,18 +90,117 @@ gpu::PrefillAttention prefill_attention(const ModelOptions& o,bool full,uint32_t
     a.max_splits=64;
     return a;
 }
+gpu::BlasAttentionConfig blas_attention_config(const ModelOptions& o) {
+    return {.enabled=o.tiled_prefill_attention,.max_queries=int(std::min({o.context,o.prefill_chunk,512u})),.include_local=true};
+}
 uint64_t prefill_attention_bytes(const ModelOptions& o) {
-    const auto n=std::min(o.context,o.prefill_chunk);
-    if(o.fast_attention)return gpu::fast_attention_workspace_bytes(n,16,512,o.context);
+    const auto n=std::min({o.context,o.prefill_chunk,512u});
+    if(o.prefill_backend==PrefillBackend::rocblas && o.kv_format==KvFormat::f16 && !o.fast_attention)
+        return size_t(o.context)*16*sizeof(float);
+    if(o.tiled_prefill_attention)
+        return gpu::BlasAttention::workspace_bytes(blas_attention_config(o));
+    if(o.fast_attention){
+        // A short final chunk can select more KV splits than a full chunk.
+        size_t peak=0;
+        for(uint32_t rows=1;rows<=n;++rows)
+            peak=std::max(peak,gpu::fast_attention_workspace_bytes(rows,16,512,o.context));
+        return peak;
+    }
     // Ask the kernel API for both worst resident ranges, including its exact
     // split rounding. Admission and the allocated region use this same value.
     return std::max(gpu::attention_prefill_workspace_bytes(prefill_attention(o,true,o.context-n,n)),
                     gpu::attention_prefill_workspace_bytes(prefill_attention(o,false,o.context-n,n)));
 }
+bool env_flag(const char* name,bool fallback) {
+    const char* v=std::getenv(name);
+    if(!v || !*v)return fallback;
+    return std::strcmp(v,"0")!=0 && std::strcmp(v,"false")!=0 && std::strcmp(v,"off")!=0;
+}
+int env_tristate(const char* name) {
+    const char* v=std::getenv(name);
+    if(!v || !*v)return -1;
+    return (std::strcmp(v,"0")!=0 && std::strcmp(v,"false")!=0 && std::strcmp(v,"off")!=0)?1:0;
+}
+int env_int(const char* name,int fallback,int lo,int hi) {
+    const char* v=std::getenv(name);
+    if(!v || !*v)return fallback;
+    const int x=std::atoi(v);
+    return x>=lo && x<=hi?x:fallback;
+}
+struct DecodeAttnConfig {
+    bool single_pass=false;
+    int local_single_splits=32,global_single_splits=32;
+    bool wave_local=false,wave_global=true,local32_u4=false;
+    int local_wave_splits=16,global_wave_splits=96,global_wave_mode=8;
+};
+void decode_attention_f16(const float* q,const __half* k,const __half* v,const uint32_t* positions,
+                          float* out,void* workspace,size_t bytes,const gpu::FastAttention& a,
+                          uint32_t* counters,const DecodeAttnConfig& cfg,hipStream_t stream) {
+    if(cfg.single_pass && counters && a.queries>=1 && a.queries<=4) {
+        if(a.window==1024 && a.key_dim==256 && a.value_dim==256 && a.kv_heads==8 &&
+           uintptr_t(k)%16==0 && uintptr_t(v)%16==0) {
+            bool aligned8=true;
+            if(a.separate_caches)for(int r=0;r<a.queries;++r)aligned8=aligned8 && a.cache_row_offsets[r]%8==0;
+            if(aligned8) {
+                auto sa=a;
+                sa.splits=cfg.local_single_splits;
+                while(sa.splits>1 && gpu::fast_attention_workspace_bytes(sa)>bytes)sa.splits/=2;
+                return gpu::fast_attention_local_single(q,k,v,positions,out,workspace,bytes,sa,counters,stream);
+            }
+        }
+        if(a.window==0 && !a.ring && a.key_dim==512 && a.value_dim==512 && a.kv_heads==2) {
+            auto sa=a;
+            sa.splits=cfg.global_single_splits;
+            while(sa.splits>1 && gpu::fast_attention_workspace_bytes(sa)>bytes)sa.splits/=2;
+            return gpu::fast_attention_gqa_single(q,k,v,positions,out,workspace,bytes,sa,counters,stream);
+        }
+    }
+    // Wave 3/4a decode attention paths.
+    if(cfg.wave_local && a.window==1024 && a.key_dim==256 && a.value_dim==256 &&
+       a.kv_heads==8 && a.queries>=1 && a.queries<=4) {
+        auto sa=a;
+        sa.splits=cfg.local_wave_splits;
+        while(sa.splits>1 && gpu::fast_attention_workspace_bytes(sa)>bytes)sa.splits/=2;
+        return gpu::fast_attention_local_wave2(q,k,v,positions,out,workspace,bytes,sa,stream);
+    }
+    if(cfg.local32_u4 && a.window==1024 && a.key_dim==256 && a.value_dim==256 &&
+       a.kv_heads==8 && a.queries>=1 && a.queries<=4 && a.splits==32) {
+        return gpu::fast_attention_local32_u4(q,k,v,positions,out,workspace,bytes,a,stream);
+    }
+    if(cfg.wave_global && a.window==0 && !a.ring && a.key_dim==512 && a.value_dim==512 &&
+       a.kv_heads==2 && a.queries>=1 && a.queries<=4) {
+        auto sa=a;
+        sa.splits=cfg.global_wave_splits;
+        while(sa.splits>1 && gpu::fast_attention_workspace_bytes(sa)>bytes)sa.splits/=2;
+        return gpu::fast_attention_gqa_wave(q,k,v,positions,out,workspace,bytes,sa,cfg.global_wave_mode,stream);
+    }
+    // Legacy Wave 1/2 two-dispatch fallback.
+    if(a.window==1024 && a.ring && a.capacity==1535 && a.splits==32 && a.queries!=3)
+        return gpu::fast_attention_local32(q,k,v,positions,out,workspace,bytes,a,stream);
+    if(a.window==0 && a.splits==32 && a.queries!=3 && a.position_upper_bound>=10000 &&
+       a.position_upper_bound<=32768){
+        gpu::fast_attention_gqa_packed(q,k,v,positions,out,workspace,bytes,a,stream);
+    }else gpu::fast_attention(q,k,v,positions,out,workspace,bytes,a,stream);
+}
+uint64_t prefill_lane_bytes(const ModelOptions& o){
+    const uint32_t rows=std::min(o.prefill_chunk,o.context);
+    auto backend_bytes=o.prefill_backend==PrefillBackend::ggml?gpu::GgmlPrefill::workspace_bytes+256:
+        o.prefill_backend==PrefillBackend::wmma?aligned(expert_workspace(rows))+256+gpu::Q4Blas::workspace_bytes:gpu::Q4Blas::workspace_bytes;
+    if(o.prefill_backend==PrefillBackend::wmma && rows>=512)
+        backend_bytes=plus(backend_bytes,gpu::Q4Blas::pair_queue_reserve_bytes);
+    return plus(backend_bytes,
+        plus(plus(activation_bytes(rows,true),aligned(gpu::rope_tables_workspace_bytes(rows))),aligned(prefill_attention_bytes(o))));
+}
 uint64_t decode_workspace_bytes(const ModelOptions& o) {
     gpu::Attention a;a.query_heads=16;a.kv_heads=2;a.key_dim=a.value_dim=512;
     a.capacity=o.context;a.kv_end=o.context;a.query_position=o.context-1;
-    const auto attention=o.fast_attention?size_t(o.sessions)*16*std::max(o.local_attention_splits,o.global_attention_splits)*514*4:gpu::attention_workspace_bytes(a);
+    const int global_single=env_int("G4_GLOBAL_SINGLE_SPLITS",32,1,128);
+    const int global_wave=env_int("G4_GLOBAL_WAVE_SPLITS",96,1,128);
+    const int max_splits=std::max({o.local_attention_splits,o.global_attention_splits,
+        env_flag("G4_SINGLE_PASS_ATTN",false)?global_single:0,
+        env_flag("G4_WAVE_GLOBAL_ATTN",true)?global_wave:0,
+        env_flag("G4_PERSISTENT_ATTN",false)?std::max(32,global_wave):0});
+    const auto attention=o.fast_attention?size_t(o.sessions)*16*max_splits*514*4:gpu::attention_workspace_bytes(a);
     return plus(plus(activation_bytes(o.sessions),aligned(gpu::rope_tables_workspace_bytes(o.sessions))),aligned(std::max(attention,gpu::argmax_fast_workspace_bytes(V,o.sessions))));
 }
 void integer(const GgufReader& r,const char* key,uint64_t expected) {
@@ -102,8 +215,10 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
         throw std::invalid_argument("context must be 1..262144 and sessions 1..4");
     if(o.prefill_backend!=PrefillBackend::sequential && o.prefill_backend!=PrefillBackend::rocblas && o.prefill_backend!=PrefillBackend::wmma && o.prefill_backend!=PrefillBackend::ggml)
         throw std::invalid_argument("unsupported prefill backend");
-    if(!o.prefill_chunk || o.prefill_chunk>((o.prefill_backend==PrefillBackend::wmma || o.prefill_backend==PrefillBackend::ggml)?512u:128u))
-        throw std::invalid_argument("prefill chunk must be 1..128");
+    if(!o.prefill_chunk || o.prefill_chunk>(o.prefill_backend==PrefillBackend::ggml?1024u:o.prefill_backend==PrefillBackend::wmma?1024u:128u))
+        throw std::invalid_argument("prefill chunk exceeds the supported backend range");
+    if(o.tiled_prefill_attention && (!o.fast_attention || o.prefill_backend==PrefillBackend::sequential))
+        throw std::invalid_argument("tiled prefill attention requires fast attention and chunked prefill");
     if(o.prefill_passes<1 || o.prefill_passes>3)throw std::invalid_argument("prefill passes must be 1..3");
 #ifndef G4_HAS_GGML_PREFILL
     if(o.prefill_backend==PrefillBackend::ggml)throw std::invalid_argument("ggml prefill was not compiled");
@@ -190,11 +305,8 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
     if(o.repack_global_output)
         out.workspace_bytes=plus(out.workspace_bytes,5*aligned(gpu::fast_q4_repack_bytes(H,8192)));
     if(o.prefill_backend!=PrefillBackend::sequential){
-        const bool large=o.prefill_backend==PrefillBackend::wmma || o.prefill_backend==PrefillBackend::ggml;
-        const auto backend_bytes=o.prefill_backend==PrefillBackend::ggml?gpu::GgmlPrefill::workspace_bytes+256:
-            o.prefill_backend==PrefillBackend::wmma?aligned(gpu::q4_wmma_route_workspace_bytes({512,128,8}))+256+gpu::Q4Blas::workspace_bytes:gpu::Q4Blas::workspace_bytes;
-        out.workspace_bytes=plus(out.workspace_bytes,plus(backend_bytes,
-            plus(plus(activation_bytes(large?512:128,true),aligned(gpu::rope_tables_workspace_bytes(large?512:128))),aligned(prefill_attention_bytes(o)))));
+        const auto lane_bytes=prefill_lane_bytes(o);
+        out.workspace_bytes=plus(out.workspace_bytes,lane_bytes);
     }
     (void)out.total_bytes();return out;
 }
@@ -211,7 +323,20 @@ struct Model::Impl {
     ModelOptions options;
     ModelInspection plan;
     Buffer weights,work,cache,prefill_work;
-    Buffer wmma_routes,wmma_status;
+    Buffer wmma_routes,wmma_status,decode_counters;
+    DecodeAttnConfig decode_attn_cfg{};
+    bool fused_qkv_global=true,fused_qkv_local=false;
+    int fused_down_top8_mode=-1; // -1: default ON for B<=2, OFF for B>2; 0/1: explicit override
+    bool fused_attn_out=false,fused_down_finish=false;
+    int parallel_dense_mode=-1; // -1: default ON for B>=4, OFF for B<4; 0/1: explicit override
+    int persistent_attn_mode=0; // 0: OFF (default); 1: opt-in ON for B=1..4
+    int persistent_attn_max_batch=-1; // optional explicit max batch 0..4 override
+    bool persistent_attn_global=true;
+    int persistent_ffn_mode=0; // 0: OFF (default); 1: opt-in ON for B=1..4 (respects explicit G4_PARALLEL_DENSE=1)
+    int moe_wmma_3slice_mode=0; // 0: OFF (default bitwise FP32); 1: opt-in 3-slice 16-K exact-flush WMMA; 2: opt-in 2-slice WMMA fragments
+    int fp16_prefill_fast_wmma=0; // 0: OFF (default 0-bit-exact); 1: opt-in fast WMMA/GGML + fixed Global/Local Attn; 2: + fixed-token RMSNorm
+    int fast_wmma_skip_lo=0; // bit 0: skip Dense lo-pass; bit 1: skip MoE lo-pass (only active when fp16_prefill_fast_wmma>0)
+    bool fast_wmma_online_attn=true; // use 1-pass FlashAttention online-softmax when fp16_prefill_fast_wmma>0
     size_t wmma_route_bytes=0;
     hipStream_t execution_stream=nullptr;
     hipStream_t dense_stream=nullptr;
@@ -225,12 +350,19 @@ struct Model::Impl {
         // The adapter borrows execution_stream and must release it before destruction.
         ggml_prefill.reset();
 #endif
+        if(wave_stream)(void)hipStreamSynchronize(wave_stream);
+        wave_attn.reset();wave_blas.reset();
+        if(wave_stream)(void)hipStreamDestroy(wave_stream);
+        if(kv_ready)(void)hipEventDestroy(kv_ready);
+        if(wave_done)(void)hipEventDestroy(wave_done);
+        tiled_prefill.reset();
         if(execution_stream)(void)hipStreamDestroy(execution_stream);
         if(dense_stream)(void)hipStreamDestroy(dense_stream);
         if(dense_ready)(void)hipEventDestroy(dense_ready);
         if(dense_done)(void)hipEventDestroy(dense_done);
     }
     std::unique_ptr<gpu::Q4Blas> blas;
+    std::unique_ptr<gpu::BlasAttention> tiled_prefill;
 #ifdef G4_HAS_GGML_PREFILL
     std::unique_ptr<gpu::GgmlPrefill> ggml_prefill;
 #endif
@@ -242,7 +374,38 @@ struct Model::Impl {
         float* rope_table;
         void* attention=nullptr;
         size_t attention_bytes=0;
-    } pf{};
+    } pf{},wave_pf{};
+    void allocate_prefill_scratch(PrefillScratch& scratch, Buffer& arena, uint32_t batch_capacity){
+        const auto bytes=plus(plus(activation_bytes(batch_capacity,true),aligned(gpu::rope_tables_workspace_bytes(batch_capacity))),aligned(prefill_attention_bytes(options)));
+        arena=Buffer(bytes);
+        auto start=static_cast<std::byte*>(arena.p);auto pc=start;
+        auto pa=[&](size_t n){auto p=reinterpret_cast<float*>(pc);pc+=aligned(n*batch_capacity*4);return p;};
+        scratch.x=pa(H);scratch.norm=pa(H);scratch.q=pa(8192);scratch.k=pa(2048);scratch.v=pa(2048);scratch.att=pa(8192);
+        scratch.tmp=pa(H);scratch.dense=pa(H);scratch.gate=pa(2112);scratch.up=pa(2112);scratch.router=pa(128);scratch.route_weights=pa(8);
+        scratch.exgu=pa(8*1408);scratch.exact=pa(8*704);scratch.exdown=pa(8*H);scratch.moe=pa(H);
+        scratch.ids=reinterpret_cast<int32_t*>(pa(8));scratch.unused_next=reinterpret_cast<int32_t*>(pa(1));
+        scratch.tokens=reinterpret_cast<uint32_t*>(pa(1));scratch.positions=reinterpret_cast<uint32_t*>(pa(1));
+        if(uint64_t(pc-start)!=activation_bytes(batch_capacity,true))throw std::logic_error("prefill layout does not match plan");
+        scratch.rope_table=reinterpret_cast<float*>(pc);pc+=aligned(gpu::rope_tables_workspace_bytes(batch_capacity));
+        scratch.attention=pc;scratch.attention_bytes=bytes-(pc-start);
+    }
+    Buffer wave_work,wave_routes;
+    std::unique_ptr<gpu::Q4Blas> wave_blas;
+    std::unique_ptr<gpu::BlasAttention> wave_attn;
+    hipStream_t wave_stream=nullptr;
+    hipEvent_t kv_ready=nullptr,wave_done=nullptr;
+    void swap_lane(){
+        std::swap(pf,wave_pf);std::swap(blas,wave_blas);std::swap(tiled_prefill,wave_attn);
+        std::swap(execution_stream,wave_stream);std::swap(wmma_routes,wave_routes);
+    }
+    struct LaneGuard{
+        Impl& self;
+        bool active;
+        LaneGuard(Impl& owner,bool alternate):self(owner),active(alternate){
+            if(active)self.swap_lane();
+        }
+        ~LaneGuard(){if(active)self.swap_lane();}
+    };
     std::map<std::string,void*> tensors;
     std::vector<uint32_t> positions;
     std::vector<bool> failed_sessions;
@@ -292,12 +455,40 @@ struct Model::Impl {
         if(tok==r.metadata().end())throw std::runtime_error("missing token vocabulary");
         auto arr=std::get_if<MetadataArray>(&tok->second.value);
         if(!arr || arr->values.size()!=V)throw std::runtime_error("invalid token vocabulary");
-        for(uint32_t i=0;i<V;++i)if(auto t=std::get_if<std::string_view>(&arr->values[i]);t && *t=="<turn|>")stop_ids.push_back(i);
+        for(uint32_t i=0;i<V;++i)if(auto t=std::get_if<std::string_view>(&arr->values[i]);t && (*t=="<turn|>" || *t=="<|tool_response>"))stop_ids.push_back(i);
         if(!options.dump_dir.empty() && (options.diagnostic_name.empty() || options.sessions!=1))
             throw std::invalid_argument("tensor dump requires named single-session diagnostic");
         size_t free=0,total=0;check(hipMemGetInfo(&free,&total));require_memory(plan,free);
+        const uint64_t extra=can_overlap_chunks(options)?prefill_lane_bytes(options)-256:0;
+        const bool use_second_lane=extra && extra<=free-plan.total_bytes();
+        if(use_second_lane)plan.workspace_bytes=plus(plan.workspace_bytes,extra);
         // Admission precedes every device allocation, including the packed weight arena.
         weights=Buffer(plan.weight_bytes);work=Buffer(decode_workspace_bytes(options));cache=Buffer(plan.kv_bytes);
+        decode_counters=Buffer(256);check(hipMemset(decode_counters.p,0,256));
+        decode_attn_cfg.single_pass=env_flag("G4_SINGLE_PASS_ATTN",false);
+        decode_attn_cfg.local_single_splits=env_int("G4_LOCAL_SINGLE_SPLITS",32,1,32);
+        decode_attn_cfg.global_single_splits=env_int("G4_GLOBAL_SINGLE_SPLITS",32,1,128);
+        decode_attn_cfg.wave_local=env_flag("G4_WAVE_LOCAL_ATTN",false);
+        decode_attn_cfg.wave_global=env_flag("G4_WAVE_GLOBAL_ATTN",true);
+        decode_attn_cfg.local32_u4=env_flag("G4_LOCAL32_U4",false);
+        decode_attn_cfg.local_wave_splits=env_int("G4_LOCAL_WAVE_SPLITS",16,1,32);
+        decode_attn_cfg.global_wave_splits=env_int("G4_GLOBAL_WAVE_SPLITS",96,1,128);
+        decode_attn_cfg.global_wave_mode=env_int("G4_GLOBAL_WAVE_MODE",8,4,8)==4?4:8;
+        const int qkv_all=env_tristate("G4_FUSED_QKV");
+        fused_qkv_global=env_flag("G4_FUSED_QKV_GLOBAL",qkv_all<0?true:(qkv_all!=0));
+        fused_qkv_local=env_flag("G4_FUSED_QKV_LOCAL",qkv_all<0?false:(qkv_all!=0));
+        fused_down_top8_mode=env_tristate("G4_FUSED_DOWN_TOP8");
+        fused_attn_out=env_flag("G4_FUSED_ATTN_OUT",false);
+        fused_down_finish=env_flag("G4_FUSED_DOWN_FINISH",false);
+        parallel_dense_mode=env_tristate("G4_PARALLEL_DENSE");
+        persistent_attn_mode=env_flag("G4_PERSISTENT_ATTN",false)?1:0;
+        persistent_attn_max_batch=env_int("G4_PERSISTENT_ATTN_MAX_BATCH",-1,0,4);
+        persistent_attn_global=env_flag("G4_PERSISTENT_ATTN_GLOBAL",true);
+        persistent_ffn_mode=env_flag("G4_PERSISTENT_FFN",false)?1:0;
+        moe_wmma_3slice_mode=env_int("G4_MOE_WMMA_3SLICE",0,0,2);
+        fp16_prefill_fast_wmma=env_int("G4_FP16_PREFILL_FAST_WMMA",0,0,2);
+        fast_wmma_skip_lo=env_int("G4_FAST_WMMA_SKIP_LO",0,0,3);
+        fast_wmma_online_attn=env_flag("G4_FAST_WMMA_ONLINE_ATTN",true);
         uint64_t offset=0;
         for(const auto& t:r.tensors()) {
             auto p=static_cast<std::byte*>(weights.p)+offset;tensors.emplace(t.name,p);
@@ -342,21 +533,10 @@ struct Model::Impl {
         decode_rope_table=reinterpret_cast<float*>(cursor);cursor+=aligned(gpu::rope_tables_workspace_bytes(options.sessions));
         attention_work=cursor;attention_bytes=decode_workspace_bytes(options)-(cursor-static_cast<std::byte*>(work.p));
         if(options.prefill_backend!=PrefillBackend::sequential){
-            const uint32_t batch_capacity=(options.prefill_backend==PrefillBackend::wmma || options.prefill_backend==PrefillBackend::ggml)?512:128;
-            const auto bytes=plus(plus(activation_bytes(batch_capacity,true),aligned(gpu::rope_tables_workspace_bytes(batch_capacity))),aligned(prefill_attention_bytes(options)));
-            prefill_work=Buffer(bytes);
-            auto start=static_cast<std::byte*>(prefill_work.p);auto pc=start;
-            auto pa=[&](size_t n){auto p=reinterpret_cast<float*>(pc);pc+=aligned(n*batch_capacity*4);return p;};
-            pf.x=pa(H);pf.norm=pa(H);pf.q=pa(8192);pf.k=pa(2048);pf.v=pa(2048);pf.att=pa(8192);
-            pf.tmp=pa(H);pf.dense=pa(H);pf.gate=pa(2112);pf.up=pa(2112);pf.router=pa(128);pf.route_weights=pa(8);
-            pf.exgu=pa(8*1408);pf.exact=pa(8*704);pf.exdown=pa(8*H);pf.moe=pa(H);
-            pf.ids=reinterpret_cast<int32_t*>(pa(8));pf.unused_next=reinterpret_cast<int32_t*>(pa(1));
-            pf.tokens=reinterpret_cast<uint32_t*>(pa(1));pf.positions=reinterpret_cast<uint32_t*>(pa(1));
-            if(uint64_t(pc-start)!=activation_bytes(batch_capacity,true))throw std::logic_error("prefill layout does not match plan");
-            pf.rope_table=reinterpret_cast<float*>(pc);pc+=aligned(gpu::rope_tables_workspace_bytes(batch_capacity));
-            pf.attention=pc;pf.attention_bytes=bytes-(pc-start);
+            const uint32_t batch_capacity=std::min(options.prefill_chunk,options.context);
+            allocate_prefill_scratch(pf,prefill_work,batch_capacity);
             if(options.prefill_backend==PrefillBackend::wmma){
-                wmma_route_bytes=gpu::q4_wmma_route_workspace_bytes({512,128,8});
+                wmma_route_bytes=expert_workspace(batch_capacity);
                 wmma_routes=Buffer(aligned(wmma_route_bytes));wmma_status=Buffer(256);
             }
 #ifdef G4_HAS_GGML_PREFILL
@@ -365,8 +545,13 @@ struct Model::Impl {
             }else
 #endif
             blas=std::make_unique<gpu::Q4Blas>(4096);
+            if(fp16_prefill_fast_wmma>0) blas->set_fast_mode(true,(fast_wmma_skip_lo&1)!=0);
         }
         check(hipStreamCreateWithFlags(&execution_stream,hipStreamNonBlocking));
+        auto attn_cfg=blas_attention_config(options);
+        if(fp16_prefill_fast_wmma>0 && fast_wmma_online_attn) attn_cfg.online_softmax=true;
+        if(options.tiled_prefill_attention)
+            tiled_prefill=std::make_unique<gpu::BlasAttention>(attn_cfg,pf.attention,pf.attention_bytes,execution_stream);
         if(options.repack_global_output){
             const auto bytes=aligned(gpu::fast_q4_repack_bytes(H,8192));
             repacked_outputs=Buffer(5*bytes);
@@ -377,7 +562,20 @@ struct Model::Impl {
             }
             check(hipStreamSynchronize(execution_stream));
         }
-        if(options.parallel_ffn){
+        if(use_second_lane){
+            check(hipStreamCreateWithFlags(&wave_stream,hipStreamNonBlocking));
+            check(hipEventCreateWithFlags(&kv_ready,hipEventDisableTiming));
+            check(hipEventCreateWithFlags(&wave_done,hipEventDisableTiming));
+            const auto capacity=std::min(options.prefill_chunk,options.context);
+            allocate_prefill_scratch(wave_pf,wave_work,capacity);
+            wave_blas=std::make_unique<gpu::Q4Blas>(4096);
+            if(fp16_prefill_fast_wmma>0) wave_blas->set_fast_mode(true,(fast_wmma_skip_lo&1)!=0);
+            wave_attn=std::make_unique<gpu::BlasAttention>(attn_cfg,wave_pf.attention,wave_pf.attention_bytes,wave_stream);
+            wave_routes=Buffer(aligned(wmma_route_bytes));
+        }
+        const bool need_dense_stream=!options.fused_ffn_dag &&
+            (options.parallel_ffn || parallel_dense_mode>0 || (parallel_dense_mode<0 && options.sessions>=4));
+        if(need_dense_stream){
             check(hipStreamCreateWithFlags(&dense_stream,hipStreamNonBlocking));
             check(hipEventCreateWithFlags(&dense_ready,hipEventDisableTiming));
             check(hipEventCreateWithFlags(&dense_done,hipEventDisableTiming));
@@ -402,21 +600,49 @@ struct Model::Impl {
         if(options.dump_dir.empty())return;
         auto dir=std::filesystem::path(options.dump_dir)/("token_"+std::to_string(position));
         std::filesystem::create_directories(dir);
-        std::vector<T> values(count);check(hipMemcpyAsync(values.data(),device,count*4,hipMemcpyDeviceToHost,execution_stream));check(hipStreamSynchronize(execution_stream));
+        std::vector<T> values(count);
+        check(hipMemcpyAsync(values.data(),device,count*sizeof(T),hipMemcpyDeviceToHost,execution_stream));
+        check(hipStreamSynchronize(execution_stream));
+        if constexpr(std::is_same_v<T,float>){
+            if(softcap) for(float& value:values) value=30.f*std::tanh(value/30.f);
+        }
         std::ofstream file(dir/name,std::ios::binary);
-        for(T value:values){
-            if constexpr(std::is_same_v<T,float>){if(softcap)value=30.f*std::tanh(value/30.f);}
-            uint32_t bits=std::bit_cast<uint32_t>(value);
-            char bytes[4];for(int j=0;j<4;++j)bytes[j]=char((bits>>(8*j))&255);
-            file.write(bytes,4);
+        if constexpr(std::endian::native==std::endian::little){
+            file.write(reinterpret_cast<const char*>(values.data()),std::streamsize(count*sizeof(T)));
+        }else{
+            for(T value:values){
+                auto bytes=std::bit_cast<std::array<char,sizeof(T)>>(value);
+                std::reverse(bytes.begin(),bytes.end());
+                file.write(bytes.data(),bytes.size());
+            }
         }
         if(!file)throw std::runtime_error("failed diagnostic tensor dump");
+    }
+    void dump_fp16_cache(uint32_t position,int layer,const void* keys,const void* values,
+                         uint32_t capacity,bool ring,int width) {
+        if(options.kv_format!=KvFormat::f16) return;
+        const size_t offset=size_t(ring?position%capacity:position)*width;
+        const auto suffix="_layer_"+std::to_string(layer)+".f16";
+        dump(position,"cache_key"+suffix,static_cast<const uint16_t*>(keys)+offset,width);
+        dump(position,"cache_value"+suffix,static_cast<const uint16_t*>(values)+offset,width);
     }
     // All work uses the same ordered stream and the preallocated shared workspace.
     // Host-visible positions are committed by append only after GPU completion.
     template<bool Batched,bool Prefill=false>
-    void run_model_plan(std::span<const DecodeInput> inputs,uint32_t serial_pos,bool compute_logits,uint32_t graph_bucket=0){
-        const int n=int(inputs.size());
+    void run_model_plan(std::span<const DecodeInput> inputs,uint32_t serial_pos,bool compute_logits,uint32_t graph_bucket=0,int first_layer=0,int last_layer=30,bool signal_kv=false){
+        int n=int(inputs.size());
+        const bool ordered_prefill = Prefill && options.prefill_backend==PrefillBackend::rocblas &&
+            options.kv_format==KvFormat::f16 && !options.fast_attention;
+        const bool fp16_accel_prefill = Prefill && options.kv_format==KvFormat::f16 && fp16_prefill_fast_wmma==0 &&
+            (options.prefill_backend==PrefillBackend::wmma || options.prefill_backend==PrefillBackend::ggml ||
+             (options.prefill_backend==PrefillBackend::rocblas && options.fast_attention));
+        const bool ordered = ordered_prefill || fp16_accel_prefill || (!Prefill && options.kv_format==KvFormat::f16 &&
+            !options.fast_attention && gpu::linear_backend()==gpu::LinearBackend::reference);
+        auto normalize = [&](const float* in,const float* weight,float* out,int tokens,int heads=1,int width=H) {
+            if(ordered || (Prefill && options.kv_format==KvFormat::f16 && fp16_prefill_fast_wmma==2))
+                gpu::reference_fp16::rms(in,weight,out,tokens,heads,width,execution_stream);
+            else norm_to(in,weight,out,tokens*heads,width);
+        };
         const uint32_t pos=Prefill?serial_pos:(Batched?positions[inputs[0].session]:serial_pos);
         float* x=Prefill?pf.x:this->x;
         float* norm=Prefill?pf.norm:this->norm;
@@ -437,15 +663,42 @@ struct Model::Impl {
         int32_t* ids=Prefill?pf.ids:this->ids;
         const uint32_t* device_positions=Prefill?pf.positions:batch_positions;
         auto project=[&](const void* w,const float* in,float* out,int rows,int cols){
+            if(ordered) {
+                if constexpr(Prefill){
+#ifdef G4_HAS_GGML_PREFILL
+                    if(options.prefill_backend==PrefillBackend::ggml){
+                        ggml_prefill->project_ordered(w,in,out,n,rows,cols,nullptr,1,false,
+                            static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                        return;
+                    }
+#endif
+                    if(blas){
+                        blas->enqueue_ordered(w,in,out,n,rows,cols,execution_stream,
+                            wmma_status.p ? static_cast<uint32_t*>(wmma_status.p) : nullptr);
+                        return;
+                    }
+                }
+                gpu::reference_fp16::project(w,in,out,rows,cols,n,execution_stream);
+                return;
+            }
             if constexpr(Prefill){
 #ifdef G4_HAS_GGML_PREFILL
                 if(options.prefill_backend==PrefillBackend::ggml)
                     ggml_prefill->project(w,in,out,n,rows,cols,nullptr,1,false,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
                 else
 #endif
-                if(options.prefill_backend==PrefillBackend::wmma)
-                    blas->enqueue_half(w,in,out,n,rows,cols,static_cast<uint32_t*>(wmma_status.p),execution_stream);
-                else blas->enqueue(w,in,out,n,rows,cols,execution_stream);
+                if(options.prefill_backend==PrefillBackend::wmma) {
+                    if(n==1 && fp16_prefill_fast_wmma>0) {
+                        gpu::q4_matvec(w,in,out,rows,cols,execution_stream);
+                        return;
+                    }
+                    if(n==1024 && blas->try_enqueue_half_1024(w,in,out,rows,cols,
+                        static_cast<uint32_t*>(wmma_status.p),execution_stream))
+                        return;
+                    for(int begin=0;begin<n;begin+=512)
+                        blas->enqueue_half(w,in+size_t(begin)*cols,out+size_t(begin)*rows,std::min(512,n-begin),
+                                           rows,cols,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                }else blas->enqueue(w,in,out,n,rows,cols,execution_stream);
             }
             else if(options.decode_rows_per_wave!=1 && gpu::linear_backend()==gpu::LinearBackend::packed4)
                 gpu::fast_q4_matvec_variant(w,in,out,rows,cols,n,nullptr,1,cols,1,
@@ -453,61 +706,189 @@ struct Model::Impl {
             else if constexpr(Batched)gpu::q4_matvec_batch(w,in,out,rows,cols,n,execution_stream);
             else gpu::q4_matvec(w,in,out,rows,cols,execution_stream);
         };
-        if constexpr(Batched)gpu::embedding_batch_q4(embedding,Prefill?pf.tokens:batch_tokens,x,V,H,n,execution_stream);
-        else gpu::embedding_q4(embedding,x,V,H,inputs[0].token,execution_stream);
-        gpu::scale(x,std::sqrt(float(H)),x,n*H,execution_stream);
+        const bool aggregate=Prefill && !ordered && options.prefill_backend==PrefillBackend::wmma;
+        auto pair_project=[&](const void* w0,const void* w1,float* y,int width) {
+            const auto stride=size_t(std::min(options.prefill_chunk,options.context))*width;
+            return aggregate && blas->try_enqueue_half_pair(w0,w1,norm,y,stride,n,width,H,
+                static_cast<uint32_t*>(wmma_status.p),execution_stream);
+        };
+#ifdef G4_HAS_GGML_PREFILL
+        const bool shared_dense=Prefill && options.prefill_backend==PrefillBackend::ggml;
+        auto project_shared=[&](const gpu::GgmlDenseProjection* projections,int count){
+            if(ordered)
+                ggml_prefill->project_shared_ordered(projections,count,norm,n,H,
+                                                     static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else
+                ggml_prefill->project_shared(projections,count,norm,n,H,options.prefill_passes,
+                                             static_cast<uint32_t*>(wmma_status.p),execution_stream);
+        };
+#endif
         float* rope_table=Prefill?pf.rope_table:decode_rope_table;
-        if constexpr(Batched)gpu::prepare_rope_tables(device_positions,n,rope_table,rope_factors,execution_stream);
-        for(int l=0;l<30;++l){
+        if(first_layer==0){
+            if constexpr(Batched)gpu::embedding_batch_q4(embedding,Prefill?pf.tokens:batch_tokens,x,V,H,n,execution_stream);
+            else gpu::embedding_q4(embedding,x,V,H,inputs[0].token,execution_stream);
+            gpu::scale(x,std::sqrt(float(H)),x,n*H,execution_stream);
+            if constexpr(Batched)gpu::prepare_rope_tables(device_positions,n,rope_table,rope_factors,execution_stream);
+        }
+        for(int l=first_layer;l<last_layer;++l){
             const auto& lw=layers[l];bool full=l%6==5;
             int dim=full?512:256,heads=full?2:8;
-            if(l==0 || !options.dump_dir.empty())norm_to(x,static_cast<const float*>(lw.attn_norm_weight),norm,n);
+            if(ordered || l==0 || !options.dump_dir.empty())normalize(x,static_cast<const float*>(lw.attn_norm_weight),norm,n);
+            // For nonfinal chunks the last layer's only cross-token dependency
+            // is its KV cache. Tensor diagnostics still execute every operation.
+            const bool cache_only=Prefill && !compute_logits && l==29 && options.dump_dir.empty();
             const bool fused_projection=!Prefill && gpu::linear_backend()==gpu::LinearBackend::packed4 && options.decode_rows_per_wave==1;
-            if(fused_projection){
+            const bool fused_qkv=Batched && !Prefill && options.fast_attention && options.dump_dir.empty();
+            const int pattn_limit=persistent_attn_max_batch>=0?persistent_attn_max_batch:(persistent_attn_mode>0?4:0);
+            const bool want_persistent_attn=fused_projection && fused_qkv &&
+                options.kv_format==KvFormat::f16 && n>=1 && n<=pattn_limit &&
+                !(full && options.repack_global_output) && (!full || persistent_attn_global);
+            bool use_persistent_attn=false;
+            if(want_persistent_attn){
+                const auto capacity=full?options.context:local_capacity(options);
+                const auto first=n==1?inputs.front().session:
+                    std::min_element(inputs.begin(),inputs.end(),[](auto a,auto b){return a.session<b.session;})->session;
+                auto [ck,cv]=kv[first][l];
+                int p_splits=full?decode_attn_cfg.global_wave_splits:32;
+                if(full)while(p_splits>1 && size_t(n)*16*size_t(p_splits)*514*4>attention_bytes)p_splits/=2;
+                const size_t p_need=p_splits>1?size_t(n)*16*size_t(p_splits)*size_t(dim+2)*4:0;
+                if((!p_need || p_need<=attention_bytes) && (full || uintptr_t(cv)%4==0)){
+                    uint32_t maximum=0;
+                    for(int row=0;row<n;++row)maximum=std::max(maximum,positions[inputs[row].session]+1);
+                    gpu::PersistentAttnParams pp{};
+                    pp.norm_in=norm;pp.q_w=lw.attn_q_weight;pp.k_w=lw.attn_k_weight;
+                    pp.v_w=full?nullptr:lw.attn_v_weight;pp.out_w=lw.attn_output_weight;
+                    pp.q_norm_w=static_cast<const float*>(lw.attn_q_norm_weight);
+                    pp.k_norm_w=static_cast<const float*>(lw.attn_k_norm_weight);
+                    pp.positions=device_positions;pp.rope_tables=rope_table;
+                    pp.q_buf=q;pp.k_buf=k;pp.v_buf=full?nullptr:v;
+                    pp.cache_k=static_cast<__half*>(ck);pp.cache_v=static_cast<__half*>(cv);
+                    pp.att_buf=att;pp.scratch=static_cast<float*>(attention_work);
+                    pp.scratch_bytes=attention_bytes;pp.out=tmp;
+                    pp.grid_sync=static_cast<uint32_t*>(decode_counters.p)+48;
+                    pp.batch=n;pp.full=full;pp.separate_caches=n>1;
+                    pp.capacity=capacity;
+                    pp.position_upper_bound=graph_bucket?std::min(graph_bucket,options.context):maximum;
+                    pp.kv_begin=0;pp.splits=p_splits;pp.eps=1e-6f;
+                    if(n>1)for(int row=0;row<n;++row)
+                        pp.cache_row_offsets[row]=(static_cast<const std::byte*>(kv[inputs[row].session][l].first)-static_cast<const std::byte*>(ck))/2;
+                    gpu::decode_persistent_attn_layer(pp,execution_stream);
+                    use_persistent_attn=true;
+                }
+            }
+            const bool want_persistent_ffn=(persistent_ffn_mode>0) && !Prefill && Batched &&
+                fused_projection && options.dump_dir.empty() && !options.parallel_ffn &&
+                !options.fused_ffn_dag && parallel_dense_mode<=0 && n>=1 && n<=4;
+            if(!use_persistent_attn){
+            const bool qkv_fused_all=(full?fused_qkv_global:fused_qkv_local) && fused_projection && fused_qkv && n>=1 && n<=4;
+            if(qkv_fused_all){
+                const auto capacity=full?options.context:local_capacity(options);
+                const auto first=n==1?inputs.front().session:
+                    std::min_element(inputs.begin(),inputs.end(),[](auto a,auto b){return a.session<b.session;})->session;
+                auto [ck,cv]=kv[first][l];
+                const size_t width=options.kv_format==KvFormat::f32?4:2;
+                gpu::FastQ4QkvFusedParams qp;
+                qp.batch=n;qp.query_heads=16;qp.kv_heads=heads;qp.head_dim=dim;qp.cols=H;
+                qp.capacity=capacity;qp.ring=!full;qp.value_from_key=full;
+                qp.kv_fp32=(options.kv_format==KvFormat::f32);qp.eps=1e-6f;
+                for(int row=0;row<n;++row)
+                    qp.cache_row_offsets[row]=(static_cast<const std::byte*>(kv[inputs[row].session][l].first)-static_cast<const std::byte*>(ck))/width;
+                gpu::fast_q4_qkv_transform_fused(
+                    lw.attn_q_weight,lw.attn_k_weight,full?nullptr:lw.attn_v_weight,norm,
+                    q,k,full?nullptr:v,ck,cv,device_positions,rope_table,
+                    static_cast<const float*>(lw.attn_q_norm_weight),static_cast<const float*>(lw.attn_k_norm_weight),
+                    static_cast<uint32_t*>(decode_counters.p),qp,execution_stream);
+            }
+            else if(fused_projection){
                 const gpu::FastQ4Projection p[]={{lw.attn_q_weight,q,16*dim},{lw.attn_k_weight,k,heads*dim},{lw.attn_v_weight,v,heads*dim}};
                 gpu::fast_q4_multi_project(p,full?2:3,norm,H,n,H,execution_stream);
-            }else{
-                project(lw.attn_q_weight,norm,q,16*dim,H);
-                project(lw.attn_k_weight,norm,k,heads*dim,H);
-                if(!full)project(lw.attn_v_weight,norm,v,heads*dim,H);
+            }
+#ifdef G4_HAS_GGML_PREFILL
+            else if(shared_dense && !cache_only){
+                const gpu::GgmlDenseProjection p[]={{lw.attn_q_weight,q,16*dim},
+                    {lw.attn_k_weight,k,heads*dim},{lw.attn_v_weight,v,heads*dim}};
+                project_shared(p,full?2:3);
+            }
+#endif
+            else{
+                if(!cache_only)project(lw.attn_q_weight,norm,q,16*dim,H);
+                if(full || !pair_project(lw.attn_k_weight,lw.attn_v_weight,k,heads*dim)){
+                    project(lw.attn_k_weight,norm,k,heads*dim,H);
+                    if(!full)project(lw.attn_v_weight,norm,v,heads*dim,H);
+                }
             }
             // V consumes the raw shared projection before K's learned norm and RoPE.
-            const bool fused_qkv=Batched && !Prefill && options.fast_attention && options.dump_dir.empty();
-            if(fused_qkv){
-                for(int row=0;row<n;++row){
-                auto [ck,cv]=kv[inputs[row].session][l];const auto capacity=full?options.context:local_capacity(options);
-                gpu::fast_qkv_transform(q+row*16*dim,k+row*heads*dim,v+row*heads*dim,ck,cv,device_positions+row,rope_table+row*768,
+            if(qkv_fused_all){}
+            else if(fused_qkv && n==1){
+                auto [ck,cv]=kv[inputs.front().session][l];
+                gpu::fast_qkv_transform(q,k,v,ck,cv,device_positions,rope_table,
                     static_cast<const float*>(lw.attn_q_norm_weight),static_cast<const float*>(lw.attn_k_norm_weight),
-                    1,16,heads,dim,capacity,!full,options.kv_format==KvFormat::f32,full,execution_stream);
-                }
-            }else{
+                    1,16,heads,dim,full?options.context:local_capacity(options),!full,
+                    options.kv_format==KvFormat::f32,full,execution_stream);
+            }else if(!fused_qkv){
             if(full)check(hipMemcpyAsync(v,k,n*heads*dim*4,hipMemcpyDeviceToDevice,execution_stream));
-            norm_to(q,static_cast<const float*>(lw.attn_q_norm_weight),q,n*16,dim);
-            norm_to(k,static_cast<const float*>(lw.attn_k_norm_weight),k,n*heads,dim);
-            gpu::rms_norm(v,nullptr,v,n*heads,dim,1e-6f,execution_stream);
+            if(!cache_only)normalize(q,static_cast<const float*>(lw.attn_q_norm_weight),q,n,16,dim);
+            normalize(k,static_cast<const float*>(lw.attn_k_norm_weight),k,n,heads,dim);
+            if(ordered) normalize(v,nullptr,v,n,heads,dim);
+            else gpu::rms_norm(v,nullptr,v,n*heads,dim,1e-6f,execution_stream);
             // The checkpoint encodes proportional global rotation in its factor table.
             const float* factors=full?rope_factors:nullptr;
-            if constexpr(Batched)gpu::fast_qk_rope(q,k,n,16,heads,dim,rope_table,execution_stream);
-            else gpu::rope_neox(q,q,16,dim,dim,pos,full?1000000.:10000.,factors,execution_stream);
-            if constexpr(!Batched)gpu::rope_neox(k,k,heads,dim,dim,pos,full?1000000.:10000.,factors,execution_stream);
+            if(ordered){
+                const auto* positions=Batched?device_positions:nullptr;
+                if(!cache_only)gpu::reference_fp16::rope(q,16,dim,n,pos,positions,factors,execution_stream);
+                gpu::reference_fp16::rope(k,heads,dim,n,pos,positions,factors,execution_stream);
+            }else if constexpr(Batched){
+                if(cache_only)gpu::prefill_key_rope(k,n,heads,dim,rope_table,execution_stream);
+                else gpu::fast_qk_rope(q,k,n,16,heads,dim,rope_table,execution_stream);
+            }
+            else{
+                gpu::rope_neox(q,q,16,dim,dim,pos,full?1000000.:10000.,factors,execution_stream);
+                gpu::rope_neox(k,k,heads,dim,dim,pos,full?1000000.:10000.,factors,execution_stream);
+            }
             }
             if constexpr(Prefill){
                 const auto session=inputs[0].session;
                 auto [ck,cv]=kv[session][l];
-                const auto a=prefill_attention(options,full,pos,uint32_t(n));
-                gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
-                fa.queries=n;fa.capacity=a.capacity;fa.position_upper_bound=pos+n;fa.window=a.window;fa.ring=a.ring;
-                if(options.kv_format==KvFormat::f32){
-                    gpu::kv_copy_prefill(k,v,static_cast<float*>(ck),static_cast<float*>(cv),heads,dim,dim,pos,n,a.capacity,a.ring,execution_stream);
-                    if(options.fast_attention)gpu::fast_attention(q,static_cast<const float*>(ck),static_cast<const float*>(cv),device_positions,att,pf.attention,pf.attention_bytes,fa,execution_stream);
-                    else gpu::attention_prefill(q,static_cast<const float*>(ck),static_cast<const float*>(cv),att,pf.attention,pf.attention_bytes,a,execution_stream);
-                }else{
-                    gpu::kv_copy_prefill(k,v,static_cast<__half*>(ck),static_cast<__half*>(cv),heads,dim,dim,pos,n,a.capacity,a.ring,execution_stream);
-                    if(options.fast_attention)gpu::fast_attention(q,static_cast<const __half*>(ck),static_cast<const __half*>(cv),device_positions,att,pf.attention,pf.attention_bytes,fa,execution_stream);
-                    else gpu::attention_prefill(q,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att,pf.attention,pf.attention_bytes,a,execution_stream);
+                // Projection chunks share one cache, while each attention call
+                // retains the proven <=512-query shape and its own causal end.
+                for(int begin=0;begin<n;begin+=512){
+                    const int count=std::min(512,n-begin);
+                    const auto a=prefill_attention(options,full,pos+uint32_t(begin),uint32_t(count));
+                    const auto kv_offset=size_t(begin)*heads*dim,query_offset=size_t(begin)*16*dim;
+                    gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
+                    fa.queries=count;fa.capacity=a.capacity;fa.position_upper_bound=a.kv_end;fa.window=a.window;fa.ring=a.ring;
+                    if(options.kv_format==KvFormat::f32){
+                        gpu::kv_copy_prefill(k+kv_offset,v+kv_offset,static_cast<float*>(ck),static_cast<float*>(cv),heads,dim,dim,a.start_position,count,a.capacity,a.ring,execution_stream);
+                        if(cache_only)continue;
+                        if(tiled_prefill)
+                            tiled_prefill->enqueue(q+query_offset,static_cast<const float*>(ck),static_cast<const float*>(cv),att+query_offset,a);
+                        else if(options.fast_attention)gpu::fast_attention(q+query_offset,static_cast<const float*>(ck),static_cast<const float*>(cv),device_positions+begin,att+query_offset,pf.attention,pf.attention_bytes,fa,execution_stream);
+                        else gpu::attention_prefill(q+query_offset,static_cast<const float*>(ck),static_cast<const float*>(cv),att+query_offset,pf.attention,pf.attention_bytes,a,execution_stream);
+                    }else{
+                        gpu::kv_copy_prefill(k+kv_offset,v+kv_offset,static_cast<__half*>(ck),static_cast<__half*>(cv),heads,dim,dim,a.start_position,count,a.capacity,a.ring,execution_stream);
+                        if(cache_only)continue;
+                        if(ordered_prefill){
+                            gpu::Attention row;
+                            row.query_heads=16;row.kv_heads=heads;row.key_dim=row.value_dim=dim;
+                            row.capacity=a.capacity;row.ring=a.ring;row.window=a.window;
+                            for(int qi=0;qi<count;++qi){
+                                row.query_position=a.start_position+qi;row.kv_end=row.query_position+1;
+                                const size_t offset=query_offset+size_t(qi)*16*dim;
+                                gpu::reference_fp16::attention(q+offset,static_cast<const __half*>(ck),
+                                    static_cast<const __half*>(cv),att+offset,row,static_cast<float*>(pf.attention),
+                                    pf.attention_bytes,execution_stream);
+                            }
+                        }else if(tiled_prefill)
+                            tiled_prefill->enqueue(q+query_offset,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att+query_offset,a);
+                        else if(options.fast_attention)gpu::fast_attention(q+query_offset,static_cast<const __half*>(ck),static_cast<const __half*>(cv),device_positions+begin,att+query_offset,pf.attention,pf.attention_bytes,fa,execution_stream);
+                        else gpu::attention_prefill(q+query_offset,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att+query_offset,pf.attention,pf.attention_bytes,a,execution_stream);
+                    }
                 }
+                if(signal_kv)check(hipEventRecord(kv_ready,execution_stream));
+                if(cache_only)return;
                 if(!options.dump_dir.empty())for(int row=0;row<n;++row){
                     auto suffix="_layer_"+std::to_string(l)+".f32";
+                    dump_fp16_cache(pos+row,l,ck,cv,full?options.context:local_capacity(options),!full,heads*dim);
                     dump(pos+row,"key"+suffix,k+row*heads*dim,heads*dim);
                     dump(pos+row,"value"+suffix,v+row*heads*dim,heads*dim);
                     dump(pos+row,"query"+suffix,q+row*16*dim,16*dim);
@@ -526,10 +907,19 @@ struct Model::Impl {
                     maximum=std::max(maximum,positions[inputs[row].session]+1);
                     fa.cache_row_offsets[row]=(static_cast<const std::byte*>(kv[inputs[row].session][l].first)-static_cast<const std::byte*>(ck))/width;
                 }
+                if(!qkv_fused_all) {
+                    gpu::DecodeCacheRows cache_rows;
+                    std::copy_n(fa.cache_row_offsets,n,cache_rows.offsets);
+                    const gpu::DecodeQkv shape{n,16,heads,dim,capacity,!full,full};
+                    gpu::fast_qkv_cache_batch(q,k,v,ck,cv,device_positions,rope_table,
+                        static_cast<const float*>(lw.attn_q_norm_weight),static_cast<const float*>(lw.attn_k_norm_weight),
+                        shape,cache_rows,options.kv_format==KvFormat::f32,execution_stream);
+                }
                 fa.position_upper_bound=graph_bucket?std::min(graph_bucket,options.context):maximum;
                 if(options.kv_format==KvFormat::f32)
                     gpu::fast_attention(q,static_cast<const float*>(ck),static_cast<const float*>(cv),device_positions,att,attention_work,attention_bytes,fa,execution_stream);
-                else gpu::fast_attention(q,static_cast<const __half*>(ck),static_cast<const __half*>(cv),device_positions,att,attention_work,attention_bytes,fa,execution_stream);
+                else decode_attention_f16(q,static_cast<const __half*>(ck),static_cast<const __half*>(cv),device_positions,att,attention_work,attention_bytes,fa,
+                    static_cast<uint32_t*>(decode_counters.p),decode_attn_cfg,execution_stream);
             }else for(int row=0;row<n;++row){
                 const auto session=inputs[row].session;
                 const auto pos=Batched?positions[session]:serial_pos;
@@ -564,20 +954,95 @@ struct Model::Impl {
                     else gpu::attention_decode(rowq,static_cast<const float*>(ck),static_cast<const float*>(cv),rowatt,attention_work,attention_bytes,a,execution_stream);
                 } else {
                     if(!graph_bucket && !fused_qkv)gpu::kv_copy(rowk,rowv,static_cast<__half*>(ck),static_cast<__half*>(cv),heads,dim,dim,pos,capacity,!full,execution_stream);
-                    if(options.fast_attention)gpu::fast_attention(rowq,static_cast<const __half*>(ck),static_cast<const __half*>(cv),batch_positions+row,rowatt,attention_work,attention_bytes,fa,execution_stream);
+                    if(options.fast_attention)decode_attention_f16(rowq,static_cast<const __half*>(ck),static_cast<const __half*>(cv),batch_positions+row,rowatt,attention_work,attention_bytes,fa,
+                        static_cast<uint32_t*>(decode_counters.p),decode_attn_cfg,execution_stream);
+                    else if(ordered) gpu::reference_fp16::attention(rowq,static_cast<const __half*>(ck),
+                        static_cast<const __half*>(cv),rowatt,a,static_cast<float*>(attention_work),attention_bytes,execution_stream);
                     else gpu::attention_decode(rowq,static_cast<const __half*>(ck),static_cast<const __half*>(cv),rowatt,attention_work,attention_bytes,a,execution_stream);
                 }
+                if(!options.dump_dir.empty())dump_fp16_cache(pos,l,ck,cv,capacity,!full,heads*dim);
             }
             if(!options.dump_dir.empty())for(int row=0;row<(Prefill?n:1);++row)
                 dump(pos+row,"attention_layer_"+std::to_string(l)+".f32",att+row*16*dim,16*dim);
-            if(!Prefill && full && options.repack_global_output)
-                gpu::fast_q4_repacked_matvec(packed_output[l],gpu::fast_q4_repack_bytes(H,8192),att,tmp,H,8192,n,
-                    nullptr,1,8192,1,gpu::FastQ4RepackVariant::split8,execution_stream);
-            else project(lw.attn_output_weight,att,tmp,H,16*dim);
-            gpu::fast_post_attention_norm_three_candidate(tmp,x,static_cast<const float*>(lw.post_attention_norm_weight),
-                static_cast<const float*>(lw.ffn_norm_weight),static_cast<const float*>(lw.pre_ffw_norm_2_weight),
-                static_cast<const float*>(lw.ffn_gate_inp_scale),x,norm,tmp,att,n,1e-6f,1/std::sqrt(float(H)),1,execution_stream);
-            const bool parallel_dense=fused_projection && options.parallel_ffn && options.dump_dir.empty();
+            const float* attention_output=att;
+            if constexpr(Prefill){
+                // All rows have populated KV. Only the requested last row feeds the
+                // language-model head; keep its attention and residual paired.
+                if(l==29 && compute_logits && n>1 && options.dump_dir.empty()
+                   && (options.prefill_backend==PrefillBackend::ggml ||
+                       options.prefill_backend==PrefillBackend::wmma)){
+                    const size_t last_row=n-1;
+                    attention_output+=last_row*16*dim;
+                    x+=last_row*H;
+                    n=1;
+                }
+            }
+            const bool attn_out_fused_norm=!use_persistent_attn && !want_persistent_ffn &&
+                fused_attn_out && !Prefill && options.dump_dir.empty() &&
+                fused_projection && n>=1 && n<=4 && !(full && options.repack_global_output);
+            if(attn_out_fused_norm){
+                gpu::fast_q4_attn_out_post_norm(
+                    lw.attn_output_weight,attention_output,tmp,16*dim,x,
+                    static_cast<const float*>(lw.post_attention_norm_weight),
+                    static_cast<const float*>(lw.ffn_norm_weight),
+                    static_cast<const float*>(lw.pre_ffw_norm_2_weight),
+                    static_cast<const float*>(lw.ffn_gate_inp_scale),
+                    x,norm,tmp,att,static_cast<uint32_t*>(decode_counters.p),
+                    n,1e-6f,1/std::sqrt(float(H)),execution_stream);
+            }else{
+                if(!Prefill && full && options.repack_global_output)
+                    gpu::fast_q4_repacked_matvec(packed_output[l],gpu::fast_q4_repack_bytes(H,8192),att,tmp,H,8192,n,
+                        nullptr,1,8192,1,gpu::FastQ4RepackVariant::split8,execution_stream);
+                else project(lw.attn_output_weight,attention_output,tmp,H,16*dim);
+            }
+            }
+            if(want_persistent_ffn){
+                gpu::PersistentFfnParams fp{};
+                fp.att_raw=tmp;fp.residual=x;fp.residual_out=x;
+                fp.dense_in=norm;fp.moe_in=tmp;fp.router_in=att;
+                fp.dense_gate=gate;fp.dense_out=dense;
+                fp.router_logits=router;fp.router_ids=ids;fp.router_weights=route_weights;
+                fp.moe_act=exact;fp.moe_raw=moe;fp.out=x;fp.next_norm=norm;
+                fp.post_attn_norm_w=static_cast<const float*>(lw.post_attention_norm_weight);
+                fp.ffn_norm_w=static_cast<const float*>(lw.ffn_norm_weight);
+                fp.pre_ffw_norm_2_w=static_cast<const float*>(lw.pre_ffw_norm_2_weight);
+                fp.router_scale_w=static_cast<const float*>(lw.ffn_gate_inp_scale);
+                fp.dense_gate_w=lw.ffn_gate_weight;fp.dense_up_w=lw.ffn_up_weight;
+                fp.dense_down_w=lw.ffn_down_weight;
+                fp.router_w=static_cast<const float*>(lw.ffn_gate_inp_weight);
+                fp.moe_gate_up_w=lw.ffn_gate_up_exps_weight;
+                fp.moe_down_w=lw.ffn_down_exps_weight;
+                fp.moe_down_scale_w=static_cast<const float*>(lw.ffn_down_exps_scale);
+                fp.post_ffw_norm_1_w=static_cast<const float*>(lw.post_ffw_norm_1_weight);
+                fp.post_ffw_norm_2_w=static_cast<const float*>(lw.post_ffw_norm_2_weight);
+                fp.post_ffw_norm_w=static_cast<const float*>(lw.post_ffw_norm_weight);
+                fp.layer_scale_w=static_cast<const float*>(lw.layer_output_scale_weight);
+                fp.next_norm_w=l==29?output_norm:static_cast<const float*>(layers[l+1].attn_norm_weight);
+                fp.grid_sync=static_cast<uint32_t*>(decode_counters.p)+56;
+                fp.batch=n;fp.eps=1e-6f;fp.router_scalar=1.f/std::sqrt(float(H));
+                gpu::decode_persistent_ffn_layer(fp,execution_stream);
+                continue;
+            }
+            const bool attn_out_already_normed=!use_persistent_attn && fused_attn_out &&
+                !Prefill && options.dump_dir.empty() && fused_projection && n>=1 && n<=4 &&
+                !(full && options.repack_global_output);
+            if(!attn_out_already_normed){
+                if(ordered){
+                    normalize(tmp,static_cast<const float*>(lw.post_attention_norm_weight),tmp,n);
+                    gpu::add(x,tmp,x,n*H,execution_stream);
+                    normalize(x,static_cast<const float*>(lw.ffn_norm_weight),norm,n);
+                    normalize(x,static_cast<const float*>(lw.pre_ffw_norm_2_weight),tmp,n);
+                    normalize(x,nullptr,att,n);
+                    gpu::reference_fp16::scale_mul_rows(att,1.f/std::sqrt(float(H)),
+                        static_cast<const float*>(lw.ffn_gate_inp_scale),n,H,execution_stream);
+                }else gpu::fast_post_attention_norm_three_candidate(tmp,x,static_cast<const float*>(lw.post_attention_norm_weight),
+                    static_cast<const float*>(lw.ffn_norm_weight),static_cast<const float*>(lw.pre_ffw_norm_2_weight),
+                    static_cast<const float*>(lw.ffn_gate_inp_scale),x,norm,tmp,att,n,1e-6f,1/std::sqrt(float(H)),1,execution_stream);
+            }
+            const bool want_parallel_dense=options.parallel_ffn ||
+                (parallel_dense_mode<0?(n>=4):(parallel_dense_mode!=0));
+            const bool parallel_dense=fused_projection && !options.fused_ffn_dag &&
+                want_parallel_dense && dense_stream && options.dump_dir.empty();
             const bool combined_dag=fused_projection && n==1 && options.fused_ffn_dag && options.dump_dir.empty();
             if(combined_dag)gpu::fast_q4_gate_up_router(lw.ffn_gate_weight,lw.ffn_up_weight,norm,gate,2112,H,
                 static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,128,H,execution_stream);
@@ -589,21 +1054,39 @@ struct Model::Impl {
             }
             else if(fused_projection)gpu::fast_q4_gate_up(lw.ffn_gate_weight,lw.ffn_up_weight,norm,gate,2112,H,n,H,execution_stream);
             else{
-                project(lw.ffn_gate_weight,norm,gate,2112,H);
-                project(lw.ffn_up_weight,norm,up,2112,H);
-                gpu::gelu_gate(gate,up,gate,n*2112,execution_stream);
+#ifdef G4_HAS_GGML_PREFILL
+                if(shared_dense){
+                    const gpu::GgmlDenseProjection p[]={{lw.ffn_gate_weight,gate,2112},{lw.ffn_up_weight,up,2112}};
+                    project_shared(p,2);
+                }else
+#endif
+                if(!pair_project(lw.ffn_gate_weight,lw.ffn_up_weight,gate,2112))
+                {
+                    project(lw.ffn_gate_weight,norm,gate,2112,H);
+                    project(lw.ffn_up_weight,norm,up,2112,H);
+                }
+                if(ordered) gpu::reference_fp16::activation(gate,up,gate,n,2112,2112,execution_stream);
+                else gpu::gelu_gate(gate,up,gate,n*2112,execution_stream);
             }
             const bool mixed_projection=fused_projection && !parallel_dense && !combined_dag;
-            if(mixed_projection)gpu::fast_q4_down_router_ordered(lw.ffn_down_weight,gate,dense,H,2112,
+            const bool want_down_top8=fused_down_top8_mode<0?(n<=2):(fused_down_top8_mode!=0);
+            const bool down_router_fused_top8=want_down_top8 && mixed_projection && n>=1 && n<=4 && options.dump_dir.empty();
+            if(down_router_fused_top8)gpu::fast_q4_down_router_top8(lw.ffn_down_weight,gate,dense,H,2112,
+                static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,ids,route_weights,
+                static_cast<uint32_t*>(decode_counters.p),128,H,n,2112,H,execution_stream);
+            else if(mixed_projection)gpu::fast_q4_down_router_ordered(lw.ffn_down_weight,gate,dense,H,2112,
                 static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,128,H,n,2112,H,execution_stream);
             else if(!parallel_dense && !combined_dag)project(lw.ffn_down_weight,gate,dense,H,2112);
-            const bool fused_finish=options.dump_dir.empty();
-            if(!fused_finish)norm_to(dense,static_cast<const float*>(lw.post_ffw_norm_1_weight),dense,n);
-            if(!mixed_projection && !combined_dag){
+            const bool fused_finish=!ordered && options.dump_dir.empty();
+            if(!fused_finish)normalize(dense,static_cast<const float*>(lw.post_ffw_norm_1_weight),dense,n);
+            if(ordered) gpu::reference_fp16::router(static_cast<const float*>(lw.ffn_gate_inp_weight),
+                att,router,ids,route_weights,n,execution_stream);
+            else if(!mixed_projection && !combined_dag){
                 if constexpr(Batched)gpu::f32_matvec_batch(static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,128,H,n,execution_stream);
                 else gpu::f32_matvec(static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,128,H,execution_stream);
             }
-            if(!Prefill)gpu::top8_batch_sort_candidate(router,128,ids,route_weights,n,1,execution_stream);
+            if(ordered || down_router_fused_top8){}
+            else if(!Prefill)gpu::top8_batch_sort_candidate(router,128,ids,route_weights,n,1,execution_stream);
             else if constexpr(Batched)gpu::top8_batch_fast(router,128,ids,route_weights,n,execution_stream);
             else gpu::top8_fast(router,128,ids,route_weights,execution_stream);
             if(!options.dump_dir.empty())for(int row=0;row<(Prefill?n:1);++row){
@@ -614,18 +1097,44 @@ struct Model::Impl {
             }
             bool grouped=false;
             if constexpr(Prefill)grouped=options.prefill_backend==PrefillBackend::wmma;
+            const bool fragments=grouped && n>=257;
             const bool ggml_grouped=Prefill && options.prefill_backend==PrefillBackend::ggml;
             const bool fused_expert=!Prefill && gpu::linear_backend()==gpu::LinearBackend::packed4 && options.decode_rows_per_wave==1;
-            if(combined_dag)gpu::fast_q4_dense_down_expert_gate_up(lw.ffn_down_weight,gate,dense,H,2112,
+            const bool wmma_ordered_experts=ordered && grouped && wmma_routes.p &&
+                wmma_route_bytes>=gpu::reference_fp16::experts_route_workspace_bytes(n);
+            const bool wmma_moe_3slice=wmma_ordered_experts && moe_wmma_3slice_mode==1;
+            const bool wmma_moe_2slice=wmma_ordered_experts && moe_wmma_3slice_mode==2 && n>=257;
+            if(wmma_moe_3slice){
+                gpu::q4_wmma_grouped_3slice(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
+                    ids,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            }else if(wmma_moe_2slice){
+                gpu::q4_wmma_grouped_fragments(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
+                    ids,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            }else if(wmma_ordered_experts){
+                gpu::reference_fp16::experts_build_routes(ids,wmma_routes.p,wmma_route_bytes,n,
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                gpu::reference_fp16::experts_grouped(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,n,false,
+                    wmma_routes.p,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            }
+#ifdef G4_HAS_GGML_PREFILL
+            else if(ordered && ggml_grouped)
+                ggml_prefill->project_ordered(lw.ffn_gate_up_exps_weight,tmp,exgu,n,1408,H,ids,128,false,
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream);
+#endif
+            else if(ordered) gpu::reference_fp16::experts(lw.ffn_gate_up_exps_weight,tmp,ids,exgu,1408,H,n,false,execution_stream);
+            else if(combined_dag)gpu::fast_q4_dense_down_expert_gate_up(lw.ffn_down_weight,gate,dense,H,2112,
                 lw.ffn_gate_up_exps_weight,tmp,ids,exact,128,8,704,H,execution_stream);
             else if(fused_expert)gpu::decode_q4_expert_gate_up_batch(lw.ffn_gate_up_exps_weight,tmp,ids,exact,128,8,704,H,n,execution_stream);
 #ifdef G4_HAS_GGML_PREFILL
             else if(ggml_grouped)ggml_prefill->project(lw.ffn_gate_up_exps_weight,tmp,exgu,n,1408,H,ids,128,false,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #endif
+            else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
+                ids,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0);
             else if(grouped){
                 gpu::q4_wmma_build_routes(ids,wmma_routes.p,wmma_route_bytes,{n,128,8},execution_stream);
-                gpu::q4_wmma_grouped(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,wmma_routes.p,wmma_route_bytes,{n,128,8},
-                    {gpu::Q4WmmaPrecision::exact_weight_half,static_cast<uint32_t*>(wmma_status.p)},execution_stream);
+                gpu::q4_wmma_grouped_exact_cached_routes(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
+                    wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
             }
             else if(options.decode_rows_per_wave!=1 && gpu::linear_backend()==gpu::LinearBackend::packed4)
                 gpu::fast_q4_matvec_variant(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,n*8,ids,128,H,8,
@@ -633,17 +1142,61 @@ struct Model::Impl {
             else if constexpr(Batched)gpu::expert_batch_q4(lw.ffn_gate_up_exps_weight,tmp,ids,exgu,128,1408,H,n,false,execution_stream);
             else gpu::expert_q4(lw.ffn_gate_up_exps_weight,tmp,ids,exgu,128,8,1408,H,false,execution_stream);
             // Fused rows are [gate(704),up(704)] for each selected expert.
-            if(fused_expert){}
+            if(ordered) gpu::reference_fp16::activation(exgu,exgu+704,exact,n*8,704,1408,execution_stream);
+            else if(fused_expert){}
             else if constexpr(Batched)gpu::gelu_expert(exgu,exact,n,704,execution_stream);
             else for(int e=0;e<8;++e)gpu::gelu_gate(exgu+e*1408,exgu+e*1408+704,exact+e*704,704,execution_stream);
             const bool fused_expert_down=fused_expert && fused_finish;
-            if(fused_expert_down)gpu::decode_q4_expert_down_reduce_batch(lw.ffn_down_exps_weight,exact,ids,
+            const bool down_finish_fused=fused_down_finish && fused_expert_down && !parallel_dense && n>=1 && n<=4;
+            if(down_finish_fused){
+                gpu::decode_q4_expert_down_reduce_finish(
+                    lw.ffn_down_exps_weight,exact,ids,
+                    static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,moe,
+                    dense,x,
+                    static_cast<const float*>(lw.post_ffw_norm_1_weight),
+                    static_cast<const float*>(lw.post_ffw_norm_2_weight),
+                    static_cast<const float*>(lw.post_ffw_norm_weight),
+                    static_cast<const float*>(lw.layer_output_scale_weight),
+                    l==29?output_norm:static_cast<const float*>(layers[l+1].attn_norm_weight),
+                    x,norm,static_cast<uint32_t*>(decode_counters.p),
+                    128,H,704,4,n,1e-6f,execution_stream);
+                continue;
+            }
+            const bool ggml_reduce=ggml_grouped && fused_finish && options.prefill_passes==3;
+            const bool ggml_reduce_ordered=ordered && ggml_grouped && options.dump_dir.empty();
+            if(wmma_moe_3slice)
+                gpu::q4_wmma_grouped_3slice(lw.ffn_down_exps_weight,exact,exdown,H,704,true,
+                    nullptr,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else if(wmma_moe_2slice)
+                gpu::q4_wmma_grouped_fragments(lw.ffn_down_exps_weight,exact,exdown,H,704,true,
+                    nullptr,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else if(wmma_ordered_experts)
+                gpu::reference_fp16::experts_grouped(lw.ffn_down_exps_weight,exact,exdown,H,704,n,true,
+                    wmma_routes.p,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+#ifdef G4_HAS_GGML_PREFILL
+            else if(ggml_reduce_ordered)
+                ggml_prefill->project_down_reduced_ordered(lw.ffn_down_exps_weight,exact,exdown,n,
+                    ids,static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,moe,
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else if(ordered && ggml_grouped)
+                ggml_prefill->project_ordered(lw.ffn_down_exps_weight,exact,exdown,n,H,704,ids,128,true,
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream);
+#endif
+            else if(ordered) gpu::reference_fp16::experts(lw.ffn_down_exps_weight,exact,ids,exdown,H,704,n,true,execution_stream);
+            else if(fused_expert_down)gpu::decode_q4_expert_down_reduce_batch(lw.ffn_down_exps_weight,exact,ids,
                 static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,moe,128,H,704,4,n,execution_stream);
 #ifdef G4_HAS_GGML_PREFILL
+            else if(ggml_reduce)ggml_prefill->project_down_reduced(lw.ffn_down_exps_weight,exact,exdown,n,
+                ids,static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,moe,
+                static_cast<uint32_t*>(wmma_status.p),execution_stream);
             else if(ggml_grouped)ggml_prefill->project(lw.ffn_down_exps_weight,exact,exdown,n,H,704,ids,128,true,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #endif
+            else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_down_exps_weight,exact,exdown,H,704,true,
+                nullptr,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0);
             else if(grouped)gpu::q4_wmma_grouped(lw.ffn_down_exps_weight,exact,exdown,H,704,true,wmma_routes.p,wmma_route_bytes,{n,128,8},
-                    {gpu::Q4WmmaPrecision::exact_weight_half,static_cast<uint32_t*>(wmma_status.p)},execution_stream);
+                    {gpu::Q4WmmaPrecision::exact_weight_half,static_cast<uint32_t*>(wmma_status.p),
+                     n==512?gpu::Q4WmmaExpertTile::register64_k32:gpu::Q4WmmaExpertTile::validated32},execution_stream);
             else if constexpr(Batched)gpu::expert_batch_q4(lw.ffn_down_exps_weight,exact,ids,exdown,128,H,704,n,true,execution_stream);
             else gpu::expert_q4(lw.ffn_down_exps_weight,exact,ids,exdown,128,8,H,704,true,execution_stream);
             // Preserve the reference's rounding boundary: scale the expert down
@@ -651,37 +1204,50 @@ struct Model::Impl {
             // Google Gemma revision 9e1f741, gemma4/_moe.py lines 173-197.
             if(fused_finish){
                 if(parallel_dense)check(hipStreamWaitEvent(execution_stream,dense_done,0));
-                if(!fused_expert_down)gpu::fast_scale_reduce_experts(exdown,ids,static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,moe,n,128,execution_stream);
+                if(!fused_expert_down && !ggml_reduce)gpu::fast_scale_reduce_experts(exdown,ids,static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,moe,n,128,execution_stream);
                 gpu::fast_ffn_finish_next_norm_candidate(dense,moe,x,
                     static_cast<const float*>(lw.post_ffw_norm_1_weight),static_cast<const float*>(lw.post_ffw_norm_2_weight),
                     static_cast<const float*>(lw.post_ffw_norm_weight),static_cast<const float*>(lw.layer_output_scale_weight),
                     l==29?output_norm:static_cast<const float*>(layers[l+1].attn_norm_weight),x,norm,n,H,1e-6f,1,execution_stream);
                 continue;
             }
-            gpu::scale_expert_outputs(exdown,static_cast<const float*>(lw.ffn_down_exps_scale),ids,exdown,128,n,H,execution_stream);
-            if(!options.dump_dir.empty()){
-                // Retain this diagnostic product without using it for execution.
-                gpu::scale_gather_batch(route_weights,static_cast<const float*>(lw.ffn_down_exps_scale),ids,router,128,n,execution_stream);
-                for(int row=0;row<(Prefill?n:1);++row)
-                    dump(pos+row,"router_scaled_weights_layer_"+std::to_string(l)+".f32",router+row*8,8);
+            if(!ggml_reduce_ordered){
+                if(ordered && options.dump_dir.empty()){
+                    gpu::reference_fp16::scale_reduce(exdown,ids,static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,moe,n,H,execution_stream);
+                }else{
+                    gpu::scale_expert_outputs(exdown,static_cast<const float*>(lw.ffn_down_exps_scale),ids,exdown,128,n,H,execution_stream);
+                    if(!options.dump_dir.empty()){
+                        // Retain this diagnostic product without using it for execution.
+                        gpu::scale_gather_batch(route_weights,static_cast<const float*>(lw.ffn_down_exps_scale),ids,router,128,n,execution_stream);
+                        for(int row=0;row<(Prefill?n:1);++row)
+                            dump(pos+row,"router_scaled_weights_layer_"+std::to_string(l)+".f32",router+row*8,8);
+                    }
+                    if(ordered) gpu::reference_fp16::reduce(exdown,route_weights,moe,n,H,execution_stream);
+                    else if constexpr(Batched)gpu::reduceexpert(exdown,route_weights,moe,n,H,execution_stream);
+                    else gpu::expert_reduce(exdown,route_weights,moe,8,H,execution_stream);
+                }
             }
-            if constexpr(Batched)gpu::reduceexpert(exdown,route_weights,moe,n,H,execution_stream);
-            else gpu::expert_reduce(exdown,route_weights,moe,8,H,execution_stream);
-            norm_to(moe,static_cast<const float*>(lw.post_ffw_norm_2_weight),moe,n);
+            normalize(moe,static_cast<const float*>(lw.post_ffw_norm_2_weight),moe,n);
             gpu::add(dense,moe,tmp,n*H,execution_stream);
-            gpu::fast_norm_residual(tmp,static_cast<const float*>(lw.post_ffw_norm_weight),x,x,n,H,1e-6f,
+            if(ordered){
+                normalize(tmp,static_cast<const float*>(lw.post_ffw_norm_weight),tmp,n);
+                gpu::add(x,tmp,x,n*H,execution_stream);
+                gpu::scale_device(x,static_cast<const float*>(lw.layer_output_scale_weight),x,n*H,execution_stream);
+            }else gpu::fast_norm_residual(tmp,static_cast<const float*>(lw.post_ffw_norm_weight),x,x,n,H,1e-6f,
                                     static_cast<const float*>(lw.layer_output_scale_weight),execution_stream);
             if(!options.dump_dir.empty())for(int row=0;row<(Prefill?n:1);++row)
                 dump(pos+row,"layer_"+std::to_string(l)+".f32",x+row*H,Prefill?H:n*H);
         }
-        if(!compute_logits)return;
+        if(!compute_logits || last_layer<30)return;
         if constexpr(Prefill){
             // Only the last token needs a vocabulary projection. Copy its hidden
             // state into ordinary diagnostic storage after all chunk kernels.
-            if(options.dump_dir.empty())check(hipMemcpyAsync(this->norm,norm+(n-1)*H,H*4,hipMemcpyDeviceToDevice,execution_stream));
+            if(ordered)normalize(x+(n-1)*H,output_norm,this->norm,1);
+            else if(options.dump_dir.empty())check(hipMemcpyAsync(this->norm,norm+(n-1)*H,H*4,hipMemcpyDeviceToDevice,execution_stream));
             else norm_to(x+(n-1)*H,output_norm,this->norm);
-            gpu::q4_matvec(embedding,this->norm,logit,V,H,execution_stream);
-            const auto last=pos+n-1;
+            if(ordered)gpu::reference_fp16::project(embedding,this->norm,logit,V,H,1,execution_stream);
+            else gpu::q4_matvec(embedding,this->norm,logit,V,H,execution_stream);
+            const auto last=pos+uint32_t(inputs.size())-1;
             if(!options.dump_dir.empty()){
                 dump(last,"final_hidden.f32",this->norm,H);
                 dump(last,"raw_logits.f32",logit,V);
@@ -690,7 +1256,7 @@ struct Model::Impl {
             gpu::argmax_fast_checked(logit,V,next,attention_work,attention_bytes,nullptr,30.f,execution_stream);
             return;
         }
-        if(!options.dump_dir.empty())norm_to(x,output_norm,norm,n);
+        if(ordered || !options.dump_dir.empty())normalize(x,output_norm,norm,n);
         project(embedding,norm,logit,V,H);
         if(!options.dump_dir.empty()){
             dump(pos,"final_hidden.f32",norm,H);
@@ -771,8 +1337,36 @@ struct Model::Impl {
         } catch(...) {
             for(const auto& input:inputs)failed_sessions[input.session]=true;
             (void)hipStreamSynchronize(execution_stream);
+            if(dense_stream)(void)hipStreamSynchronize(dense_stream);
+            if(wave_stream)(void)hipStreamSynchronize(wave_stream);
             throw;
         }
+    }
+    size_t prefill_pairs(uint32_t session,std::span<const uint32_t> tokens,std::span<const uint32_t> starts,uint32_t start){
+        size_t i=0;
+        const size_t chunk=options.prefill_chunk;
+        std::array<DecodeInput,2048> rows{};
+        for(;i+2*chunk<=tokens.size();i+=2*chunk){
+            // Both lanes reuse their own mutable workspaces. Publish the prior
+            // pair and status clear before the second lane can start.
+            check(hipEventRecord(wave_done,execution_stream));
+            check(hipStreamWaitEvent(wave_stream,wave_done,0));
+            for(int l=0;l<30;++l)for(int lane=0;lane<2;++lane){
+                LaneGuard guard(*this,lane==1);
+                const size_t base=i+lane*chunk;
+                auto batch=std::span(rows).subspan(lane*chunk,chunk);
+                if(!l){
+                    for(size_t j=0;j<chunk;++j)batch[j]={session,tokens[base+j]};
+                    check(hipMemcpyAsync(pf.tokens,tokens.data()+base,chunk*4,hipMemcpyHostToDevice,execution_stream));
+                    check(hipMemcpyAsync(pf.positions,starts.data()+base,chunk*4,hipMemcpyHostToDevice,execution_stream));
+                }
+                if(lane)check(hipStreamWaitEvent(execution_stream,kv_ready,0));
+                run_model_plan<true,true>(batch,start+uint32_t(base),base+chunk==tokens.size(),0,l,l+1,!lane);
+            }
+            check(hipEventRecord(wave_done,wave_stream));
+            check(hipStreamWaitEvent(execution_stream,wave_done,0));
+        }
+        return i;
     }
     uint32_t append(uint32_t session,std::span<const uint32_t> tokens,bool use_prefill=false){
         if((options.decode_graph || options.fast_attention) && !use_prefill && tokens.size()==1){
@@ -791,13 +1385,18 @@ struct Model::Impl {
         try {
             if(chunked){
                 if(wmma_status.p)check(hipMemsetAsync(wmma_status.p,0,4,execution_stream));
-                for(size_t i=0;i<tokens.size();i+=options.prefill_chunk){
+                size_t i=0;
+                if(wave_stream && tokens.size()>=2*options.prefill_chunk){
+                    i=prefill_pairs(session,tokens,starts,start);
+                }
+                for(;i<tokens.size();){
                     const auto count=std::min<size_t>(options.prefill_chunk,tokens.size()-i);
                     check(hipMemcpyAsync(pf.tokens,tokens.data()+i,count*4,hipMemcpyHostToDevice,execution_stream));
                     check(hipMemcpyAsync(pf.positions,starts.data()+i,count*4,hipMemcpyHostToDevice,execution_stream));
-                    std::array<DecodeInput,512> inputs{};
+                    std::array<DecodeInput,1024> inputs{};
                     for(size_t row=0;row<count;++row)inputs[row]={session,tokens[i+row]};
                     run_model_plan<true,true>(std::span(inputs).first(count),start+uint32_t(i),i+count==tokens.size());
+                    i+=count;
                 }
             }else for(size_t i=0;i<tokens.size();++i)
                 run_model(session,tokens[i],start+uint32_t(i),i+1==tokens.size());
@@ -816,6 +1415,8 @@ struct Model::Impl {
             // different session to reuse scratch; reset checks stream health again.
             failed_sessions[session]=true;
             (void)hipStreamSynchronize(execution_stream);
+            if(dense_stream)(void)hipStreamSynchronize(dense_stream);
+            if(wave_stream)(void)hipStreamSynchronize(wave_stream);
             throw;
         }
     }
@@ -843,7 +1444,10 @@ struct Model::Impl {
     }
     void reset(uint32_t session){
         if(session>=positions.size())throw std::out_of_range("session ID");
-        if(failed_sessions[session])check(hipStreamSynchronize(execution_stream));
+        if(failed_sessions[session]){
+            check(hipStreamSynchronize(execution_stream));
+            if(decode_counters.p)check(hipMemset(decode_counters.p,0,256));
+        }
         positions[session]=0;failed_sessions[session]=false;valid_logits=false;batch_rows=0;
     }
 };
@@ -880,6 +1484,59 @@ GenerationResult Model::generate(uint32_t s,std::span<const uint32_t> prompt,uin
         if(i+1<n)token=step(s,token);
     }
     result.decode_seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-prefilled).count();return result;
+}
+std::vector<GenerationResult> Model::generate_batch(std::span<const GenerationRequest> requests) {
+    if(requests.empty() || requests.size()>impl_->options.sessions)
+        throw std::invalid_argument("generation batch exceeds configured sessions");
+    std::array<bool,4> seen{};
+    std::array<size_t,4> result_index{};
+    for(size_t i=0;i<requests.size();++i){
+        const auto& request=requests[i];
+        if(request.session>=impl_->options.sessions || seen[request.session])
+            throw std::invalid_argument("invalid or duplicate generation session");
+        seen[request.session]=true;
+        result_index[request.session]=i;
+        validate_request(impl_->options.context,request.prompt,request.max_output);
+    }
+    if(requests.size()==1){
+        const auto& r=requests.front();
+        return {generate(r.session,r.prompt,r.max_output)};
+    }
+    using Clock=std::chrono::steady_clock;
+    std::vector<GenerationResult> results(requests.size());
+    std::vector<DecodeInput> active;
+    active.reserve(requests.size());
+    for(size_t i=0;i<requests.size();++i){
+        const auto& r=requests[i];
+        auto& result=results[i];
+        reset(r.session);
+        if(!r.max_output)continue;
+        result.tokens.reserve(r.max_output);
+        const auto start=Clock::now();
+        const uint32_t token=prefill(r.session,r.prompt);
+        result.prefill_seconds=std::chrono::duration<double>(Clock::now()-start).count();
+        result.tokens.push_back(token);
+        result.stopped_eos=is_stop(token);
+        if(!result.stopped_eos && r.max_output>1)active.push_back({r.session,token});
+    }
+    const auto start=Clock::now();
+    while(!active.empty()){
+        const auto tokens=step_batch(active);
+        const auto elapsed=std::chrono::duration<double>(Clock::now()-start).count();
+        size_t live=0;
+        for(size_t row=0;row<active.size();++row){
+            const auto session=active[row].session;
+            const auto i=result_index[session];
+            auto& result=results[i];
+            result.tokens.push_back(tokens[row]);
+            result.stopped_eos=is_stop(tokens[row]);
+            result.decode_seconds=elapsed;
+            if(!result.stopped_eos && result.tokens.size()<requests[i].max_output)
+                active[live++]={session,tokens[row]};
+        }
+        active.resize(live);
+    }
+    return results;
 }
 std::vector<float> Model::logits() const {
     if(!impl_->valid_logits)throw std::logic_error("no completed step logits");
