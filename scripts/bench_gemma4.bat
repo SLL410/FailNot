@@ -6,11 +6,12 @@ set "HIPBLASLT_TENSILE_LIBPATH=%ROOT%hipblaslt\library"
 
 if "%~1"=="" (
     echo Usage: bench_gemma4.bat ^<path\to\model.gguf^> [extra g4_engine_bench args...]
+    echo.
+    echo Prefill modes ^(default: skip0^):
+    echo   set G4_ULTRA_FAST=1              ^(ultra-fast skip3 mode^)
+    echo   set G4_FP16_PREFILL_FAST_WMMA=0  ^(0-bit exact FP32 mode^)
     exit /b 1
 )
-
-if not defined G4_FP16_PREFILL_FAST_WMMA set "G4_FP16_PREFILL_FAST_WMMA=1"
-if not defined G4_FAST_WMMA_SKIP_LO set "G4_FAST_WMMA_SKIP_LO=0"
 
 set "MODEL=%~1"
 shift

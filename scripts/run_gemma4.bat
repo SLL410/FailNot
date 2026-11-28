@@ -7,15 +7,11 @@ set "HIPBLASLT_TENSILE_LIBPATH=%ROOT%hipblaslt\library"
 if "%~1"=="" (
     echo Usage: run_gemma4.bat ^<path\to\model.gguf^> [extra g4_infer args...]
     echo.
-    echo Optional environment variables:
-    echo   G4_FP16_PREFILL_FAST_WMMA=0  ^(0-bit exact FP32 prefill^)
-    echo   G4_FP16_PREFILL_FAST_WMMA=1  ^(default here: fast WMMA, ^>3,500 tok/s^)
-    echo   G4_FAST_WMMA_SKIP_LO=0       ^(0=full 2-pass, 2=MoE 1-pass hi, 3=both 1-pass hi^)
+    echo Prefill modes ^(default: skip0 full 2-pass + FP16 WMMA attention^):
+    echo   set G4_ULTRA_FAST=1              ^(ultra-fast skip3 1-pass hi mode^)
+    echo   set G4_FP16_PREFILL_FAST_WMMA=0  ^(0-bit exact FP32 oracle mode^)
     exit /b 1
 )
-
-if not defined G4_FP16_PREFILL_FAST_WMMA set "G4_FP16_PREFILL_FAST_WMMA=1"
-if not defined G4_FAST_WMMA_SKIP_LO set "G4_FAST_WMMA_SKIP_LO=0"
 
 set "MODEL=%~1"
 shift

@@ -1,12 +1,16 @@
-# Gemma 4 26B-A4B Native HIP/ROCm Engine (Linux)
+# Gemma 4 26B-A4B Native HIP Engine — Windows x64 Portable
 
 **Languages**: **English** | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF) optimized for **AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB VRAM)** on ROCm 10.2.
+Native Windows 64-bit HIP port and self-contained portable ZIP packager for **Gemma 4 26B-A4B** (`Q4_0` GGUF) targeting **AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB VRAM)**.
 
-- **Zero Drafting / No Speculative Decoding**: All throughput figures are achieved with standard greedy autoregressive decoding (`draft_enabled: false`, `0` MTP tensors).
-- **Native Model Contract Preserved**: Full 30 layers (25 local 1024-token sliding-window ring layers + 5 global full-attention layers), all 128 routed experts (`top-8`), original `Q4_0` weights, FP16 KV cache, FP32 residual/norm/RoPE/softmax/accumulation/router arithmetic. No CPU offload, no extra weight quantization, no context truncation.
-- **Minimal Runtime Surface**: Native read-only `mmap` GGUF loader, native C++ tokenizer and scheduler, custom RDNA3 HIP/WMMA kernels, and `rocBLAS` / `hipBLASLt`.
+- **Zero Drafting / No Speculative Decoding**: Standard greedy autoregressive decoding only (`draft_enabled: false`, `0` MTP tensors).
+- **Native Model Contract Preserved**: Full 30 layers (25 local 1024-token sliding-window ring layers + 5 global full-attention layers), all 128 routed experts (`top-8`), original `Q4_0` weights, FP16 KV cache, FP32 residual/norm/RoPE/softmax/accumulation/router arithmetic. No CPU offload, no extra quantization, no context truncation.
+- **Windows Port Highlights**:
+  - Win32 memory-mapped GGUF loader (`CreateFileW` / `CreateFileMappingW` / `MapViewOfFile`, supports >15 GB checkpoints)
+  - Pure C++20 streaming SHA-256 in `g4_engine_bench.exe` (no external hash binary)
+  - Portable ZIP packager (`scripts/build_windows_portable.ps1`) bundling `g4_infer.exe`, `g4_engine_bench.exe`, `g4_inspect.exe`, `g4_device_probe.exe`, HIP/rocBLAS/hipBLASLt DLLs, Tensile kernel tables, and batch launchers
+  - GitHub Actions workflow (`.github/workflows/build-windows-portable.yml`) building `gemma4-26b-a4b-win64-portable.zip`
 
 ---
 
@@ -15,23 +19,64 @@ Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF) optimize
 | Mode | Environment Variables | Description |
 |---|---|---|
 | **Default (`skip0`)** | *(none)* | Full 2-pass (`hi + lo/256`) Dense + MoE (`BN=64`, fused GELU→FP16 split) + FP16 WMMA Global & Local Attention (`hipBLASLt` `1982`/`1969`, FP32 softmax & accumulation). |
-| **Ultra-Fast (`skip3`)** | `G4_ULTRA_FAST=1` *(or `G4_FAST_WMMA_SKIP_LO=3`)* | 1-pass `hi` Dense + MoE (`BN=64`, 8 KB LDS) + FP16 WMMA Global & Local Attention. |
-| **0-Bit-Exact (`MODE=0`)** | `G4_FP16_PREFILL_FAST_WMMA=0` | Exact FP32 ordered Dense/MoE + exact FP32 attention matching the independent FP16-KV oracle bit-for-bit (`local_fp16_cache` regression gate). |
+| **Ultra-Fast (`skip3`)** | `set G4_ULTRA_FAST=1` *(or `set G4_FAST_WMMA_SKIP_LO=3`)* | 1-pass `hi` Dense + MoE (`BN=64`, 8 KB LDS) + FP16 WMMA Global & Local Attention. |
+| **0-Bit-Exact (`MODE=0`)** | `set G4_FP16_PREFILL_FAST_WMMA=0` | Exact FP32 ordered Dense/MoE + exact FP32 attention matching the independent FP16-KV oracle bit-for-bit. |
 
 ---
 
-## Benchmarks & Test Conditions
+## Requirements & Build (Windows 10/11 x64)
 
-### Hardware & Environment
-- **GPU**: Standalone AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, wave32, 24 GB VRAM)
-- **Toolchain**: Isolated ROCm `10.2.0a20261022` (`source /opt/gemma4-rocm10.2/env.sh`, launcher `/opt/gemma4-rocm10.2/run-7900xtx`)
-- **Checkpoint**: `gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf` (SHA-256 `2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd`, 266 `Q4_0` + 392 `F32` tensors, `0` MTP tensors)
-- **Common Flags**: `--kv-format f16 --backend packed4 --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 --fast-attention --tiled-prefill-attention --decode-graph --execution batched_decode --local-attention-splits 32 --global-attention-splits 32`
+### Runtime (Portable ZIP)
+- AMD Radeon RX 7900 XTX (`gfx1100`) with up-to-date AMD Software: Adrenalin Edition driver
+- Visual C++ 2022 Redistributable (x64)
+- Local checkpoint: `gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf`
 
-### 1. Real EN→KO P=10,000 / G=64 Five-Trial Benchmark (`B=1, 2, 4`)
-- **Workload**: 4 authentic 10,000-token EN→KO prompts (`tools/fixtures/translation_en_ko_p10k/`, `--chat-user`), `--context 16384`, `--warmup 1 --repetitions 5`.
+### Build Compiled Portable ZIP Locally
+Requires AMD HIP SDK / ROCm for Windows (`clang++`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CMake >= 3.25, Ninja, and Python 3:
 
-#### Default Mode (`skip0`, no env vars)
+```powershell
+.\scripts\build_windows_portable.ps1
+# Or specify an explicit HIP SDK directory:
+.\scripts\build_windows_portable.ps1 -HipPath "C:\Program Files\AMD\ROCm\6.4"
+```
+
+Outputs:
+- Portable directory: `dist\gemma4-26b-a4b-win64-portable\`
+- Portable archive: `dist\gemma4-26b-a4b-win64-portable.zip`
+
+### Run the Portable Bundle
+Extract `gemma4-26b-a4b-win64-portable.zip` anywhere and run:
+
+```bat
+:: Default mode (skip0, high precision)
+run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf ^
+  --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
+  --text "Translate into Korean: The meeting starts at nine tomorrow morning."
+
+:: Ultra-Fast mode (skip3)
+set G4_ULTRA_FAST=1
+run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf ^
+  --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
+  --text "Hello"
+
+:: Benchmark (5k tokens default; pass extra flags as needed)
+bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf
+```
+
+---
+
+## Reference Benchmarks & Test Conditions
+
+> **Platform Verification Note**: All measurements below were executed on **Linux ROCm `10.2.0a20261022`** with standalone **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB VRAM)** on the shared engine codebase (`ctest`: 25/25 PASS). Native Windows binary compilation and Windows runtime benchmarking are `NOT_RUN` on the Linux host and must be executed on Windows or via `.github/workflows/build-windows-portable.yml`.
+
+### Shared Test Conditions
+- **Checkpoint**: `gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf` (SHA-256 `2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd`, 266 `Q4_0` + 392 `F32`, 0 MTP tensors)
+- **Flags**: `--kv-format f16 --backend packed4 --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 --fast-attention --tiled-prefill-attention --decode-graph --execution batched_decode --local-attention-splits 32 --global-attention-splits 32`
+
+### 1. Real EN→KO P=10,000 / G=64 Five-Trial Benchmark (`B=1, 2, 4`, Linux ROCm 10.2)
+Workload: 4 authentic 10,000-token EN→KO prompts (`tools/fixtures/translation_en_ko_p10k/`, `--chat-user`), `--context 16384`, `--warmup 1 --repetitions 5`.
+
+#### Default Mode (`skip0`)
 | Concurrency | Cold Prefill (tok/s / ms) | Warm Prefill Median (min–max, tok/s / ms) | Warm Decode Median (tok/s) |
 |---:|---:|---:|---:|
 | B=1 | 4,176.8 (2,394.2 ms) | 4,168.7 (4,161.3–4,173.7 / 2,398.8 ms) | **216.9** |
@@ -45,7 +90,7 @@ Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF) optimize
 | B=2 | 6,359.3 (3,145.0 ms) | 6,345.0 (6,332.7–6,351.1 / 3,152.1 ms) | **320.1** |
 | B=4 | 6,343.5 (6,305.7 ms) | 6,319.7 (6,315.8–6,335.4 / 6,329.4 ms) | **439.8** |
 
-### 2. TTFT Scaling Curve (`B=1`, `G=1`, `--context 12000`, 5-Trial Median)
+### 2. TTFT Scaling Curve (`B=1`, `G=1`, `--context 12000`, 5-Trial Median, Linux ROCm 10.2)
 
 | Prompt Length | Default (`skip0`) Cold / Warm | Ultra-Fast (`G4_ULTRA_FAST=1`) Cold / Warm |
 |---:|---:|---:|
@@ -55,60 +100,17 @@ Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF) optimize
 | 5,000 tok | 1,148.8 ms / **1,149.5 ms** (4,350 tok/s) | 723.9 ms / **725.8 ms** (6,889 tok/s) |
 | 10,000 tok | 2,330.0 ms / **2,332.8 ms** (4,287 tok/s) | 1,507.4 ms / **1,506.3 ms** (6,639 tok/s) |
 
-### 3. 5,000-Token EN→KO Precision & Speed vs `llama.cpp` (`B=1`, Same 5,000 Token IDs)
-- **Prompt**: First 5,000 `chat_user` tokens of `01_tls_networking.txt` (`--context 8192`).
-- **Precision Reference**: Native `MODE=0` (`G4_FP16_PREFILL_FAST_WMMA=0`, verified 0-bit exact against independent FP16-KV oracle on 2/8-token fixtures).
+### 3. 5,000-Token EN→KO Precision & Speed vs `llama.cpp` (`B=1`, Same 5,000 Token IDs, Linux ROCm 10.2)
 
-| Engine / Mode | 5k Cold (tok/s / ms) | 5k Warm (tok/s / ms) | B=1 Decode (tok/s) | Softcap `max_abs` | Softcap `RMSE` | Top-1 | Top-10 | 65-tok Greedy Match |
+| Engine / Mode | 5k Cold (tok/s / ms) | 5k Warm (tok/s / ms) | B=1 Decode (tok/s) | Softcap `max_abs` | Softcap `RMSE` | Top-1 | Top-10 | 65-tok Match |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `llama.cpp` + ROCm (`FA=on`, `n_batch=1024`) | 3,939.4 (1,269 ms) | 4,543.8 (1,100 ms) | 83.4 | 3.289 | 0.930 | Match | 9/10 | 65/65 |
 | Native `MODE=0` (`G4_FP16_PREFILL_FAST_WMMA=0`) | 1,966.5 (2,543 ms) | 1,953.8 (2,559 ms) | 222.7 | 0.000 | 0.000 | Match | 10/10 | 65/65 |
 | **Native Default (`skip0`)** | **4,352.3 (1,149 ms)** | **4,349.8 (1,150 ms)** | **222.7** | **0.702** | **0.139** | **Match** | **10/10** | **65/65** |
 | **Native Ultra-Fast (`G4_ULTRA_FAST=1`)** | **6,907.0 (724 ms)** | **6,888.6 (726 ms)** | **223.1** | **1.795** | **0.332** | **Match** | **10/10** | **65/65** |
 
-### Verification & Unexecuted Gates
-- `ctest --test-dir build --output-on-failure`: **25/25 PASS** (`#3 memory` skipped without checkpoint arg; `local_memory`, `blas_local_attention`, `blas_attention`, `local_fp16_cache`, `blas` all PASS).
-- Unexecuted gates (`NOT_RUN`): P=10,000/G=5,000 long-generation gate, 4 simultaneous 200k-context resident sessions gate, and 4-document 10k greedy agreement for `skip3`.
+### Unexecuted Gates (`NOT_RUN`)
+- Native Windows HIP SDK build & runtime benchmark on Windows hardware: `NOT_RUN` (Linux host)
+- P=10,000/G=5,000 long-generation gate and 4 simultaneous 200k-context resident sessions gate: `NOT_RUN`
 
----
-
-## Build & Run
-
-### Build
-```bash
-source /opt/gemma4-rocm10.2/env.sh
-./tools/build.sh
-
-# Run full test suite
-/opt/gemma4-rocm10.2/run-7900xtx ctest --test-dir build --output-on-failure
-```
-
-### Inference (`g4_infer`)
-```bash
-# Default mode (skip0, high precision)
-/opt/gemma4-rocm10.2/run-7900xtx build/g4_infer \
-  --model /path/to/gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf \
-  --sessions 1 --context 16384 --diagnostic run \
-  --kv-format f16 --backend packed4 --prefill-backend wmma --prefill-chunk 1024 \
-  --fast-attention --tiled-prefill-attention --decode-graph \
-  --chat --max-output 256 \
-  --text 'Translate into Korean: The meeting starts at nine tomorrow morning.'
-
-# Ultra-Fast mode (skip3): prefix with G4_ULTRA_FAST=1
-# 0-Bit-Exact mode (MODE=0): prefix with G4_FP16_PREFILL_FAST_WMMA=0
-```
-
-### Benchmark (`g4_engine_bench`)
-```bash
-/opt/gemma4-rocm10.2/run-7900xtx build/g4_engine_bench \
-  --model /path/to/gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf \
-  --concurrency 1 --context 16384 --kv-format f16 --backend packed4 \
-  --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 \
-  --fast-attention --tiled-prefill-attention --decode-graph --execution batched_decode \
-  --local-attention-splits 32 --global-attention-splits 32 \
-  --prompt-dir tools/fixtures/translation_en_ko_p10k --chat-user \
-  --prompt-tokens 10000 --generated-tokens 64 --warmup 1 --repetitions 5 \
-  --diagnostic bench_p10k
-```
-
-> **Windows Users**: See the [`gemma4-26b-a4b-windows`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b-windows) branch for native Windows x64 HIP support and the portable ZIP packager.
+> **Linux Users**: See the [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) branch.

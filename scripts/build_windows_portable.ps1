@@ -102,8 +102,12 @@ foreach ($libRel in @("bin\rocblas\library", "bin\hipblaslt\library", "lib\rocbl
 # 4. Copy portable launchers and docs
 Copy-Item (Join-Path $RepoRoot "scripts\run_gemma4.bat") $DistPath -Force
 Copy-Item (Join-Path $RepoRoot "scripts\bench_gemma4.bat") $DistPath -Force
-Copy-Item (Join-Path $RepoRoot "README_WINDOWS.md") $DistPath -Force
-Copy-Item (Join-Path $RepoRoot "THIRD_PARTY.md") $DistPath -Force
+foreach ($doc in @("README.md", "README.ko.md", "README.ja.md", "README.zh-CN.md")) {
+    $srcDoc = Join-Path $RepoRoot $doc
+    if (Test-Path $srcDoc) { Copy-Item $srcDoc $DistPath -Force }
+}
+$PvLicense = Join-Path $RepoRoot "src\blas_local_pv\LICENSE"
+if (Test-Path $PvLicense) { Copy-Item $PvLicense (Join-Path $DistPath "LICENSE.blas_local_pv.txt") -Force }
 
 Write-Host "Portable bundle created at: $DistPath"
 if (-not $SkipZip) {
