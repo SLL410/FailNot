@@ -1,3 +1,0 @@
-{"kind":"inspection","weight_bytes":14233229824,"kv_bytes":14417920,"workspace_bytes":16810240,"required_bytes":14532893440,"context":64,"sessions":1}
-{"kind":"backend_dispatch","backend":"reference"}
-{"kind":"prototype_generation","session":0,"execution":"sequential","prefill":"chunked_sequential_last_head","draft_enabled":false,"tokenizer_reference":"NOT_RUN","numerical_reference":"NOT_RUN","capacity_target":"NOT_RUN","prefill_seconds":0.0673522,"decode_seconds":0.107919,"decode_timed_steps":3,"tokens":[236800,236825,236771,236771]}

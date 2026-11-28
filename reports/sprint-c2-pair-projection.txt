@@ -1,8 +1,0 @@
-host_validation=PASS cases=16 finite_half_oracle_cases=63488
-host_exact_weight_gate=PASS
-pair_projection rows=19 cols=96 paired=0 median_ms=0.0066321 bitwise=PASS
-pair_projection rows=19 cols=96 paired=1 median_ms=0.0066402 bitwise=PASS
-pair_projection rows=2816 cols=8192 paired=0 median_ms=0.0549491 bitwise=PASS
-pair_projection rows=2816 cols=8192 paired=1 median_ms=0.0373848 bitwise=PASS
-pair_projection rows=262144 cols=2816 paired=0 median_ms=1.02763 bitwise=PASS
-pair_projection rows=262144 cols=2816 paired=1 median_ms=0.561611 bitwise=PASS

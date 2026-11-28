@@ -1,3 +1,0 @@
-{"kind":"inspection","weight_bytes":14233229824,"kv_bytes":28835840,"workspace_bytes":16810240,"required_bytes":14547311360,"context":64,"sessions":1,"kv_format":"f32","diagnostic":"fp32-kv-boundary"}
-{"kind":"backend_dispatch","backend":"reference","kv_format":"f32","diagnostic":"fp32-kv-boundary"}
-{"kind":"diagnostic_layer_dump","steps":2,"format":"little_endian_f32","logits":"after_softcap","reference_gate":"NOT_RUN"}

@@ -46,12 +46,18 @@ def main(executable, model):
         exact_env = dict(os.environ, G4_FP16_PREFILL_FAST_WMMA='0')
         for backend in ('wmma', 'ggml'):
             accel = root / backend
-            subprocess.run([
+            proc = subprocess.run([
                 *args, '--backend', 'packed4', '--prefill-backend', backend,
                 '--prefill-passes', '3', '--prefill-chunk', '512',
                 '--fast-attention', '--tiled-prefill-attention',
                 '--dump-dir', str(accel),
-            ], check=True, env=exact_env)
+            ], env=exact_env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                if backend == 'ggml' and 'ggml prefill was not compiled' in proc.stderr:
+                    continue
+                raise subprocess.CalledProcessError(
+                    proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+                )
             accel_cache = [(accel / path.relative_to(root), size) for path, size in cache]
             if digest(accel_cache) != expected_cache:
                 raise AssertionError(f'{backend} prefill stored different FP16 K/V')
