@@ -1,9 +1,0 @@
-PASS invalid host arguments
-PASS top8: exact original IDs/weight bits; batch 1..512, ties, NaN/Inf
-PASS argmax: exact original IDs/value bits; saturation, boundaries, nonfinite, batch 512
-PASS RMSNorm: original tolerance atol=3e-6 rtol=3e-6; max_abs=7.15255737e-07 max_rel=3.38750226e-07
-PASS ordered H2816 RMSNorm/router fusion: original output bits (NaNs by classification), in-place, FP32 boundaries
-PASS ordered norm/residual/device-scale: original output bits (NaNs by classification), all alias combinations
-PASS rms_norm_three: all original output bits (NaNs by classification), rows 1..512, three aliases, FP32 boundaries
-PASS reusable RoPE tables/QK: original bits, dims 256/512, batch 1..512, uint32 positions, factors, capture replay
-PASS fast_misc synthetic GPU correctness; real-model and end-to-end gates NOT_RUN

@@ -1,7 +1,0 @@
-nonfinite_metadata_nan_positive_negative_inf PASS
-softcap_greedy_saturation_earliest_id PASS
-actual_layer0_q_projection PASS max_abs=0.000167847 tolerance=0.003+0.0003*abs(reference)
-actual_model_finite_logits_session_reset_isolation PASS; full_reference=NOT_RUN
-actual_prefill_chunk_append_logits_hidden_decode_generation_bitwise PASS
-actual_prefill_dump_and_failed_execution_position_commit PASS
-model contract PASS; numerical_reference=NOT_RUN

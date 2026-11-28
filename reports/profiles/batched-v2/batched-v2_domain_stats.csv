@@ -1,2 +1,0 @@
-"Name","Calls","TotalDurationNs","AverageNs","Percentage","MinNs","MaxNs","StdDev"
-"KERNEL_DISPATCH",64570,590190055,9140.313691,100.00,1120,4108556,42363.121988

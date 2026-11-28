@@ -1,4 +1,0 @@
-prefill_memory_preflight PASS activation_bytes=40117760 attention_bytes=269484032 blas_bytes=67108864
-native_prefill N=2 chunk=128 kv=f32 logits_max_abs=0.000304937 hidden_max_abs=0.00022459 decode_max_abs=7.82013e-05 append_max_abs=4.20809e-05 ids_equal=1 threshold=0.001 PASS
-native_prefill_causality_dump_failure_reset max_abs=0.000141144 threshold=0.001 PASS
-real_model_prefill PASS; long_context_quality=NOT_RUN; performance=NOT_RUN

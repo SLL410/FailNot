@@ -1,2 +1,0 @@
-batch C=4 kv=f32 max_abs=0 threshold=0.001  ids_equal=1 PASS
-real_model_batch PASS; performance=NOT_RUN

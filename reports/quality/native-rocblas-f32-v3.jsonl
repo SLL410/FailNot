@@ -1,3 +1,0 @@
-{"kind":"inspection","weight_bytes":14233229824,"kv_bytes":28835840,"workspace_bytes":110728192,"required_bytes":14641229312,"context":64,"sessions":1,"kv_format":"f32","diagnostic":"rocblas-f32-expert-order"}
-{"kind":"backend_dispatch","backend":"wave32","kv_format":"f32","prefill_backend":"rocblas","prefill_chunk":128,"diagnostic":"rocblas-f32-expert-order"}
-{"kind":"diagnostic_layer_dump","steps":2,"format":"little_endian_f32","logits":"after_softcap","intermediate_logits_computed":false,"reference_gate":"NOT_RUN"}
