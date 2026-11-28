@@ -233,10 +233,78 @@ void detail_precision() {
     if(graph) check(hipGraphDestroy(graph));
     std::cout << "PASS borrowed handle/precision/capture contracts\n";
 }
+void wmma_local_correctness_and_bench() {
+    auto test_case = [](int n, uint32_t start, float qscale, bool uniform, uint32_t extra, bool linear) {
+        auto a = shape(n, start, extra, !linear);
+        if (extra && a.kv_begin >= extra) a.kv_begin -= extra;
+        auto q = queries(n, uniform ? 0.f : qscale);
+        std::vector<__half> k(size_t(a.capacity)*KH*D), v(k.size()); cache(k,v,a,1.f);
+        const auto rows = oracle_rows(n);
+        const auto ref = oracle(q,k,v,a,rows);
+        Device<float> dq(q), out(q.size()); Device<__half> dk(k), dv(v);
+        BlasLocalAttentionConfig c; c.enabled = true; c.max_queries = n; c.online_softmax = true;
+        Device<unsigned char> ws(BlasLocalAttention::workspace_bytes(c));
+        Stream stream;
+        BlasLocalAttention candidate(c, ws.p, ws.size, stream.s); Drain drain{stream.s};
+        candidate.enqueue(dq.p, dk.p, dv.p, out.p, a);
+        check(hipStreamSynchronize(stream.s));
+        const auto actual = out.get();
+        near(select(actual, rows), ref, 2e-3f, 2e-3f, "wmma_local/FP64");
+        if (n > 1 || start >= 1024) {
+            const uint64_t end = uint64_t(start)+1, begin = end>1024 ? end-1024 : 0;
+            for (uint64_t p = a.kv_begin; p < a.kv_end; ++p) if (p < begin || p >= end) {
+                const size_t offset = (a.ring ? p%a.capacity : p)*KH*D;
+                std::fill_n(k.begin()+offset, KH*D, __half(11.f)); std::fill_n(v.begin()+offset, KH*D, __half(123.f));
+            }
+            dk.put(k); dv.put(v); candidate.enqueue(dq.p, dk.p, dv.p, out.p, a);
+            check(hipStreamSynchronize(stream.s));
+            near(select(out.get(), {0}), select(actual, {0}), 1e-6f, 1e-6f, "wmma_local causal/window invariance");
+        }
+        std::cout << "PASS wmma_local N=" << n << " start=" << start << " ring=" << a.ring << " uniform=" << uniform << '\n';
+    };
+    test_case(1, 0, .25f, false, 0, false);
+    test_case(7, 1018, .25f, false, 0, false);
+    test_case(17, 1030, 4.f, false, 0, false);
+    test_case(3, 100000, 4.f, false, 19, false);
+    test_case(7, 1020, .25f, false, 0, true);
+    test_case(128, 100000, .25f, false, 0, false);
+    test_case(512, 0, 0.f, true, 0, false);
+    test_case(512, 100000, .25f, false, 0, false);
+
+    // Microbenchmark N=512 start=100000: FP32 exact vs Fused FP16 WMMA
+    auto a = shape(512, 100000);
+    auto q = queries(512, .25f);
+    std::vector<__half> k(size_t(a.capacity)*KH*D), v(k.size()); cache(k,v,a,1.f);
+    Device<float> dq(q), out(q.size()); Device<__half> dk(k), dv(v);
+    Stream stream;
+    for (bool wmma : {false, true}) {
+        BlasLocalAttentionConfig c; c.enabled = true; c.max_queries = 512; c.online_softmax = wmma;
+        Device<unsigned char> ws(BlasLocalAttention::workspace_bytes(c));
+        BlasLocalAttention attn(c, ws.p, ws.size, stream.s);
+        for (int i = 0; i < 5; ++i) attn.enqueue(dq.p, dk.p, dv.p, out.p, a);
+        check(hipStreamSynchronize(stream.s));
+        hipEvent_t e0, e1; check(hipEventCreate(&e0)); check(hipEventCreate(&e1));
+        check(hipEventRecord(e0, stream.s));
+        constexpr int iters = 50;
+        for (int i = 0; i < iters; ++i) attn.enqueue(dq.p, dk.p, dv.p, out.p, a);
+        check(hipEventRecord(e1, stream.s)); check(hipEventSynchronize(e1));
+        float ms = 0; check(hipEventElapsedTime(&ms, e0, e1));
+        check(hipEventDestroy(e0)); check(hipEventDestroy(e1));
+        std::cout << "BENCH local N=512 start=100000 wmma=" << wmma
+                  << " us_per_call=" << (ms * 1000.f / iters)
+                  << " est_500_calls_ms=" << (ms / iters * 500.f) << '\n';
+    }
+}
 } // namespace
 int main(int argc,char** argv) { try {
     std::cout << std::unitbuf; host_contract();
     if(argc==1) { std::cout << "GPU correctness NOT_RUN; pass --gpu-test\n"; return 0; }
+    if(argc==2 && std::string(argv[1])=="--wmma-test") {
+        wmma_local_correctness_and_bench();
+        check(hipDeviceSynchronize());
+        std::cout << "PASS wmma_local synthetic gates\n";
+        return 0;
+    }
     expect(argc==2 && std::string(argv[1])=="--gpu-test");
     correctness<float>(1,0);
     correctness<__half>(7,1018);

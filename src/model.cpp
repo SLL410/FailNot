@@ -486,8 +486,11 @@ struct Model::Impl {
         persistent_attn_global=env_flag("G4_PERSISTENT_ATTN_GLOBAL",true);
         persistent_ffn_mode=env_flag("G4_PERSISTENT_FFN",false)?1:0;
         moe_wmma_3slice_mode=env_int("G4_MOE_WMMA_3SLICE",0,0,2);
-        fp16_prefill_fast_wmma=env_int("G4_FP16_PREFILL_FAST_WMMA",0,0,2);
-        fast_wmma_skip_lo=env_int("G4_FAST_WMMA_SKIP_LO",0,0,3);
+        // Default: fast WMMA prefill in skip0 (full 2-pass hi+lo/256 Dense+MoE +
+        // FP16 WMMA attention). Set G4_FAST_WMMA_SKIP_LO=3 or G4_ULTRA_FAST=1 for
+        // ultra-fast 1-pass mode, or G4_FP16_PREFILL_FAST_WMMA=0 for 0-bit-exact mode.
+        fp16_prefill_fast_wmma=env_int("G4_FP16_PREFILL_FAST_WMMA",1,0,2);
+        fast_wmma_skip_lo=env_int("G4_FAST_WMMA_SKIP_LO",env_flag("G4_ULTRA_FAST",false)?3:0,0,3);
         fast_wmma_online_attn=env_flag("G4_FAST_WMMA_ONLINE_ATTN",true);
         uint64_t offset=0;
         for(const auto& t:r.tensors()) {
@@ -1097,7 +1100,9 @@ struct Model::Impl {
             }
             bool grouped=false;
             if constexpr(Prefill)grouped=options.prefill_backend==PrefillBackend::wmma;
-            const bool fragments=grouped && n>=257;
+            const bool moe_skip_lo=fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0;
+            const bool fragments=grouped && (n>=257 || (fp16_prefill_fast_wmma>0 && n>=16));
+            const bool fused_moe_gelu=fragments && !ordered && options.dump_dir.empty();
             const bool ggml_grouped=Prefill && options.prefill_backend==PrefillBackend::ggml;
             const bool fused_expert=!Prefill && gpu::linear_backend()==gpu::LinearBackend::packed4 && options.decode_rows_per_wave==1;
             const bool wmma_ordered_experts=ordered && grouped && wmma_routes.p &&
@@ -1143,7 +1148,7 @@ struct Model::Impl {
             else gpu::expert_q4(lw.ffn_gate_up_exps_weight,tmp,ids,exgu,128,8,1408,H,false,execution_stream);
             // Fused rows are [gate(704),up(704)] for each selected expert.
             if(ordered) gpu::reference_fp16::activation(exgu,exgu+704,exact,n*8,704,1408,execution_stream);
-            else if(fused_expert){}
+            else if(fused_expert || fused_moe_gelu){}
             else if constexpr(Batched)gpu::gelu_expert(exgu,exact,n,704,execution_stream);
             else for(int e=0;e<8;++e)gpu::gelu_gate(exgu+e*1408,exgu+e*1408+704,exact+e*704,704,execution_stream);
             const bool fused_expert_down=fused_expert && fused_finish;
@@ -1191,9 +1196,9 @@ struct Model::Impl {
                 static_cast<uint32_t*>(wmma_status.p),execution_stream);
             else if(ggml_grouped)ggml_prefill->project(lw.ffn_down_exps_weight,exact,exdown,n,H,704,ids,128,true,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #endif
-            else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_down_exps_weight,exact,exdown,H,704,true,
+            else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_down_exps_weight,fused_moe_gelu?exgu:exact,exdown,H,704,true,
                 nullptr,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
-                fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0);
+                moe_skip_lo,fused_moe_gelu);
             else if(grouped)gpu::q4_wmma_grouped(lw.ffn_down_exps_weight,exact,exdown,H,704,true,wmma_routes.p,wmma_route_bytes,{n,128,8},
                     {gpu::Q4WmmaPrecision::exact_weight_half,static_cast<uint32_t*>(wmma_status.p),
                      n==512?gpu::Q4WmmaExpertTile::register64_k32:gpu::Q4WmmaExpertTile::validated32},execution_stream);

@@ -1,5 +1,6 @@
 """Native FP16 cache and graph regression on the pinned gfx1100 checkpoint."""
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -42,6 +43,7 @@ def main(executable, model):
         if ((chunk / 'token_1/raw_logits.f32').read_bytes()
                 != (root / 'token_1/raw_logits.f32').read_bytes()):
             raise AssertionError('rocBLAS prefill raw logits differ from sequential execution')
+        exact_env = dict(os.environ, G4_FP16_PREFILL_FAST_WMMA='0')
         for backend in ('wmma', 'ggml'):
             accel = root / backend
             subprocess.run([
@@ -49,7 +51,7 @@ def main(executable, model):
                 '--prefill-passes', '3', '--prefill-chunk', '512',
                 '--fast-attention', '--tiled-prefill-attention',
                 '--dump-dir', str(accel),
-            ], check=True)
+            ], check=True, env=exact_env)
             accel_cache = [(accel / path.relative_to(root), size) for path, size in cache]
             if digest(accel_cache) != expected_cache:
                 raise AssertionError(f'{backend} prefill stored different FP16 K/V')
