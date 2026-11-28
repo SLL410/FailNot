@@ -394,7 +394,7 @@ void Q4Blas::set_fast_mode(bool single_k, bool skip_lo) {
                 if (tail_k) (void)lt_->dense_plan(M, N, tail_k, K, lt_bytes);
                 if (K > main_k) (void)lt_->dense_plan(M, N, K, K, lt_bytes);
             };
-            for (size_t n : {size_t(512), size_t(1024)}) {
+            for (size_t n : {size_t(128), size_t(512), size_t(1024)}) {
                 for (size_t m : {size_t(1024), size_t(2048), size_t(2112), size_t(4096)})
                     prebuild(m, n, 2816, blas_bytes);
                 prebuild(8192, n, 2816, full_tile_blas_bytes);
@@ -403,6 +403,13 @@ void Q4Blas::set_fast_mode(bool single_k, bool skip_lo) {
                 prebuild(2816, n, 2112, blas_bytes);
                 prebuild(2816, n, 4096, blas_bytes);
                 prebuild(2816, n, 8192, full_tile_blas_bytes);
+            }
+            if (auto* warm = lt_->dense_plan(1024, 1024, lt_->k_slice_step(2816), 2816, blas_bytes)) {
+                auto& queue = lt_->pair_stream();
+                auto* base = static_cast<unsigned char*>(scratch_);
+                lt_->run(*warm, base, base + (6ull << 20), reinterpret_cast<float*>(base + (12ull << 20)),
+                         1.f, 0.f, base + tile_bytes, blas_bytes, queue.stream);
+                hip_check(hipStreamSynchronize(queue.stream));
             }
         }
     }

@@ -773,13 +773,67 @@ __global__ void split_routed_fragments_hi(const float* x, _Float16* split_x, con
 #endif
 }
 
+template<bool SkipLo>
+__global__ void split_routed_fragments_gelu(const float* __restrict__ exgu, _Float16* __restrict__ split_x,
+        const int32_t* __restrict__ valid, int cols, int input_rows, Routes route, uint32_t* extra) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+    const int row=blockIdx.x;
+    if (row==input_rows) {
+        if (threadIdx.x==0 && extra && extra!=route.status) {
+            const uint32_t bits=atomicOr(route.status,0u);
+            if (bits) atomicOr(extra,bits);
+        }
+        return;
+    }
+    if (valid[row]==0) return;
+    uint32_t bits=0;
+    const float* gate_p=exgu+size_t(row)*2*cols;
+    const float* up_p=gate_p+cols;
+    _Float16* row_out=split_x+size_t(row)*cols*(SkipLo?1:2);
+    for (int k=threadIdx.x*4;k<cols;k+=blockDim.x*4) {
+        float4 vg, vu;
+        __builtin_memcpy(&vg,gate_p+k,sizeof(vg));
+        __builtin_memcpy(&vu,up_p+k,sizeof(vu));
+        const float gs[4]={vg.x,vg.y,vg.z,vg.w};
+        const float us[4]={vu.x,vu.y,vu.z,vu.w};
+        _Float16 hi4[4], lo4[4];
+        #pragma unroll
+        for (int j=0;j<4;++j) {
+            const float a=gs[j];
+            const float v=0.5f*a*(1.f+tanhf(0.7978845608028654f*(a+0.044715f*a*a*a)))*us[j];
+            if (!__builtin_isfinite(v)) bits|=q4_wmma_nonfinite;
+            else if (__builtin_fabsf(v)>65504.f) bits|=q4_wmma_half_overflow;
+            const _Float16 hi=_Float16(v);
+            hi4[j]=hi;
+            if constexpr (!SkipLo) lo4[j]=_Float16((v-float(hi))*256.f);
+        }
+        uint2 hi_bits;
+        __builtin_memcpy(&hi_bits,hi4,sizeof(hi_bits));
+        if constexpr (SkipLo) {
+            __builtin_memcpy(row_out+k,&hi_bits,sizeof(hi_bits));
+        } else {
+            const size_t i=size_t(k/32)*64+(k&31);
+            uint2 lo_bits;
+            __builtin_memcpy(&lo_bits,lo4,sizeof(lo_bits));
+            __builtin_memcpy(row_out+i,&hi_bits,sizeof(hi_bits));
+            __builtin_memcpy(row_out+i+32,&lo_bits,sizeof(lo_bits));
+        }
+    }
+    for (int d=16;d;d>>=1) bits|=__shfl_down(bits,d,32);
+    if ((threadIdx.x&31)==0 && bits) flag(bits,route.status,extra);
+#else
+    (void)exgu;(void)split_x;(void)valid;(void)cols;(void)input_rows;(void)route;(void)extra;
+#endif
+}
+
 template<bool Routed, bool Aligned, bool Aligned4>
 __global__ __launch_bounds__(128) void routed_fragments_gemm_hi(const unsigned char* __restrict__ w,
         const void* __restrict__ split_x, float* __restrict__ y, int rows, int cols, int experts,
         int top, Routes route, uint32_t* extra) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+    // BN=64 (4 panels x 16 tokens) doubles Q4_0 weight reuse in 8 KB LDS (8 CTAs/CU).
     constexpr int KBlocks=Aligned4?2:1;
-    __shared__ uint4 s_x[KBlocks][32*4];
+    __shared__ uint4 s_x[KBlocks][64*4];
     const int task=blockIdx.y;
     if (task>=route.tiles[experts]) return;
     int expert=0,limit=experts;
@@ -788,37 +842,48 @@ __global__ __launch_bounds__(128) void routed_fragments_gemm_hi(const unsigned c
         if (route.tiles[mid]<=task) expert=mid;
         else limit=mid;
     }
-    const int first=(task-route.tiles[expert])*32;
+    const int local=task-route.tiles[expert];
+    if (local&1) return;
+    const int first=local*32;
     const int count=route.counts[expert]-first;
     const int tid=threadIdx.x,lane=tid&31,wave=tid>>5;
     const int blocks=cols/32;
     const auto* __restrict__ ids=route.assignments+route.offsets[expert]+first;
     const auto* __restrict__ frag_u4=static_cast<const uint4*>(split_x);
-    const int tok=tid>>2, u4=tid&3;
-    const int swz=tok*4+((u4+(tok>>1))&3);
+    const int tok0=tid>>2, u4=tid&3;
+    const int swz0=tok0*4+((u4+(tok0>>1))&3);
     const size_t row_u4_stride=size_t(blocks)*4;
-    const int a=tok<count?ids[tok]:-1;
-    const uint4* __restrict__ src=a<0?nullptr:frag_u4+size_t(Routed?a:a/top)*row_u4_stride+u4;
+    const int a0=tok0<count?ids[tok0]:-1;
+    const int a1=(tok0+32)<count?ids[tok0+32]:-1;
+    const uint4* __restrict__ src0=a0<0?nullptr:frag_u4+size_t(Routed?a0:a0/top)*row_u4_stride+u4;
+    const uint4* __restrict__ src1=a1<0?nullptr:frag_u4+size_t(Routed?a1:a1/top)*row_u4_stride+u4;
     const int wr=int(blockIdx.x)*64+wave*16+(lane&15);
     const unsigned char* __restrict__ wr_p=wr>=rows?nullptr:w+(size_t(expert)*rows+wr)*size_t(blocks)*18;
     const int lds_row0=(lane&15)*4;
     const int swz_shift=((lane&15)>>1)&3;
-    Float8 acc0{},acc1{};
+    Float8 acc0{},acc1{},acc2{},acc3{};
     uint32_t err_bits=0;
     for (int block=0;block<blocks;block+=KBlocks) {
         if constexpr (Aligned4) {
-            uint4 x0{0,0,0,0},x1{0,0,0,0};
-            if (src) {
-                x0=src[0];
-                x1=src[4];
-                src+=8;
+            uint4 x0_0{0,0,0,0},x0_1{0,0,0,0};
+            if (src0) { x0_0=src0[0]; x0_1=src0[4]; src0+=8; }
+            s_x[0][swz0]=x0_0;
+            s_x[1][swz0]=x0_1;
+            if (count>32) {
+                uint4 x1_0{0,0,0,0},x1_1{0,0,0,0};
+                if (src1) { x1_0=src1[0]; x1_1=src1[4]; src1+=8; }
+                s_x[0][swz0+128]=x1_0;
+                s_x[1][swz0+128]=x1_1;
             }
-            s_x[0][swz]=x0;
-            s_x[1][swz]=x1;
         } else {
-            uint4 x0{0,0,0,0};
-            if (src) { x0=src[0]; src+=4; }
-            s_x[0][swz]=x0;
+            uint4 x0_0{0,0,0,0};
+            if (src0) { x0_0=src0[0]; src0+=4; }
+            s_x[0][swz0]=x0_0;
+            if (count>32) {
+                uint4 x1_0{0,0,0,0};
+                if (src1) { x1_0=src1[0]; src1+=4; }
+                s_x[0][swz0+128]=x1_0;
+            }
         }
         __syncthreads();
         if constexpr (Aligned4) {
@@ -829,15 +894,21 @@ __global__ __launch_bounds__(128) void routed_fragments_gemm_hi(const unsigned c
             const uint16_t scale1=routed_weight_unpack_even(v0,v4,lane,w0,w1,err_bits);
             routed_partial_lds_hi(acc0,&s_x[0][lds_row0],swz_shift,w0,w1);
             if (count>16) routed_partial_lds_hi(acc1,&s_x[0][lds_row0+64],swz_shift,w0,w1);
+            if (count>32) routed_partial_lds_hi(acc2,&s_x[0][lds_row0+128],swz_shift,w0,w1);
+            if (count>48) routed_partial_lds_hi(acc3,&s_x[0][lds_row0+192],swz_shift,w0,w1);
             routed_weight_unpack_odd(scale1,v1,lane,w0,w1,err_bits);
             routed_partial_lds_hi(acc0,&s_x[1][lds_row0],swz_shift,w0,w1);
             if (count>16) routed_partial_lds_hi(acc1,&s_x[1][lds_row0+64],swz_shift,w0,w1);
+            if (count>32) routed_partial_lds_hi(acc2,&s_x[1][lds_row0+128],swz_shift,w0,w1);
+            if (count>48) routed_partial_lds_hi(acc3,&s_x[1][lds_row0+192],swz_shift,w0,w1);
         } else {
             Half16 w0,w1;
             routed_weight<Aligned>(wr_p,lane,w0,w1,err_bits);
             if (wr_p) wr_p+=18;
             routed_partial_lds_hi(acc0,&s_x[0][lds_row0],swz_shift,w0,w1);
             if (count>16) routed_partial_lds_hi(acc1,&s_x[0][lds_row0+64],swz_shift,w0,w1);
+            if (count>32) routed_partial_lds_hi(acc2,&s_x[0][lds_row0+128],swz_shift,w0,w1);
+            if (count>48) routed_partial_lds_hi(acc3,&s_x[0][lds_row0+192],swz_shift,w0,w1);
         }
         __syncthreads();
     }
@@ -853,6 +924,143 @@ __global__ __launch_bounds__(128) void routed_fragments_gemm_hi(const unsigned c
             const float v=acc1[g];
             if (!__builtin_isfinite(v)) err_bits|=q4_wmma_nonfinite;
             y[size_t(ids[n+16])*rows+wr]=v;
+        }
+        if (wr<rows && n+32<count) {
+            const float v=acc2[g];
+            if (!__builtin_isfinite(v)) err_bits|=q4_wmma_nonfinite;
+            y[size_t(ids[n+32])*rows+wr]=v;
+        }
+        if (wr<rows && n+48<count) {
+            const float v=acc3[g];
+            if (!__builtin_isfinite(v)) err_bits|=q4_wmma_nonfinite;
+            y[size_t(ids[n+48])*rows+wr]=v;
+        }
+    }
+    if (__builtin_expect(err_bits!=0u, 0)) flag(err_bits,route.status,extra);
+#else
+    (void)w;(void)split_x;(void)y;(void)rows;(void)cols;(void)experts;(void)top;(void)route;(void)extra;
+#endif
+}
+
+// 2-pass (hi + lo/256) BN=64 grouped MoE kernel: doubles Q4_0 weight reuse
+// in 16 KB LDS (4 CTAs/CU) while preserving exact 2-pass activation precision.
+template<bool Routed, bool Aligned, bool Aligned4>
+__global__ __launch_bounds__(128) void routed_fragments_gemm_bn64(const unsigned char* __restrict__ w,
+        const void* __restrict__ split_x, float* __restrict__ y, int rows, int cols, int experts,
+        int top, Routes route, uint32_t* extra) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+    constexpr int KBlocks=Aligned4?2:1;
+    __shared__ uint4 s_x[KBlocks][64*8];
+    const int task=blockIdx.y;
+    if (task>=route.tiles[experts]) return;
+    int expert=0,limit=experts;
+    while (expert+1<limit) {
+        const int mid=(expert+limit)/2;
+        if (route.tiles[mid]<=task) expert=mid;
+        else limit=mid;
+    }
+    const int local=task-route.tiles[expert];
+    if (local&1) return;
+    const int first=local*32;
+    const int count=route.counts[expert]-first;
+    const int tid=threadIdx.x,lane=tid&31,wave=tid>>5;
+    const int blocks=cols/32;
+    const auto* __restrict__ ids=route.assignments+route.offsets[expert]+first;
+    const auto* __restrict__ frag_u4=static_cast<const uint4*>(split_x);
+    const int tok0=tid>>3, u4=tid&7;
+    const int swz0=tok0*8+((u4+tok0)&7);
+    const size_t row_u4_stride=size_t(blocks)*8;
+    const int a0=tok0<count?ids[tok0]:-1;
+    const int a1=(tok0+16)<count?ids[tok0+16]:-1;
+    const int a2=(tok0+32)<count?ids[tok0+32]:-1;
+    const int a3=(tok0+48)<count?ids[tok0+48]:-1;
+    const uint4* __restrict__ src0=a0<0?nullptr:frag_u4+size_t(Routed?a0:a0/top)*row_u4_stride+u4;
+    const uint4* __restrict__ src1=a1<0?nullptr:frag_u4+size_t(Routed?a1:a1/top)*row_u4_stride+u4;
+    const uint4* __restrict__ src2=a2<0?nullptr:frag_u4+size_t(Routed?a2:a2/top)*row_u4_stride+u4;
+    const uint4* __restrict__ src3=a3<0?nullptr:frag_u4+size_t(Routed?a3:a3/top)*row_u4_stride+u4;
+    const int wr=int(blockIdx.x)*64+wave*16+(lane&15);
+    const unsigned char* __restrict__ wr_p=wr>=rows?nullptr:w+(size_t(expert)*rows+wr)*size_t(blocks)*18;
+    const int lds_row0=(lane&15)*8;
+    const int tok_mod8=lane&7;
+    Float8 acc0{},acc1{},acc2{},acc3{};
+    uint32_t err_bits=0;
+    for (int block=0;block<blocks;block+=KBlocks) {
+        if constexpr (Aligned4) {
+            uint4 x0_0{0,0,0,0},x0_1{0,0,0,0};
+            if (src0) { x0_0=src0[0]; x0_1=src0[8]; src0+=16; }
+            s_x[0][swz0]=x0_0; s_x[1][swz0]=x0_1;
+            if (count>16) {
+                uint4 x1_0{0,0,0,0},x1_1{0,0,0,0};
+                if (src1) { x1_0=src1[0]; x1_1=src1[8]; src1+=16; }
+                s_x[0][swz0+128]=x1_0; s_x[1][swz0+128]=x1_1;
+            }
+            if (count>32) {
+                uint4 x2_0{0,0,0,0},x2_1{0,0,0,0};
+                if (src2) { x2_0=src2[0]; x2_1=src2[8]; src2+=16; }
+                s_x[0][swz0+256]=x2_0; s_x[1][swz0+256]=x2_1;
+            }
+            if (count>48) {
+                uint4 x3_0{0,0,0,0},x3_1{0,0,0,0};
+                if (src3) { x3_0=src3[0]; x3_1=src3[8]; src3+=16; }
+                s_x[0][swz0+384]=x3_0; s_x[1][swz0+384]=x3_1;
+            }
+        } else {
+            uint4 x0_0{0,0,0,0};
+            if (src0) { x0_0=src0[0]; src0+=8; }
+            s_x[0][swz0]=x0_0;
+            if (count>16) { uint4 v{0,0,0,0}; if (src1) { v=src1[0]; src1+=8; } s_x[0][swz0+128]=v; }
+            if (count>32) { uint4 v{0,0,0,0}; if (src2) { v=src2[0]; src2+=8; } s_x[0][swz0+256]=v; }
+            if (count>48) { uint4 v{0,0,0,0}; if (src3) { v=src3[0]; src3+=8; } s_x[0][swz0+384]=v; }
+        }
+        __syncthreads();
+        if constexpr (Aligned4) {
+            uint4 v0,v1; uint32_t v4;
+            routed_weight_load_pair_aligned4(wr_p,lane,v0,v4,v1);
+            if (wr_p) wr_p+=36;
+            Half16 w0,w1;
+            const uint16_t scale1=routed_weight_unpack_even(v0,v4,lane,w0,w1,err_bits);
+            routed_partial_lds_swz(acc0,&s_x[0][lds_row0],tok_mod8,w0,w1);
+            if (count>16) routed_partial_lds_swz(acc1,&s_x[0][lds_row0+128],tok_mod8,w0,w1);
+            if (count>32) routed_partial_lds_swz(acc2,&s_x[0][lds_row0+256],tok_mod8,w0,w1);
+            if (count>48) routed_partial_lds_swz(acc3,&s_x[0][lds_row0+384],tok_mod8,w0,w1);
+            routed_weight_unpack_odd(scale1,v1,lane,w0,w1,err_bits);
+            routed_partial_lds_swz(acc0,&s_x[1][lds_row0],tok_mod8,w0,w1);
+            if (count>16) routed_partial_lds_swz(acc1,&s_x[1][lds_row0+128],tok_mod8,w0,w1);
+            if (count>32) routed_partial_lds_swz(acc2,&s_x[1][lds_row0+256],tok_mod8,w0,w1);
+            if (count>48) routed_partial_lds_swz(acc3,&s_x[1][lds_row0+384],tok_mod8,w0,w1);
+        } else {
+            Half16 w0,w1;
+            routed_weight<Aligned>(wr_p,lane,w0,w1,err_bits);
+            if (wr_p) wr_p+=18;
+            routed_partial_lds_swz(acc0,&s_x[0][lds_row0],tok_mod8,w0,w1);
+            if (count>16) routed_partial_lds_swz(acc1,&s_x[0][lds_row0+128],tok_mod8,w0,w1);
+            if (count>32) routed_partial_lds_swz(acc2,&s_x[0][lds_row0+256],tok_mod8,w0,w1);
+            if (count>48) routed_partial_lds_swz(acc3,&s_x[0][lds_row0+384],tok_mod8,w0,w1);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g=0;g<8;++g) {
+        const int n=2*g+(lane>>4);
+        if (wr<rows && n<count) {
+            const float v=acc0[g];
+            if (!__builtin_isfinite(v)) err_bits|=q4_wmma_nonfinite;
+            y[size_t(ids[n])*rows+wr]=v;
+        }
+        if (wr<rows && n+16<count) {
+            const float v=acc1[g];
+            if (!__builtin_isfinite(v)) err_bits|=q4_wmma_nonfinite;
+            y[size_t(ids[n+16])*rows+wr]=v;
+        }
+        if (wr<rows && n+32<count) {
+            const float v=acc2[g];
+            if (!__builtin_isfinite(v)) err_bits|=q4_wmma_nonfinite;
+            y[size_t(ids[n+32])*rows+wr]=v;
+        }
+        if (wr<rows && n+48<count) {
+            const float v=acc3[g];
+            if (!__builtin_isfinite(v)) err_bits|=q4_wmma_nonfinite;
+            y[size_t(ids[n+48])*rows+wr]=v;
         }
     }
     if (__builtin_expect(err_bits!=0u, 0)) flag(err_bits,route.status,extra);
@@ -1183,14 +1391,17 @@ size_t q4_wmma_routed_fragment_bytes(int cols,bool routed,Q4WmmaRouteShape s) {
 }
 void q4_wmma_grouped_fragments(const void* w,const float* x,float* y,int rows,int cols,bool routed,
         const int32_t* ids,void* workspace,size_t bytes,Q4WmmaRouteShape s,
-        uint32_t* status,hipStream_t stream,bool skip_lo) {
+        uint32_t* status,hipStream_t stream,bool skip_lo,bool fused_gelu_input) {
     matrix_check(rows,cols,{});
+    if (fused_gelu_input && !routed)
+        throw std::invalid_argument("Q4 WMMA fused_gelu_input requires routed=true");
     const size_t need=q4_wmma_routed_fragment_bytes(cols,routed,s);
     if (bytes<need) throw std::invalid_argument("Q4 WMMA insufficient fragment workspace");
     const size_t offset=fragment_offset(s);
     const int assignments=s.tokens*s.top_k;
+    const size_t x_bytes=(need-offset)*(fused_gelu_input?2:1);
     Region b[]={{w,mul(mul(mul(s.experts,rows),cols/32),18),1},
-        {x,need-offset,4},{y,mul(mul(assignments,rows),4),4},{workspace,need,256},{},{}};
+        {x,x_bytes,4},{y,mul(mul(assignments,rows),4),4},{workspace,need,256},{},{}};
     int count=4;
     if (ids) b[count++]={ids,mul(assignments,4),4};
     if (status && status!=workspace) b[count++]={status,4,4};
@@ -1216,8 +1427,12 @@ void q4_wmma_grouped_fragments(const void* w,const float* x,float* y,int rows,in
     const bool aligned=(uintptr_t(w)%2)==0;
     const bool aligned4=(uintptr_t(w)%4)==0 && ((cols/32)%2)==0;
     if (skip_lo) {
-        split_routed_fragments_hi<<<n+1,256,0,stream>>>(x,reinterpret_cast<_Float16*>(fragments),valid,
-            cols,n,s.top_k,routed,r,status);
+        if (fused_gelu_input)
+            split_routed_fragments_gelu<true><<<n+1,256,0,stream>>>(x,reinterpret_cast<_Float16*>(fragments),valid,
+                cols,n,r,status);
+        else
+            split_routed_fragments_hi<<<n+1,256,0,stream>>>(x,reinterpret_cast<_Float16*>(fragments),valid,
+                cols,n,s.top_k,routed,r,status);
         check(hipGetLastError());
         if (routed) {
             if (aligned4) routed_fragments_gemm_hi<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
@@ -1231,10 +1446,25 @@ void q4_wmma_grouped_fragments(const void* w,const float* x,float* y,int rows,in
         check(hipGetLastError());
         return;
     }
-    split_routed_fragments<<<n+1,256,0,stream>>>(x,reinterpret_cast<_Float16*>(fragments),valid,
-        cols,n,s.top_k,routed,r,status);
+    if (fused_gelu_input)
+        split_routed_fragments_gelu<false><<<n+1,256,0,stream>>>(x,reinterpret_cast<_Float16*>(fragments),valid,
+            cols,n,r,status);
+    else
+        split_routed_fragments<<<n+1,256,0,stream>>>(x,reinterpret_cast<_Float16*>(fragments),valid,
+            cols,n,s.top_k,routed,r,status);
     check(hipGetLastError());
-    if (routed) {
+    const bool use_bn64=(s.tokens>=512);
+    if (use_bn64) {
+        if (routed) {
+            if (aligned4) routed_fragments_gemm_bn64<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+            else if (aligned) routed_fragments_gemm_bn64<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+            else routed_fragments_gemm_bn64<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+        } else {
+            if (aligned4) routed_fragments_gemm_bn64<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+            else if (aligned) routed_fragments_gemm_bn64<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+            else routed_fragments_gemm_bn64<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+        }
+    } else if (routed) {
         if (aligned4) routed_fragments_gemm<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
         else if (aligned) routed_fragments_gemm<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
         else routed_fragments_gemm<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);

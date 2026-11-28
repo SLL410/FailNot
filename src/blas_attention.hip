@@ -1,13 +1,18 @@
 #include "g4/blas_attention.hpp"
 #include "g4/blas_local_attention.hpp"
 #include "blas_local_pv.hpp"
+#include <hipblaslt/hipblaslt.h>
+#include <hipblaslt/hipblaslt-ext.hpp>
 #include <rocblas/rocblas.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
+#include <vector>
 
 // Original project implementation; no vendored kernel code. rocBLAS API and
 // default-math semantics checked against the isolated ROCm 10.2 SDK headers.
@@ -598,6 +603,186 @@ void unpack_div(const float* __restrict__ acc, const float* __restrict__ stats,
             out[dst + i] = d > 0.f ? __fdiv_rn(acc[row * D + i], d) : 0.f;
     }
 }
+
+// --- FP16 WMMA Global Attention helpers (online_softmax fast path only) ---
+__device__ __forceinline__ uint32_t attn_h2_u32(__half2 h) {
+    uint32_t u = 0;
+    __builtin_memcpy(&u, &h, 4);
+    return u;
+}
+
+template<bool Vec4>
+__global__ __launch_bounds__(Vec4 ? 128 : 256)
+void pack_query_half(const float* __restrict__ input, __half* __restrict__ q,
+                     float* __restrict__ stats, int rows) {
+    const int r = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
+    const size_t dst = (size_t(kh) * rows + r) * D;
+    const size_t src = (size_t(r >> 3) * 16 + kh * 8 + (r & 7)) * D;
+    if constexpr (Vec4) {
+        const float4 v = reinterpret_cast<const float4*>(input + src)[t];
+        const uint2 h4 = make_uint2(attn_h2_u32(__floats2half2_rn(v.x, v.y)),
+                                    attn_h2_u32(__floats2half2_rn(v.z, v.w)));
+        reinterpret_cast<uint2*>(q + dst)[t] = h4;
+    } else {
+        for (int d = t; d < D; d += B) q[dst + d] = __float2half_rn(input[src + d]);
+    }
+    if (!t) {
+        stats[(size_t(kh) * rows + r) * 2] = -INFINITY;
+        stats[(size_t(kh) * rows + r) * 2 + 1] = 0.f;
+    }
+}
+
+// Copies K and V as raw __half directly from the KV cache (zero FP32 expansion)
+// and zero-pads tail tokens [count..count_pad) so WMMA K-dimensions are 16-aligned.
+template<class S, bool Vec>
+__global__ __launch_bounds__(Vec ? (std::is_same_v<S, __half> ? 64 : 128) : 256)
+void pack_cache_half(const S* __restrict__ k, const S* __restrict__ v,
+                     __half* __restrict__ pk, __half* __restrict__ pv,
+                     uint32_t first, int count, int ld) {
+    const int token = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
+    const size_t dst = (size_t(kh) * ld + token) * D;
+    if (token >= count) {
+        if constexpr (Vec && std::is_same_v<S, __half>) {
+            reinterpret_cast<uint4*>(pk + dst)[t] = make_uint4(0, 0, 0, 0);
+            reinterpret_cast<uint4*>(pv + dst)[t] = make_uint4(0, 0, 0, 0);
+        } else if constexpr (Vec) {
+            reinterpret_cast<uint2*>(pk + dst)[t] = make_uint2(0, 0);
+            reinterpret_cast<uint2*>(pv + dst)[t] = make_uint2(0, 0);
+        } else {
+            for (int d = t; d < D; d += B) { pk[dst + d] = __half(0); pv[dst + d] = __half(0); }
+        }
+        return;
+    }
+    const size_t src = ((size_t(first) + token) * 2 + kh) * D;
+    if constexpr (Vec && std::is_same_v<S, __half>) {
+        reinterpret_cast<uint4*>(pk + dst)[t] = reinterpret_cast<const uint4*>(k + src)[t];
+        reinterpret_cast<uint4*>(pv + dst)[t] = reinterpret_cast<const uint4*>(v + src)[t];
+    } else if constexpr (Vec && std::is_same_v<S, float>) {
+        const float4 kv = reinterpret_cast<const float4*>(k + src)[t];
+        const float4 vv = reinterpret_cast<const float4*>(v + src)[t];
+        reinterpret_cast<uint2*>(pk + dst)[t] = make_uint2(attn_h2_u32(__floats2half2_rn(kv.x, kv.y)),
+                                                           attn_h2_u32(__floats2half2_rn(kv.z, kv.w)));
+        reinterpret_cast<uint2*>(pv + dst)[t] = make_uint2(attn_h2_u32(__floats2half2_rn(vv.x, vv.y)),
+                                                           attn_h2_u32(__floats2half2_rn(vv.z, vv.w)));
+    } else {
+        for (int d = t; d < D; d += B) {
+            pk[dst + d] = __float2half_rn(float(k[src + d]));
+            pv[dst + d] = __float2half_rn(float(v[src + d]));
+        }
+    }
+}
+
+// Writes unnormalized FP16 probabilities P = half(exp(s - m_new)) in-place into
+// the first half of each row's FP32 scores slice (stride = 2*ld halfs, zero race).
+template<bool FirstTile>
+__global__ __launch_bounds__(B)
+void history_online_softmax_half(float* __restrict__ scores, float* __restrict__ stats,
+                                 float* __restrict__ acc) {
+    constexpr int width = 2048;
+    const size_t row = blockIdx.x;
+    const int t = threadIdx.x;
+    float* __restrict__ s = scores + row * width;
+    const float4* __restrict__ s4 = reinterpret_cast<const float4*>(s);
+    __shared__ float scratch[B], maximum, alpha;
+    const float4 v0 = s4[t];
+    const float4 v1 = s4[t + B];
+    float mx = fmaxf(fmaxf(fmaxf(v0.x, v0.y), fmaxf(v0.z, v0.w)),
+                     fmaxf(fmaxf(v1.x, v1.y), fmaxf(v1.z, v1.w)));
+    mx = history_reduce<true>(mx, scratch);
+    if (!t) {
+        if constexpr (FirstTile) {
+            maximum = mx;
+            alpha = 0.f;
+        } else {
+            const float old = stats[2 * row];
+            maximum = fmaxf(old, mx);
+            alpha = old == -INFINITY ? 0.f : expf(old - maximum);
+        }
+        stats[2 * row] = maximum;
+    }
+    __syncthreads();
+    const float m = maximum;
+    const float4 p0 = make_float4(expf(v0.x - m), expf(v0.y - m), expf(v0.z - m), expf(v0.w - m));
+    const float4 p1 = make_float4(expf(v1.x - m), expf(v1.y - m), expf(v1.z - m), expf(v1.w - m));
+    // All 256 threads have already loaded all 2048 floats into registers; safe
+    // to write 2048 halfs in-place into the first half of this row's slice.
+    uint2* __restrict__ p4 = reinterpret_cast<uint2*>(s);
+    p4[t] = make_uint2(attn_h2_u32(__floats2half2_rn(p0.x, p0.y)),
+                       attn_h2_u32(__floats2half2_rn(p0.z, p0.w)));
+    p4[t + B] = make_uint2(attn_h2_u32(__floats2half2_rn(p1.x, p1.y)),
+                           attn_h2_u32(__floats2half2_rn(p1.z, p1.w)));
+    float den = (p0.x + p0.y) + (p0.z + p0.w) + (p1.x + p1.y) + (p1.z + p1.w);
+    den = history_reduce<false>(den, scratch);
+    if (!t) stats[2 * row + 1] = FirstTile ? den : (stats[2 * row + 1] * alpha + den);
+    if constexpr (!FirstTile) {
+        const float a = alpha;
+        if (a != 1.f) {
+            float* __restrict__ ar = acc + row * D;
+            ar[t] *= a;
+            ar[t + B] *= a;
+        }
+    }
+}
+
+template<bool FirstTile>
+__global__ __launch_bounds__(B)
+void softmax_online_rescale_half(float* __restrict__ scores, float* __restrict__ stats,
+                                 float* __restrict__ acc, int rows, int ld, int count,
+                                 int count_pad, uint32_t first, uint32_t start) {
+    const int r = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
+    const size_t row = size_t(kh) * rows + r;
+    float* __restrict__ s = scores + row * ld;
+    const uint64_t end = uint64_t(start) + uint64_t(r >> 3) + 1;
+    __shared__ float reduce[B], maximum, alpha;
+    if (count_pad <= 2048) {
+        float reg[8];
+        float mx = -INFINITY;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int j = i * B + t;
+            const bool vis = j < count && uint64_t(first) + uint64_t(j) < end;
+            const float val = vis ? s[j] : -INFINITY;
+            reg[i] = val;
+            mx = fmaxf(mx, val);
+        }
+        mx = history_reduce<true>(mx, reduce);
+        if (!t) {
+            if constexpr (FirstTile) {
+                maximum = mx;
+                alpha = 0.f;
+            } else {
+                const float old = stats[row * 2];
+                maximum = fmaxf(old, mx);
+                alpha = old == -INFINITY ? 0.f : expf(old - maximum);
+            }
+            stats[row * 2] = maximum;
+        }
+        __syncthreads();
+        const float m = maximum;
+        float den = 0.f;
+        __half* __restrict__ ph = reinterpret_cast<__half*>(s);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int j = i * B + t;
+            if (j < count_pad) {
+                const bool vis = j < count && uint64_t(first) + uint64_t(j) < end;
+                const float p = (vis && m != -INFINITY) ? expf(reg[i] - m) : 0.f;
+                ph[j] = __float2half_rn(p);
+                den += p;
+            }
+        }
+        den = history_reduce<false>(den, reduce);
+        if (!t) stats[row * 2 + 1] = FirstTile ? den : (stats[row * 2 + 1] * alpha + den);
+    }
+    if constexpr (!FirstTile) {
+        const float a = alpha;
+        if (a != 1.f) {
+            float* __restrict__ ar = acc + row * D;
+            ar[t] *= a;
+            ar[t + B] *= a;
+        }
+    }
+}
 }
 struct BlasAttention::Impl {
     BlasAttentionConfig config;
@@ -606,14 +791,107 @@ struct BlasAttention::Impl {
     hipStream_t stream;
     int device = -1;
     rocblas_handle handle = nullptr;
+    hipblasLtHandle_t lt_handle = nullptr;
+    struct LtPlan {
+        hipblasLtMatmulDesc_t op = nullptr;
+        hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+        hipblasLtMatmulAlgo_t algo{};
+        size_t ws = 0;
+        ~LtPlan() {
+            if (op) hipblasLtMatmulDescDestroy(op);
+            if (a) hipblasLtMatrixLayoutDestroy(a);
+            if (b) hipblasLtMatrixLayoutDestroy(b);
+            if (c) hipblasLtMatrixLayoutDestroy(c);
+        }
+    };
+    using LtKey = std::tuple<int, int, int, int, int, int, int>; // kind(0=QK,1=PV), M, N, K, lda, ldb, ldc
+    std::map<LtKey, std::unique_ptr<LtPlan>> lt_plans;
+    hipblasLtMatmulAlgo_t qk_algo_{}, pv_algo_{};
+    bool has_qk_algo_ = false, has_pv_algo_ = false;
+    bool use_wmma_attn = false;
     detail::LocalPvModule local_pv;
+    detail::LocalLtPtr local_lt;
     Impl(const BlasAttentionConfig& c, void* p, hipStream_t s) : config(c), layout(c), workspace(p), stream(s) {}
-    ~Impl() { if (handle) (void)rocblas_destroy_handle(handle); }
+    ~Impl() {
+        lt_plans.clear();
+        if (lt_handle) (void)hipblasLtDestroy(lt_handle);
+        if (handle) (void)rocblas_destroy_handle(handle);
+    }
     float* at(size_t offset) const { return reinterpret_cast<float*>(static_cast<unsigned char*>(workspace) + offset); }
+    LtPlan* get_lt_plan(int kind, int M, int N, int K, int lda, int ldb, int ldc,
+                        int64_t stride_a, int64_t stride_b, int64_t stride_c) {
+        if (!lt_handle) return nullptr;
+        const LtKey key{kind, M, N, K, lda, ldb, ldc};
+        auto it = lt_plans.find(key);
+        if (it != lt_plans.end()) return it->second.get();
+        auto p = std::make_unique<LtPlan>();
+        if (hipblasLtMatmulDescCreate(&p->op, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS)
+            return lt_plans.emplace(key, nullptr).first->second.get();
+        const hipblasOperation_t ta = (kind == 0) ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+        const hipblasOperation_t tb = HIPBLAS_OP_N;
+        hipblasLtMatmulDescSetAttribute(p->op, HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+        hipblasLtMatmulDescSetAttribute(p->op, HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+        const int a_r = (kind == 0) ? K : M, a_c = (kind == 0) ? M : K;
+        if (hipblasLtMatrixLayoutCreate(&p->a, HIP_R_16F, a_r, a_c, lda) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&p->b, HIP_R_16F, K, N, ldb) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&p->c, HIP_R_32F, M, N, ldc) != HIPBLAS_STATUS_SUCCESS)
+            return lt_plans.emplace(key, nullptr).first->second.get();
+        const int batch = 2;
+        hipblasLtMatrixLayoutSetAttribute(p->a, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
+        hipblasLtMatrixLayoutSetAttribute(p->b, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
+        hipblasLtMatrixLayoutSetAttribute(p->c, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
+        hipblasLtMatrixLayoutSetAttribute(p->a, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_a, sizeof(stride_a));
+        hipblasLtMatrixLayoutSetAttribute(p->b, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_b, sizeof(stride_b));
+        hipblasLtMatrixLayoutSetAttribute(p->c, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_c, sizeof(stride_c));
+
+        const size_t max_ws = config.blas_workspace_bytes;
+        const float one = 1.f, zero = 0.f;
+        bool picked = false;
+        // Fast path: reuse cached validated gfx1100 algos (1982 QK, 1969 PV) with zero heuristic overhead.
+        if ((kind == 0 && has_qk_algo_) || (kind == 1 && has_pv_algo_)) {
+            auto cand = (kind == 0) ? qk_algo_ : pv_algo_;
+            size_t req0 = 0, req1 = 0;
+            if (hipblaslt_ext::matmulIsAlgoSupported(lt_handle, p->op, &one, p->a, p->b, &zero, p->c, p->c, cand, req0) == HIPBLAS_STATUS_SUCCESS &&
+                hipblaslt_ext::matmulIsAlgoSupported(lt_handle, p->op, &one, p->a, p->b, &one, p->c, p->c, cand, req1) == HIPBLAS_STATUS_SUCCESS &&
+                std::max(req0, req1) <= max_ws) {
+                p->algo = cand;
+                p->ws = std::max(req0, req1);
+                picked = true;
+            }
+        }
+        if (!picked) {
+            hipblasLtMatmulPreference_t pref = nullptr;
+            if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
+                hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+                hipblasLtMatmulHeuristicResult_t hres[16]{};
+                int hcnt = 0;
+                if (hipblasLtMatmulAlgoGetHeuristic(lt_handle, p->op, p->a, p->b, p->c, p->c, pref, 16, hres, &hcnt) == HIPBLAS_STATUS_SUCCESS) {
+                    for (int i = 0; i < hcnt; ++i) {
+                        if (hres[i].state != HIPBLAS_STATUS_SUCCESS || hres[i].workspaceSize > max_ws) continue;
+                        size_t req0 = 0, req1 = 0;
+                        if (hipblaslt_ext::matmulIsAlgoSupported(lt_handle, p->op, &one, p->a, p->b, &zero, p->c, p->c, hres[i].algo, req0) == HIPBLAS_STATUS_SUCCESS &&
+                            hipblaslt_ext::matmulIsAlgoSupported(lt_handle, p->op, &one, p->a, p->b, &one, p->c, p->c, hres[i].algo, req1) == HIPBLAS_STATUS_SUCCESS &&
+                            std::max(req0, req1) <= max_ws) {
+                            p->algo = hres[i].algo;
+                            p->ws = std::max({hres[i].workspaceSize, req0, req1});
+                            picked = true;
+                            break;
+                        }
+                    }
+                }
+                hipblasLtMatmulPreferenceDestroy(pref);
+            }
+        }
+        if (!picked) p.reset();
+        return lt_plans.emplace(key, std::move(p)).first->second.get();
+    }
     template<class S> void run(const float* q, const S* k, const S* v, float* out, const PrefillAttention& a) {
         if(config.include_local && a.window){
-            detail::blas_local_attention(handle,{config.enabled,config.max_queries,config.blas_workspace_bytes},
-                workspace,layout.blas,stream,q,k,v,out,a,local_pv.function(),local_pv.qk());
+            BlasLocalAttentionConfig lc{config.enabled,config.max_queries,config.blas_workspace_bytes,true,true,config.online_softmax};
+            void* lt_ws = static_cast<unsigned char*>(workspace) + layout.blas;
+            detail::blas_local_attention(handle,lc,
+                workspace,layout.blas,stream,q,k,v,out,a,local_pv.function(),local_pv.qk(),
+                local_lt.get(), lt_ws, config.blas_workspace_bytes);
             return;
         }
         BlasAttention::validate(a, config);
@@ -632,11 +910,65 @@ struct BlasAttention::Impl {
         const bool q_vec4 = (reinterpret_cast<uintptr_t>(q) & 15) == 0;
         const bool kv_vec = (reinterpret_cast<uintptr_t>(k) & 15) == 0 && (reinterpret_cast<uintptr_t>(v) & 15) == 0;
         const bool out_vec4 = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
+        const float one = 1, zero = 0;
+        const bool single_tile = a.kv_end <= uint32_t(tile);
+        // FP16 WMMA Global Attention (online_softmax fast path only): ~3-5x faster
+        // QK and PV via hipBLASLt F16xF16->F32 with FP32 online softmax & acc.
+        if (use_wmma_attn && config.online_softmax && a.N >= 64 && (rows & 15) == 0 && tile <= 2048) {
+            __half* pq_h = reinterpret_cast<__half*>(pq);
+            __half* pk_h = reinterpret_cast<__half*>(pk);
+            __half* pv_h = reinterpret_cast<__half*>(pv);
+            void* lt_ws = static_cast<unsigned char*>(workspace) + layout.blas;
+            if (q_vec4) pack_query_half<true><<<dim3(rows, 2), 128, 0, stream>>>(q, pq_h, stats, rows);
+            else pack_query_half<false><<<dim3(rows, 2), B, 0, stream>>>(q, pq_h, stats, rows);
+            hip_check(hipGetLastError());
+            bool all_ok = true;
+            for (uint64_t first = 0; first < a.kv_end; first += tile) {
+                const int count = int(std::min<uint64_t>(tile, uint64_t(a.kv_end) - first));
+                const int count_pad = (count + 15) & ~15;
+                const int ld = tile;
+                const bool is_first = (first == 0);
+                auto* qk_plan = get_lt_plan(0, count_pad, rows, D, D, D, ld,
+                                            int64_t(ld) * D, int64_t(rows) * D, int64_t(ld) * rows);
+                auto* pv_plan = get_lt_plan(1, D, rows, count_pad, D, 2 * ld, D,
+                                            int64_t(ld) * D, int64_t(rows) * (2 * ld), int64_t(rows) * D);
+                if (!qk_plan || !pv_plan) { all_ok = false; break; }
+                if (kv_vec) {
+                    constexpr int pt = std::is_same_v<S, __half> ? 64 : 128;
+                    pack_cache_half<S, true><<<dim3(count_pad, 2), pt, 0, stream>>>(k, v, pk_h, pv_h, uint32_t(first), count, ld);
+                } else {
+                    pack_cache_half<S, false><<<dim3(count_pad, 2), B, 0, stream>>>(k, v, pk_h, pv_h, uint32_t(first), count, ld);
+                }
+                hip_check(hipGetLastError());
+                if (hipblasLtMatmul(lt_handle, qk_plan->op, &one, pk_h, qk_plan->a, pq_h, qk_plan->b,
+                                    &zero, scores, qk_plan->c, scores, qk_plan->c, &qk_plan->algo,
+                                    lt_ws, config.blas_workspace_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("BlasAttention hipBLASLt QK failed");
+                const bool full_hist = (tile == 2048 && count == tile && first + uint64_t(count) <= uint64_t(a.start_position) + 1);
+                if (is_first) {
+                    if (full_hist) history_online_softmax_half<true><<<2 * rows, B, 0, stream>>>(scores, stats, acc);
+                    else softmax_online_rescale_half<true><<<dim3(rows, 2), B, 0, stream>>>(scores, stats, acc, rows, ld, count, count_pad, uint32_t(first), a.start_position);
+                } else {
+                    if (full_hist) history_online_softmax_half<false><<<2 * rows, B, 0, stream>>>(scores, stats, acc);
+                    else softmax_online_rescale_half<false><<<dim3(rows, 2), B, 0, stream>>>(scores, stats, acc, rows, ld, count, count_pad, uint32_t(first), a.start_position);
+                }
+                hip_check(hipGetLastError());
+                const float beta = is_first ? zero : one;
+                if (hipblasLtMatmul(lt_handle, pv_plan->op, &one, pv_h, pv_plan->a, scores, pv_plan->b,
+                                    &beta, acc, pv_plan->c, acc, pv_plan->c, &pv_plan->algo,
+                                    lt_ws, config.blas_workspace_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("BlasAttention hipBLASLt PV failed");
+            }
+            if (all_ok) {
+                if (out_vec4) unpack_div<true><<<dim3(rows, 2), 128, 0, stream>>>(acc, stats, out, rows);
+                else unpack_div<false><<<dim3(rows, 2), B, 0, stream>>>(acc, stats, out, rows);
+                hip_check(hipGetLastError());
+                return;
+            }
+        }
         if (q_vec4) pack_query<true><<<dim3(rows, 2), 128, 0, stream>>>(q, pq, stats, rows);
         else pack_query<false><<<dim3(rows, 2), B, 0, stream>>>(q, pq, stats, rows);
         hip_check(hipGetLastError());
-        const float one = 1, zero = 0;
-        const bool single_tile = a.kv_end <= uint32_t(tile);
         const uint64_t last_first = single_tile ? 0ull : ((uint64_t(a.kv_end) - 1) / uint64_t(tile)) * uint64_t(tile);
         auto launch_pack = [&](uint32_t first, int count, int ld, bool pack_v) {
             if (kv_vec) {
@@ -754,26 +1086,68 @@ BlasAttention::BlasAttention(const BlasAttentionConfig& c, void* ws, size_t byte
     blas_check(rocblas_set_pointer_mode(p->handle, rocblas_pointer_mode_host));
     blas_check(rocblas_set_atomics_mode(p->handle, rocblas_atomics_not_allowed));
     blas_check(rocblas_set_math_mode(p->handle, rocblas_default_math));
+    if (c.online_softmax) {
+        const char* wmma_env = std::getenv("G4_GLOBAL_ATTN_WMMA");
+        const bool allow_wmma = !(wmma_env && wmma_env[0] == '0' && wmma_env[1] == '\0');
+        if (allow_wmma && hipblasLtCreate(&p->lt_handle) == HIPBLAS_STATUS_SUCCESS) {
+            p->use_wmma_attn = true;
+            std::vector<int> qk_idx{1982}, pv_idx{1969};
+            std::vector<hipblasLtMatmulHeuristicResult_t> qk_sol, pv_sol;
+            if (hipblaslt_ext::getAlgosFromIndex(p->lt_handle, qk_idx, qk_sol) == HIPBLAS_STATUS_SUCCESS && !qk_sol.empty()) {
+                p->qk_algo_ = qk_sol.front().algo;
+                p->has_qk_algo_ = true;
+            }
+            if (hipblaslt_ext::getAlgosFromIndex(p->lt_handle, pv_idx, pv_sol) == HIPBLAS_STATUS_SUCCESS && !pv_sol.empty()) {
+                p->pv_algo_ = pv_sol.front().algo;
+                p->has_pv_algo_ = true;
+            }
+            if (c.include_local) p->local_lt = detail::create_local_lt(c.blas_workspace_bytes);
+        }
+    }
     if (c.include_local && c.max_queries == 512) {
         p->local_pv.load_supported();
-        // Eagerly load Tensile FP32 attention code objects on the preallocated
-        // workspace during model init to eliminate the ~199 ms cold-start stall.
+        // Eagerly load Tensile / hipBLASLt attention code objects on the preallocated
+        // workspace during model init to eliminate the cold-start stall.
         hip_check(hipMemsetAsync(ws, 0, p->layout.blas, stream));
         const int rows = 512 * 8, ld = c.tile_tokens;
         const float one = 1.f, zero = 0.f;
         float *pq = p->at(p->layout.q), *acc = p->at(p->layout.acc);
         float *pk = p->at(p->layout.k), *pv = p->at(p->layout.v), *scores = p->at(p->layout.scores);
-        for (int cnt : {512, ld}) {
-            if (cnt > ld) continue;
-            blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_transpose, rocblas_operation_none,
-                cnt, rows, D, &one, pk, D, rocblas_stride(ld) * D, pq, D, rocblas_stride(rows) * D,
-                &zero, scores, ld, rocblas_stride(ld) * rows, 2));
-            blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_none, rocblas_operation_none,
-                D, rows, cnt, &one, pv, D, rocblas_stride(ld) * D, scores, ld, rocblas_stride(ld) * rows,
-                &zero, acc, D, rocblas_stride(rows) * D, 2));
-            blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_none, rocblas_operation_none,
-                D, rows, cnt, &one, pv, D, rocblas_stride(ld) * D, scores, ld, rocblas_stride(ld) * rows,
-                &one, acc, D, rocblas_stride(rows) * D, 2));
+        if (p->use_wmma_attn) {
+            void* lt_ws = static_cast<unsigned char*>(ws) + p->layout.blas;
+            for (int cnt : {512, 1024, 1536, ld}) {
+                if (cnt > ld) continue;
+                auto* qk_p = p->get_lt_plan(0, cnt, rows, D, D, D, ld,
+                                            int64_t(ld) * D, int64_t(rows) * D, int64_t(ld) * rows);
+                auto* pv_p = p->get_lt_plan(1, D, rows, cnt, D, 2 * ld, D,
+                                            int64_t(ld) * D, int64_t(rows) * (2 * ld), int64_t(rows) * D);
+                if (qk_p) (void)hipblasLtMatmul(p->lt_handle, qk_p->op, &one, pk, qk_p->a, pq, qk_p->b,
+                                                &zero, scores, qk_p->c, scores, qk_p->c, &qk_p->algo,
+                                                lt_ws, c.blas_workspace_bytes, stream);
+                if (pv_p) {
+                    (void)hipblasLtMatmul(p->lt_handle, pv_p->op, &one, pv, pv_p->a, scores, pv_p->b,
+                                          &zero, acc, pv_p->c, acc, pv_p->c, &pv_p->algo,
+                                          lt_ws, c.blas_workspace_bytes, stream);
+                    (void)hipblasLtMatmul(p->lt_handle, pv_p->op, &one, pv, pv_p->a, scores, pv_p->b,
+                                          &one, acc, pv_p->c, acc, pv_p->c, &pv_p->algo,
+                                          lt_ws, c.blas_workspace_bytes, stream);
+                }
+            }
+            if (p->local_lt)
+                detail::warmup_local_lt(p->local_lt.get(), ws, p->layout.blas, lt_ws, c.blas_workspace_bytes, stream);
+        } else {
+            for (int cnt : {512, ld}) {
+                if (cnt > ld) continue;
+                blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_transpose, rocblas_operation_none,
+                    cnt, rows, D, &one, pk, D, rocblas_stride(ld) * D, pq, D, rocblas_stride(rows) * D,
+                    &zero, scores, ld, rocblas_stride(ld) * rows, 2));
+                blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_none, rocblas_operation_none,
+                    D, rows, cnt, &one, pv, D, rocblas_stride(ld) * D, scores, ld, rocblas_stride(ld) * rows,
+                    &zero, acc, D, rocblas_stride(rows) * D, 2));
+                blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_none, rocblas_operation_none,
+                    D, rows, cnt, &one, pv, D, rocblas_stride(ld) * D, scores, ld, rocblas_stride(ld) * rows,
+                    &one, acc, D, rocblas_stride(rows) * D, 2));
+            }
         }
         hip_check(hipStreamSynchronize(stream));
     }
