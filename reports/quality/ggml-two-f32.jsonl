@@ -1,3 +1,0 @@
-{"kind":"inspection","weight_bytes":14233229824,"kv_bytes":461373440,"workspace_bytes":432898560,"required_bytes":15395937280,"context":1024,"sessions":1,"kv_format":"f32","diagnostic":"ggml-prefill-two-pass"}
-{"kind":"backend_dispatch","backend":"packed4","kv_format":"f32","prefill_backend":"ggml","prefill_chunk":512,"decode_graph":false,"fast_attention":true,"local_attention_splits":32,"global_attention_splits":32,"parallel_ffn":false,"fused_ffn_dag":false,"repack_global_output":false,"diagnostic":"ggml-prefill-two-pass"}
-{"kind":"diagnostic_layer_dump","steps":2,"format":"little_endian_f32","logits":"after_softcap","intermediate_logits_computed":false,"reference_gate":"NOT_RUN"}

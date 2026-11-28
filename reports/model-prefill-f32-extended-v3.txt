@@ -1,5 +1,0 @@
-prefill_memory_preflight PASS activation_bytes=40117760 attention_bytes=269484032 blas_bytes=67108864
-native_prefill N=2 chunk=128 kv=f32 logits_max_abs=0.000226974 hidden_max_abs=0.000290871 decode_max_abs=7.56383e-05 append_max_abs=4.05312e-05 append_original_combined_failed=0 ids_equal=1 threshold=0.001 PASS
-native_prefill N=32 chunk=128 kv=f32 logits_max_abs=6.67572e-05 hidden_max_abs=8.10623e-05 decode_max_abs=3.70741e-05 append_max_abs=6.67572e-05 append_original_combined_failed=0 ids_equal=1 threshold=0.001 PASS
-native_prefill N=129 chunk=128 kv=f32 logits_max_abs=0.0214977 hidden_max_abs=0.022028 decode_max_abs=0.0190268 append_max_abs=7.24792e-05 append_original_combined_failed=0 ids_equal=1 threshold=0.001 FAIL
-real_model_prefill FAIL; long_context_quality=NOT_RUN; performance=NOT_RUN

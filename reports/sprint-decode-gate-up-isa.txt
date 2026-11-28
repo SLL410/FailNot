@@ -1,7 +1,0 @@
-.name:           _ZN2g43gpu12_GLOBAL__N_17gate_upEPKhPKfPKiPfiii
-.group_segment_fixed_size: 0
-.private_segment_fixed_size: 0
-.sgpr_count:     22
-.vgpr_count:     50
-.vgpr_spill_count: 0
-.wavefront_size: 32
