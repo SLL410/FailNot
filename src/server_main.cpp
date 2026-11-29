@@ -353,7 +353,7 @@ struct ServerConfig {
     g4::gpu::LinearBackend linear_backend = g4::gpu::LinearBackend::packed4;
     bool default_thinking = false;
     uint32_t default_thinking_budget = 0;
-    uint32_t default_max_tokens = 4096;
+    uint32_t default_max_tokens = 32768;
 };
 
 class EngineScheduler {
@@ -1073,7 +1073,7 @@ void print_help() {
         << "  --top-p F                    Default top-p (default: 0.95)\n"
         << "  --min-p F                    Default min-p (default: 0.0)\n"
         << "  --repeat-penalty F           Default repeat penalty (default: 1.0)\n"
-        << "  --max-tokens N               Default max_tokens if omitted by client (default: 4096)\n"
+        << "  --max-tokens N               Default max_tokens if omitted by client (default: 32768)\n"
         << "  --no-decode-graph            Disable HIP decode graph capture\n"
         << "  --prefill-chunk N            WMMA prefill chunk size (default: 1024)\n";
 }
