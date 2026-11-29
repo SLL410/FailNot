@@ -70,9 +70,13 @@ template<class S, bool Vec, bool PackV = true>
 __global__ __launch_bounds__(Vec ? (std::is_same_v<S, __half> ? 64 : 128) : 256)
 void pack_cache(const S* __restrict__ k, const S* __restrict__ v,
                 float* __restrict__ pk, float* __restrict__ pv,
-                uint32_t first, int ld) {
+                uint32_t first, int ld, const int32_t* __restrict__ page_table) {
     const int token = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
-    const size_t src = ((size_t(first) + token) * 2 + kh) * D;
+    const uint32_t pos = first + uint32_t(token);
+    const uint32_t phys = page_table
+        ? ((uint32_t(page_table[pos >> kKvPageShift]) << kKvPageShift) | (pos & kKvPageMask))
+        : pos;
+    const size_t src = (size_t(phys) * 2 + kh) * D;
     const size_t dst = (size_t(kh) * ld + token) * D;
     if constexpr (Vec && std::is_same_v<S, __half>) {
         Half8Pack kp;
@@ -638,7 +642,8 @@ template<class S, bool Vec>
 __global__ __launch_bounds__(Vec ? (std::is_same_v<S, __half> ? 64 : 128) : 256)
 void pack_cache_half(const S* __restrict__ k, const S* __restrict__ v,
                      __half* __restrict__ pk, __half* __restrict__ pv,
-                     uint32_t first, int count, int ld) {
+                     uint32_t first, int count, int ld,
+                     const int32_t* __restrict__ page_table) {
     const int token = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
     const size_t dst = (size_t(kh) * ld + token) * D;
     if (token >= count) {
@@ -653,7 +658,11 @@ void pack_cache_half(const S* __restrict__ k, const S* __restrict__ v,
         }
         return;
     }
-    const size_t src = ((size_t(first) + token) * 2 + kh) * D;
+    const uint32_t pos = first + uint32_t(token);
+    const uint32_t phys = page_table
+        ? ((uint32_t(page_table[pos >> kKvPageShift]) << kKvPageShift) | (pos & kKvPageMask))
+        : pos;
+    const size_t src = (size_t(phys) * 2 + kh) * D;
     if constexpr (Vec && std::is_same_v<S, __half>) {
         reinterpret_cast<uint4*>(pk + dst)[t] = reinterpret_cast<const uint4*>(k + src)[t];
         reinterpret_cast<uint4*>(pv + dst)[t] = reinterpret_cast<const uint4*>(v + src)[t];
@@ -690,7 +699,8 @@ __global__ __launch_bounds__(B)
 void pack_cache_quant_half(const unsigned char* __restrict__ k, const unsigned char* __restrict__ v,
                            __half* __restrict__ pk, __half* __restrict__ pv,
                            KvFormat k_fmt, KvFormat v_fmt,
-                           uint32_t first, int count, int ld) {
+                           uint32_t first, int count, int ld,
+                           const int32_t* __restrict__ page_table) {
     const int token = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
     const size_t dst = (size_t(kh) * ld + token) * D;
     if (token >= count) {
@@ -701,7 +711,11 @@ void pack_cache_quant_half(const unsigned char* __restrict__ k, const unsigned c
     }
     const size_t k_rb = kv_head_row_bytes(k_fmt, D);
     const size_t v_rb = kv_head_row_bytes(v_fmt, D);
-    const size_t idx = (size_t(first) + token) * 2 + kh;
+    const uint32_t pos = first + uint32_t(token);
+    const uint32_t phys = page_table
+        ? ((uint32_t(page_table[pos >> kKvPageShift]) << kKvPageShift) | (pos & kKvPageMask))
+        : pos;
+    const size_t idx = size_t(phys) * 2 + kh;
     const unsigned char* kr = k + idx * k_rb;
     const unsigned char* vr = v + idx * v_rb;
     pk[dst + t]     = __float2half_rn(load_global_quant_elem(kr, t, k_fmt));
@@ -715,11 +729,16 @@ __global__ __launch_bounds__(B)
 void pack_cache_quant_f32(const unsigned char* __restrict__ k, const unsigned char* __restrict__ v,
                           float* __restrict__ pk, float* __restrict__ pv,
                           KvFormat k_fmt, KvFormat v_fmt,
-                          uint32_t first, int ld) {
+                          uint32_t first, int ld,
+                          const int32_t* __restrict__ page_table) {
     const int token = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
     const size_t dst = (size_t(kh) * ld + token) * D;
     const size_t k_rb = kv_head_row_bytes(k_fmt, D);
-    const size_t idx = (size_t(first) + token) * 2 + kh;
+    const uint32_t pos = first + uint32_t(token);
+    const uint32_t phys = page_table
+        ? ((uint32_t(page_table[pos >> kKvPageShift]) << kKvPageShift) | (pos & kKvPageMask))
+        : pos;
+    const size_t idx = size_t(phys) * 2 + kh;
     const unsigned char* kr = k + idx * k_rb;
     pk[dst + t]     = load_global_quant_elem(kr, t, k_fmt);
     pk[dst + t + B] = load_global_quant_elem(kr, t + B, k_fmt);
@@ -968,7 +987,8 @@ struct BlasAttention::Impl {
         if (!picked) p.reset();
         return lt_plans.emplace(key, std::move(p)).first->second.get();
     }
-    template<class S> void run(const float* q, const S* k, const S* v, float* out, const PrefillAttention& a) {
+    template<class S> void run(const float* q, const S* k, const S* v, float* out, const PrefillAttention& a,
+                               const int32_t* page_table = nullptr) {
         if(config.include_local && a.window){
             BlasLocalAttentionConfig lc{config.enabled,config.max_queries,config.blas_workspace_bytes,true,true,config.online_softmax};
             void* lt_ws = static_cast<unsigned char*>(workspace) + layout.blas;
@@ -1027,9 +1047,9 @@ struct BlasAttention::Impl {
                 if (!qk_plan || !pv_plan) { all_ok = false; break; }
                 if (kv_vec) {
                     constexpr int pt = std::is_same_v<S, __half> ? 64 : 128;
-                    pack_cache_half<S, true><<<dim3(count_pad, 2), pt, 0, stream>>>(k, v, pk_h, pv_h, uint32_t(first), count, ld);
+                    pack_cache_half<S, true><<<dim3(count_pad, 2), pt, 0, stream>>>(k, v, pk_h, pv_h, uint32_t(first), count, ld, page_table);
                 } else {
-                    pack_cache_half<S, false><<<dim3(count_pad, 2), B, 0, stream>>>(k, v, pk_h, pv_h, uint32_t(first), count, ld);
+                    pack_cache_half<S, false><<<dim3(count_pad, 2), B, 0, stream>>>(k, v, pk_h, pv_h, uint32_t(first), count, ld, page_table);
                 }
                 hip_check(hipGetLastError());
                 if (hipblasLtMatmul(lt_handle, qk_plan->op, &one, pk_h, qk_plan->a, pq_h, qk_plan->b,
@@ -1080,11 +1100,11 @@ struct BlasAttention::Impl {
         auto launch_pack = [&](uint32_t first, int count, int ld, bool pack_v) {
             if (kv_vec) {
                 constexpr int pack_threads = std::is_same_v<S, __half> ? 64 : 128;
-                if (pack_v) pack_cache<S, true, true><<<dim3(count, 2), pack_threads, 0, stream>>>(k, v, pk, pv, first, ld);
-                else pack_cache<S, true, false><<<dim3(count, 2), pack_threads, 0, stream>>>(k, v, pk, pv, first, ld);
+                if (pack_v) pack_cache<S, true, true><<<dim3(count, 2), pack_threads, 0, stream>>>(k, v, pk, pv, first, ld, page_table);
+                else pack_cache<S, true, false><<<dim3(count, 2), pack_threads, 0, stream>>>(k, v, pk, pv, first, ld, page_table);
             } else {
-                if (pack_v) pack_cache<S, false, true><<<dim3(count, 2), B, 0, stream>>>(k, v, pk, pv, first, ld);
-                else pack_cache<S, false, false><<<dim3(count, 2), B, 0, stream>>>(k, v, pk, pv, first, ld);
+                if (pack_v) pack_cache<S, false, true><<<dim3(count, 2), B, 0, stream>>>(k, v, pk, pv, first, ld, page_table);
+                else pack_cache<S, false, false><<<dim3(count, 2), B, 0, stream>>>(k, v, pk, pv, first, ld, page_table);
             }
             hip_check(hipGetLastError());
         };
@@ -1175,13 +1195,14 @@ struct BlasAttention::Impl {
         hip_check(hipGetLastError());
     }
     void run_quant(const float* q, const void* k, const void* v,
-                   KvFormat k_fmt, KvFormat v_fmt, float* out, const PrefillAttention& a) {
+                   KvFormat k_fmt, KvFormat v_fmt, float* out, const PrefillAttention& a,
+                   const int32_t* page_table = nullptr) {
         if (k_fmt == KvFormat::f16 && v_fmt == KvFormat::f16) {
-            run(q, static_cast<const __half*>(k), static_cast<const __half*>(v), out, a);
+            run(q, static_cast<const __half*>(k), static_cast<const __half*>(v), out, a, page_table);
             return;
         }
         if (k_fmt == KvFormat::f32 && v_fmt == KvFormat::f32) {
-            run(q, static_cast<const float*>(k), static_cast<const float*>(v), out, a);
+            run(q, static_cast<const float*>(k), static_cast<const float*>(v), out, a, page_table);
             return;
         }
         if (config.include_local && a.window) {
@@ -1234,7 +1255,7 @@ struct BlasAttention::Impl {
                                             int64_t(ld) * D, int64_t(rows) * (2 * ld), int64_t(rows) * D);
                 if (!qk_plan || !pv_plan) { all_ok = false; break; }
                 pack_cache_quant_half<<<dim3(count_pad, 2), B, 0, stream>>>(
-                    kb_ptr, vb_ptr, pk_h, pv_h, k_fmt, v_fmt, uint32_t(first), count, ld);
+                    kb_ptr, vb_ptr, pk_h, pv_h, k_fmt, v_fmt, uint32_t(first), count, ld, page_table);
                 hip_check(hipGetLastError());
                 if (hipblasLtMatmul(lt_handle, qk_plan->op, &one, pk_h, qk_plan->a, pq_h, qk_plan->b,
                                     &zero, scores, qk_plan->c, scores, qk_plan->c, &qk_plan->algo,
@@ -1285,7 +1306,7 @@ struct BlasAttention::Impl {
             const int ld = tile;
             const bool is_first = (first == 0);
             pack_cache_quant_f32<true><<<dim3(count, 2), B, 0, stream>>>(
-                kb_ptr, vb_ptr, pk, pv, k_fmt, v_fmt, uint32_t(first), ld);
+                kb_ptr, vb_ptr, pk, pv, k_fmt, v_fmt, uint32_t(first), ld, page_table);
             hip_check(hipGetLastError());
             blas_check(rocblas_sgemm_strided_batched(handle, rocblas_operation_transpose, rocblas_operation_none,
                 count, rows, D, &one, pk, D, rocblas_stride(ld) * D, pq, D, rocblas_stride(rows) * D,
@@ -1413,15 +1434,15 @@ BlasAttention::BlasAttention(const BlasAttentionConfig& c, void* ws, size_t byte
     impl_ = std::move(p);
 }
 BlasAttention::~BlasAttention() = default;
-void BlasAttention::enqueue(const float* q, const __half* k, const __half* v, float* out, const PrefillAttention& a) {
-    impl_->run(q, k, v, out, a);
+void BlasAttention::enqueue(const float* q, const __half* k, const __half* v, float* out, const PrefillAttention& a, const int32_t* page_table) {
+    impl_->run(q, k, v, out, a, page_table);
 }
-void BlasAttention::enqueue(const float* q, const float* k, const float* v, float* out, const PrefillAttention& a) {
-    impl_->run(q, k, v, out, a);
+void BlasAttention::enqueue(const float* q, const float* k, const float* v, float* out, const PrefillAttention& a, const int32_t* page_table) {
+    impl_->run(q, k, v, out, a, page_table);
 }
 void BlasAttention::enqueue_quant(const float* q, const void* k, const void* v,
                                   KvFormat k_fmt, KvFormat v_fmt, float* out,
-                                  const PrefillAttention& a) {
-    impl_->run_quant(q, k, v, k_fmt, v_fmt, out, a);
+                                  const PrefillAttention& a, const int32_t* page_table) {
+    impl_->run_quant(q, k, v, k_fmt, v_fmt, out, a, page_table);
 }
 } // namespace g4::gpu

@@ -182,7 +182,7 @@ void decode_attention_f16(const float* q,const __half* k,const __half* v,const u
        a.kv_heads==8 && a.queries>=1 && a.queries<=4 && a.splits==32) {
         return gpu::fast_attention_local32_u4(q,k,v,positions,out,workspace,bytes,a,stream);
     }
-    if(cfg.wave_global && a.window==0 && !a.ring && a.key_dim==512 && a.value_dim==512 &&
+    if((cfg.wave_global || a.page_table) && a.window==0 && !a.ring && a.key_dim==512 && a.value_dim==512 &&
        a.kv_heads==2 && a.queries>=1 && a.queries<=4) {
         auto sa=a;
         sa.splits=cfg.global_wave_splits;
@@ -396,9 +396,26 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
     }
     const uint64_t local_k_b=times(local_capacity(o),times(25ull,kv_token_bytes(kv_k_fmt,8,256)));
     const uint64_t local_v_b=times(local_capacity(o),times(25ull,kv_token_bytes(kv_v_fmt,8,256)));
-    const uint64_t global_k_b=times(o.context,times(5ull,kv_token_bytes(kv_k_fmt,2,512)));
-    const uint64_t global_v_b=times(o.context,times(5ull,kv_token_bytes(kv_v_fmt,2,512)));
-    out.kv_bytes=times(o.sessions,plus(plus(local_k_b,local_v_b),plus(global_k_b,global_v_b)));
+    const uint64_t per_tok_global_b=plus(times(5ull,kv_token_bytes(kv_k_fmt,2,512)),
+                                         times(5ull,kv_token_bytes(kv_v_fmt,2,512)));
+    if(o.effective_paged_kv()){
+        const uint64_t max_pool_tokens=times(uint64_t(o.sessions),uint64_t(o.context));
+        const uint64_t req_tokens=o.kv_pool_tokens?uint64_t(o.kv_pool_tokens):max_pool_tokens;
+        if(req_tokens==0 || req_tokens>max_pool_tokens)
+            throw std::invalid_argument("kv_pool_tokens must be in 1..sessions*context");
+        const uint64_t pages=(req_tokens+kKvPageMask)>>kKvPageShift;
+        if(pages>UINT32_MAX)throw std::overflow_error("global KV page count overflow");
+        out.global_kv_pages=uint32_t(pages);
+        const uint64_t phys_tokens=times(pages,uint64_t(kKvPageTokens));
+        const uint64_t local_total=times(o.sessions,plus(local_k_b,local_v_b));
+        const uint64_t global_total=times(phys_tokens,per_tok_global_b);
+        const uint64_t pt_bytes=aligned(times(times(uint64_t(o.sessions),uint64_t(kv_pages_for_tokens(o.context))),4ull));
+        out.kv_bytes=plus(plus(local_total,global_total),pt_bytes);
+    }else{
+        const uint64_t global_k_b=times(o.context,times(5ull,kv_token_bytes(kv_k_fmt,2,512)));
+        const uint64_t global_v_b=times(o.context,times(5ull,kv_token_bytes(kv_v_fmt,2,512)));
+        out.kv_bytes=times(o.sessions,plus(plus(local_k_b,local_v_b),plus(global_k_b,global_v_b)));
+    }
     out.workspace_bytes=decode_workspace_bytes(o);
     if(o.repack_global_output)
         out.workspace_bytes=plus(out.workspace_bytes,5*aligned(gpu::fast_q4_repack_bytes(H,8192)));
@@ -407,6 +424,24 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
         out.workspace_bytes=plus(out.workspace_bytes,lane_bytes);
     }
     (void)out.total_bytes();return out;
+}
+uint32_t recommend_paged_kv_pool_tokens(const GgufReader& r,const ModelOptions& o,uint64_t available) {
+    ModelOptions probe=o;
+    probe.paged_kv=true;
+    probe.kv_pool_tokens=kKvPageTokens;
+    const auto base=inspect_model(r,probe);
+    const auto kv_k_fmt=probe.effective_kv_k_format();
+    const auto kv_v_fmt=probe.effective_kv_v_format();
+    const uint64_t per_page_bytes=times(uint64_t(kKvPageTokens),
+        plus(times(5ull,kv_token_bytes(kv_k_fmt,2,512)),times(5ull,kv_token_bytes(kv_v_fmt,2,512))));
+    const uint64_t fixed_bytes=base.total_bytes()-per_page_bytes;
+    if(available<=fixed_bytes || available-fixed_bytes<per_page_bytes)
+        throw std::runtime_error("insufficient device memory for even 1 paged global KV page");
+    const uint64_t max_tokens=times(uint64_t(o.sessions),uint64_t(o.context));
+    const uint64_t max_pages=(max_tokens+kKvPageMask)>>kKvPageShift;
+    const uint64_t fit_pages=std::min(max_pages,(available-fixed_bytes)/per_page_bytes);
+    const uint64_t fit_tokens=std::min(max_tokens,fit_pages*uint64_t(kKvPageTokens));
+    return uint32_t(fit_tokens);
 }
 void require_memory(const ModelInspection& i,uint64_t available) {
     if(i.total_bytes()>available)throw std::runtime_error("aggregate device memory admission rejected: required="+std::to_string(i.total_bytes())+" available="+std::to_string(available));
@@ -529,6 +564,14 @@ struct Model::Impl {
     std::vector<uint32_t> positions;
     std::vector<bool> failed_sessions;
     std::vector<std::array<std::pair<void*,void*>,30>> kv;
+    bool use_paged_kv=false;
+    uint32_t global_pool_pages=0;
+    uint32_t global_pool_tokens=0;
+    uint32_t max_logical_pages=0;
+    int32_t* d_page_table=nullptr;
+    std::array<std::pair<void*,void*>,5> global_pool_kv{};
+    std::vector<int32_t> free_global_pages;
+    std::vector<std::vector<int32_t>> session_global_pages;
     float *x,*norm,*q,*k,*v,*att,*tmp,*dense,*gate,*up,*router,*route_weights,*exgu,*exact,*exdown,*moe,*logit;
     int32_t *ids,*next;
     uint32_t *batch_tokens,*batch_positions;
@@ -698,16 +741,75 @@ struct Model::Impl {
         auto c=static_cast<std::byte*>(cache.p);
         const auto kv_k_fmt=options.effective_kv_k_format();
         const auto kv_v_fmt=options.effective_kv_v_format();
-        for(uint32_t s=0;s<options.sessions;++s)for(int l=0;l<30;++l){
-            const bool full=(l%6==5);
-            const uint64_t cap=full?uint64_t(options.context):uint64_t(local_capacity(options));
-            const uint32_t kh=full?2u:8u, hd=full?512u:256u;
-            const auto kbytes=times(cap,kv_token_bytes(kv_k_fmt,kh,hd));
-            const auto vbytes=times(cap,kv_token_bytes(kv_v_fmt,kh,hd));
-            auto kp=c;c+=kbytes;auto vp=c;c+=vbytes;kv[s][l]={kp,vp};
+        use_paged_kv=options.effective_paged_kv();
+        if(use_paged_kv){
+            global_pool_pages=plan.global_kv_pages;
+            global_pool_tokens=global_pool_pages*kKvPageTokens;
+            max_logical_pages=kv_pages_for_tokens(options.context);
+            for(uint32_t s=0;s<options.sessions;++s)for(int l=0;l<30;++l){
+                if(l%6==5)continue;
+                const uint64_t cap=uint64_t(local_capacity(options));
+                const auto kbytes=times(cap,kv_token_bytes(kv_k_fmt,8u,256u));
+                const auto vbytes=times(cap,kv_token_bytes(kv_v_fmt,8u,256u));
+                auto kp=c;c+=kbytes;auto vp=c;c+=vbytes;kv[s][l]={kp,vp};
+            }
+            for(int gl=0;gl<5;++gl){
+                const auto kbytes=times(uint64_t(global_pool_tokens),kv_token_bytes(kv_k_fmt,2u,512u));
+                const auto vbytes=times(uint64_t(global_pool_tokens),kv_token_bytes(kv_v_fmt,2u,512u));
+                auto kp=c;c+=kbytes;auto vp=c;c+=vbytes;
+                global_pool_kv[gl]={kp,vp};
+                for(uint32_t s=0;s<options.sessions;++s)kv[s][gl*6+5]={kp,vp};
+            }
+            const uint64_t pt_bytes=aligned(times(times(uint64_t(options.sessions),uint64_t(max_logical_pages)),4ull));
+            d_page_table=reinterpret_cast<int32_t*>(c);c+=pt_bytes;
+            check(hipMemset(d_page_table,0,pt_bytes));
+            free_global_pages.resize(global_pool_pages);
+            for(uint32_t p=0;p<global_pool_pages;++p)free_global_pages[p]=int32_t(global_pool_pages-1u-p);
+            session_global_pages.resize(options.sessions);
+            for(auto& sp:session_global_pages)sp.reserve(max_logical_pages);
+        }else{
+            for(uint32_t s=0;s<options.sessions;++s)for(int l=0;l<30;++l){
+                const bool full=(l%6==5);
+                const uint64_t cap=full?uint64_t(options.context):uint64_t(local_capacity(options));
+                const uint32_t kh=full?2u:8u, hd=full?512u:256u;
+                const auto kbytes=times(cap,kv_token_bytes(kv_k_fmt,kh,hd));
+                const auto vbytes=times(cap,kv_token_bytes(kv_v_fmt,kh,hd));
+                auto kp=c;c+=kbytes;auto vp=c;c+=vbytes;kv[s][l]={kp,vp};
+            }
         }
         if(uint64_t(c-static_cast<std::byte*>(cache.p))!=plan.kv_bytes)
             throw std::logic_error("KV layout does not match plan");
+    }
+    void ensure_global_pages_batch(std::span<const std::pair<uint32_t,uint32_t>> reqs){
+        if(!use_paged_kv)return;
+        size_t extra_needed=0;
+        for(auto [s,needed_tokens]:reqs){
+            const uint32_t need=kv_pages_for_tokens(needed_tokens);
+            if(need>max_logical_pages)throw std::invalid_argument("paged KV request exceeds context");
+            if(need>session_global_pages[s].size())extra_needed+=need-session_global_pages[s].size();
+        }
+        if(extra_needed>free_global_pages.size())
+            throw std::runtime_error("paged global KV pool exhausted: needed="+std::to_string(extra_needed)+
+                " pages, free="+std::to_string(free_global_pages.size())+
+                " (total="+std::to_string(global_pool_pages)+")");
+        for(auto [s,needed_tokens]:reqs){
+            const uint32_t need=kv_pages_for_tokens(needed_tokens);
+            auto& sp=session_global_pages[s];
+            if(need<=sp.size())continue;
+            const size_t old_sz=sp.size();
+            while(sp.size()<need){
+                sp.push_back(free_global_pages.back());
+                free_global_pages.pop_back();
+            }
+            check(hipMemcpyAsync(d_page_table+size_t(s)*max_logical_pages+old_sz,
+                sp.data()+old_sz,(need-old_sz)*sizeof(int32_t),hipMemcpyHostToDevice,execution_stream));
+        }
+    }
+    void release_global_pages(uint32_t session){
+        if(!use_paged_kv)return;
+        auto& sp=session_global_pages[session];
+        for(auto it=sp.rbegin();it!=sp.rend();++it)free_global_pages.push_back(*it);
+        sp.clear();
     }
     const void* w(const std::string& n) const{return tensors.at(n);}
     const float* f(const std::string& n) const{return static_cast<const float*>(w(n));}
@@ -860,8 +962,9 @@ struct Model::Impl {
             // For nonfinal chunks the last layer's only cross-token dependency
             // is its KV cache. Tensor diagnostics still execute every operation.
             const bool cache_only=Prefill && !compute_logits && l==29 && options.dump_dir.empty();
+            const bool paged_global=use_paged_kv && full;
             const bool fused_projection=!Prefill && gpu::linear_backend()==gpu::LinearBackend::packed4 && options.decode_rows_per_wave==1;
-            const bool fused_qkv=Batched && !Prefill && options.fast_attention && options.dump_dir.empty() && !custom_kv;
+            const bool fused_qkv=Batched && !Prefill && options.fast_attention && options.dump_dir.empty() && !custom_kv && !paged_global;
             const int pattn_limit=persistent_attn_max_batch>=0?persistent_attn_max_batch:(persistent_attn_mode>0?4:0);
             const bool want_persistent_attn=fused_projection && fused_qkv &&
                 pure_f16_kv && n>=1 && n<=pattn_limit &&
@@ -980,7 +1083,35 @@ struct Model::Impl {
                     const auto kv_offset=size_t(begin)*heads*dim,query_offset=size_t(begin)*16*dim;
                     gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
                     fa.queries=count;fa.capacity=a.capacity;fa.position_upper_bound=a.kv_end;fa.window=a.window;fa.ring=a.ring;
-                    if(custom_kv){
+                    if(paged_global){
+                        const int32_t* pt_sess=d_page_table+size_t(session)*max_logical_pages;
+                        gpu::kv_store_prefill_quant(k+kv_offset,v+kv_offset,ck,cv,kv_k_fmt,kv_v_fmt,
+                            heads,dim,a.start_position,count,global_pool_tokens,false,execution_stream,pt_sess);
+                        if(cache_only)continue;
+                        auto a_paged=a;a_paged.capacity=global_pool_tokens;
+                        if(tiled_prefill){
+                            if(custom_kv)
+                                tiled_prefill->enqueue_quant(q+query_offset,ck,cv,kv_k_fmt,kv_v_fmt,att+query_offset,a_paged,pt_sess);
+                            else if(pure_f32_kv)
+                                tiled_prefill->enqueue(q+query_offset,static_cast<const float*>(ck),static_cast<const float*>(cv),att+query_offset,a_paged,pt_sess);
+                            else
+                                tiled_prefill->enqueue(q+query_offset,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att+query_offset,a_paged,pt_sess);
+                        }else{
+                            gpu::DecodeAttnQuantParams dp{};
+                            dp.batch=1;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
+                            dp.capacity=options.context;dp.window=0;dp.ring=false;
+                            dp.splits=std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits);
+                            dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
+                            dp.page_table=d_page_table;dp.page_table_stride=max_logical_pages;
+                            dp.sessions[0]=session;
+                            for(int qi=0;qi<count;++qi){
+                                dp.position_upper_bound=a.start_position+uint32_t(qi)+1;
+                                gpu::decode_attention_quant(q+query_offset+size_t(qi)*16*dim,ck,cv,
+                                    device_positions+begin+qi,att+query_offset+size_t(qi)*16*dim,
+                                    pf.attention,pf.attention_bytes,dp,execution_stream);
+                            }
+                        }
+                    }else if(custom_kv){
                         gpu::kv_store_prefill_quant(k+kv_offset,v+kv_offset,ck,cv,kv_k_fmt,kv_v_fmt,
                             heads,dim,a.start_position,count,a.capacity,a.ring,execution_stream);
                         if(cache_only)continue;
@@ -1034,6 +1165,44 @@ struct Model::Impl {
                     dump(pos+row,"key"+suffix,k+row*heads*dim,heads*dim);
                     dump(pos+row,"value"+suffix,v+row*heads*dim,heads*dim);
                     dump(pos+row,"query"+suffix,q+row*16*dim,16*dim);
+                }
+            }else if(paged_global){
+                auto [ck,cv]=global_pool_kv[l/6];
+                const uint32_t* pos_dev=Batched?device_positions:batch_positions;
+                if constexpr(!Batched){
+                    check(hipMemcpyAsync(batch_positions,&serial_pos,sizeof(uint32_t),hipMemcpyHostToDevice,execution_stream));
+                }
+                gpu::KvStoreDecodeParams sp{};
+                sp.batch=n;sp.kv_heads=heads;sp.head_dim=dim;sp.capacity=global_pool_tokens;sp.ring=false;
+                sp.k_fmt=kv_k_fmt;sp.v_fmt=kv_v_fmt;
+                sp.page_table=d_page_table;sp.page_table_stride=max_logical_pages;
+                uint32_t maximum=0;
+                for(int row=0;row<n;++row){
+                    const uint32_t p_row=Batched?positions[inputs[row].session]:serial_pos;
+                    maximum=std::max(maximum,p_row+1);
+                    sp.sessions[row]=inputs[row].session;
+                }
+                gpu::kv_store_decode_quant(k,v,ck,cv,pos_dev,sp,execution_stream);
+                if(pure_f16_kv && options.fast_attention){
+                    gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
+                    fa.queries=n;fa.capacity=options.context;fa.window=0;fa.ring=false;
+                    fa.splits=options.global_attention_splits;
+                    fa.position_upper_bound=graph_bucket?std::min(graph_bucket,options.context):maximum;
+                    fa.page_table=d_page_table;fa.page_table_stride=max_logical_pages;
+                    for(int row=0;row<n;++row)fa.page_sessions[row]=inputs[row].session;
+                    decode_attention_f16(q,static_cast<const __half*>(ck),static_cast<const __half*>(cv),
+                        pos_dev,att,attention_work,attention_bytes,fa,
+                        static_cast<uint32_t*>(decode_counters.p),decode_attn_cfg,execution_stream);
+                }else{
+                    gpu::DecodeAttnQuantParams dp{};
+                    dp.batch=n;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
+                    dp.capacity=options.context;dp.window=0;dp.ring=false;
+                    dp.splits=std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits);
+                    dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
+                    dp.position_upper_bound=graph_bucket?std::min(graph_bucket,options.context):maximum;
+                    dp.page_table=d_page_table;dp.page_table_stride=max_logical_pages;
+                    for(int row=0;row<n;++row)dp.sessions[row]=inputs[row].session;
+                    gpu::decode_attention_quant(q,ck,cv,pos_dev,att,attention_work,attention_bytes,dp,execution_stream);
                 }
             }else if(custom_kv){
                 const auto capacity=full?options.context:local_capacity(options);
@@ -1507,6 +1676,9 @@ struct Model::Impl {
             validate_request(options.context-positions[session],std::span(&token,1),0);
             tokens[row]=token;starts[row]=positions[session];
         }
+        std::array<std::pair<uint32_t,uint32_t>,4> page_reqs{};
+        for(size_t row=0;row<inputs.size();++row)page_reqs[row]={inputs[row].session,starts[row]+1};
+        ensure_global_pages_batch(std::span(page_reqs).first(inputs.size()));
         // Allocate host results before enqueuing or invalidating diagnostics.
         std::vector<uint32_t> result(inputs.size());
         std::array<int32_t,4> chosen{};
@@ -1566,6 +1738,8 @@ struct Model::Impl {
         if(failed_sessions[session])throw std::logic_error("session execution failed; reset required");
         const auto start=positions[session];
         validate_request(options.context-start,tokens,0);
+        const std::pair<uint32_t,uint32_t> page_req{session,start+uint32_t(tokens.size())};
+        ensure_global_pages_batch(std::span(&page_req,1));
         // Host upload storage lives until the final completion. No chunk reuses
         // host position storage while its asynchronous copy may be outstanding.
         std::vector<uint32_t> starts;
@@ -1626,8 +1800,10 @@ struct Model::Impl {
             throw std::invalid_argument("fixed GPU decode requires a named single-session graph diagnostic");
         if(failed_sessions[session])throw std::logic_error("reset failed session before decode");
         if(token>=V || steps>options.context-positions[session])throw std::invalid_argument("fixed decode exceeds capacity");
-        Buffer outputs(size_t(steps)*4);std::vector<uint32_t> result(steps);
         const auto start=positions[session];
+        const std::pair<uint32_t,uint32_t> page_req{session,start+steps};
+        ensure_global_pages_batch(std::span(&page_req,1));
+        Buffer outputs(size_t(steps)*4);std::vector<uint32_t> result(steps);
         check(hipMemcpyAsync(batch_tokens,&token,4,hipMemcpyHostToDevice,execution_stream));
         check(hipMemcpyAsync(batch_positions,&start,4,hipMemcpyHostToDevice,execution_stream));
         valid_logits=false;batch_rows=0;
@@ -1649,6 +1825,7 @@ struct Model::Impl {
             check(hipStreamSynchronize(execution_stream));
             if(decode_counters.p)check(hipMemset(decode_counters.p,0,256));
         }
+        release_global_pages(session);
         positions[session]=0;failed_sessions[session]=false;valid_logits=false;batch_rows=0;
     }
 };
@@ -1657,6 +1834,17 @@ Model::~Model()=default;
 Model::Model(Model&&) noexcept=default;
 Model& Model::operator=(Model&&) noexcept=default;
 const ModelInspection& Model::inspection() const{return impl_->plan;}
+Model::PagedKvStats Model::paged_kv_stats() const{
+    PagedKvStats st{};
+    st.enabled=impl_->use_paged_kv;
+    st.page_tokens=kKvPageTokens;
+    st.total_pages=impl_->global_pool_pages;
+    st.free_pages=uint32_t(impl_->free_global_pages.size());
+    st.session_pages.resize(impl_->options.sessions,0);
+    if(st.enabled)for(uint32_t s=0;s<impl_->options.sessions;++s)
+        st.session_pages[s]=uint32_t(impl_->session_global_pages[s].size());
+    return st;
+}
 void Model::reset(uint32_t s){impl_->reset(s);}
 uint32_t Model::position(uint32_t s) const{return impl_->positions.at(s);}
 bool Model::is_stop(uint32_t t) const noexcept{
@@ -1707,10 +1895,10 @@ std::vector<GenerationResult> Model::generate_batch(std::span<const GenerationRe
     std::vector<GenerationResult> results(requests.size());
     std::vector<DecodeInput> active;
     active.reserve(requests.size());
+    for(size_t i=0;i<requests.size();++i)reset(requests[i].session);
     for(size_t i=0;i<requests.size();++i){
         const auto& r=requests[i];
         auto& result=results[i];
-        reset(r.session);
         if(!r.max_output)continue;
         result.tokens.reserve(r.max_output);
         const auto start=Clock::now();

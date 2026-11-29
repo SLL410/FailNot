@@ -16,6 +16,10 @@ struct FastAttention {
   int splits = 0; // 0: automatic (cap 32); explicit 1..128, fixed during replay.
   bool separate_caches = false;
   uint64_t cache_row_offsets[4] = {}; // Elements, applied to both K and V bases.
+  // Optional shared paged global KV table (64 tokens/page; global ring=false only).
+  const int32_t *page_table = nullptr;
+  uint32_t page_table_stride = 0;
+  uint32_t page_sessions[4] = {0, 1, 2, 3};
 };
 
 // gfx1100/wave32. Unscaled QK, FP32 arithmetic, finite input required.

@@ -74,7 +74,13 @@ __global__ __launch_bounds__(128) void packed_partial(
         }
         return;
     }
-    const uint64_t offset=a.separate_caches?a.cache_row_offsets[row]:0;
+    const int32_t* __restrict__ pt = a.page_table
+        ? (a.page_table + size_t(a.page_sessions[row]) * a.page_table_stride)
+        : nullptr;
+    auto map_pos = [&](uint32_t pos) -> uint32_t {
+        return pt ? ((uint32_t(pt[pos >> 6]) << 6) | (pos & 63u)) : pos;
+    };
+    const uint64_t offset=(!pt && a.separate_caches)?a.cache_row_offsets[row]:0;
     const __half* __restrict__ k_base=k+offset;
     const __half* __restrict__ v_base=v+offset;
     __shared__ float scores[H][64],probabilities[H][64],alpha[H],maxima[H],denoms[H];
@@ -94,7 +100,8 @@ __global__ __launch_bounds__(128) void packed_partial(
         for(int j=wave;j<64;j+=4) {
             float dot[H]{};
             if(j<count) {
-                const __half* __restrict__ krow=k_base+(size_t(p+j)*2+kh)*512+lane;
+                const uint32_t phys=map_pos(p+uint32_t(j));
+                const __half* __restrict__ krow=k_base+(size_t(phys)*2+kh)*512+lane;
                 #pragma unroll
                 for(int d=0;d<8;++d) {
                     const float x=__half2float(krow[d*64]);
@@ -140,7 +147,8 @@ __global__ __launch_bounds__(128) void packed_partial(
             float pr[H][4];
             #pragma unroll
             for(int u=0;u<4;++u) {
-                vr[u]=load_4half<Aligned8,Aligned4>(v_base+(size_t(p+j+u)*2+kh)*512+col4);
+                const uint32_t phys=map_pos(p+uint32_t(j+u));
+                vr[u]=load_4half<Aligned8,Aligned4>(v_base+(size_t(phys)*2+kh)*512+col4);
                 #pragma unroll
                 for(int h=0;h<H;++h)pr[h][u]=probabilities[h][j+u];
             }
@@ -162,7 +170,8 @@ __global__ __launch_bounds__(128) void packed_partial(
             }
         }
         for(;j<count;++j) {
-            const Pack4Half vr=load_4half<Aligned8,Aligned4>(v_base+(size_t(p+j)*2+kh)*512+col4);
+            const uint32_t phys=map_pos(p+uint32_t(j));
+            const Pack4Half vr=load_4half<Aligned8,Aligned4>(v_base+(size_t(phys)*2+kh)*512+col4);
             const float2 lo=__half22float2(vr.h[0]);
             const float2 hi=__half22float2(vr.h[1]);
             #pragma unroll
@@ -327,7 +336,13 @@ __global__ __launch_bounds__(128) void gqa_single_partial(
         return;
     }
 
-    const uint64_t offset=a.separate_caches?a.cache_row_offsets[row]:0;
+    const int32_t* __restrict__ pt = a.page_table
+        ? (a.page_table + size_t(a.page_sessions[row]) * a.page_table_stride)
+        : nullptr;
+    auto map_pos = [&](uint32_t pos) -> uint32_t {
+        return pt ? ((uint32_t(pt[pos >> 6]) << 6) | (pos & 63u)) : pos;
+    };
+    const uint64_t offset=(!pt && a.separate_caches)?a.cache_row_offsets[row]:0;
     const __half* __restrict__ k_base=k+offset;
     const __half* __restrict__ v_base=v+offset;
 
@@ -348,7 +363,8 @@ __global__ __launch_bounds__(128) void gqa_single_partial(
         for(int j=wave;j<64;j+=4) {
             float dot[H]{};
             if(j<count) {
-                const __half* __restrict__ krow=k_base+(size_t(p+j)*2+kh)*512;
+                const uint32_t phys=map_pos(p+uint32_t(j));
+                const __half* __restrict__ krow=k_base+(size_t(phys)*2+kh)*512;
                 Pack8Half k_lo,k_hi;
                 if constexpr(Aligned16) {
                     k_lo.u=reinterpret_cast<const uint4*>(krow)[lane];
@@ -408,8 +424,10 @@ __global__ __launch_bounds__(128) void gqa_single_partial(
         for(;j+3<count;j+=4) {
             Pack4Half vr[4];
             #pragma unroll
-            for(int u=0;u<4;++u)
-                vr[u]=load_4half<Aligned16,Aligned16>(v_base+(size_t(p+j+u)*2+kh)*512+col4);
+            for(int u=0;u<4;++u) {
+                const uint32_t phys=map_pos(p+uint32_t(j+u));
+                vr[u]=load_4half<Aligned16,Aligned16>(v_base+(size_t(phys)*2+kh)*512+col4);
+            }
             #if defined(__HIP_DEVICE_COMPILE__)
             __builtin_amdgcn_sched_barrier(0);
             #endif
@@ -428,7 +446,8 @@ __global__ __launch_bounds__(128) void gqa_single_partial(
             }
         }
         for(;j<count;++j) {
-            const Pack4Half vr=load_4half<Aligned16,Aligned16>(v_base+(size_t(p+j)*2+kh)*512+col4);
+            const uint32_t phys=map_pos(p+uint32_t(j));
+            const Pack4Half vr=load_4half<Aligned16,Aligned16>(v_base+(size_t(phys)*2+kh)*512+col4);
             const float2 lo=__half22float2(vr.h[0]);
             const float2 hi=__half22float2(vr.h[1]);
             #pragma unroll
@@ -503,7 +522,10 @@ __global__ __launch_bounds__(Waves*32) void gqa_wave_partial(
         return;
     }
 
-    const uint64_t offset=a.separate_caches?a.cache_row_offsets[row]:0;
+    const int32_t* __restrict__ pt = a.page_table
+        ? (a.page_table + size_t(a.page_sessions[row]) * a.page_table_stride)
+        : nullptr;
+    const uint64_t offset=(!pt && a.separate_caches)?a.cache_row_offsets[row]:0;
     const __half* __restrict__ k_base=k+offset;
     const __half* __restrict__ v_base=v+offset;
 
@@ -561,70 +583,77 @@ __global__ __launch_bounds__(Waves*32) void gqa_wave_partial(
 
     float m=-INFINITY,den=0.f;
     uint32_t p=first;
-    const __half* __restrict__ k_ptr=k_base+(size_t(first)*2+kh)*512;
-    const __half* __restrict__ v_ptr=v_base+(size_t(first)*2+kh)*512;
-    // Software-pipelined 4-key loop: hides k2/k3 behind s1, hides v0/v1 behind
-    // expf()+rescale softmax (~70 cycles), and hides v2/v3 behind v0/v1 FMAs,
-    // staying <= 96 VGPRs (16 waves/SIMD, 0 spills, 0 B LDS, 0 barriers).
-    for(;p+3<last;p+=4) {
-        const Pack8Half k0_lo=load_8half(k_ptr),k0_hi=load_8half(k_ptr+256);
-        const Pack8Half k1_lo=load_8half(k_ptr+1024),k1_hi=load_8half(k_ptr+1280);
-        #if defined(__HIP_DEVICE_COMPILE__)
-        __builtin_amdgcn_sched_barrier(0);
-        #endif
-        const float s0=dot_key(k0_lo,k0_hi);
-        const Pack8Half k2_lo=load_8half(k_ptr+2048),k2_hi=load_8half(k_ptr+2304);
-        const float s1=dot_key(k1_lo,k1_hi);
-        const Pack8Half k3_lo=load_8half(k_ptr+3072),k3_hi=load_8half(k_ptr+3328);
-        #if defined(__HIP_DEVICE_COMPILE__)
-        __builtin_amdgcn_sched_barrier(0);
-        #endif
-        const float s2=dot_key(k2_lo,k2_hi);
-        // Issue v0/v1 loads right before softmax+rescale to hide V latency.
-        const Pack8Half v0_lo=load_8half(v_ptr),v0_hi=load_8half(v_ptr+256);
-        const float s3=dot_key(k3_lo,k3_hi);
-        const Pack8Half v1_lo=load_8half(v_ptr+1024),v1_hi=load_8half(v_ptr+1280);
+    // Outer page-chunk loop: when non-paged (pt==nullptr) executes once over
+    // [first, last); when paged (64-token pages) resolves 1 page ID per 64 tokens
+    // so the inner software-pipelined 4-key loop runs at full contiguous speed!
+    while(p<last) {
+        const uint32_t chunk_end = pt ? min(last, (p & ~63u) + 64u) : last;
+        const uint32_t phys_start = pt ? ((uint32_t(pt[p >> 6]) << 6) | (p & 63u)) : p;
+        const __half* __restrict__ k_ptr=k_base+(size_t(phys_start)*2+kh)*512;
+        const __half* __restrict__ v_ptr=v_base+(size_t(phys_start)*2+kh)*512;
+        // Software-pipelined 4-key loop: hides k2/k3 behind s1, hides v0/v1 behind
+        // expf()+rescale softmax (~70 cycles), and hides v2/v3 behind v0/v1 FMAs,
+        // staying <= 96 VGPRs (16 waves/SIMD, 0 spills, 0 B LDS, 0 barriers).
+        for(;p+3<chunk_end;p+=4) {
+            const Pack8Half k0_lo=load_8half(k_ptr),k0_hi=load_8half(k_ptr+256);
+            const Pack8Half k1_lo=load_8half(k_ptr+1024),k1_hi=load_8half(k_ptr+1280);
+            #if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+            #endif
+            const float s0=dot_key(k0_lo,k0_hi);
+            const Pack8Half k2_lo=load_8half(k_ptr+2048),k2_hi=load_8half(k_ptr+2304);
+            const float s1=dot_key(k1_lo,k1_hi);
+            const Pack8Half k3_lo=load_8half(k_ptr+3072),k3_hi=load_8half(k_ptr+3328);
+            #if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+            #endif
+            const float s2=dot_key(k2_lo,k2_hi);
+            // Issue v0/v1 loads right before softmax+rescale to hide V latency.
+            const Pack8Half v0_lo=load_8half(v_ptr),v0_hi=load_8half(v_ptr+256);
+            const float s3=dot_key(k3_lo,k3_hi);
+            const Pack8Half v1_lo=load_8half(v_ptr+1024),v1_hi=load_8half(v_ptr+1280);
 
-        const float nm=fmaxf(m,fmaxf(fmaxf(s0,s1),fmaxf(s2,s3)));
-        const float alpha=(m==-INFINITY)?0.f:expf(m-nm);
-        const float p0=(s0==-INFINITY)?0.f:expf(s0-nm);
-        const float p1=(s1==-INFINITY)?0.f:expf(s1-nm);
-        const float p2=(s2==-INFINITY)?0.f:expf(s2-nm);
-        const float p3=(s3==-INFINITY)?0.f:expf(s3-nm);
-        den=den*alpha+((p0+p1)+(p2+p3));
-        m=nm;
-        #pragma unroll
-        for(int c=0;c<16;++c)acc[c]*=alpha;
+            const float nm=fmaxf(m,fmaxf(fmaxf(s0,s1),fmaxf(s2,s3)));
+            const float alpha=(m==-INFINITY)?0.f:expf(m-nm);
+            const float p0=(s0==-INFINITY)?0.f:expf(s0-nm);
+            const float p1=(s1==-INFINITY)?0.f:expf(s1-nm);
+            const float p2=(s2==-INFINITY)?0.f:expf(s2-nm);
+            const float p3=(s3==-INFINITY)?0.f:expf(s3-nm);
+            den=den*alpha+((p0+p1)+(p2+p3));
+            m=nm;
+            #pragma unroll
+            for(int c=0;c<16;++c)acc[c]*=alpha;
 
-        #if defined(__HIP_DEVICE_COMPILE__)
-        __builtin_amdgcn_sched_barrier(0);
-        #endif
-        fma_val(p0,v0_lo,v0_hi);
-        const Pack8Half v2_lo=load_8half(v_ptr+2048),v2_hi=load_8half(v_ptr+2304);
-        fma_val(p1,v1_lo,v1_hi);
-        const Pack8Half v3_lo=load_8half(v_ptr+3072),v3_hi=load_8half(v_ptr+3328);
-        #if defined(__HIP_DEVICE_COMPILE__)
-        __builtin_amdgcn_sched_barrier(0);
-        #endif
-        fma_val(p2,v2_lo,v2_hi);
-        fma_val(p3,v3_lo,v3_hi);
-        k_ptr+=4096;
-        v_ptr+=4096;
-    }
-    for(;p<last;++p) {
-        const Pack8Half k_lo=load_8half(k_ptr),k_hi=load_8half(k_ptr+256);
-        const float s=dot_key(k_lo,k_hi);
-        const Pack8Half v_lo=load_8half(v_ptr),v_hi=load_8half(v_ptr+256);
-        const float nm=fmaxf(m,s);
-        const float alpha=(m==-INFINITY)?0.f:expf(m-nm);
-        const float prob=(s==-INFINITY)?0.f:expf(s-nm);
-        den=den*alpha+prob;
-        m=nm;
-        #pragma unroll
-        for(int c=0;c<16;++c)acc[c]*=alpha;
-        fma_val(prob,v_lo,v_hi);
-        k_ptr+=1024;
-        v_ptr+=1024;
+            #if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+            #endif
+            fma_val(p0,v0_lo,v0_hi);
+            const Pack8Half v2_lo=load_8half(v_ptr+2048),v2_hi=load_8half(v_ptr+2304);
+            fma_val(p1,v1_lo,v1_hi);
+            const Pack8Half v3_lo=load_8half(v_ptr+3072),v3_hi=load_8half(v_ptr+3328);
+            #if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+            #endif
+            fma_val(p2,v2_lo,v2_hi);
+            fma_val(p3,v3_lo,v3_hi);
+            k_ptr+=4096;
+            v_ptr+=4096;
+        }
+        for(;p<chunk_end;++p) {
+            const Pack8Half k_lo=load_8half(k_ptr),k_hi=load_8half(k_ptr+256);
+            const float s=dot_key(k_lo,k_hi);
+            const Pack8Half v_lo=load_8half(v_ptr),v_hi=load_8half(v_ptr+256);
+            const float nm=fmaxf(m,s);
+            const float alpha=(m==-INFINITY)?0.f:expf(m-nm);
+            const float prob=(s==-INFINITY)?0.f:expf(s-nm);
+            den=den*alpha+prob;
+            m=nm;
+            #pragma unroll
+            for(int c=0;c<16;++c)acc[c]*=alpha;
+            fma_val(prob,v_lo,v_hi);
+            k_ptr+=1024;
+            v_ptr+=1024;
+        }
     }
 
     if(splits>1) {

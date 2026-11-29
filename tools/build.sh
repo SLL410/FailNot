@@ -1,11 +1,68 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source /opt/gemma4-rocm10.2/env.sh
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_HIP_COMPILER="$ROCM_HOME/llvm/bin/clang++" \
-  -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_HOME" \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
-  -DG4_MODEL="$PWD/gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf" "$@"
-cmake --build build --parallel 4
+
+find_hip_compiler() {
+  local root="$1"
+  for cand in \
+    "$root/llvm/bin/clang++" \
+    "$root/lib/llvm/bin/clang++" \
+    "$root/bin/clang++" \
+    "$root/bin/hipcc"; do
+    if [[ -x "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Auto-detect ROCm/HIP toolchain without pinning a specific ROCm version or path.
+ROCM_ROOT=""
+HIP_COMPILER=""
+CANDIDATES=()
+for v in "${ROCM_PATH:-}" "${ROCM_HOME:-}" "${HIP_PATH:-}"; do
+  [[ -n "$v" ]] && CANDIDATES+=("$v")
+done
+if command -v hipcc >/dev/null 2>&1; then
+  hipcc_bin="$(readlink -f "$(command -v hipcc)")"
+  CANDIDATES+=("$(dirname "$(dirname "$hipcc_bin")")")
+fi
+for d in /opt/rocm /opt/rocm-*; do
+  [[ -d "$d" ]] && CANDIDATES+=("$d")
+done
+
+for cand in "${CANDIDATES[@]}"; do
+  if [[ -d "$cand" ]]; then
+    if comp="$(find_hip_compiler "$cand" 2>/dev/null)"; then
+      ROCM_ROOT="$cand"
+      HIP_COMPILER="$comp"
+      break
+    fi
+  fi
+done
+
+if [[ -z "$ROCM_ROOT" || -z "$HIP_COMPILER" ]]; then
+  echo "error: ROCm/HIP SDK not found. Set ROCM_PATH or install ROCm under /opt/rocm." >&2
+  exit 1
+fi
+
+BUILD_DIR="${G4_BUILD_DIR:-build}"
+HIP_ARCH="${HIP_ARCH:-gfx1100}"
+JOBS="${G4_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+
+CMAKE_ARGS=(
+  -S . -B "$BUILD_DIR" -G Ninja
+  -DCMAKE_BUILD_TYPE=Release
+  -DCMAKE_HIP_COMPILER="$HIP_COMPILER"
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_ROOT"
+  -DCMAKE_PREFIX_PATH="$ROCM_ROOT"
+  -DCMAKE_HIP_ARCHITECTURES="$HIP_ARCH"
+)
+if [[ -n "${G4_MODEL:-}" ]]; then
+  CMAKE_ARGS+=(-DG4_MODEL="$G4_MODEL")
+fi
+
+echo "Configuring with ROCM_ROOT=$ROCM_ROOT HIP_COMPILER=$HIP_COMPILER HIP_ARCH=$HIP_ARCH"
+cmake "${CMAKE_ARGS[@]}" "$@"
+cmake --build "$BUILD_DIR" --parallel "$JOBS"
