@@ -7,19 +7,24 @@
 namespace g4::gpu {
 
 // Store `tokens` consecutive FP32 K and V rows into KV caches starting at `start_pos`.
-// Supports independent K and V formats (f16, q8_0, q4_0, f32) and ring wrap.
+// Supports independent K and V formats (f16, q8_0, q4_0, f32), ring wrap, and
+// optional paged global KV (`page_table` maps logical page `pos >> 6` -> physical page).
 void kv_store_prefill_quant(const float* k, const float* v,
                             void* cache_k, void* cache_v,
                             KvFormat k_fmt, KvFormat v_fmt,
                             int kv_heads, int head_dim,
                             uint32_t start_pos, int tokens,
                             uint32_t capacity, bool ring,
-                            hipStream_t stream = nullptr);
+                            hipStream_t stream = nullptr,
+                            const int32_t* page_table = nullptr);
 
 // Store `batch` decode tokens into per-session KV caches at device_positions[row].
 // HIP-Graph capture-safe (reads positions from device memory).
 // `cache_k_byte_offsets[row]` and `cache_v_byte_offsets[row]` are byte offsets
 // from `cache_k` / `cache_v` for each session row in [0, batch).
+// When `page_table != nullptr` (global layers only), `cache_k`/`cache_v` are the
+// shared physical page pool bases and `page_table[sessions[row] * page_table_stride + (pos >> 6)]`
+// selects the 64-token physical page.
 struct KvStoreDecodeParams {
     int batch = 1;
     int kv_heads = 0;
@@ -30,6 +35,9 @@ struct KvStoreDecodeParams {
     KvFormat v_fmt = KvFormat::f16;
     int64_t cache_k_byte_offsets[4] = {0, 0, 0, 0};
     int64_t cache_v_byte_offsets[4] = {0, 0, 0, 0};
+    const int32_t* page_table = nullptr;
+    uint32_t page_table_stride = 0;
+    uint32_t sessions[4] = {0, 1, 2, 3};
 };
 
 void kv_store_decode_quant(const float* k, const float* v,
@@ -55,6 +63,9 @@ struct DecodeAttnQuantParams {
     KvFormat v_fmt = KvFormat::f16;
     int64_t cache_k_byte_offsets[4] = {0, 0, 0, 0};
     int64_t cache_v_byte_offsets[4] = {0, 0, 0, 0};
+    const int32_t* page_table = nullptr;
+    uint32_t page_table_stride = 0;
+    uint32_t sessions[4] = {0, 1, 2, 3};
 };
 
 void decode_attention_quant(const float* q,

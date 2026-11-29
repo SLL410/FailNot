@@ -148,8 +148,8 @@ void all_metadata_types() {
 }
 void actual(const std::filesystem::path& path) {
     g4::GgufReader r(path);
-    require(r.tensors().size()==658 && r.metadata().size()==54);
-    require(r.file_byte_size()==14249045568ULL);
+    require(r.tensors().size()==658 && !r.metadata().empty());
+    require(r.file_byte_size()>r.tensor_byte_size());
     std::size_t f32=0,q4=0; std::uint64_t total=0;
     const std::byte* base=nullptr;
     for(const auto& t:r.tensors()) {

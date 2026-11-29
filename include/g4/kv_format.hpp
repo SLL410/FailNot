@@ -12,6 +12,17 @@ enum class KvFormat : uint8_t {
     q4_0 = 3,
 };
 
+// Shared device paged global KV cache geometry (64 tokens per physical page).
+// Aligns with WMMA BN=64 tiles and keeps the device page table <= 64 KiB for
+// 4 sessions x 262,144 tokens (4,096 pages/session).
+constexpr uint32_t kKvPageTokens = 64;
+constexpr uint32_t kKvPageShift = 6;
+constexpr uint32_t kKvPageMask = kKvPageTokens - 1;
+
+constexpr uint32_t kv_pages_for_tokens(uint32_t tokens) {
+    return (tokens + kKvPageMask) >> kKvPageShift;
+}
+
 // Bytes per single (token, kv_head) vector of length `dim` (256 or 512).
 // Both q8_0 and q4_0 store contiguous quantized elements followed by dim/32 FP16
 // block scales, keeping every (token, kv_head) row 16-byte aligned:

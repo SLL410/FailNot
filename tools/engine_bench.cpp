@@ -82,6 +82,9 @@ struct Options {
     std::string prefill_backend="sequential";
     std::string kv_format="f16";
     std::string kv_k_format, kv_v_format;
+    bool paged_kv=false;
+    bool kv_pool_auto=false;
+    uint32_t kv_pool_tokens=0;
     std::vector<std::string> prompt_files;
     std::string prompt_dir, dump_output;
     uint32_t native_prefill_chunk=128;
@@ -117,7 +120,7 @@ void help() {
         "[--prefill-backend sequential|rocblas|wmma|ggml] [--native-prefill-chunk N (rocblas<=128, wmma<=1024, ggml<=1024)]\n"
         "[--prefill-passes 1..3 (ggml)] [--decode-graph] [--fast-attention] [--tiled-prefill-attention] [--local-attention-splits 2..128] [--global-attention-splits 2..128] [--parallel-ffn | --fused-ffn-dag]\n"
         "[--repack-global-output] [--rows-per-wave 1|2|4]\n"
-        "[--kv-format f16|q8_0|q4_0|f32] [--kv-k-format f16|q8_0|q4_0|f32] [--kv-v-format f16|q8_0|q4_0|f32]\n"
+        "[--kv-format f16|q8_0|q4_0|f32] [--kv-k-format f16|q8_0|q4_0|f32] [--kv-v-format f16|q8_0|q4_0|f32] [--paged-kv] [--kv-pool-tokens N|auto]\n"
         "[--model-sha256 EXPECTED] [--sources-hash HASH]\n";
 }
 Options parse(int argc,char** argv) {
@@ -138,6 +141,8 @@ Options parse(int argc,char** argv) {
         else if(a=="--kv-format") o.kv_format=value();
         else if(a=="--kv-k-format") o.kv_k_format=value();
         else if(a=="--kv-v-format") o.kv_v_format=value();
+        else if(a=="--paged-kv") o.paged_kv=true;
+        else if(a=="--kv-pool-tokens"){auto v=value();o.paged_kv=true;if(v=="auto"){o.kv_pool_auto=true;o.kv_pool_tokens=0;}else{o.kv_pool_auto=false;o.kv_pool_tokens=number(v);}}
         else if(a=="--native-prefill-chunk"){o.native_prefill_chunk=number(value());native_chunk_given=true;}
         else if(a=="--prefill-passes")o.prefill_passes=number(value());
         else if(a=="--diagnostic") o.diagnostic=value();
@@ -510,8 +515,12 @@ int main(int argc,char** argv) {
         mo.sampling.top_p=o.top_p;
         mo.sampling.min_p=o.min_p;
         mo.sampling.seed=o.seed;
+        mo.paged_kv=o.paged_kv;
+        mo.kv_pool_tokens=o.kv_pool_tokens;
+        const auto before=memory();
+        if(o.kv_pool_auto) mo.kv_pool_tokens=g4::recommend_paged_kv_pool_tokens(reader,mo,before.free);
         const auto inspection=g4::inspect_model(reader,mo);
-        const auto before=memory(); g4::require_memory(inspection,before.free);
+        g4::require_memory(inspection,before.free);
         g4::gpu::set_linear_backend(o.backend=="packed4"?g4::gpu::LinearBackend::packed4:o.backend=="reference"?g4::gpu::LinearBackend::reference:g4::gpu::LinearBackend::wave32);
         int device=0; check(hipGetDevice(&device)); hipDeviceProp_t prop{}; check(hipGetDeviceProperties(&prop,device));
         out<<"{\"kind\":\"engine_benchmark_metadata\",\"model_sha256\":"; g4::json_string(out,hash);
@@ -527,6 +536,8 @@ int main(int argc,char** argv) {
         out<<",\"kv_format\":"; g4::json_string(out,eff_kv);
         out<<",\"kv_k_format\":"; g4::json_string(out,eff_kv_k);
         out<<",\"kv_v_format\":"; g4::json_string(out,eff_kv_v);
+        out<<",\"paged_kv\":"<<(mo.effective_paged_kv()?"true":"false");
+        out<<",\"global_kv_pages\":"<<inspection.global_kv_pages;
         out<<",\"native_prefill_chunk\":"<<o.native_prefill_chunk;
         out<<",\"prefill_passes\":"<<o.prefill_passes;
         out<<",\"decode_graph\":"<<(o.decode_graph?"true":"false");
@@ -557,7 +568,7 @@ int main(int argc,char** argv) {
             <<",\"ttft_scope\":\"common_prefill_start_to_final_prefill_successor_completion_including_scheduler_wait\""
             <<",\"itl_scope\":\"common_decode_barrier_to_first_completion_then_per_session_completion_intervals\""
             <<",\"memory_scope\":\"hipMemGetInfo_endpoint_samples_approximate_allocations_not_true_peak\""
-            <<",\"scheduler_page_pool\":\"metadata_only_not_device_KV_storage\""
+            <<",\"scheduler_page_pool\":"<<(mo.effective_paged_kv()?"\"device_paged_global_kv\"":"\"metadata_only_not_device_KV_storage\"")
             <<",\"tokenizer_reference\":\"NOT_RUN\",\"numerical_reference\":\"NOT_RUN\""
             <<",\"capacity_target\":\"NOT_RUN\",\"speed_target\":\"NOT_RUN\""
             <<",\"required_device_bytes_estimate\":"<<inspection.total_bytes()<<",\"device_total_bytes\":"<<before.total

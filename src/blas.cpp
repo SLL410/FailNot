@@ -138,7 +138,8 @@ struct Q4Blas::LtState {
         char revision[128]{};
         dense_512_supported =
             hipGetDeviceProperties(&properties,device) == hipSuccess &&
-            std::string_view(properties.gcnArchName) == "gfx1100" &&
+            std::strncmp(properties.gcnArchName, "gfx1100", 7) == 0 &&
+            (properties.gcnArchName[7] == '\0' || properties.gcnArchName[7] == ':') &&
             hipblasLtGetVersion(handle,&version) == HIPBLAS_STATUS_SUCCESS &&
             version == 100500 &&
             hipblasLtGetGitRevision(handle,revision) == HIPBLAS_STATUS_SUCCESS &&

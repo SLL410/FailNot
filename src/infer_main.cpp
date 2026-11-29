@@ -1,6 +1,7 @@
 #include "g4/model.hpp"
 #include "g4/tokenizer.hpp"
 #include "g4/kernels.hpp"
+#include <hip/hip_runtime.h>
 #include <memory>
 #include <fstream>
 #include <charconv>
@@ -18,7 +19,7 @@ std::string json_string(const std::string& s){
     return out+'"';
 }
 int main(int argc,char** argv){try{
-    std::string path,text,dump_prefix;bool text_given=false,chat=false;g4::ModelOptions options;std::vector<uint32_t> tokens;uint32_t output=16;bool inspect=false,prefill_chunk_given=false;
+    std::string path,text,dump_prefix;bool text_given=false,chat=false,kv_pool_auto=false;g4::ModelOptions options;std::vector<uint32_t> tokens;uint32_t output=16;bool inspect=false,prefill_chunk_given=false;
     // CLI defaults to translation-friendly non-greedy GPU sampling; pass --greedy (or --temp 0) for greedy decoding.
     options.sampling.greedy=false;
     options.sampling.temperature=0.3f;
@@ -43,6 +44,10 @@ int main(int argc,char** argv){try{
             if(!g4::parse_kv_format(format,fmt))
                 throw std::invalid_argument("unsupported V KV format: "+format);
             options.kv_v_format=fmt;}
+        else if(a=="--paged-kv")options.paged_kv=true;
+        else if(a=="--kv-pool-tokens"){auto v=value();options.paged_kv=true;
+            if(v=="auto"){kv_pool_auto=true;options.kv_pool_tokens=0;}
+            else{kv_pool_auto=false;options.kv_pool_tokens=number(v);}}
         else if(a=="--prefill-backend"){auto b=value();
             if(b=="sequential")options.prefill_backend=g4::PrefillBackend::sequential;
             else if(b=="rocblas")options.prefill_backend=g4::PrefillBackend::rocblas;
@@ -77,7 +82,7 @@ int main(int argc,char** argv){try{
         else if(a=="--help"){std::cout<<"--model PATH [--inspect] [--tokens 2,123 | --text TEXT [--chat-user]] [--max-output 16]\n"
             "[--temp 0.3] [--top-k 64] [--top-p 0.95] [--min-p 0.05] [--seed 42] [--greedy]\n"
             "[--context N --diagnostic NAME] [--sessions 1..4] [--dump-dir DIR | --dump-prefix PATH]\n"
-            "[--kv-format f16|q8_0|q4_0|f32] [--kv-k-format f16|q8_0|q4_0|f32] [--kv-v-format f16|q8_0|q4_0|f32] [--backend reference|wave32|packed4]\n"
+            "[--kv-format f16|q8_0|q4_0|f32] [--kv-k-format f16|q8_0|q4_0|f32] [--kv-v-format f16|q8_0|q4_0|f32] [--paged-kv] [--kv-pool-tokens N|auto] [--backend reference|wave32|packed4]\n"
             "[--prefill-backend sequential|rocblas|wmma|ggml] [--prefill-chunk N (rocblas<=128, wmma<=1024, ggml<=1024)]\n"
             "[--prefill-passes 1..3 (ggml)] [--decode-graph] [--fast-attention] [--tiled-prefill-attention] [--local-attention-splits 2..128] [--global-attention-splits 2..128] [--parallel-ffn | --fused-ffn-dag] [--repack-global-output]\n";return 0;}
         else throw std::invalid_argument("unsupported feature or option: "+a);
@@ -95,8 +100,15 @@ int main(int argc,char** argv){try{
     const std::string kv_v_fmt=g4::kv_format_name(options.effective_kv_v_format());
     const std::string kv_format=(kv_k_fmt==kv_v_fmt)?kv_k_fmt:(kv_k_fmt+"/"+kv_v_fmt);
     const std::string prefill_backend=options.prefill_backend==g4::PrefillBackend::ggml?"ggml":options.prefill_backend==g4::PrefillBackend::wmma?"wmma":options.prefill_backend==g4::PrefillBackend::rocblas?"rocblas":"sequential";
-    g4::GgufReader reader(path);auto plan=g4::inspect_model(reader,options);
-    std::cout<<"{\"kind\":\"inspection\",\"weight_bytes\":"<<plan.weight_bytes<<",\"kv_bytes\":"<<plan.kv_bytes<<",\"workspace_bytes\":"<<plan.workspace_bytes<<",\"required_bytes\":"<<plan.total_bytes()<<",\"context\":"<<options.context<<",\"sessions\":"<<options.sessions<<",\"kv_format\":"<<json_string(kv_format)<<",\"kv_k_format\":"<<json_string(kv_k_fmt)<<",\"kv_v_format\":"<<json_string(kv_v_fmt)<<",\"diagnostic\":"<<json_string(options.diagnostic_name)<<"}\n";
+    g4::GgufReader reader(path);
+    if(kv_pool_auto){
+        size_t free_bytes=0,total_bytes=0;
+        const auto err=hipMemGetInfo(&free_bytes,&total_bytes);
+        if(err!=hipSuccess)throw std::runtime_error(std::string("hipMemGetInfo failed: ")+hipGetErrorString(err));
+        options.kv_pool_tokens=g4::recommend_paged_kv_pool_tokens(reader,options,free_bytes);
+    }
+    auto plan=g4::inspect_model(reader,options);
+    std::cout<<"{\"kind\":\"inspection\",\"weight_bytes\":"<<plan.weight_bytes<<",\"kv_bytes\":"<<plan.kv_bytes<<",\"workspace_bytes\":"<<plan.workspace_bytes<<",\"required_bytes\":"<<plan.total_bytes()<<",\"context\":"<<options.context<<",\"sessions\":"<<options.sessions<<",\"kv_format\":"<<json_string(kv_format)<<",\"kv_k_format\":"<<json_string(kv_k_fmt)<<",\"kv_v_format\":"<<json_string(kv_v_fmt)<<",\"paged_kv\":"<<(options.effective_paged_kv()?"true":"false")<<",\"global_kv_pages\":"<<plan.global_kv_pages<<",\"diagnostic\":"<<json_string(options.diagnostic_name)<<"}\n";
     if(inspect)return 0;
     if(chat && !text_given)throw std::invalid_argument("--chat requires --text");
     if(text_given && !tokens.empty())throw std::invalid_argument("choose --tokens or --text");

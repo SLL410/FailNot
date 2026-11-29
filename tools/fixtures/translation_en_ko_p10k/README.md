@@ -15,17 +15,17 @@ Four distinct, non-repeating long-form English technical manuals formatted for `
 
 ```bash
 # Verify exact token counts (CPU-only, no GPU needed):
-./build/g4_engine_bench --model gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf \
+./build/g4_engine_bench --model /path/to/model.gguf \
   --concurrency 4 --prompt-tokens 10000 --generated-tokens 5000 --context 16384 \
   --diagnostic check --prompt-dir tools/fixtures/translation_en_ko_p10k --chat-user --check-prompts-only
 
 # Run 5-trial P=10,000 / G=5,000 realistic translation benchmark (B=1, 2, or 4):
-/opt/gemma4-rocm10.2/run-7900xtx ./build/g4_engine_bench \
-  --model gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf \
+./build/g4_engine_bench \
+  --model /path/to/model.gguf \
   --backend packed4 --kv-format f16 --execution batched_decode \
   --decode-graph --fast-attention --tiled-prefill-attention \
   --local-attention-splits 32 --global-attention-splits 32 \
-  --prefill-backend wmma --native-prefill-chunk 512 --prefill-chunk 10000 \
+  --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 \
   --concurrency 4 --prompt-tokens 10000 --generated-tokens 5000 --context 16384 \
   --prompt-dir tools/fixtures/translation_en_ko_p10k --chat-user \
   --repetitions 5 --warmup 1 --diagnostic translation-p10k-g5k \

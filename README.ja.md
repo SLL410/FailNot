@@ -2,13 +2,13 @@
 
 **言語**: [English](README.md) | [한국어](README.ko.md) | **日本語** | [简体中文](README.zh-CN.md)
 
-**AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB VRAM)** および ROCm 10.2 向けに最適化された **Gemma 4 26B-A4B** (`Q4_0` GGUF、公式 Unsloth **`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`** で実測) ネイティブ C++20/HIP 推論エンジンです。
+**AMD RDNA3 (`gfx1100`, wave32)** GPU および標準 ROCm/HIP (`rocBLAS` + `hipBLASLt`) 向けに最適化された **Gemma 4 26B-A4B** (`Q4_0` GGUF) ネイティブ C++20/HIP 推論エンジンです。
 
 - **ドラフティング / 投機的デコード不使用**: すべてのスループット値は MTP・ドラフティングなしの純粋な自己回帰デコード結果です（`draft_enabled: false`、MTP テンソル `0` 個）。
 - **ネイティブモデル構造を完全維持**: 全 30 層（ローカル 1024 スライディングウィンドウ・リングキャッシュ 25 層 + グローバルフルアテンション 5 層）、全 128 ルーテッドエキスパート（`top-8`）、元の `Q4_0` 重み、既定 FP16 KV キャッシュ（選択可能な K/V 独立 KV キャッシュ量子化 `f16`/`q8_0`/`q4_0` 対応）、FP32 残差/正規化/RoPE/ソフトマックス/累積/ルーター演算を保持。CPU オフロード、追加重み量子化、コンテキスト切り捨てはありません。
-- **標準 `Q4_0` および公式チャットテンプレート対応**: 標準 FP16 スケール `Q4_0` チェックポイント（`unsloth/gemma-4-26B-A4B-it-qat-GGUF` および互換 `Q4_0` 派生モデル）でベクトル化 FP16 WMMA プリフィルおよび公式 Gemma 4 non-thinking チャットテンプレートをサポートします。
+- **ポータブルビルドと広範な Gemma 4 チェックポイント対応**: 固定 ROCm バージョンやモデル名のハードコードなしに標準 `ROCM_PATH` / `/opt/rocm` ツールチェーンを自動検出し、互換 Gemma 4 26B-A4B `Q4_0` GGUF と標準 Gemma 4 ターン/チャネル チャットテンプレートをサポートします。
 - **ゼロオーバーヘッド GPU サンプラー（非グリーディ既定）**: 100% GPU 側 2-pass top-K / min-P / top-P / temperature サンプラー（`--decode-graph` キャプチャ対応、追加 VRAM `0 B`、ステップあたり `0.4%` オーバーヘッド）を既定で有効化し、決定論的な `--greedy` をオプション選択できます。
-- **K/V 独立 KV キャッシュ量子化・256K コンテキスト**: `--kv-k-format` / `--kv-v-format`（`f16`、`q8_0`、`q4_0`、既定 `f16/f16`）の独立指定とゼロバリア wave32 split-K デコード＋WMMA タイルプリフィルにより、単一 24 GB GPU で `B=1 × 256K`（`f16/f16`）、`B=2 × 256K`（`f16/q8_0` または `q8_0/q8_0`）、`B=4 × 200K`（`q8_0/q8_0`、`508.5 tok/s`）、`B=4 × 256K`（`q8_0/q4_0` または `q4_0/q4_0`）を収容します。
+- **デバイス Paged グローバル KV キャッシュ・K/V 独立量子化（最大 256K）**: 選択式の 64 トークン単位共有 Paged グローバル KV プール（`--paged-kv`、`--kv-pool-tokens <N|auto>`）により同時セッション間でグローバル KV 容量を動的に共有し、`reset()` で即時回収します。K/V 独立指定（`--kv-k-format` / `--kv-v-format`: `f16`、`q8_0`、`q4_0`）と組み合わせ、単一 24 GB GPU で 4 セッションが **256K–474K FP16**（`524.0–524.6 tok/s`）や **512K Q8_0**（`505.0 tok/s`）プールを柔軟共有でき、最大 `B=4 × 256K`（`q8_0/q4_0` または `q4_0/q4_0`）まで収容します。
 
 ---
 
@@ -27,17 +27,19 @@
 | **既定（非グリーディ）** | *(既定: `--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`)* | `(seed, session, position)` ベースの SplitMix64 RNG を用いる GPU 側 top-K / min-P / top-P / temperature サンプラー。翻訳や自然な長文生成に推奨。 |
 | **グリーディ（選択オプション）** | `--greedy` *(または `--temp 0`)* | Softcap ロジット（`30.0 * tanh(x / 30.0)`）上の決定論的 argmax デコード。厳密な回帰確認や再現性ベンチマークに推奨。 |
 
-### K/V 独立 KV キャッシュ量子化・単一 24 GB カード バッチ別推奨設定
-- **CLI フラグ**: `--kv-format <f16|q8_0|q4_0|f32>` で K/V を同時設定（既定 `f16`）、`--kv-k-format <fmt>` と `--kv-v-format <fmt>` で Key と Value を個別に上書きできます（例: `--kv-k-format f16 --kv-v-format q8_0`）。
+### K/V 独立 KV キャッシュ量子化・Paged グローバル KV プール・単一 24 GB 推奨設定
+- **KV 形式フラグ**: `--kv-format <f16|q8_0|q4_0|f32>` で K/V を同時設定（既定 `f16`）、`--kv-k-format <fmt>` と `--kv-v-format <fmt>` で Key と Value を個別に上書きできます（例: `--kv-k-format f16 --kv-v-format q8_0`）。
+- **デバイス Paged グローバル KV プール**: `--paged-kv` と `--kv-pool-tokens <N|auto>` で全 5 グローバル層に 64 トークン単位の物理ページプールを共有割り当てします（ローカル 1,024 スライディングウィンドウ 25 層はセッション別リングを維持）。短いセッションは必要なページのみ消費し、余剰容量を長文セッションへ即座に提供、`reset()` 時に即時回収します。
 - **コンテキスト範囲**: セッションあたり最大 `262,144` (256K) トークン。デスクトップ環境やブラウザと GPU を共有する場合は、空き VRAM を最低 `3–4 GiB` 以上残すプリセットを推奨します。
 
-| バッチ | セッション別コンテキスト | 推奨 KV (`K / V`) | 実測 VRAM 使用 / 空き | 備考 |
+| バッチ | セッション別コンテキスト | 推奨 KV (`K / V`・プール) | 実測 VRAM 使用 / 空き | 備考 |
 |---:|---:|---|---:|---|
 | **B=1** | 最大 **256K** (`262,144`) | **`f16 / f16`** *(既定)* | `19,462 / 5,098 MiB` | 無劣化 FP16 精度 + 最速ネイティブデコード (`227.8 tok/s`)。 |
 | **B=2** | 最大 **256K** (`262,144`) | **`q8_0 / q8_0`** *(デスクトップ安全)* / **`f16 / q8_0`** *(最高品質)* | `19,802 / 4,758 MiB` / `22,342 / 2,218 MiB` | `f16/q8_0` は 10k EN→KO で `65/65` 完全一致、`q8_0/q8_0` は `4.7 GiB` 空きを確保。 |
-| **B=4** | 最大 **64K** (`65,536`) | **`f16 / f16`** *(既定)* | `20,384 / 4,176 MiB` | 無劣化 FP16 精度、`4.1 GiB` 空き。 |
-| **B=4** | **200K** (`200,000`) | **`q8_0 / q4_0`** *(デスクトップ安全)* / **`q8_0 / q8_0`** *(専用 GPU)* | `20,892 / 3,668 MiB` / `22,994 / 1,566 MiB` | 単一カードで `4 × 200K` 収容、`q8_0/q8_0` は合計 `508.5 tok/s` を記録。 |
-| **B=4** | **256K** (`262,144`) | **`q4_0 / q4_0`** *(デスクトップ安全)* / **`q8_0 / q4_0`** *(専用 GPU)* | `20,154 / 4,406 MiB` / `22,864 / 1,696 MiB` | 単一 24 GB カードで合計 `1,048,576` コンテキストトークンを収容 (`491.1` / `475.8 tok/s`)。 |
+| **B=4** | 混在 最大 **256K** *(共有プール)* | **`f16 / f16` + `--paged-kv --kv-pool-tokens 262144`** *(デスクトップ)* / **`auto`** *(474K)* | `20,384 / 4,176 MiB` / `24,398 / 162 MiB` | 4 セッションで無劣化 FP16 を動的共有 (`524.0` / `524.6 tok/s`、例: `200K + 3×16K`)。 |
+| **B=4** | 混在 最大 **256K** *(共有プール)* | **`q8_0 / q8_0` + `--paged-kv --kv-pool-tokens 524288`** *(デスクトップ安全)* | `20,134 / 4,426 MiB` | 4 セッションで 512K Q8_0 プールを共有 (`505.0 tok/s`、例: `256K + 128K + 64K + 64K`)。 |
+| **B=4** | 全セッション **200K** (`4 × 200K`) | **`q8_0 / q4_0`** *(デスクトップ安全)* / **`q8_0 / q8_0`** *(専用 GPU)* | `20,892 / 3,668 MiB` / `22,994 / 1,566 MiB` | 全 4 セッション同時 200K 収容、`q8_0/q8_0` は合計 `508.5 tok/s` を記録。 |
+| **B=4** | 全セッション **256K** (`4 × 256K`) | **`q4_0 / q4_0`** *(デスクトップ安全)* / **`q8_0 / q4_0`** *(専用 GPU)* | `20,154 / 4,406 MiB` / `22,864 / 1,696 MiB` | 単一 24 GB カードで合計 `1,048,576` コンテキストトークンを収容 (`491.1` / `475.8 tok/s`)。 |
 
 ---
 
@@ -147,36 +149,55 @@
 | `B=1`, `C=131,200` (128K), `f16 / q8_0` | `P=131,072 / G=64` | 2,408.2 | **82.1** | **16,228 / 8,332 MiB** |
 | `B=1`, `C=131,200` (128K), `q8_0 / q8_0` | `P=131,072 / G=64` | 2,402.2 | **79.9** | **15,558 / 9,002 MiB** |
 
+- **デバイス Paged グローバル KV キャッシュ (`--paged-kv`, 64 トークンページ, `--decode-graph`, `--greedy`)**:
+
+| 構成 | 共有プール (ページ) | Warm プリフィル (tok/s) | Warm デコード (tok/s) | VRAM 使用 / 空き | 一致 / 条件 |
+|---|---|---:|---:|---:|---|
+| `B=1`, `C=16,384`, `f16/f16`, `P=10,000` (連続) | — | 4,179.3 | **217.4** | 14,662 / 9,898 MiB | 基準 (`65/65`) |
+| `B=1`, `C=16,384`, `f16/f16`, `P=10,000` (`--paged-kv`) | 16,384 tok (256p) | 4,171.9 | **211.8** | 14,664 / 9,896 MiB | **65/65 (完全一致)** |
+| `B=4`, `C=262,144`, `f16/f16`, `--kv-pool-tokens 262144` | 262,144 tok (4,096p) | 4,661.6 | **524.0** | **20,384 / 4,176 MiB** | `P=1,024 / G=64` |
+| `B=4`, `C=262,144`, `f16/f16`, `--kv-pool-tokens auto` | 474,816 tok (7,419p) | 4,650.2 | **524.6** | **24,398 / 162 MiB** | `P=1,024 / G=64` |
+| `B=4`, `C=262,144`, `q8_0/q8_0`, `--kv-pool-tokens 524288` | 524,288 tok (8,192p) | 4,631.4 | **505.0** | **20,134 / 4,426 MiB** | `P=1,024 / G=64` |
+
 ### テストスイート検証
-- `ctest --test-dir build --output-on-failure`: **26/26 PASS**（`#3 memory` はチェックポイント引数未指定時 Skipped、9 種 `{f16,q8_0,q4_0}` K/V ペア + `B=4` + HIP-Graph + WMMA プリフィルを検証する `#17 kv_quant`、`local_memory`、`blas_local_attention`、`blas_attention`、`fast_misc` GPU サンプリングテスト、`local_fp16_cache`、`blas` すべて PASS）。
+- `ctest --test-dir build --output-on-failure`: **28/28 PASS**（`#3 memory` はチェックポイント引数未指定時 Skipped、`#17 kv_quant`、非連続スクランブル・ページテーブル + HIP-Graph + WMMA プリフィルを検証する `#18 paged_kv`、2048 トークンプールでの非対称 `1500+150+150+100` 共有 + `reset()` 即時回収 + グリーディ完全一致を検証する `#19 local_paged_kv_model`、`local_gguf`、`local_tokenizer`、`local_fp16_cache` および全カーネル/モデル契約テストすべて PASS）。
 
 ---
 
 ## ビルドと実行
 
+### 要件
+- **GPU**: AMD RDNA3 `gfx1100` (wave32)
+- **ツールチェーン**: `clang++`（または `hipcc`）、`ld.lld`、`rocBLAS`、`hipBLASLt` を含む標準 Linux ROCm/HIP SDK、CMake >= 3.25、Ninja、Python 3
+
 ### ビルド
 ```bash
-source /opt/gemma4-rocm10.2/env.sh
+# ROCM_PATH / ROCM_HOME / hipcc / /opt/rocm を自動検出 (既定 HIP_ARCH=gfx1100)
 ./tools/build.sh
 
+# 任意: GGUF チェックポイントを指定すると ctest の実モデル統合テストも有効化
+G4_MODEL=/path/to/model.gguf ./tools/build.sh
+
 # 全テスト実行
-/opt/gemma4-rocm10.2/run-7900xtx ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure
 ```
 
 ### 推論 (`g4_infer`)
 ```bash
 # 既定モード (skip0 + 非グリーディ GPU サンプリング: temp=0.3, top_k=64, top_p=0.95, min_p=0.05)
-/opt/gemma4-rocm10.2/run-7900xtx build/g4_infer \
-  --model /path/to/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf \
+./build/g4_infer \
+  --model /path/to/model.gguf \
   --sessions 1 --context 16384 --diagnostic run \
   --kv-format f16 --backend packed4 --prefill-backend wmma --prefill-chunk 1024 \
   --fast-attention --tiled-prefill-attention --decode-graph \
   --chat --max-output 256 \
   --text 'Translate into Japanese: The meeting starts at nine tomorrow morning.'
 
+# 4 セッション共有 Paged グローバル KV プール (256K FP16 を動的共有、または空き VRAM に合わせ自動設定):
+#   --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144   (または --kv-pool-tokens auto)
 # K/V 独立 KV キャッシュ量子化 (既定: --kv-format f16):
 #   --kv-k-format f16 --kv-v-format q8_0    (10k 無劣化一致、B=2 256K)
-#   --kv-k-format q8_0 --kv-v-format q8_0   (B=2 256K デスクトップ安全 / B=4 200K 専用 GPU)
+#   --kv-k-format q8_0 --kv-v-format q8_0   (B=2 256K デスクトップ安全 / B=4 512K 共有プール)
 #   --kv-k-format q8_0 --kv-v-format q4_0   (B=4 200K デスクトップ安全 / B=4 256K 専用 GPU)
 #   --kv-k-format q4_0 --kv-v-format q4_0   (B=4 256K デスクトップ安全)
 # 非グリーディパラメータ調整:
@@ -189,8 +210,8 @@ source /opt/gemma4-rocm10.2/env.sh
 
 ### ベンチマーク (`g4_engine_bench`)
 ```bash
-/opt/gemma4-rocm10.2/run-7900xtx build/g4_engine_bench \
-  --model /path/to/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf \
+./build/g4_engine_bench \
+  --model /path/to/model.gguf \
   --concurrency 1 --context 16384 --kv-format f16 --backend packed4 \
   --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 \
   --fast-attention --tiled-prefill-attention --decode-graph --execution batched_decode \

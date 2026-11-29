@@ -87,7 +87,17 @@ int main(int argc,char** argv) {
     const char* path=argc>1 ? argv[1] : std::getenv("G4_TEST_MODEL");
     if(!path) {std::cerr<<"Provide GGUF path or G4_TEST_MODEL\n";return 77;}
     // Destroy reader immediately to exercise ownership of all mmap metadata.
-    g4::Tokenizer t=[&] {g4::GgufReader reader(path);return g4::Tokenizer(reader);}();
+    bool checkpoint_add_bos = true;
+    g4::Tokenizer t=[&] {
+        g4::GgufReader reader(path);
+        auto it = reader.metadata().find("tokenizer.ggml.add_bos_token");
+        if (it != reader.metadata().end()) {
+            if (auto* sc = std::get_if<g4::MetadataScalar>(&it->second.value)) {
+                if (auto* b = std::get_if<bool>(sc)) checkpoint_add_bos = *b;
+            }
+        }
+        return g4::Tokenizer(reader);
+    }();
     require(t.vocab_size()==262144 && t.bos_id()==2 && t.eos_id()==1,"model contract");
     std::size_t count=0;
     for(const auto& c:cases()) {
@@ -102,8 +112,12 @@ int main(int argc,char** argv) {
         for(std::size_t p=0;(p=expected.find("▁",p))!=std::string::npos;) expected.replace(p,3," ");
         require(t.decode(actual)==expected,"decode roundtrip mismatch");
         auto bos=t.encode(c.text);
-        require(bos.size()==actual.size()+1 && bos.front()==2 &&
-            std::equal(actual.begin(),actual.end(),bos.begin()+1),"BOS contract");
+        if (checkpoint_add_bos) {
+            require(bos.size()==actual.size()+1 && bos.front()==2 &&
+                std::equal(actual.begin(),actual.end(),bos.begin()+1),"BOS contract");
+        } else {
+            require(bos==actual,"BOS disabled contract");
+        }
         require(std::none_of(actual.begin(),actual.end(),[&](auto id){return t.is_special(id);}),
                 "literal input injected special token");
         ++count;
