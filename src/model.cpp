@@ -13,6 +13,7 @@
 #include "g4/decode_qkv.hpp"
 #include "g4/decode_gqa.hpp"
 #include "g4/decode_wmma.hpp"
+#include "g4/kv_quant.hpp"
 #include "g4/ggml_prefill.hpp"
 #include <algorithm>
 #include <array>
@@ -111,7 +112,8 @@ gpu::BlasAttentionConfig blas_attention_config(const ModelOptions& o) {
     c.enabled=o.tiled_prefill_attention;
     c.max_queries=int(std::min({o.context,o.prefill_chunk,512u}));
     c.include_local=true;
-    const bool fast_wmma=o.kv_format==KvFormat::f16 &&
+    const bool kv_not_f32=o.effective_kv_k_format()!=KvFormat::f32 && o.effective_kv_v_format()!=KvFormat::f32;
+    const bool fast_wmma=kv_not_f32 &&
         env_int("G4_FP16_PREFILL_FAST_WMMA",1,0,2)>0 &&
         env_flag("G4_FAST_WMMA_ONLINE_ATTN",true);
     if(fast_wmma) {
@@ -304,7 +306,10 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
 #endif
     if(o.context!=200000 && o.diagnostic_name.empty())
         throw std::invalid_argument("context override requires a named diagnostic");
-    if(o.kv_format!=KvFormat::f16 && o.kv_format!=KvFormat::f32)
+    const auto kv_k_fmt=o.effective_kv_k_format();
+    const auto kv_v_fmt=o.effective_kv_v_format();
+    auto valid_kv=[](KvFormat f){return f==KvFormat::f16 || f==KvFormat::f32 || f==KvFormat::q8_0 || f==KvFormat::q4_0;};
+    if(!valid_kv(kv_k_fmt) || !valid_kv(kv_v_fmt))
         throw std::invalid_argument("unsupported KV format");
     if(!o.sampling.greedy){
         if(!std::isfinite(o.sampling.temperature) || o.sampling.temperature<0.f)
@@ -316,7 +321,7 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
         if(!std::isfinite(o.sampling.min_p) || o.sampling.min_p<0.f || o.sampling.min_p>1.f)
             throw std::invalid_argument("min_p must be in [0, 1]");
     }
-    if(o.kv_format==KvFormat::f32 && o.diagnostic_name.empty())
+    if((kv_k_fmt==KvFormat::f32 || kv_v_fmt==KvFormat::f32) && o.diagnostic_name.empty())
         throw std::invalid_argument("FP32 KV requires a named diagnostic");
     if(o.decode_rows_per_wave!=1 && o.decode_rows_per_wave!=2 && o.decode_rows_per_wave!=4)
         throw std::invalid_argument("decode rows per wave must be 1, 2, or 4");
@@ -389,7 +394,11 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
         if(!std::isfinite(factor) || (j<64 ? factor!=1.f : std::abs(factor/1e30f-1.f)>1e-6f))
             throw std::runtime_error("unsupported proportional RoPE factor table");
     }
-    out.kv_bytes=times(o.kv_format==KvFormat::f32?2:1,times(o.sessions,plus(times(local_capacity(o),25ull*8*256*4),times(o.context,5ull*2*512*4))));
+    const uint64_t local_k_b=times(local_capacity(o),times(25ull,kv_token_bytes(kv_k_fmt,8,256)));
+    const uint64_t local_v_b=times(local_capacity(o),times(25ull,kv_token_bytes(kv_v_fmt,8,256)));
+    const uint64_t global_k_b=times(o.context,times(5ull,kv_token_bytes(kv_k_fmt,2,512)));
+    const uint64_t global_v_b=times(o.context,times(5ull,kv_token_bytes(kv_v_fmt,2,512)));
+    out.kv_bytes=times(o.sessions,plus(plus(local_k_b,local_v_b),plus(global_k_b,global_v_b)));
     out.workspace_bytes=decode_workspace_bytes(o);
     if(o.repack_global_output)
         out.workspace_bytes=plus(out.workspace_bytes,5*aligned(gpu::fast_q4_repack_bytes(H,8192)));
@@ -687,10 +696,15 @@ struct Model::Impl {
         }
         positions.resize(options.sessions,0);failed_sessions.resize(options.sessions,false);kv.resize(options.sessions);
         auto c=static_cast<std::byte*>(cache.p);
+        const auto kv_k_fmt=options.effective_kv_k_format();
+        const auto kv_v_fmt=options.effective_kv_v_format();
         for(uint32_t s=0;s<options.sessions;++s)for(int l=0;l<30;++l){
-            uint64_t count= l%6==5 ? uint64_t(options.context)*1024 : uint64_t(local_capacity(options))*2048;
-            const auto bytes=times(count,options.kv_format==KvFormat::f32?4:2);
-            auto kp=c;c+=bytes;auto vp=c;c+=bytes;kv[s][l]={kp,vp};
+            const bool full=(l%6==5);
+            const uint64_t cap=full?uint64_t(options.context):uint64_t(local_capacity(options));
+            const uint32_t kh=full?2u:8u, hd=full?512u:256u;
+            const auto kbytes=times(cap,kv_token_bytes(kv_k_fmt,kh,hd));
+            const auto vbytes=times(cap,kv_token_bytes(kv_v_fmt,kh,hd));
+            auto kp=c;c+=kbytes;auto vp=c;c+=vbytes;kv[s][l]={kp,vp};
         }
         if(uint64_t(c-static_cast<std::byte*>(cache.p))!=plan.kv_bytes)
             throw std::logic_error("KV layout does not match plan");
@@ -736,12 +750,17 @@ struct Model::Impl {
     template<bool Batched,bool Prefill=false>
     void run_model_plan(std::span<const DecodeInput> inputs,uint32_t serial_pos,bool compute_logits,uint32_t graph_bucket=0,int first_layer=0,int last_layer=30,bool signal_kv=false){
         int n=int(inputs.size());
+        const auto kv_k_fmt=options.effective_kv_k_format();
+        const auto kv_v_fmt=options.effective_kv_v_format();
+        const bool pure_f16_kv=(kv_k_fmt==KvFormat::f16 && kv_v_fmt==KvFormat::f16);
+        const bool pure_f32_kv=(kv_k_fmt==KvFormat::f32 && kv_v_fmt==KvFormat::f32);
+        const bool custom_kv=(!pure_f16_kv && !pure_f32_kv);
         const bool ordered_prefill = Prefill && options.prefill_backend==PrefillBackend::rocblas &&
-            options.kv_format==KvFormat::f16 && !options.fast_attention;
-        const bool fp16_accel_prefill = Prefill && options.kv_format==KvFormat::f16 && fp16_prefill_fast_wmma==0 &&
+            pure_f16_kv && !options.fast_attention;
+        const bool fp16_accel_prefill = Prefill && pure_f16_kv && fp16_prefill_fast_wmma==0 &&
             (options.prefill_backend==PrefillBackend::wmma || options.prefill_backend==PrefillBackend::ggml ||
              (options.prefill_backend==PrefillBackend::rocblas && options.fast_attention));
-        const bool ordered = ordered_prefill || fp16_accel_prefill || (!Prefill && options.kv_format==KvFormat::f16 &&
+        const bool ordered = ordered_prefill || fp16_accel_prefill || (!Prefill && pure_f16_kv &&
             !options.fast_attention && gpu::linear_backend()==gpu::LinearBackend::reference);
         auto normalize = [&](const float* in,const float* weight,float* out,int tokens,int heads=1,int width=H) {
             if(ordered || (Prefill && options.kv_format==KvFormat::f16 && fp16_prefill_fast_wmma==2))
@@ -842,10 +861,10 @@ struct Model::Impl {
             // is its KV cache. Tensor diagnostics still execute every operation.
             const bool cache_only=Prefill && !compute_logits && l==29 && options.dump_dir.empty();
             const bool fused_projection=!Prefill && gpu::linear_backend()==gpu::LinearBackend::packed4 && options.decode_rows_per_wave==1;
-            const bool fused_qkv=Batched && !Prefill && options.fast_attention && options.dump_dir.empty();
+            const bool fused_qkv=Batched && !Prefill && options.fast_attention && options.dump_dir.empty() && !custom_kv;
             const int pattn_limit=persistent_attn_max_batch>=0?persistent_attn_max_batch:(persistent_attn_mode>0?4:0);
             const bool want_persistent_attn=fused_projection && fused_qkv &&
-                options.kv_format==KvFormat::f16 && n>=1 && n<=pattn_limit &&
+                pure_f16_kv && n>=1 && n<=pattn_limit &&
                 !(full && options.repack_global_output) && (!full || persistent_attn_global);
             bool use_persistent_attn=false;
             if(want_persistent_attn){
@@ -961,7 +980,26 @@ struct Model::Impl {
                     const auto kv_offset=size_t(begin)*heads*dim,query_offset=size_t(begin)*16*dim;
                     gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
                     fa.queries=count;fa.capacity=a.capacity;fa.position_upper_bound=a.kv_end;fa.window=a.window;fa.ring=a.ring;
-                    if(options.kv_format==KvFormat::f32){
+                    if(custom_kv){
+                        gpu::kv_store_prefill_quant(k+kv_offset,v+kv_offset,ck,cv,kv_k_fmt,kv_v_fmt,
+                            heads,dim,a.start_position,count,a.capacity,a.ring,execution_stream);
+                        if(cache_only)continue;
+                        if(tiled_prefill)
+                            tiled_prefill->enqueue_quant(q+query_offset,ck,cv,kv_k_fmt,kv_v_fmt,att+query_offset,a);
+                        else {
+                            gpu::DecodeAttnQuantParams dp{};
+                            dp.batch=1;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
+                            dp.capacity=a.capacity;dp.window=a.window;dp.ring=a.ring;
+                            dp.splits=full?std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits):options.local_attention_splits;
+                            dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
+                            for(int qi=0;qi<count;++qi){
+                                dp.position_upper_bound=a.start_position+uint32_t(qi)+1;
+                                gpu::decode_attention_quant(q+query_offset+size_t(qi)*16*dim,ck,cv,
+                                    device_positions+begin+qi,att+query_offset+size_t(qi)*16*dim,
+                                    pf.attention,pf.attention_bytes,dp,execution_stream);
+                            }
+                        }
+                    }else if(pure_f32_kv){
                         gpu::kv_copy_prefill(k+kv_offset,v+kv_offset,static_cast<float*>(ck),static_cast<float*>(cv),heads,dim,dim,a.start_position,count,a.capacity,a.ring,execution_stream);
                         if(cache_only)continue;
                         if(tiled_prefill)
@@ -997,6 +1035,35 @@ struct Model::Impl {
                     dump(pos+row,"value"+suffix,v+row*heads*dim,heads*dim);
                     dump(pos+row,"query"+suffix,q+row*16*dim,16*dim);
                 }
+            }else if(custom_kv){
+                const auto capacity=full?options.context:local_capacity(options);
+                const auto first=n==1?inputs.front().session:
+                    std::min_element(inputs.begin(),inputs.end(),[](auto a,auto b){return a.session<b.session;})->session;
+                auto [ck,cv]=kv[first][l];
+                const uint32_t* pos_dev=Batched?device_positions:batch_positions;
+                if constexpr(!Batched){
+                    check(hipMemcpyAsync(batch_positions,&serial_pos,sizeof(uint32_t),hipMemcpyHostToDevice,execution_stream));
+                }
+                gpu::KvStoreDecodeParams sp{};
+                sp.batch=n;sp.kv_heads=heads;sp.head_dim=dim;sp.capacity=capacity;sp.ring=!full;
+                sp.k_fmt=kv_k_fmt;sp.v_fmt=kv_v_fmt;
+                gpu::DecodeAttnQuantParams dp{};
+                dp.batch=n;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
+                dp.capacity=capacity;dp.window=full?0:1024;dp.ring=!full;
+                dp.splits=full?std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits):options.local_attention_splits;
+                dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
+                uint32_t maximum=0;
+                for(int row=0;row<n;++row){
+                    const uint32_t p_row=Batched?positions[inputs[row].session]:serial_pos;
+                    maximum=std::max(maximum,p_row+1);
+                    const int64_t k_off=static_cast<const std::byte*>(kv[inputs[row].session][l].first)-static_cast<const std::byte*>(ck);
+                    const int64_t v_off=static_cast<const std::byte*>(kv[inputs[row].session][l].second)-static_cast<const std::byte*>(cv);
+                    sp.cache_k_byte_offsets[row]=k_off;sp.cache_v_byte_offsets[row]=v_off;
+                    dp.cache_k_byte_offsets[row]=k_off;dp.cache_v_byte_offsets[row]=v_off;
+                }
+                dp.position_upper_bound=graph_bucket?std::min(graph_bucket,options.context):maximum;
+                gpu::kv_store_decode_quant(k,v,ck,cv,pos_dev,sp,execution_stream);
+                gpu::decode_attention_quant(q,ck,cv,pos_dev,att,attention_work,attention_bytes,dp,execution_stream);
             }else if(fused_qkv && n>1){
                 const auto capacity=full?options.context:local_capacity(options);
                 gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;

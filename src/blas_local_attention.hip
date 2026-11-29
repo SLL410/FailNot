@@ -405,6 +405,61 @@ void gather_kv_local_half(const __half* __restrict__ k, const __half* __restrict
     }
 }
 
+__device__ __forceinline__ float load_local_quant_elem(const unsigned char* __restrict__ row,
+                                                       int d, KvFormat fmt) {
+    if (fmt == KvFormat::f16) return __half2float(reinterpret_cast<const __half*>(row)[d]);
+    if (fmt == KvFormat::f32) return reinterpret_cast<const float*>(row)[d];
+    if (fmt == KvFormat::q8_0) {
+        const float s = __half2float(reinterpret_cast<const __half*>(row + D)[d >> 5]);
+        return float(reinterpret_cast<const int8_t*>(row)[d]) * s;
+    }
+    const float s = __half2float(reinterpret_cast<const __half*>(row + (D >> 1))[d >> 5]);
+    const uint8_t b = row[d >> 1];
+    const int q = ((d & 1) ? int(b >> 4) : int(b & 0xFu)) - 8;
+    return float(q) * s;
+}
+
+__global__ __launch_bounds__(B)
+void gather_kv_local_quant_half(const unsigned char* __restrict__ k, const unsigned char* __restrict__ v,
+                                __half* __restrict__ pk, __half* __restrict__ pv,
+                                KvFormat k_fmt, KvFormat v_fmt,
+                                uint32_t first_slot, int count, int count_pad,
+                                uint32_t capacity, bool ring) {
+    const int token = blockIdx.x, kh = blockIdx.y, d = threadIdx.x;
+    const size_t dst = (size_t(kh) * count_pad + token) * D + d;
+    if (token < count) {
+        uint32_t slot = first_slot + uint32_t(token);
+        if (ring && slot >= capacity) slot -= capacity;
+        const size_t k_rb = kv_head_row_bytes(k_fmt, D);
+        const size_t v_rb = kv_head_row_bytes(v_fmt, D);
+        const unsigned char* kr = k + (size_t(slot) * KH + kh) * k_rb;
+        const unsigned char* vr = v + (size_t(slot) * KH + kh) * v_rb;
+        pk[dst] = __float2half_rn(load_local_quant_elem(kr, d, k_fmt));
+        pv[dst] = __float2half_rn(load_local_quant_elem(vr, d, v_fmt));
+    } else {
+        const __half z = __float2half_rn(0.f);
+        pk[dst] = z;
+        pv[dst] = z;
+    }
+}
+
+__global__ __launch_bounds__(B)
+void gather_kv_local_quant_f32(const unsigned char* __restrict__ k, const unsigned char* __restrict__ v,
+                               float* __restrict__ pk, float* __restrict__ pv,
+                               KvFormat k_fmt, KvFormat v_fmt,
+                               uint32_t first_slot, int count, uint32_t capacity, bool ring) {
+    const int token = blockIdx.x, kh = blockIdx.y, d = threadIdx.x;
+    uint32_t slot = first_slot + uint32_t(token);
+    if (ring && slot >= capacity) slot -= capacity;
+    const size_t k_rb = kv_head_row_bytes(k_fmt, D);
+    const size_t v_rb = kv_head_row_bytes(v_fmt, D);
+    const unsigned char* kr = k + (size_t(slot) * KH + kh) * k_rb;
+    const unsigned char* vr = v + (size_t(slot) * KH + kh) * v_rb;
+    const size_t dst = (size_t(kh) * count + token) * D + d;
+    pk[dst] = load_local_quant_elem(kr, d, k_fmt);
+    pv[dst] = load_local_quant_elem(vr, d, v_fmt);
+}
+
 // Fast saturated local softmax writing FP16 probabilities in-place into the first
 // half of each float[1536] score row (zero extra workspace, ldb = 2 * 1536 for PV).
 __global__ __launch_bounds__(B)
@@ -845,6 +900,113 @@ void blas_local_attention(rocblas_handle handle, const BlasLocalAttentionConfig&
     const PrefillAttention& a, hipFunction_t native_pv, hipFunction_t native_qk,
     LocalLtState* lt, void* lt_ws, size_t lt_ws_bytes) {
     run(handle, c, ws, bytes, stream, q, k, v, out, a, native_pv, native_qk, lt, lt_ws, lt_ws_bytes);
+}
+void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws,
+    size_t bytes, hipStream_t stream, const float* q, const void* k, const void* v,
+    KvFormat k_fmt, KvFormat v_fmt, float* out, const PrefillAttention& a,
+    LocalLtState* lt, void* lt_ws, size_t lt_ws_bytes) {
+    if (k_fmt == KvFormat::f16 && v_fmt == KvFormat::f16) {
+        run(handle, c, ws, bytes, stream, q, static_cast<const __half*>(k), static_cast<const __half*>(v),
+            out, a, nullptr, nullptr, lt, lt_ws, lt_ws_bytes);
+        return;
+    }
+    if (k_fmt == KvFormat::f32 && v_fmt == KvFormat::f32) {
+        run(handle, c, ws, bytes, stream, q, static_cast<const float*>(k), static_cast<const float*>(v),
+            out, a, nullptr, nullptr, lt, lt_ws, lt_ws_bytes);
+        return;
+    }
+    BlasLocalAttention::validate(a, c);
+    const detail::BlasLocalAttentionLayout l(c);
+    require(c.enabled && bytes >= l.blas);
+    const size_t qb = size_t(a.N) * H * D * sizeof(float);
+    const size_t kb = size_t(a.capacity) * KH * kv_head_row_bytes(k_fmt, D);
+    const size_t vb = size_t(a.capacity) * KH * kv_head_row_bytes(v_fmt, D);
+    const Range ranges[] = {range(q, qb, alignof(float)), range(k, kb, 1), range(v, vb, 1),
+        range(out, qb, alignof(float)), range(ws, bytes, 256)};
+    disjoint(ranges, 5);
+    hipStreamCaptureStatus capture; hip_check(hipStreamIsCapturing(stream, &capture));
+    require(capture == hipStreamCaptureStatusNone);
+    const int rows = a.N * G, count = int(a.kv_end - first_token(a));
+    const uint32_t first = first_token(a);
+    const uint32_t first_slot = a.ring ? uint32_t(first % a.capacity) : first;
+    const bool q_vec4 = (reinterpret_cast<uintptr_t>(q) & 15) == 0;
+    const bool out_vec4 = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
+    const float one = 1, zero = 0;
+    const auto* kb_ptr = static_cast<const unsigned char*>(k);
+    const auto* vb_ptr = static_cast<const unsigned char*>(v);
+
+    if (c.online_softmax && local_wmma_enabled() && lt && lt->handle) {
+        const int rows_pad = (rows + 15) & ~15;
+        const int count_pad = (count + 15) & ~15;
+        auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+        size_t off = 0;
+        const size_t q_off = off; off += align256(size_t(KH) * rows_pad * D * sizeof(__half));
+        const size_t k_off = off; off += align256(size_t(KH) * count_pad * D * sizeof(__half));
+        const size_t v_off = off; off += align256(size_t(KH) * count_pad * D * sizeof(__half));
+        const size_t s_off = off; off += align256(size_t(KH) * rows_pad * count_pad * sizeof(float));
+        const size_t a_off = off; off += align256(size_t(KH) * rows_pad * D * sizeof(float));
+        if (off <= bytes) {
+            auto* qk_plan = lt->get_plan(0, count_pad, rows_pad, D, D, D, count_pad,
+                                         int64_t(count_pad) * D, int64_t(rows_pad) * D, int64_t(count_pad) * rows_pad);
+            auto* pv_plan = lt->get_plan(1, D, rows_pad, count_pad, D, 2 * count_pad, D,
+                                         int64_t(count_pad) * D, int64_t(2 * count_pad) * rows_pad, int64_t(rows_pad) * D);
+            if (qk_plan && pv_plan && qk_plan->ws <= lt_ws_bytes && pv_plan->ws <= lt_ws_bytes) {
+                auto* base = static_cast<unsigned char*>(ws);
+                auto* pq_h = reinterpret_cast<__half*>(base + q_off);
+                auto* pk_h = reinterpret_cast<__half*>(base + k_off);
+                auto* pv_h = reinterpret_cast<__half*>(base + v_off);
+                auto* sc_f = reinterpret_cast<float*>(base + s_off);
+                auto* ac_f = reinterpret_cast<float*>(base + a_off);
+                if (q_vec4) pack_query_local_half<true><<<dim3((rows_pad + 3) / 4, KH), 64, 0, stream>>>(q, pq_h, rows, rows_pad);
+                else pack_query_local_half<false><<<dim3(rows_pad, KH), B, 0, stream>>>(q, pq_h, rows, rows_pad);
+                gather_kv_local_quant_half<<<dim3(count_pad, KH), B, 0, stream>>>(
+                    kb_ptr, vb_ptr, pk_h, pv_h, k_fmt, v_fmt, first_slot, count, count_pad, a.capacity, a.ring);
+                hip_check(hipGetLastError());
+                if (hipblasLtMatmul(lt->handle, qk_plan->op, &one, pk_h, qk_plan->a, pq_h, qk_plan->b,
+                                    &zero, sc_f, qk_plan->c, sc_f, qk_plan->c, &qk_plan->algo,
+                                    lt_ws, lt_ws_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("BlasLocalAttention hipBLASLt quant QK failed");
+                if (rows == 1024 && count == 1535)
+                    softmax_local_half_sat1536<<<dim3(rows, KH), B, 0, stream>>>(sc_f);
+                else
+                    softmax_local_half<<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, rows, rows_pad, count_pad, first, a.start_position);
+                hip_check(hipGetLastError());
+                if (hipblasLtMatmul(lt->handle, pv_plan->op, &one, pv_h, pv_plan->a, sc_f, pv_plan->b,
+                                    &zero, ac_f, pv_plan->c, ac_f, pv_plan->c, &pv_plan->algo,
+                                    lt_ws, lt_ws_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("BlasLocalAttention hipBLASLt quant PV failed");
+                if (out_vec4) unpack<true><<<dim3((rows + 3) / 4, KH), 64, 0, stream>>>(ac_f, out, rows, rows_pad);
+                else unpack<false><<<dim3(rows, KH), B, 0, stream>>>(ac_f, out, rows, rows_pad);
+                hip_check(hipGetLastError());
+                return;
+            }
+        }
+    }
+
+    require(handle != nullptr);
+    BlasLocalAttentionConfig fp32_cfg = c;
+    fp32_cfg.online_softmax = false;
+    const detail::BlasLocalAttentionLayout fp32_l(fp32_cfg);
+    require(bytes >= fp32_l.blas);
+    auto at = [&](size_t offset) { return reinterpret_cast<float*>(static_cast<unsigned char*>(ws) + offset); };
+    float *pq = at(fp32_l.q), *pk = at(fp32_l.k), *pv = at(fp32_l.v), *scores = at(fp32_l.scores), *acc = at(fp32_l.acc);
+    if (q_vec4) pack_query<false, true><<<dim3((rows + 3) / 4, KH), 64, 0, stream>>>(q, pq, rows);
+    else pack_query<false, false><<<dim3(rows, KH), B, 0, stream>>>(q, pq, rows);
+    gather_kv_local_quant_f32<<<dim3(count, KH), B, 0, stream>>>(
+        kb_ptr, vb_ptr, pk, pv, k_fmt, v_fmt, first_slot, count, a.capacity, a.ring);
+    hip_check(hipGetLastError());
+    blas_check(rocblas_sgemm_strided_batched(handle, rocblas_operation_transpose, rocblas_operation_none,
+        count, rows, D, &one, pk, D, rocblas_stride(count) * D, pq, D, rocblas_stride(rows) * D,
+        &zero, scores, count, rocblas_stride(count) * rows, KH));
+    if (count >= W) softmax_register<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position);
+    else softmax<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position);
+    hip_check(hipGetLastError());
+    blas_check(rocblas_sgemm_strided_batched(handle, rocblas_operation_none, rocblas_operation_none,
+        D, rows, count, &one, pv, D, rocblas_stride(count) * D, scores, count, rocblas_stride(count) * rows,
+        &zero, acc, D, rocblas_stride(rows) * D, KH));
+    if (out_vec4) unpack<true><<<dim3((rows + 3) / 4, KH), 64, 0, stream>>>(acc, out, rows, rows);
+    else unpack<false><<<dim3(rows, KH), B, 0, stream>>>(acc, out, rows, rows);
+    hip_check(hipGetLastError());
 }
 } // namespace detail
 struct BlasLocalAttention::Impl {

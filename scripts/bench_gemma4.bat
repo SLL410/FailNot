@@ -13,6 +13,9 @@ if "%~1"=="" (
     echo.
     echo Sampling modes ^(default: non-greedy --temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05^):
     echo   --greedy                         ^(deterministic exact argmax decoding^)
+    echo.
+    echo Independent K/V KV-cache quantization ^(default: --kv-format f16, max context 262144^):
+    echo   --kv-k-format ^<f16^|q8_0^|q4_0^> --kv-v-format ^<f16^|q8_0^|q4_0^>
     exit /b 1
 )
 

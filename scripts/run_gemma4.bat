@@ -14,6 +14,10 @@ if "%~1"=="" (
     echo Sampling modes ^(default: non-greedy --temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05^):
     echo   --greedy                         ^(deterministic exact argmax decoding^)
     echo   --temp ^<f^> --top-k ^<n^> --top-p ^<f^> --min-p ^<f^> --seed ^<n^>
+    echo.
+    echo Independent K/V KV-cache quantization ^(default: --kv-format f16, max context 262144^):
+    echo   --kv-k-format ^<f16^|q8_0^|q4_0^> --kv-v-format ^<f16^|q8_0^|q4_0^>
+    echo   Single 24 GB presets: B=1 256K f16/f16 ^| B=2 256K q8_0/q8_0 ^(or f16/q8_0^) ^| B=4 200K q8_0/q4_0 ^(or q8_0/q8_0^) ^| B=4 256K q4_0/q4_0
     exit /b 1
 )
 

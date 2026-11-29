@@ -1,4 +1,5 @@
 #pragma once
+#include "g4/kv_format.hpp"
 #include "g4/prefill_kernels.hpp"
 #include <rocblas/rocblas.h>
 #include <memory>
@@ -71,5 +72,10 @@ void blas_local_attention(rocblas_handle handle, const BlasLocalAttentionConfig&
     const float* k, const float* v, float* out, const PrefillAttention& a,
     hipFunction_t native_pv = nullptr, hipFunction_t native_qk = nullptr,
     LocalLtState* lt = nullptr, void* lt_ws = nullptr, size_t lt_ws_bytes = 0);
+void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionConfig& config,
+    void* scratch, size_t bytes, hipStream_t stream, const float* q,
+    const void* k, const void* v, KvFormat k_fmt, KvFormat v_fmt, float* out,
+    const PrefillAttention& a, LocalLtState* lt = nullptr, void* lt_ws = nullptr,
+    size_t lt_ws_bytes = 0);
 } // namespace detail
 } // namespace g4::gpu
