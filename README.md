@@ -6,7 +6,7 @@ Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF) targetin
 
 - **Pure Autoregressive & Native Contract**: Zero drafting (`draft_enabled: false`, `0` MTP tensors), full 30 layers (25 local 1024-token sliding-window rings + 5 global full-attention layers), all 128 routed experts (`top-8`), original `Q4_0` weights, FP32 norm/RoPE/softmax/accumulation, no CPU offload or context truncation.
 - **Device Paged Global KV Cache & Independent K/V Quantization**: Optional 64-token shared paged global KV pool (`--paged-kv`, `--kv-pool-tokens <N|auto>`) dynamically shares global KV capacity across sessions with instant reclamation on `reset()`, alongside independent `--kv-k-format` / `--kv-v-format` (`f16`, `q8_0`, `q4_0`) up to **256K** context.
-- **OpenAI HTTP/SSE Server, Thinking Control & Tool Calling**: Built-in `g4_server` (default `http://127.0.0.1:8080`) with `/v1/chat/completions` (SSE streaming), `/v1/completions`, `/v1/models`, `/health`, continuous 4-session batching, Thinking ON/OFF (`--thinking`, `enable_thinking`) with `reasoning_content` separation and `--thinking-budget <N>` force-close, Gemma 4 tool calling (`tools` / `tool_calls`), and GPU repeat/presence/frequency penalties.
+- **OpenAI HTTP/SSE Server, Thinking Control & Tool Calling**: Built-in `failnot-server` (default `http://127.0.0.1:8080`) with `/v1/chat/completions` (SSE streaming), `/v1/completions`, `/v1/models`, `/health`, continuous 4-session batching, Thinking ON/OFF (`--thinking`, `enable_thinking`) with `reasoning_content` separation and `--thinking-budget <N>` force-close, Gemma 4 tool calling (`tools` / `tool_calls`), and GPU repeat/presence/frequency penalties.
 - **Portable Release & Source Build**: Self-contained Linux x64 portable archive (`./tools/package_linux_portable.sh`, no ROCm installation needed) and source builds that auto-detect standard ROCm/HIP SDKs with no fixed ROCm version or hardcoded checkpoint name.
 
 ---
@@ -19,7 +19,7 @@ Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF) targetin
 - **Linux Portable Release**: Linux x86_64 with `amdgpu` kernel driver (`/dev/kfd`) — **no ROCm installation required**
 - **Building from Source**: Any Linux ROCm/HIP SDK (`clang++` or `hipcc`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CMake >= 3.25, Ninja, Python 3
 
-### Option A: Prebuilt Portable Binary ([GitHub Releases](https://github.com/ALV0118/Fail-Not/releases))
+### Option A: Prebuilt Portable Binary ([GitHub Releases](https://github.com/SLL410/FailNot/releases))
 ```bash
 tar -xzf gemma4-26b-a4b-linux-x64-portable.tar.gz
 cd gemma4-26b-a4b-linux-x64-portable
@@ -48,7 +48,7 @@ ctest --test-dir build --output-on-failure
 ### Key Runtime Modes
 - **Prefill**: Default `skip0` (exact 2-pass FP16 WMMA) | `G4_ULTRA_FAST=1` (`skip3`, 1.5× faster) | `G4_FP16_PREFILL_FAST_WMMA=0` (0-bit exact FP32)
 - **Thinking & Tools**: `--thinking` / `--no-thinking` (default off; API `chat_template_kwargs.enable_thinking`), `--thinking-budget <N>` (force-closes `<channel|>` after N reasoning tokens), `--system <text>`, OpenAI `tools` / `tool_calls`
-- **Sampling**: `g4_server` uses official Gemma 4 defaults (`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`); supports `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--stop`, `--greedy`
+- **Sampling**: `failnot-server` uses official Gemma 4 defaults (`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`); supports `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--stop`, `--greedy`
 - **KV Cache**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -87,4 +87,4 @@ Measured on standalone **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM)** w
 | `4 × 200K` (`B=4`, `C=200K`) | Default, `q8_0/q8_0` | 4,626.2 | **508.5** | 22,994 / 1,566 MiB | Full `4 × 200K` on 1 GPU (`P=1K / G=64`) |
 | `Non-Greedy` (`B=1`, `P=1K`) | Default sampler vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | `0.4%` step overhead (`G=128`) |
 
-> **Windows Users**: See the [`gemma4-26b-a4b-windows`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b-windows) branch.
+> **Windows Users**: See the [`gemma4-26b-a4b-windows`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b-windows) branch.

@@ -70,13 +70,13 @@ cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF \
   -DCMAKE_EXE_LINKER_FLAGS="-Wl,--disable-new-dtags"
 
-cmake --build "$BUILD_DIR" --target g4_infer g4_server g4_engine_bench g4_inspect g4_device_probe --parallel "$JOBS"
+cmake --build "$BUILD_DIR" --target g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe --parallel "$JOBS"
 
 echo "Staging portable bundle in $STAGE_DIR..."
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/lib" "$STAGE_DIR/lib/rocm_sysdeps/lib"
 
-BINS=(g4_infer g4_server g4_engine_bench g4_inspect g4_device_probe)
+BINS=(g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe)
 for b in "${BINS[@]}"; do
   cp -f "$BUILD_DIR/$b" "$STAGE_DIR/$b"
   chmod 755 "$STAGE_DIR/$b"
@@ -215,7 +215,7 @@ fi
 
 if [[ $# -lt 1 ]]; then
   cat << 'USAGE'
-Usage: ./serve_gemma4.sh <path/to/model.gguf> [extra g4_server args...]
+Usage: ./serve_gemma4.sh <path/to/model.gguf> [extra failnot-server args...]
 
 Default: OpenAI-compatible HTTP/SSE server on http://127.0.0.1:8080
   --host 0.0.0.0 --port 8080
@@ -228,7 +228,7 @@ fi
 
 MODEL="$1"
 shift
-exec "$ROOT/g4_server" --model "$MODEL" "$@"
+exec "$ROOT/failnot-server" --model "$MODEL" "$@"
 EOF
 chmod 755 "$STAGE_DIR/serve_gemma4.sh"
 

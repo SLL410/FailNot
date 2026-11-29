@@ -6,7 +6,7 @@
 
 - **纯自回归与完整原生结构**: 零草稿解码（`draft_enabled: false`，`0` 个 MTP 张量），完整 30 层（25 层局部 1024 滑动窗口环形缓存 + 5 层全局注意力）、128 路由专家（`top-8`）、原始 `Q4_0` 权重、FP32 归一化/RoPE/Softmax/累加，无 CPU 卸载或上下文截断。
 - **设备端 Paged 全局 KV 缓存与 K/V 独立量化**: 可选 64-token 共享分页全局 KV 池（`--paged-kv`、`--kv-pool-tokens <N|auto>`）在并发会话间动态共享容量并在 `reset()` 时即时回收；支持 `--kv-k-format` / `--kv-v-format`（`f16`/`q8_0`/`q4_0`），单会话最高 **256K** 上下文。
-- **OpenAI 兼容 HTTP/SSE 服务、思考模式控制与 Tool Calling**: 内置 `g4_server`（默认 `http://127.0.0.1:8080`），支持 `/v1/chat/completions`（SSE 流式）、`/v1/completions`、`/v1/models`、`/health`、4 会话连续批处理、Thinking 开关（`--thinking`、`enable_thinking`）与 `reasoning_content` 分离及 `--thinking-budget <N>` 预算截断、Gemma 4 Tool Calling（`tools` / `tool_calls`）及 GPU repeat/presence/frequency 惩罚项。
+- **OpenAI 兼容 HTTP/SSE 服务、思考模式控制与 Tool Calling**: 内置 `failnot-server`（默认 `http://127.0.0.1:8080`），支持 `/v1/chat/completions`（SSE 流式）、`/v1/completions`、`/v1/models`、`/health`、4 会话连续批处理、Thinking 开关（`--thinking`、`enable_thinking`）与 `reasoning_content` 分离及 `--thinking-budget <N>` 预算截断、Gemma 4 Tool Calling（`tools` / `tool_calls`）及 GPU repeat/presence/frequency 惩罚项。
 - **便携打包与源码构建**: 支持自包含 Linux x64 便携包打包（`./tools/package_linux_portable.sh`，无需安装 ROCm）以及自动检测标准 ROCm/HIP SDK 的源码编译。
 
 ---
@@ -19,7 +19,7 @@
 - **Linux 便携版**: 具备 `amdgpu` 内核驱动（`/dev/kfd`）的 Linux x86_64 — **无需预装 ROCm**
 - **源码构建**: 任意标准 Linux ROCm/HIP SDK（`clang++` 或 `hipcc`、`ld.lld`、`rocBLAS`、`hipBLASLt`）、CMake >= 3.25、Ninja、Python 3
 
-### 方式 A：直接运行预编译便携版 ([GitHub Releases](https://github.com/ALV0118/Fail-Not/releases))
+### 方式 A：直接运行预编译便携版 ([GitHub Releases](https://github.com/SLL410/FailNot/releases))
 ```bash
 tar -xzf gemma4-26b-a4b-linux-x64-portable.tar.gz
 cd gemma4-26b-a4b-linux-x64-portable
@@ -48,7 +48,7 @@ ctest --test-dir build --output-on-failure
 ### 核心运行参数
 - **Prefill**: 默认 `skip0`（无损双遍 FP16 WMMA） | `G4_ULTRA_FAST=1`（`skip3`，1.5× 提速） | `G4_FP16_PREFILL_FAST_WMMA=0`（0-bit 精确 FP32）
 - **思考与工具调用**: `--thinking` / `--no-thinking`（默认关闭，API `chat_template_kwargs.enable_thinking`）、`--thinking-budget <N>`（达到 N token 后强制关闭 `<channel|>`）、`--system <text>`、OpenAI `tools` / `tool_calls`
-- **采样**: `g4_server` 使用官方 Gemma 4 默认值（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）；支持 `--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy`
+- **采样**: `failnot-server` 使用官方 Gemma 4 默认值（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）；支持 `--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy`
 - **KV 缓存**: `--kv-format <f16|q8_0|q4_0>`、`--kv-k-format <fmt>`、`--kv-v-format <fmt>`、`--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -87,4 +87,4 @@ ctest --test-dir build --output-on-failure
 | `4 × 200K` (`B=4`, `C=200K`) | 默认, `q8_0/q8_0` | 4,626.2 | **508.5** | 22,994 / 1,566 MiB | 单卡 `4 × 200K` (`P=1K / G=64`) |
 | `非贪婪采样` (`B=1`, `P=1K`) | 默认采样器 vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | 单步开销 `0.4%` (`G=128`) |
 
-> **Windows 用户**: 请参见 [`gemma4-26b-a4b-windows`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b-windows) 分支。
+> **Windows 用户**: 请参见 [`gemma4-26b-a4b-windows`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b-windows) 分支。
