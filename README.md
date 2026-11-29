@@ -2,11 +2,12 @@
 
 **Languages**: **English** | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-Native Windows 64-bit HIP port and self-contained portable ZIP packager for **Gemma 4 26B-A4B** (`Q4_0` GGUF) targeting **AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB VRAM)**.
+Native Windows 64-bit HIP port and self-contained portable ZIP packager for **Gemma 4 26B-A4B** (`Q4_0` GGUF, tested on official Unsloth **`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`**) targeting **AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB VRAM)**.
 
 - **Zero Drafting / No Speculative Decoding**: Pure autoregressive decoding only (`draft_enabled: false`, `0` MTP tensors).
 - **Native Model Contract Preserved**: Full 30 layers (25 local 1024-token sliding-window ring layers + 5 global full-attention layers), all 128 routed experts (`top-8`), original `Q4_0` weights, FP16 KV cache, FP32 residual/norm/RoPE/softmax/accumulation/router arithmetic. No CPU offload, no extra quantization, no context truncation.
-- **Zero-Overhead GPU Sampling (Non-Greedy Default)**: 100% GPU-side 2-pass top-K / min-P / top-P / temperature sampler (`--decode-graph` capture-safe, `0 B` extra VRAM, `<0.8%` step overhead) enabled by default, with deterministic `--greedy` opt-in.
+- **Standard `Q4_0` & Official Template Support**: Full vectorized FP16 WMMA prefill support for standard FP16-scale `Q4_0` checkpoints (including `unsloth/gemma-4-26B-A4B-it-qat-GGUF` and compatible `Q4_0` variants) and official Gemma 4 no-thinking chat templates.
+- **Zero-Overhead GPU Sampling (Non-Greedy Default)**: 100% GPU-side 2-pass top-K / min-P / top-P / temperature sampler (`--decode-graph` capture-safe, `0 B` extra VRAM, `0.4%` step overhead) enabled by default, with deterministic `--greedy` opt-in.
 - **Memory-Optimized Workspace (`-1.0 GiB` VRAM)**: Shared `hipBLASLt` handle, lazy `rocBLAS` initialization, intra-lane prefill phase aliasing, compact FP16 attention scratch, and lazy dual-lane allocation fit 128K single-session context in `16.5 GiB` (`7.5 GiB` free) and 4 concurrent sessions up to `118,528` context each on 24 GB VRAM.
 - **Windows Port Highlights**:
   - Win32 memory-mapped GGUF loader (`CreateFileW` / `CreateFileMappingW` / `MapViewOfFile`, supports >15 GB checkpoints)
@@ -38,7 +39,7 @@ Native Windows 64-bit HIP port and self-contained portable ZIP packager for **Ge
 ### Runtime (Portable ZIP)
 - AMD Radeon RX 7900 XTX (`gfx1100`) with up-to-date AMD Software: Adrenalin Edition driver
 - Visual C++ 2022 Redistributable (x64)
-- Local checkpoint: `gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf`
+- Local checkpoint: `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`unsloth/gemma-4-26B-A4B-it-qat-GGUF`)
 
 ### Build Compiled Portable ZIP Locally
 Requires AMD HIP SDK / ROCm for Windows (`clang++`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CMake >= 3.25, Ninja, and Python 3:
@@ -58,23 +59,23 @@ Extract `gemma4-26b-a4b-win64-portable.zip` anywhere and run:
 
 ```bat
 :: Default mode (skip0 + non-greedy GPU sampling: temp=0.3, top_k=64, top_p=0.95, min_p=0.05)
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Translate into Korean: The meeting starts at nine tomorrow morning."
 
 :: Deterministic greedy mode
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 --greedy ^
   --text "Hello"
 
 :: Ultra-Fast prefill mode (skip3)
 set G4_ULTRA_FAST=1
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Hello"
 
 :: Benchmark (5k tokens default; add --greedy for deterministic runs)
-bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --greedy
+bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --greedy
 ```
 
 ---
@@ -84,7 +85,7 @@ bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --gre
 > **Measurement Platform**: All figures below were measured on standalone **AMD Radeon RX 7900 XTX (`gfx1100`, `24,560 MiB` VRAM)** running **Linux ROCm `10.2.0a20261022`** on the shared engine codebase (`ctest`: **25/25 PASS**).
 
 ### Shared Test Conditions
-- **Checkpoint**: `gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf` (SHA-256 `2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd`, 266 `Q4_0` + 392 `F32`, 0 MTP tensors)
+- **Checkpoint**: Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (SHA-256 `a7c5bc715f5ff8e99a3e8901ce7d2b42b402c669bf24f7c5250747633d0f5891`, 266 `Q4_0` + 392 `F32`, 0 MTP tensors)
 - **Flags**: `--kv-format f16 --backend packed4 --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 --fast-attention --tiled-prefill-attention --decode-graph --execution batched_decode --local-attention-splits 32 --global-attention-splits 32`
 
 ### 1. Real EN→KO P=10,000 / G=64 Five-Trial Benchmark (`B=1, 2, 4`)
@@ -93,40 +94,40 @@ Workload: 4 authentic 10,000-token EN→KO prompts (`tools/fixtures/translation_
 #### Default Mode (`skip0`)
 | Concurrency | Cold Prefill (tok/s / ms) | Warm Prefill Median (min–max, tok/s / ms) | Warm Decode Median (tok/s) | VRAM Used / Free |
 |---:|---:|---:|---:|---:|
-| B=1 | 4,100.2 (2,438.9 ms) | 4,087.5 (4,084.1–4,090.0 / 2,446.5 ms) | **214.9** | 14,662 / 9,898 MiB |
-| B=2 | 4,081.5 (4,900.2 ms) | 4,073.0 (4,066.3–4,083.3 / 4,910.4 ms) | **324.6** | 15,288 / 9,272 MiB |
-| B=4 | 4,080.7 (9,802.3 ms) | 4,056.2 (4,050.3–4,063.9 / 9,861.5 ms) | **437.5** | 16,542 / 8,018 MiB |
+| B=1 | 4,151.0 (2,409.0 ms) | 4,131.7 (4,130.2–4,137.1 / 2,420.3 ms) | **214.4** | 14,662 / 9,898 MiB |
+| B=2 | 4,135.2 (4,836.5 ms) | 4,111.2 (4,104.6–4,127.4 / 4,864.8 ms) | **324.9** | 15,288 / 9,272 MiB |
+| B=4 | 4,114.0 (9,723.0 ms) | 4,084.7 (4,073.8–4,100.1 / 9,792.7 ms) | **434.9** | 16,542 / 8,018 MiB |
 
 #### Ultra-Fast Mode (`G4_ULTRA_FAST=1` / `skip3`)
 | Concurrency | Cold Prefill (tok/s / ms) | Warm Prefill Median (min–max, tok/s / ms) | Warm Decode Median (tok/s) | VRAM Used / Free |
 |---:|---:|---:|---:|---:|
-| B=1 | 6,303.8 (1,586.3 ms) | 6,284.1 (6,272.9–6,298.0 / 1,591.3 ms) | **214.4** | 14,662 / 9,898 MiB |
-| B=2 | 6,306.1 (3,171.6 ms) | 6,271.2 (6,269.3–6,282.0 / 3,189.2 ms) | **325.3** | 15,288 / 9,272 MiB |
-| B=4 | 6,288.7 (6,360.6 ms) | 6,256.4 (6,245.2–6,263.2 / 6,393.4 ms) | **436.7** | 16,542 / 8,018 MiB |
+| B=1 | 6,332.4 (1,579.2 ms) | 6,298.0 (6,291.6–6,313.3 / 1,587.8 ms) | **214.8** | 14,662 / 9,898 MiB |
+| B=2 | 6,329.7 (3,159.7 ms) | 6,298.6 (6,289.2–6,313.2 / 3,175.3 ms) | **325.1** | 15,288 / 9,272 MiB |
+| B=4 | 6,315.5 (6,333.6 ms) | 6,280.5 (6,268.4–6,294.3 / 6,368.9 ms) | **435.1** | 16,542 / 8,018 MiB |
 
 ### 2. 128K Long-Context Prefill & Decode (`P=131,072`, `G=64`, `B=1`)
-- **Conditions**: `--concurrency 1 --context 131200 --prompt-tokens 131072 --generated-tokens 64 --ignore-eos --warmup 1 --repetitions 1`.
+- **Conditions**: `--concurrency 1 --context 131200 --prompt-tokens 131072 --generated-tokens 64 --ignore-eos --warmup 1 --repetitions 1 --greedy`.
 
 | Mode | Cold Prefill (tok/s / s) | Warm Prefill (tok/s / s) | Decode at 128K Depth (tok/s) | VRAM Used / Free |
 |---|---:|---:|---:|---:|
-| **Default (`skip0`)** | **2,442.5** (53.66 s) | **2,413.2** (54.31 s) | **131.5** | 16,906 / 7,654 MiB |
-| **Ultra-Fast (`G4_ULTRA_FAST=1`)** | **3,015.9** (43.46 s) | **3,000.0** (43.69 s) | **132.2** | 16,906 / 7,654 MiB |
+| **Default (`skip0`)** | **2,400.6** (54.60 s) | **2,389.4** (54.86 s) | **130.0** | 16,906 / 7,654 MiB |
+| **Ultra-Fast (`G4_ULTRA_FAST=1`)** | **2,997.0** (43.73 s) | **2,987.9** (43.87 s) | **130.4** | 16,906 / 7,654 MiB |
 
 ### 3. 20K Long-Generation Decode (`Default skip0`)
-- **Conditions**: `--ignore-eos --warmup 0 --repetitions 1`, `P=1,024`.
+- **Conditions**: `--ignore-eos --warmup 0 --repetitions 1 --greedy`, `P=1,024`.
 
 | Configuration | Total Generated | Prefill (tok/s / s) | Aggregate Decode (tok/s / total time) | VRAM Used / Free |
 |---|---:|---:|---:|---:|
-| `B=1`, `G=20,000`, `--context 24576` | 20,000 tok | 4,534.5 (0.23 s) | **213.5 tok/s** (93.70 s) | 14,830 / 9,730 MiB |
-| `B=4`, `G=5,000 × 4`, `--context 8192` | 20,000 tok | 4,523.9 (0.91 s) | **473.4 tok/s** (42.25 s) | 15,918 / 8,642 MiB |
+| `B=1`, `G=20,000`, `--context 24576` | 20,000 tok | 4,502.0 (0.23 s) | **211.5 tok/s** (94.54 s) | 14,830 / 9,730 MiB |
+| `B=4`, `G=5,000 × 4`, `--context 8192` | 20,000 tok | 4,526.1 (0.90 s) | **503.4 tok/s** (39.73 s) | 15,918 / 8,642 MiB |
 
 ### 4. Non-Greedy Default vs Greedy Decode Overhead (`B=1`, `P=1,024`, `G=128`)
 - **Conditions**: `--context 4096 --ignore-eos --warmup 1 --repetitions 5`, `--decode-graph`, Default `skip0`.
 
 | Sampling Mode | Warm Decode Median (tok/s) | VRAM Used (`hipMemGetInfo`) | Extra VRAM |
 |---|---:|---:|---:|
-| **Default Non-Greedy** (`temp=0.3, top_k=64, top_p=0.95, min_p=0.05`) | **226.9** | 14,422 MiB | **0 MiB** |
-| **Greedy (`--greedy`)** | **228.6** | 14,422 MiB | — |
+| **Default Non-Greedy** (`temp=0.3, top_k=64, top_p=0.95, min_p=0.05`) | **223.0** | 14,422 MiB | **0 MiB** |
+| **Greedy (`--greedy`)** | **223.9** | 14,422 MiB | — |
 
 ### 5. VRAM Footprint & Context Capacity (`24,560 MiB` RX 7900 XTX)
 
@@ -136,26 +137,26 @@ Workload: 4 authentic 10,000-token EN→KO prompts (`tools/fixtures/translation_
 | `B=2`, `C=16,384` | **15,288 MiB** | 9,272 MiB | -1,034 MiB |
 | `B=4`, `C=16,384` | **16,542 MiB** | 8,018 MiB | -1,050 MiB |
 | `B=1`, `C=131,200` (128K) | **16,906 MiB** | 7,654 MiB | — |
-| `B=4`, `C=65,536` | **20,410 MiB** | 4,150 MiB | -1,022 MiB |
-| `B=4`, `C=118,528` (max single-GPU fit) | **24,350 MiB** | 210 MiB | +7,680 ctx/sess |
+| `B=4`, `C=65,536` | **20,384 MiB** | 4,176 MiB | -1,048 MiB |
+| `B=4`, `C=118,528` (max single-GPU fit) | **24,384 MiB** | 176 MiB | +7,680 ctx/sess |
 
 ### 6. TTFT Scaling Curve (`B=1`, `G=1`, `--context 12000`, 5-Trial Median)
 
 | Prompt Length | Default (`skip0`) Cold / Warm | Ultra-Fast (`G4_ULTRA_FAST=1`) Cold / Warm |
 |---:|---:|---:|
-| 128 tok | 66.6 ms / **56.0 ms** (2,286 tok/s) | 49.7 ms / **40.2 ms** (3,186 tok/s) |
-| 512 tok | 132.9 ms / **125.4 ms** (4,083 tok/s) | 88.0 ms / **80.1 ms** (6,389 tok/s) |
-| 1,024 tok | 223.3 ms / **219.9 ms** (4,657 tok/s) | 141.3 ms / **136.3 ms** (7,515 tok/s) |
-| 5,000 tok | 1,148.8 ms / **1,149.5 ms** (4,350 tok/s) | 723.9 ms / **725.8 ms** (6,889 tok/s) |
-| 10,000 tok | 2,330.0 ms / **2,332.8 ms** (4,287 tok/s) | 1,507.4 ms / **1,506.3 ms** (6,639 tok/s) |
+| 128 tok | 63.5 ms / **56.1 ms** (2,280 tok/s) | 45.8 ms / **38.1 ms** (3,358 tok/s) |
+| 512 tok | 130.4 ms / **126.0 ms** (4,065 tok/s) | 84.6 ms / **79.7 ms** (6,426 tok/s) |
+| 1,024 tok | 223.7 ms / **223.7 ms** (4,578 tok/s) | 139.0 ms / **136.9 ms** (7,479 tok/s) |
+| 5,000 tok | 1,162.8 ms / **1,165.7 ms** (4,289 tok/s) | 727.9 ms / **732.4 ms** (6,827 tok/s) |
+| 10,000 tok | 2,361.2 ms / **2,373.0 ms** (4,214 tok/s) | 1,516.8 ms / **1,525.5 ms** (6,555 tok/s) |
 
-### 7. 5,000-Token EN→KO Precision & Speed vs `llama.cpp` (`B=1`, `--greedy`, Same 5,000 Token IDs)
+### 7. 10,000-Token EN→KO Mode Comparison (`B=1`, `--greedy`, `01_tls_networking.txt`)
+- **Conditions**: `--context 16384 --chat-user --prompt-tokens 10000 --generated-tokens 64 --warmup 1 --repetitions 1 --greedy`.
 
-| Engine / Mode | 5k Cold (tok/s / ms) | 5k Warm (tok/s / ms) | B=1 Decode (tok/s) | Softcap `max_abs` | Softcap `RMSE` | Top-1 | Top-10 | 65-tok Match |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `llama.cpp` + ROCm (`FA=on`, `n_batch=1024`) | 3,939.4 (1,269 ms) | 4,543.8 (1,100 ms) | 83.4 | 3.289 | 0.930 | Match | 9/10 | 65/65 |
-| Native `MODE=0` (`G4_FP16_PREFILL_FAST_WMMA=0`) | 1,966.5 (2,543 ms) | 1,953.8 (2,559 ms) | 222.7 | 0.000 | 0.000 | Match | 10/10 | 65/65 |
-| **Native Default (`skip0`)** | **4,352.3 (1,149 ms)** | **4,349.8 (1,150 ms)** | **222.7** | **0.702** | **0.139** | **Match** | **10/10** | **65/65** |
-| **Native Ultra-Fast (`G4_ULTRA_FAST=1`)** | **6,907.0 (724 ms)** | **6,888.6 (726 ms)** | **223.1** | **1.795** | **0.332** | **Match** | **10/10** | **65/65** |
+| Mode | 10k Cold (tok/s / ms) | 10k Warm (tok/s / ms) | B=1 Decode (tok/s) | 65-tok Greedy Match vs `MODE=0` |
+|---|---:|---:|---:|---:|
+| Native `MODE=0` (`G4_FP16_PREFILL_FAST_WMMA=0`) | 1,884.9 (5,305 ms) | 1,882.3 (5,313 ms) | 213.3 | Reference (65/65) |
+| **Native Default (`skip0`)** | **4,153.4 (2,408 ms)** | **4,146.7 (2,412 ms)** | **215.2** | **65/65 (Exact)** |
+| **Native Ultra-Fast (`G4_ULTRA_FAST=1`)** | **6,424.5 (1,557 ms)** | **6,399.7 (1,563 ms)** | **216.7** | **54/65** |
 
 > **Linux Users**: See the [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) branch.

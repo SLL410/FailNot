@@ -2,11 +2,12 @@
 
 **언어**: [English](README.md) | **한국어** | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-**AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB VRAM)** 대상 **Gemma 4 26B-A4B** (`Q4_0` GGUF) 네이티브 Windows 64비트 HIP 포트 및 독립 실행형 포터블 ZIP 패키저입니다.
+**AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB VRAM)** 대상 **Gemma 4 26B-A4B** (`Q4_0` GGUF, 공식 Unsloth **`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`** 기준 실측) 네이티브 Windows 64비트 HIP 포트 및 독립 실행형 포터블 ZIP 패키저입니다.
 
 - **드래프팅 / 투기적 디코딩 미사용**: MTP·드래프팅 없는 순수 자기회귀 디코딩만 사용합니다(`draft_enabled: false`, MTP 텐서 `0`개).
 - **원본 모델 구조 완전 보존**: 전체 30개 레이어(로컬 1024 슬라이딩 윈도우 링 캐시 25층 + 글로벌 풀 어텐션 5층), 128개 라우팅 전문가(`top-8`), 원본 `Q4_0` 양자화, FP16 KV 캐시, FP32 잔차/정규화/RoPE/소프트맥스/누적/라우터 연산을 유지합니다. CPU 오프로드, 추가 양자화, 컨텍스트 절단이 없습니다.
-- **제로-오버헤드 GPU 샘플러 (논그리디 기본값)**: 100% GPU 측 2-pass top-K / min-P / top-P / temperature 샘플러(`--decode-graph` 캡처 호환, 추가 VRAM `0 B`, 스텝당 `<0.8%` 오버헤드)를 기본 적용하며, 결정론적 `--greedy` 옵션을 선택할 수 있습니다.
+- **표준 `Q4_0` 및 공식 채팅 템플릿 지원**: 표준 FP16 스케일 `Q4_0` 체크포인트(`unsloth/gemma-4-26B-A4B-it-qat-GGUF` 및 호환 `Q4_0` 변형 모델 포함) 전체에서 벡터화 FP16 WMMA 프리필과 공식 Gemma 4 non-thinking 채팅 템플릿을 지원합니다.
+- **제로-오버헤드 GPU 샘플러 (논그리디 기본값)**: 100% GPU 측 2-pass top-K / min-P / top-P / temperature 샘플러(`--decode-graph` 캡처 호환, 추가 VRAM `0 B`, 스텝당 `0.4%` 오버헤드)를 기본 적용하며, 결정론적 `--greedy` 옵션을 선택할 수 있습니다.
 - **메모리 최적화 워크스페이스 (`-1.0 GiB` VRAM 절감)**: 단일 `hipBLASLt` 핸들 공유, `rocBLAS` 지연 초기화, 프리필 단계별 버퍼 에일리어싱, 컴팩트 FP16 어텐션 스크래치, 2nd 프리필 레인 지연 할당을 적용해 24 GB VRAM에서 128K 단일 세션(`16.5 GiB` 사용, `7.5 GiB` 여유) 및 4세션 동시 `118,528` 컨텍스트를 수용합니다.
 - **Windows 포트 주요 특징**:
   - Win32 메모리 매핑 GGUF 로더 (`CreateFileW` / `CreateFileMappingW` / `MapViewOfFile`, 15 GB 이상 체크포인트 지원)
@@ -38,7 +39,7 @@
 ### 실행 환경 (포터블 ZIP)
 - 최신 AMD Software: Adrenalin Edition 드라이버가 설치된 AMD Radeon RX 7900 XTX (`gfx1100`)
 - Visual C++ 2022 재배포 가능 패키지 (x64)
-- 로컬 체크포인트: `gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf`
+- 로컬 체크포인트: `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`unsloth/gemma-4-26B-A4B-it-qat-GGUF`)
 
 ### 로컬 포터블 ZIP 빌드
 AMD HIP SDK / ROCm for Windows (`clang++`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CMake >= 3.25, Ninja, Python 3 필요:
@@ -58,23 +59,23 @@ AMD HIP SDK / ROCm for Windows (`clang++`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CM
 
 ```bat
 :: 기본 모드 (skip0 + 논그리디 GPU 샘플링: temp=0.3, top_k=64, top_p=0.95, min_p=0.05)
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Translate into Korean: The meeting starts at nine tomorrow morning."
 
 :: 결정론적 그리디 모드
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 --greedy ^
   --text "Hello"
 
 :: 초고속 프리필 모드 (skip3)
 set G4_ULTRA_FAST=1
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Hello"
 
 :: 벤치마크 (기본 5k 토큰, 결정론 실행 시 --greedy 추가)
-bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --greedy
+bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --greedy
 ```
 
 ---
@@ -84,7 +85,7 @@ bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --gre
 > **측정 플랫폼 안내**: 아래 모든 수치는 동일 엔진 코드베이스를 **Linux ROCm `10.2.0a20261022`** 및 단독 **AMD Radeon RX 7900 XTX (`gfx1100`, `24,560 MiB` VRAM)**에서 실측한 결과입니다(`ctest`: **25/25 PASS**).
 
 ### 공통 측정 조건
-- **체크포인트**: `gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf` (SHA-256 `2f18525262c8c914cefffa79a0418188167daf9e841a5a315af4361e9e81f7fd`, `Q4_0` 266개 + `F32` 392개, MTP 0개)
+- **체크포인트**: Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (SHA-256 `a7c5bc715f5ff8e99a3e8901ce7d2b42b402c669bf24f7c5250747633d0f5891`, `Q4_0` 266개 + `F32` 392개, MTP 0개)
 - **플래그**: `--kv-format f16 --backend packed4 --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 --fast-attention --tiled-prefill-attention --decode-graph --execution batched_decode --local-attention-splits 32 --global-attention-splits 32`
 
 ### 1. 실제 EN→KO P=10,000 / G=64 5회 반복 벤치마크 (`B=1, 2, 4`)
@@ -93,40 +94,40 @@ bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --gre
 #### 기본값 (`skip0`)
 | 동시 세션 | Cold 프리필 (tok/s / ms) | Warm 프리필 중앙값 (최소–최대, tok/s / ms) | Warm 디코드 중앙값 (tok/s) | VRAM 사용 / 여유 |
 |---:|---:|---:|---:|---:|
-| B=1 | 4,100.2 (2,438.9 ms) | 4,087.5 (4,084.1–4,090.0 / 2,446.5 ms) | **214.9** | 14,662 / 9,898 MiB |
-| B=2 | 4,081.5 (4,900.2 ms) | 4,073.0 (4,066.3–4,083.3 / 4,910.4 ms) | **324.6** | 15,288 / 9,272 MiB |
-| B=4 | 4,080.7 (9,802.3 ms) | 4,056.2 (4,050.3–4,063.9 / 9,861.5 ms) | **437.5** | 16,542 / 8,018 MiB |
+| B=1 | 4,151.0 (2,409.0 ms) | 4,131.7 (4,130.2–4,137.1 / 2,420.3 ms) | **214.4** | 14,662 / 9,898 MiB |
+| B=2 | 4,135.2 (4,836.5 ms) | 4,111.2 (4,104.6–4,127.4 / 4,864.8 ms) | **324.9** | 15,288 / 9,272 MiB |
+| B=4 | 4,114.0 (9,723.0 ms) | 4,084.7 (4,073.8–4,100.1 / 9,792.7 ms) | **434.9** | 16,542 / 8,018 MiB |
 
 #### 초고속 모드 (`G4_ULTRA_FAST=1` / `skip3`)
 | 동시 세션 | Cold 프리필 (tok/s / ms) | Warm 프리필 중앙값 (최소–최대, tok/s / ms) | Warm 디코드 중앙값 (tok/s) | VRAM 사용 / 여유 |
 |---:|---:|---:|---:|---:|
-| B=1 | 6,303.8 (1,586.3 ms) | 6,284.1 (6,272.9–6,298.0 / 1,591.3 ms) | **214.4** | 14,662 / 9,898 MiB |
-| B=2 | 6,306.1 (3,171.6 ms) | 6,271.2 (6,269.3–6,282.0 / 3,189.2 ms) | **325.3** | 15,288 / 9,272 MiB |
-| B=4 | 6,288.7 (6,360.6 ms) | 6,256.4 (6,245.2–6,263.2 / 6,393.4 ms) | **436.7** | 16,542 / 8,018 MiB |
+| B=1 | 6,332.4 (1,579.2 ms) | 6,298.0 (6,291.6–6,313.3 / 1,587.8 ms) | **214.8** | 14,662 / 9,898 MiB |
+| B=2 | 6,329.7 (3,159.7 ms) | 6,298.6 (6,289.2–6,313.2 / 3,175.3 ms) | **325.1** | 15,288 / 9,272 MiB |
+| B=4 | 6,315.5 (6,333.6 ms) | 6,280.5 (6,268.4–6,294.3 / 6,368.9 ms) | **435.1** | 16,542 / 8,018 MiB |
 
 ### 2. 128K 장문 프리필 및 디코드 (`P=131,072`, `G=64`, `B=1`)
-- **측정 조건**: `--concurrency 1 --context 131200 --prompt-tokens 131072 --generated-tokens 64 --ignore-eos --warmup 1 --repetitions 1`.
+- **측정 조건**: `--concurrency 1 --context 131200 --prompt-tokens 131072 --generated-tokens 64 --ignore-eos --warmup 1 --repetitions 1 --greedy`.
 
 | 모드 | Cold 프리필 (tok/s / 초) | Warm 프리필 (tok/s / 초) | 128K 깊이 디코드 (tok/s) | VRAM 사용 / 여유 |
 |---|---:|---:|---:|---:|
-| **기본값 (`skip0`)** | **2,442.5** (53.66 s) | **2,413.2** (54.31 s) | **131.5** | 16,906 / 7,654 MiB |
-| **초고속 (`G4_ULTRA_FAST=1`)** | **3,015.9** (43.46 s) | **3,000.0** (43.69 s) | **132.2** | 16,906 / 7,654 MiB |
+| **기본값 (`skip0`)** | **2,400.6** (54.60 s) | **2,389.4** (54.86 s) | **130.0** | 16,906 / 7,654 MiB |
+| **초고속 (`G4_ULTRA_FAST=1`)** | **2,997.0** (43.73 s) | **2,987.9** (43.87 s) | **130.4** | 16,906 / 7,654 MiB |
 
 ### 3. 20K 장문 디코드 (`기본값 skip0`)
-- **측정 조건**: `--ignore-eos --warmup 0 --repetitions 1`, `P=1,024`.
+- **측정 조건**: `--ignore-eos --warmup 0 --repetitions 1 --greedy`, `P=1,024`.
 
 | 구성 | 총 생성 토큰 | 프리필 (tok/s / 초) | 합산 디코드 (tok/s / 소요 시간) | VRAM 사용 / 여유 |
 |---|---:|---:|---:|---:|
-| `B=1`, `G=20,000`, `--context 24576` | 20,000 tok | 4,534.5 (0.23 s) | **213.5 tok/s** (93.70 s) | 14,830 / 9,730 MiB |
-| `B=4`, `G=5,000 × 4`, `--context 8192` | 20,000 tok | 4,523.9 (0.91 s) | **473.4 tok/s** (42.25 s) | 15,918 / 8,642 MiB |
+| `B=1`, `G=20,000`, `--context 24576` | 20,000 tok | 4,502.0 (0.23 s) | **211.5 tok/s** (94.54 s) | 14,830 / 9,730 MiB |
+| `B=4`, `G=5,000 × 4`, `--context 8192` | 20,000 tok | 4,526.1 (0.90 s) | **503.4 tok/s** (39.73 s) | 15,918 / 8,642 MiB |
 
 ### 4. 논그리디 기본값 vs 그리디 디코드 오버헤드 (`B=1`, `P=1,024`, `G=128`)
 - **측정 조건**: `--context 4096 --ignore-eos --warmup 1 --repetitions 5`, `--decode-graph`, 기본값 `skip0`.
 
 | 샘플링 모드 | Warm 디코드 중앙값 (tok/s) | VRAM 사용 (`hipMemGetInfo`) | 추가 VRAM |
 |---|---:|---:|---:|
-| **기본 논그리디** (`temp=0.3, top_k=64, top_p=0.95, min_p=0.05`) | **226.9** | 14,422 MiB | **0 MiB** |
-| **그리디 (`--greedy`)** | **228.6** | 14,422 MiB | — |
+| **기본 논그리디** (`temp=0.3, top_k=64, top_p=0.95, min_p=0.05`) | **223.0** | 14,422 MiB | **0 MiB** |
+| **그리디 (`--greedy`)** | **223.9** | 14,422 MiB | — |
 
 ### 5. VRAM 점유량 및 컨텍스트 수용량 (`24,560 MiB` RX 7900 XTX)
 
@@ -136,26 +137,26 @@ bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf --gre
 | `B=2`, `C=16,384` | **15,288 MiB** | 9,272 MiB | -1,034 MiB |
 | `B=4`, `C=16,384` | **16,542 MiB** | 8,018 MiB | -1,050 MiB |
 | `B=1`, `C=131,200` (128K) | **16,906 MiB** | 7,654 MiB | — |
-| `B=4`, `C=65,536` | **20,410 MiB** | 4,150 MiB | -1,022 MiB |
-| `B=4`, `C=118,528` (단일 24 GB 최대 수용) | **24,350 MiB** | 210 MiB | 세션당 +7,680 ctx |
+| `B=4`, `C=65,536` | **20,384 MiB** | 4,176 MiB | -1,048 MiB |
+| `B=4`, `C=118,528` (단일 24 GB 최대 수용) | **24,384 MiB** | 176 MiB | 세션당 +7,680 ctx |
 
 ### 6. 프롬프트 길이별 TTFT 곡선 (`B=1`, `G=1`, `--context 12000`, 5회 중앙값)
 
 | 프롬프트 길이 | 기본값 (`skip0`) Cold / Warm | 초고속 (`G4_ULTRA_FAST=1`) Cold / Warm |
 |---:|---:|---:|
-| 128 tok | 66.6 ms / **56.0 ms** (2,286 tok/s) | 49.7 ms / **40.2 ms** (3,186 tok/s) |
-| 512 tok | 132.9 ms / **125.4 ms** (4,083 tok/s) | 88.0 ms / **80.1 ms** (6,389 tok/s) |
-| 1,024 tok | 223.3 ms / **219.9 ms** (4,657 tok/s) | 141.3 ms / **136.3 ms** (7,515 tok/s) |
-| 5,000 tok | 1,148.8 ms / **1,149.5 ms** (4,350 tok/s) | 723.9 ms / **725.8 ms** (6,889 tok/s) |
-| 10,000 tok | 2,330.0 ms / **2,332.8 ms** (4,287 tok/s) | 1,507.4 ms / **1,506.3 ms** (6,639 tok/s) |
+| 128 tok | 63.5 ms / **56.1 ms** (2,280 tok/s) | 45.8 ms / **38.1 ms** (3,358 tok/s) |
+| 512 tok | 130.4 ms / **126.0 ms** (4,065 tok/s) | 84.6 ms / **79.7 ms** (6,426 tok/s) |
+| 1,024 tok | 223.7 ms / **223.7 ms** (4,578 tok/s) | 139.0 ms / **136.9 ms** (7,479 tok/s) |
+| 5,000 tok | 1,162.8 ms / **1,165.7 ms** (4,289 tok/s) | 727.9 ms / **732.4 ms** (6,827 tok/s) |
+| 10,000 tok | 2,361.2 ms / **2,373.0 ms** (4,214 tok/s) | 1,516.8 ms / **1,525.5 ms** (6,555 tok/s) |
 
-### 7. 5,000토큰 EN→KO 정밀도 및 속도 비교 vs `llama.cpp` (`B=1`, `--greedy`, 동일 5,000 토큰 ID)
+### 7. 10,000토큰 EN→KO 모드별 정밀도 및 속도 비교 (`B=1`, `--greedy`, `01_tls_networking.txt`)
+- **측정 조건**: `--context 16384 --chat-user --prompt-tokens 10000 --generated-tokens 64 --warmup 1 --repetitions 1 --greedy`.
 
-| 엔진 / 모드 | 5k Cold (tok/s / ms) | 5k Warm (tok/s / ms) | B=1 디코드 (tok/s) | Softcap `max_abs` | Softcap `RMSE` | Top-1 | Top-10 | 65토큰 일치 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `llama.cpp` + ROCm (`FA=on`, `n_batch=1024`) | 3,939.4 (1,269 ms) | 4,543.8 (1,100 ms) | 83.4 | 3.289 | 0.930 | 일치 | 9/10 | 65/65 |
-| Native `MODE=0` (`G4_FP16_PREFILL_FAST_WMMA=0`) | 1,966.5 (2,543 ms) | 1,953.8 (2,559 ms) | 222.7 | 0.000 | 0.000 | 일치 | 10/10 | 65/65 |
-| **Native 기본값 (`skip0`)** | **4,352.3 (1,149 ms)** | **4,349.8 (1,150 ms)** | **222.7** | **0.702** | **0.139** | **일치** | **10/10** | **65/65** |
-| **Native 초고속 (`G4_ULTRA_FAST=1`)** | **6,907.0 (724 ms)** | **6,888.6 (726 ms)** | **223.1** | **1.795** | **0.332** | **일치** | **10/10** | **65/65** |
+| 모드 | 10k Cold (tok/s / ms) | 10k Warm (tok/s / ms) | B=1 디코드 (tok/s) | `MODE=0` 대비 65토큰 일치 |
+|---|---:|---:|---:|---:|
+| Native `MODE=0` (`G4_FP16_PREFILL_FAST_WMMA=0`) | 1,884.9 (5,305 ms) | 1,882.3 (5,313 ms) | 213.3 | 기준 (65/65) |
+| **Native 기본값 (`skip0`)** | **4,153.4 (2,408 ms)** | **4,146.7 (2,412 ms)** | **215.2** | **65/65 (완전 일치)** |
+| **Native 초고속 (`G4_ULTRA_FAST=1`)** | **6,424.5 (1,557 ms)** | **6,399.7 (1,563 ms)** | **216.7** | **54/65** |
 
 > **Linux 사용자**: [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) 브랜치를 참고하세요.
