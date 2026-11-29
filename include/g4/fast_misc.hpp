@@ -54,6 +54,23 @@ void sample_batch_fast_checked(const float* logits, int vocab, int32_t* ids,
                                uint32_t single_position, void* workspace,
                                size_t workspace_bytes, const SampleConfig& cfg,
                                hipStream_t stream = nullptr);
+// Per-row device SampleConfig variant (HIP-graph capture safe; supports mixed
+// greedy / non-greedy / softcap rows in a single captured graph).
+void sample_batch_fast_checked_per_row(const float* logits, int vocab, int32_t* ids,
+                                       int batch, const uint32_t* positions,
+                                       uint32_t single_position, void* workspace,
+                                       size_t workspace_bytes,
+                                       const SampleConfig* device_cfgs,
+                                       hipStream_t stream = nullptr);
+// In-place softcap + repeat/presence/frequency penalties ONLY for rows where pen_lens[row] > 0.
+// Rows with pen_lens[row] == 0 return immediately untouched. HIP-graph capture safe.
+void apply_logit_penalties_batch(float* logits, int vocab, int batch,
+                                 const uint32_t* pen_ids, const uint32_t* pen_counts,
+                                 const uint32_t* pen_lens, int max_pen_len,
+                                 const float* repeat_penalties,
+                                 const float* presence_penalties,
+                                 const float* frequency_penalties,
+                                 float softcap, hipStream_t stream = nullptr);
 
 // Contiguous independent FP32 rows, cols in {256,512,2816}; rows > 0.
 // Direct weight (no +1), null weight means unweighted. FP32 scalar arithmetic

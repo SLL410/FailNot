@@ -70,13 +70,13 @@ cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF \
   -DCMAKE_EXE_LINKER_FLAGS="-Wl,--disable-new-dtags"
 
-cmake --build "$BUILD_DIR" --target g4_infer g4_engine_bench g4_inspect g4_device_probe --parallel "$JOBS"
+cmake --build "$BUILD_DIR" --target g4_infer g4_server g4_engine_bench g4_inspect g4_device_probe --parallel "$JOBS"
 
 echo "Staging portable bundle in $STAGE_DIR..."
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/lib" "$STAGE_DIR/lib/rocm_sysdeps/lib"
 
-BINS=(g4_infer g4_engine_bench g4_inspect g4_device_probe)
+BINS=(g4_infer g4_server g4_engine_bench g4_inspect g4_device_probe)
 for b in "${BINS[@]}"; do
   cp -f "$BUILD_DIR/$b" "$STAGE_DIR/$b"
   chmod 755 "$STAGE_DIR/$b"
@@ -200,6 +200,37 @@ exec "$ROOT/g4_engine_bench" --model "$MODEL" \
   --diagnostic linux_portable "$@"
 EOF
 chmod 755 "$STAGE_DIR/bench_gemma4.sh"
+
+cat > "$STAGE_DIR/serve_gemma4.sh" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export ROCBLAS_TENSILE_LIBPATH="$ROOT/lib/rocblas/library"
+if [[ -d "$ROOT/lib/hipblaslt/library/gfx1100" ]]; then
+  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library/gfx1100"
+else
+  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library"
+fi
+
+if [[ $# -lt 1 ]]; then
+  cat << 'USAGE'
+Usage: ./serve_gemma4.sh <path/to/model.gguf> [extra g4_server args...]
+
+Default: OpenAI-compatible HTTP/SSE server on http://127.0.0.1:8080
+  --host 0.0.0.0 --port 8080
+  --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144
+  --thinking | --no-thinking | --thinking-budget <N>
+  --temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0
+USAGE
+  exit 1
+fi
+
+MODEL="$1"
+shift
+exec "$ROOT/g4_server" --model "$MODEL" "$@"
+EOF
+chmod 755 "$STAGE_DIR/serve_gemma4.sh"
 
 # Copy docs and third-party license.
 for doc in README.md README.ko.md README.ja.md README.zh-CN.md; do

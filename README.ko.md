@@ -6,8 +6,8 @@
 
 - **순수 자기회귀 및 원본 모델 구조 보존**: 드래프팅/투기적 디코딩 미사용(`draft_enabled: false`, MTP 텐서 `0`개), 전체 30층(로컬 1024 슬라이딩 윈도우 링 25층 + 글로벌 풀 어텐션 5층), 128개 라우팅 전문가(`top-8`), 원본 `Q4_0` 가중치, FP32 정규화/RoPE/소프트맥스/누적을 유지하며 CPU 오프로드나 컨텍스트 절단이 없습니다.
 - **디바이스 Paged 글로벌 KV 캐시 및 K/V 독립 양자화**: 선택형 64-토큰 공유 Paged 글로벌 KV 풀(`--paged-kv`, `--kv-pool-tokens <N|auto>`)로 동시 세션 간 글로벌 KV 용량을 유연하게 공유하고 `reset()` 시 즉시 회수하며, `--kv-k-format` / `--kv-v-format`(`f16`, `q8_0`, `q4_0`)으로 최대 **256K** 컨텍스트를 지원합니다.
-- **제로-오버헤드 GPU 샘플러**: 100% GPU 측 top-K / min-P / top-P / temperature 샘플러(`--decode-graph` 호환, 추가 VRAM `0 B`)를 기본 활성화하며 `--greedy` 결정론 옵션을 제공합니다.
-- **포터블 릴리즈 및 소스 빌드**: 컴파일된 독립 실행형 Linux x64 포터블 패키지를 [GitHub Releases](https://github.com/ALV0118/Fail-Not/releases)에서 제공(ROCm 미설치 환경 실행 가능)하며, 소스 빌드 시 특정 ROCm 버전이나 모델명 하드코딩 없이 표준 ROCm/HIP SDK를 자동 탐지합니다.
+- **OpenAI 호환 HTTP/SSE 서버, 추론(Thinking) 제어 및 Tool Calling**: 내장 `g4_server` (기본 `http://127.0.0.1:8080`)에서 `/v1/chat/completions` (SSE 스트리밍), `/v1/completions`, `/v1/models`, `/health`, 4세션 연속 배칭, Thinking ON/OFF(`--thinking`, `enable_thinking`) 및 `reasoning_content` 분리·`--thinking-budget <N>` 강제 종료, Gemma 4 Tool Calling(`tools` / `tool_calls`), GPU repeat/presence/frequency 페널티를 지원합니다.
+- **포터블 패키징 및 소스 빌드**: 독립 실행형 Linux x64 포터블 패키징(`./tools/package_linux_portable.sh`, ROCm 미설치 환경 실행 가능)과 표준 ROCm/HIP SDK 자동 탐지 소스 빌드를 지원합니다.
 
 ---
 
@@ -24,15 +24,15 @@
 tar -xzf gemma4-26b-a4b-linux-x64-portable.tar.gz
 cd gemma4-26b-a4b-linux-x64-portable
 
-# 기본 추론 (skip0 + 논그리디 GPU 샘플링)
+# OpenAI 호환 HTTP/SSE 서버 실행 (기본 http://127.0.0.1:8080, 4세션 Paged KV)
+./serve_gemma4.sh /path/to/model.gguf \
+  --host 127.0.0.1 --port 8080 --sessions 4 --context 262144 \
+  --paged-kv --kv-pool-tokens 262144
+
+# 단발 CLI 추론 (--thinking, --thinking-budget N, --system, --tools-json 지원)
 ./run_gemma4.sh /path/to/model.gguf \
   --sessions 1 --context 16384 --chat --max-output 256 \
   --text 'Translate into Korean: The meeting starts at nine tomorrow morning.'
-
-# 4세션 공유 Paged 글로벌 KV 풀 (256K FP16 데스크톱 안전, 또는 --kv-pool-tokens auto)
-./run_gemma4.sh /path/to/model.gguf \
-  --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144 \
-  --chat --max-output 256 --text 'Hello'
 ```
 
 ### 방법 B: 소스 빌드
@@ -47,7 +47,8 @@ ctest --test-dir build --output-on-failure
 
 ### 주요 실행 옵션
 - **프리필**: 기본값 `skip0` (무손실 2-pass FP16 WMMA) | `G4_ULTRA_FAST=1` (`skip3`, 1.5배 고속) | `G4_FP16_PREFILL_FAST_WMMA=0` (0-bit 정확 FP32)
-- **샘플링**: 기본 논그리디 (`--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`) | `--greedy` (결정론 argmax)
+- **추론 및 툴 콜링**: `--thinking` / `--no-thinking` (기본 OFF, API `chat_template_kwargs.enable_thinking`), `--thinking-budget <N>` (N토큰 도달 시 `<channel|>` 강제 종료 후 답변), `--system <text>`, OpenAI `tools` / `tool_calls`
+- **샘플링**: `g4_server`는 공식 Gemma 4 기본값(`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`) 적용; `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--stop`, `--greedy` 지원
 - **KV 캐시**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -69,7 +70,7 @@ ctest --test-dir build --output-on-failure
 
 ## 대표 성능 (실측)
 
-단독 **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM)**, 공식 Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`Q4_0`, MTP `0`개, `--decode-graph`, `--greedy`) 기준 실측. 테스트 스위트: `ctest` **28/28 PASS**.
+단독 **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM)**, 공식 Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`Q4_0`, MTP `0`개, `--decode-graph`, `--greedy`) 기준 실측. 테스트 스위트: `ctest` **30/30 PASS**.
 
 | 워크로드 | 모드 / KV 설정 | Warm 프리필 (tok/s) | Warm 디코드 (tok/s) | VRAM (사용 / 여유) | 일치도 / 비고 |
 |---|---|---:|---:|---:|---|

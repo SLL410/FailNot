@@ -6,8 +6,8 @@
 
 - **純粋な自己回帰・ネイティブ構造維持**: ドラフティング不使用（`draft_enabled: false`、MTP `0` 個）、全 30 層（ローカル 1024 リング 25 層 + グローバル 5 層）、全 128 エキスパート（`top-8`）、元の `Q4_0` 重み、FP32 正規化/RoPE/ソフトマックス/累積を保持し、CPU オフロードやコンテキスト切り捨てはありません。
 - **デバイス Paged グローバル KV キャッシュ・K/V 独立量子化**: 64 トークン単位の共有 Paged グローバル KV プール（`--paged-kv`、`--kv-pool-tokens <N|auto>`）でセッション間の容量を動的共有・`reset()` 即時回収し、`--kv-k-format` / `--kv-v-format`（`f16`/`q8_0`/`q4_0`）で最大 **256K** コンテキストに対応します。
-- **ゼロオーバーヘッド GPU サンプラー**: 100% GPU 側 top-K / min-P / top-P / temperature サンプラー（`--decode-graph` 対応、追加 VRAM `0 B`）を既定有効化し、`--greedy` も選択可能です。
-- **ポータブルリリースとソースビルド**: ビルド済み Linux x64 ポータブルパッケージを [GitHub Releases](https://github.com/ALV0118/Fail-Not/releases) で配布（ROCm 未導入環境で実行可能）。ソースビルドは固定 ROCm バージョンやモデル名ハードコードなしで標準 ROCm/HIP SDK を自動検出します。
+- **OpenAI 互換 HTTP/SSE サーバー・Thinking 制御・Tool Calling**: 内蔵 `g4_server`（既定 `http://127.0.0.1:8080`）で `/v1/chat/completions`（SSE ストリーミング）、`/v1/completions`、`/v1/models`、`/health`、4 セッション連続バッチ、Thinking ON/OFF（`--thinking`、`enable_thinking`）と `reasoning_content` 分離・`--thinking-budget <N>` 強制終了、Gemma 4 Tool Calling（`tools` / `tool_calls`）、GPU repeat/presence/frequency ペナルティに対応します。
+- **ポータブルパッケージャーとソースビルド**: 独立実行型 Linux x64 ポータブルパッケージ生成（`./tools/package_linux_portable.sh`、ROCm 未導入環境で実行可能）と標準 ROCm/HIP SDK 自動検出ビルドをサポートします。
 
 ---
 
@@ -24,15 +24,15 @@
 tar -xzf gemma4-26b-a4b-linux-x64-portable.tar.gz
 cd gemma4-26b-a4b-linux-x64-portable
 
-# 推論実行 (既定 skip0 + 非グリーディ GPU サンプリング)
+# OpenAI 互換 HTTP/SSE サーバー起動 (既定 http://127.0.0.1:8080、4 セッション Paged KV)
+./serve_gemma4.sh /path/to/model.gguf \
+  --host 127.0.0.1 --port 8080 --sessions 4 --context 262144 \
+  --paged-kv --kv-pool-tokens 262144
+
+# CLI 推論実行 (--thinking, --thinking-budget N, --system, --tools-json 対応)
 ./run_gemma4.sh /path/to/model.gguf \
   --sessions 1 --context 16384 --chat --max-output 256 \
   --text 'Translate into Japanese: The meeting starts at nine tomorrow morning.'
-
-# 4 セッション共有 Paged グローバル KV プール (256K FP16 デスクトップ安全、または --kv-pool-tokens auto)
-./run_gemma4.sh /path/to/model.gguf \
-  --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144 \
-  --chat --max-output 256 --text 'Hello'
 ```
 
 ### 方法 B: ソースからビルド
@@ -47,7 +47,8 @@ ctest --test-dir build --output-on-failure
 
 ### 主な実行オプション
 - **プリフィル**: 既定 `skip0` (無劣化 2-pass FP16 WMMA) | `G4_ULTRA_FAST=1` (`skip3`、1.5 倍高速) | `G4_FP16_PREFILL_FAST_WMMA=0` (0-bit 厳密 FP32)
-- **サンプリング**: 既定 非グリーディ (`--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`) | `--greedy` (決定論 argmax)
+- **Thinking・ツール呼び出し**: `--thinking` / `--no-thinking` (既定 OFF、API `chat_template_kwargs.enable_thinking`)、`--thinking-budget <N>` (N トークン到達時に `<channel|>` を強制挿入)、`--system <text>`、OpenAI `tools` / `tool_calls`
+- **サンプリング**: `g4_server` は公式 Gemma 4 既定値（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）を採用、`--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy` 対応
 - **KV キャッシュ**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -69,7 +70,7 @@ ctest --test-dir build --output-on-failure
 
 ## 代表的な性能（実測）
 
-単体 **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM)**、公式 Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`（`Q4_0`、MTP `0` 個、`--decode-graph`、`--greedy`）での実測値。テストスイート: `ctest` **28/28 PASS**。
+単体 **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM)**、公式 Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`（`Q4_0`、MTP `0` 個、`--decode-graph`、`--greedy`）での実測値。テストスイート: `ctest` **30/30 PASS**。
 
 | シナリオ | モード / KV 設定 | Warm プリフィル (tok/s) | Warm デコード (tok/s) | VRAM (使用 / 空き) | 一致 / 備考 |
 |---|---|---:|---:|---:|---|
