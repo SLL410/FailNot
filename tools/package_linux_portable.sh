@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+REPO_ROOT="$(pwd)"
+
+find_hip_compiler() {
+  local root="$1"
+  for cand in \
+    "$root/llvm/bin/clang++" \
+    "$root/lib/llvm/bin/clang++" \
+    "$root/bin/clang++" \
+    "$root/bin/hipcc"; do
+    if [[ -x "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ROCM_ROOT=""
+HIP_COMPILER=""
+CANDIDATES=()
+for v in "${ROCM_PATH:-}" "${ROCM_HOME:-}" "${HIP_PATH:-}"; do
+  [[ -n "$v" ]] && CANDIDATES+=("$v")
+done
+if command -v hipcc >/dev/null 2>&1; then
+  hipcc_bin="$(readlink -f "$(command -v hipcc)")"
+  CANDIDATES+=("$(dirname "$(dirname "$hipcc_bin")")")
+fi
+for d in /opt/rocm /opt/rocm-*; do
+  [[ -d "$d" ]] && CANDIDATES+=("$d")
+done
+
+for cand in "${CANDIDATES[@]}"; do
+  if [[ -d "$cand" ]]; then
+    if comp="$(find_hip_compiler "$cand" 2>/dev/null)"; then
+      ROCM_ROOT="$(readlink -f "$cand")"
+      HIP_COMPILER="$comp"
+      break
+    fi
+  fi
+done
+
+if [[ -z "$ROCM_ROOT" || -z "$HIP_COMPILER" ]]; then
+  echo "error: ROCm/HIP SDK not found. Set ROCM_PATH or install ROCm under /opt/rocm." >&2
+  exit 1
+fi
+
+HIP_ARCH="${HIP_ARCH:-gfx1100}"
+BUILD_DIR="${G4_PORTABLE_BUILD_DIR:-build-linux-portable}"
+BUNDLE_NAME="${G4_BUNDLE_NAME:-gemma4-26b-a4b-linux-x64-portable}"
+DIST_ROOT="${G4_DIST_DIR:-dist}"
+STAGE_DIR="$DIST_ROOT/$BUNDLE_NAME"
+ARCHIVE_PATH="$DIST_ROOT/${BUNDLE_NAME}.tar.gz"
+JOBS="${G4_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+
+echo "Building pure-native Linux portable binaries (ROCM_ROOT=$ROCM_ROOT, HIP_ARCH=$HIP_ARCH)..."
+rm -rf "$BUILD_DIR"
+cmake -S . -B "$BUILD_DIR" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_COMPILER="$HIP_COMPILER" \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_ROOT" \
+  -DCMAKE_PREFIX_PATH="$ROCM_ROOT" \
+  -DCMAKE_HIP_ARCHITECTURES="$HIP_ARCH" \
+  -DBUILD_TESTING=OFF \
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+  -DCMAKE_INSTALL_RPATH='$ORIGIN/lib' \
+  -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF \
+  -DCMAKE_EXE_LINKER_FLAGS="-Wl,--disable-new-dtags"
+
+cmake --build "$BUILD_DIR" --target g4_infer g4_engine_bench g4_inspect g4_device_probe --parallel "$JOBS"
+
+echo "Staging portable bundle in $STAGE_DIR..."
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR/lib" "$STAGE_DIR/lib/rocm_sysdeps/lib"
+
+BINS=(g4_infer g4_engine_bench g4_inspect g4_device_probe)
+for b in "${BINS[@]}"; do
+  cp -f "$BUILD_DIR/$b" "$STAGE_DIR/$b"
+  chmod 755 "$STAGE_DIR/$b"
+done
+
+# Collect all transitive ROCm/HIP shared libraries resolved under ROCM_ROOT.
+declare -A COPIED_LIBS=()
+collect_deps() {
+  local target="$1"
+  while IFS= read -r line; do
+    local soname path
+    if [[ "$line" =~ ^[[:space:]]*([^[:space:]]+)[[:space:]]*=\>[[:space:]]*([^[:space:]]+) ]]; then
+      soname="${BASH_REMATCH[1]}"
+      path="${BASH_REMATCH[2]}"
+      [[ "$path" == "$ROCM_ROOT/"* ]] || continue
+      local rel="${path#"$ROCM_ROOT/"}"
+      local dst="$STAGE_DIR/$rel"
+      local dst_dir
+      dst_dir="$(dirname "$dst")"
+      if [[ -z "${COPIED_LIBS["$dst"]:-}" ]]; then
+        COPIED_LIBS["$dst"]=1
+        mkdir -p "$dst_dir"
+        cp -L "$path" "$dst"
+        chmod 755 "$dst"
+      fi
+    fi
+  done < <(LD_LIBRARY_PATH="$ROCM_ROOT/lib:$ROCM_ROOT/lib/rocm_sysdeps/lib" ldd "$target" 2>/dev/null || true)
+}
+
+for b in "${BINS[@]}"; do
+  collect_deps "$STAGE_DIR/$b"
+done
+
+# Bundle Tensile / hipBLASLt kernel tables.
+if [[ -d "$ROCM_ROOT/lib/rocblas/library" ]]; then
+  mkdir -p "$STAGE_DIR/lib/rocblas"
+  cp -aL "$ROCM_ROOT/lib/rocblas/library" "$STAGE_DIR/lib/rocblas/library"
+fi
+if [[ -d "$ROCM_ROOT/lib/hipblaslt/library" ]]; then
+  mkdir -p "$STAGE_DIR/lib/hipblaslt"
+  cp -aL "$ROCM_ROOT/lib/hipblaslt/library" "$STAGE_DIR/lib/hipblaslt/library"
+fi
+
+# Bundle kpack device code archive for target arch (ROCm kpack SDKs).
+if [[ -f "$ROCM_ROOT/.kpack/blas_lib_${HIP_ARCH}.kpack" ]]; then
+  mkdir -p "$STAGE_DIR/.kpack"
+  cp -L "$ROCM_ROOT/.kpack/blas_lib_${HIP_ARCH}.kpack" "$STAGE_DIR/.kpack/"
+fi
+
+# Bundle amdgpu.ids if provided by rocm_sysdeps.
+if [[ -f "$ROCM_ROOT/lib/rocm_sysdeps/share/libdrm/amdgpu.ids" ]]; then
+  mkdir -p "$STAGE_DIR/lib/rocm_sysdeps/share/libdrm"
+  cp -L "$ROCM_ROOT/lib/rocm_sysdeps/share/libdrm/amdgpu.ids" "$STAGE_DIR/lib/rocm_sysdeps/share/libdrm/"
+fi
+
+# Write self-contained launcher scripts.
+cat > "$STAGE_DIR/run_gemma4.sh" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export ROCBLAS_TENSILE_LIBPATH="$ROOT/lib/rocblas/library"
+if [[ -d "$ROOT/lib/hipblaslt/library/gfx1100" ]]; then
+  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library/gfx1100"
+else
+  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library"
+fi
+
+if [[ $# -lt 1 ]]; then
+  cat << 'USAGE'
+Usage: ./run_gemma4.sh <path/to/model.gguf> [extra g4_infer args...]
+
+Prefill modes (default: skip0 full 2-pass + FP16 WMMA attention):
+  G4_ULTRA_FAST=1              Ultra-fast skip3 1-pass mode
+  G4_FP16_PREFILL_FAST_WMMA=0  0-bit exact FP32 mode
+
+Sampling modes (default: non-greedy --temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05):
+  --greedy                     Deterministic exact argmax decoding
+
+KV cache quantization & paged global KV pool (default: --kv-format f16, max context 262144):
+  --kv-k-format <f16|q8_0|q4_0> --kv-v-format <f16|q8_0|q4_0>
+  --paged-kv --kv-pool-tokens <N|auto>
+USAGE
+  exit 1
+fi
+
+MODEL="$1"
+shift
+exec "$ROOT/g4_infer" --model "$MODEL" --diagnostic run \
+  --kv-format f16 --backend packed4 --prefill-backend wmma \
+  --prefill-chunk 1024 --fast-attention --tiled-prefill-attention \
+  --decode-graph "$@"
+EOF
+chmod 755 "$STAGE_DIR/run_gemma4.sh"
+
+cat > "$STAGE_DIR/bench_gemma4.sh" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export ROCBLAS_TENSILE_LIBPATH="$ROOT/lib/rocblas/library"
+if [[ -d "$ROOT/lib/hipblaslt/library/gfx1100" ]]; then
+  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library/gfx1100"
+else
+  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library"
+fi
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: ./bench_gemma4.sh <path/to/model.gguf> [extra g4_engine_bench args...]"
+  exit 1
+fi
+
+MODEL="$1"
+shift
+exec "$ROOT/g4_engine_bench" --model "$MODEL" \
+  --concurrency 1 --context 16384 --kv-format f16 --backend packed4 \
+  --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 \
+  --fast-attention --tiled-prefill-attention --decode-graph \
+  --execution batched_decode --local-attention-splits 32 --global-attention-splits 32 \
+  --prompt-tokens 5000 --generated-tokens 64 --warmup 1 --repetitions 1 \
+  --diagnostic linux_portable "$@"
+EOF
+chmod 755 "$STAGE_DIR/bench_gemma4.sh"
+
+# Copy docs and third-party license.
+for doc in README.md README.ko.md README.ja.md README.zh-CN.md; do
+  [[ -f "$doc" ]] && cp -f "$doc" "$STAGE_DIR/$doc"
+done
+[[ -f src/blas_local_pv/LICENSE ]] && cp -f src/blas_local_pv/LICENSE "$STAGE_DIR/LICENSE.blas_local_pv.txt"
+
+echo "Creating compressed archive $ARCHIVE_PATH..."
+rm -f "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256"
+if command -v pigz >/dev/null 2>&1; then
+  tar -C "$DIST_ROOT" -cf - "$BUNDLE_NAME" | pigz -6 > "$ARCHIVE_PATH"
+else
+  tar -C "$DIST_ROOT" -czf "$ARCHIVE_PATH" "$BUNDLE_NAME"
+fi
+(cd "$DIST_ROOT" && sha256sum "$(basename "$ARCHIVE_PATH")" > "$(basename "$ARCHIVE_PATH").sha256")
+
+ls -lh "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256"
+cat "${ARCHIVE_PATH}.sha256"
