@@ -13,6 +13,7 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <filesystem>
 #include <iomanip>
@@ -42,6 +43,16 @@ uint32_t number(const std::string& s) {
     uint32_t n{}; auto [p,e]=std::from_chars(s.data(),s.data()+s.size(),n);
     if (e!=std::errc{} || p!=s.data()+s.size()) throw std::invalid_argument("invalid integer: "+s);
     return n;
+}
+uint64_t number64(const std::string& s) {
+    uint64_t n{}; auto [p,e]=std::from_chars(s.data(),s.data()+s.size(),n);
+    if (e!=std::errc{} || p!=s.data()+s.size()) throw std::invalid_argument("invalid uint64: "+s);
+    return n;
+}
+float real_number(const std::string& s) {
+    char* end=nullptr; const float v=std::strtof(s.c_str(),&end);
+    if (!end || end!=s.c_str()+s.size()) throw std::invalid_argument("invalid float: "+s);
+    return v;
 }
 // Hash the checkpoint before timing. Uses native sha256sum on POSIX and a
 // self-contained FIPS-180-4 SHA-256 implementation on Windows.
@@ -166,10 +177,17 @@ struct Options {
     int rows_per_wave=1;
     int local_attention_splits=16;
     int global_attention_splits=32;
+    bool greedy=false;
+    float temperature=0.3f;
+    int top_k=64;
+    float top_p=0.95f;
+    float min_p=0.05f;
+    uint64_t seed=42;
 };
 void help() {
     std::cout<<"--model PATH [--concurrency 1..4] [--prompt-tokens N] [--generated-tokens N]\n"
         "[--repetitions 5] [--warmup 1] [--output PATH] [--backend reference|wave32|packed4]\n"
+        "[--temp 0.3] [--top-k 64] [--top-p 0.95] [--min-p 0.05] [--seed 42] [--greedy]\n"
         "[--prompt-file PATH (repeat concurrency times) | --prompt-dir DIR] [--chat-user] [--dump-output DIR] [--check-prompts-only]\n"
         "[--ignore-eos] [--prefill-chunk N] [--context N --diagnostic NAME]\n"
         "[--execution round_robin_unbatched|batched_decode]\n"
@@ -217,6 +235,12 @@ Options parse(int argc,char** argv) {
         else if(a=="--rows-per-wave")o.rows_per_wave=number(value());
         else if(a=="--local-attention-splits")o.local_attention_splits=number(value());
         else if(a=="--global-attention-splits")o.global_attention_splits=number(value());
+        else if(a=="--greedy"){o.greedy=true;o.temperature=0.f;}
+        else if(a=="--temp" || a=="--temperature"){o.temperature=real_number(value());o.greedy=(o.temperature<=0.f);}
+        else if(a=="--top-k")o.top_k=int(number(value()));
+        else if(a=="--top-p")o.top_p=real_number(value());
+        else if(a=="--min-p")o.min_p=real_number(value());
+        else if(a=="--seed")o.seed=number64(value());
         else throw std::invalid_argument("unsupported option: "+a);
     }
     if(o.prefill_backend=="ggml" && !native_chunk_given)o.native_prefill_chunk=512;
@@ -550,6 +574,12 @@ int main(int argc,char** argv) {
         mo.local_attention_splits=o.local_attention_splits;
         mo.global_attention_splits=o.global_attention_splits;
         mo.kv_format=o.kv_format=="f32"?g4::KvFormat::f32:g4::KvFormat::f16;
+        mo.sampling.greedy=o.greedy;
+        mo.sampling.temperature=o.temperature;
+        mo.sampling.top_k=o.top_k;
+        mo.sampling.top_p=o.top_p;
+        mo.sampling.min_p=o.min_p;
+        mo.sampling.seed=o.seed;
         const auto inspection=g4::inspect_model(reader,mo);
         const auto before=memory(); g4::require_memory(inspection,before.free);
         g4::gpu::set_linear_backend(o.backend=="packed4"?g4::gpu::LinearBackend::packed4:o.backend=="reference"?g4::gpu::LinearBackend::reference:g4::gpu::LinearBackend::wave32);

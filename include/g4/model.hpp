@@ -10,6 +10,14 @@ namespace g4 {
 enum class KvFormat { f16, f32 };
 // Explicit experimental prefill; sequential remains the release default.
 enum class PrefillBackend { sequential, rocblas, wmma, ggml };
+struct SamplingOptions {
+    bool greedy = true; // C++ API default stays greedy; CLI defaults to non-greedy with --greedy opt-in.
+    float temperature = 0.3f;
+    int top_k = 64;
+    float top_p = 0.95f;
+    float min_p = 0.05f;
+    uint64_t seed = 42;
+};
 struct ModelOptions {
     uint32_t context = 200000;
     uint32_t sessions = 4;
@@ -29,6 +37,7 @@ struct ModelOptions {
     int decode_rows_per_wave = 1;
     int local_attention_splits = 16;
     int global_attention_splits = 32;
+    SamplingOptions sampling{};
 };
 struct ModelInspection {
     // Explicit device buffers only: configured BLAS workspace is included;

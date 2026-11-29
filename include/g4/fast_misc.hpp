@@ -37,6 +37,24 @@ void argmax_batch_fast_checked(const float* logits, int vocab, int32_t* ids,
                                float softcap = 30.f,
                                hipStream_t stream = nullptr);
 
+struct SampleConfig {
+    float temperature = 0.3f;
+    int top_k = 64;
+    float top_p = 0.95f;
+    float min_p = 0.05f;
+    float softcap = 30.f;
+    uint64_t seed = 42;
+};
+size_t sample_fast_workspace_bytes(int vocab, int batch = 1);
+// GPU-side Top-K / Min-P / Top-P / Temperature sampler (HIP-graph capture safe).
+// Rejects any nonfinite original logit (writes -1). Uses positions[row] on device
+// when positions != nullptr, else single_position, for per-step SplitMix64 RNG.
+void sample_batch_fast_checked(const float* logits, int vocab, int32_t* ids,
+                               int batch, const uint32_t* positions,
+                               uint32_t single_position, void* workspace,
+                               size_t workspace_bytes, const SampleConfig& cfg,
+                               hipStream_t stream = nullptr);
+
 // Contiguous independent FP32 rows, cols in {256,512,2816}; rows > 0.
 // Direct weight (no +1), null weight means unweighted. FP32 scalar arithmetic
 // and wave reductions change summation order: validate against rms_norm with

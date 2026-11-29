@@ -4,11 +4,14 @@
 #include <memory>
 #include <fstream>
 #include <charconv>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 uint32_t number(const std::string& s){uint32_t n=0;auto [p,e]=std::from_chars(s.data(),s.data()+s.size(),n);if(e!=std::errc{} || p!=s.data()+s.size())throw std::invalid_argument("invalid integer: "+s);return n;}
+uint64_t number64(const std::string& s){uint64_t n=0;auto [p,e]=std::from_chars(s.data(),s.data()+s.size(),n);if(e!=std::errc{} || p!=s.data()+s.size())throw std::invalid_argument("invalid uint64: "+s);return n;}
+float real_number(const std::string& s){char* end=nullptr;const float v=std::strtof(s.c_str(),&end);if(!end || end!=s.c_str()+s.size())throw std::invalid_argument("invalid float: "+s);return v;}
 std::string json_string(const std::string& s){
     std::string out="\"";const char* hex="0123456789abcdef";
     for(unsigned char c:s){if(c=='"' || c=='\\'){out+='\\';out+=char(c);}else if(c<32){out+="\\u00";out+=hex[c>>4];out+=hex[c&15];}else out+=char(c);}
@@ -16,6 +19,13 @@ std::string json_string(const std::string& s){
 }
 int main(int argc,char** argv){try{
     std::string path,text,dump_prefix;bool text_given=false,chat=false;g4::ModelOptions options;std::vector<uint32_t> tokens;uint32_t output=16;bool inspect=false,prefill_chunk_given=false;
+    // CLI defaults to translation-friendly non-greedy GPU sampling; pass --greedy (or --temp 0) for greedy decoding.
+    options.sampling.greedy=false;
+    options.sampling.temperature=0.3f;
+    options.sampling.top_k=64;
+    options.sampling.top_p=0.95f;
+    options.sampling.min_p=0.05f;
+    options.sampling.seed=42;
     auto backend=g4::gpu::LinearBackend::reference;
     for(int i=1;i<argc;++i){std::string a=argv[i];
         auto value=[&](){if(++i>=argc)throw std::invalid_argument("missing value for "+a);return std::string(argv[i]);};
@@ -50,8 +60,15 @@ int main(int argc,char** argv){try{
             else if(b=="packed4")backend=g4::gpu::LinearBackend::packed4;
             else throw std::invalid_argument("unsupported backend: "+b);}
         else if(a=="--max-output")output=number(value());else if(a=="--inspect")inspect=true;
+        else if(a=="--greedy"){options.sampling.greedy=true;options.sampling.temperature=0.f;}
+        else if(a=="--temp" || a=="--temperature"){options.sampling.temperature=real_number(value());options.sampling.greedy=(options.sampling.temperature<=0.f);}
+        else if(a=="--top-k"){options.sampling.top_k=int(number(value()));}
+        else if(a=="--top-p"){options.sampling.top_p=real_number(value());}
+        else if(a=="--min-p"){options.sampling.min_p=real_number(value());}
+        else if(a=="--seed"){options.sampling.seed=number64(value());}
         else if(a=="--tokens"){auto s=value();for(char& c:s)if(c==',')c=' ';std::istringstream in(s);std::string v;while(in>>v)tokens.push_back(number(v));}
         else if(a=="--help"){std::cout<<"--model PATH [--inspect] [--tokens 2,123 | --text TEXT [--chat-user]] [--max-output 16]\n"
+            "[--temp 0.3] [--top-k 64] [--top-p 0.95] [--min-p 0.05] [--seed 42] [--greedy]\n"
             "[--context N --diagnostic NAME] [--sessions 1..4] [--dump-dir DIR | --dump-prefix PATH]\n"
             "[--kv-format f16|f32 (f32 requires --diagnostic NAME)] [--backend reference|wave32|packed4]\n"
             "[--prefill-backend sequential|rocblas|wmma|ggml] [--prefill-chunk N (rocblas<=128, wmma<=1024, ggml<=1024)]\n"

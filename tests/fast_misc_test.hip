@@ -391,6 +391,56 @@ void host_validation_tests(hipStream_t s) {
     rejects([&] { g4::gpu::fast_scale_reduce_experts(x.p, ids.p, x.p, x.p, w.p, 1025, 128, s); });
     std::puts("PASS invalid host arguments");
 }
+
+void sampling_tests(hipStream_t s) {
+    constexpr int V = 262144;
+    const size_t ws_bytes = g4::gpu::sample_fast_workspace_bytes(V, 4);
+    Device<float> logits(size_t(V) * 4);
+    Device<int32_t> ids(4);
+    Device<uint32_t> pos(4);
+    Device<uint8_t> ws(ws_bytes);
+
+    // 1. Top-K / Min-P / Top-P filtering & deterministic non-greedy diversity across positions.
+    std::vector<float> host(size_t(V) * 4, -20.f);
+    const int cands[4] = {17, 4099, 131072, 262140};
+    for (int r = 0; r < 4; ++r) {
+        host[size_t(r) * V + cands[0]] = 5.0f;
+        host[size_t(r) * V + cands[1]] = 4.9f;
+        host[size_t(r) * V + cands[2]] = 4.8f;
+        host[size_t(r) * V + cands[3]] = -10.f; // filtered by min_p=0.05
+    }
+    logits.put(host, s);
+    g4::gpu::SampleConfig cfg{0.5f, 64, 0.95f, 0.05f, 30.f, 42};
+    int hits[3]{0, 0, 0};
+    for (uint32_t step = 0; step < 32; ++step) {
+        std::vector<uint32_t> pvec{step, step + 100, step + 200, step + 300};
+        pos.put(pvec, s);
+        g4::gpu::sample_batch_fast_checked(logits.p, V, ids.p, 4, pos.p, 0, ws.p, ws_bytes, cfg, s);
+        auto out = ids.get(4, s);
+        for (int r = 0; r < 4; ++r) {
+            bool ok = false;
+            for (int k = 0; k < 3; ++k) if (out[r] == cands[k]) { ++hits[k]; ok = true; }
+            if (!ok) throw std::runtime_error("sample_batch_fast_checked picked filtered token");
+        }
+    }
+    if (!hits[0] || !hits[1] || !hits[2])
+        throw std::runtime_error("sample_batch_fast_checked lacked expected distribution coverage");
+
+    // 2. Temperature=0 or top_k=1 must match exact greedy argmax.
+    auto greedy_cfg = cfg; greedy_cfg.temperature = 0.f;
+    g4::gpu::sample_batch_fast_checked(logits.p, V, ids.p, 4, pos.p, 0, ws.p, ws_bytes, greedy_cfg, s);
+    for (int id : ids.get(4, s))
+        if (id != cands[0]) throw std::runtime_error("temperature=0 did not select argmax");
+
+    // 3. Non-finite rejection on any logit in row.
+    host[size_t(2) * V + 200000] = NAN;
+    logits.put(host, s);
+    g4::gpu::sample_batch_fast_checked(logits.p, V, ids.p, 4, pos.p, 0, ws.p, ws_bytes, cfg, s);
+    auto out = ids.get(4, s);
+    if (out[2] != -1 || out[0] < 0 || out[1] < 0 || out[3] < 0)
+        throw std::runtime_error("sample_batch_fast_checked failed nonfinite isolation");
+    std::puts("PASS sample_batch_fast_checked (top-k/min-p/top-p/temp/nonfinite)");
+}
 } // namespace
 
 int main() {
@@ -400,6 +450,7 @@ int main() {
         host_validation_tests(stream);
         routing_tests(stream);
         argmax_tests(stream);
+        sampling_tests(stream);
         norm_and_residual_tests(stream);
         scale_reduce_tests(stream);
         vertical_fusion_tests(stream);

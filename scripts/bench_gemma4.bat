@@ -10,6 +10,9 @@ if "%~1"=="" (
     echo Prefill modes ^(default: skip0^):
     echo   set G4_ULTRA_FAST=1              ^(ultra-fast skip3 mode^)
     echo   set G4_FP16_PREFILL_FAST_WMMA=0  ^(0-bit exact FP32 mode^)
+    echo.
+    echo Sampling modes ^(default: non-greedy --temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05^):
+    echo   --greedy                         ^(deterministic exact argmax decoding^)
     exit /b 1
 )
 
