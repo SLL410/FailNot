@@ -33,9 +33,16 @@ int main(int argc,char** argv){try{
         else if(a=="--sessions")options.sessions=number(value());else if(a=="--diagnostic")options.diagnostic_name=value();
         else if(a=="--text"){text=value();text_given=true;}else if((a=="--chat" || a=="--chat-user")){chat=true;}
         else if(a=="--kv-format"){auto format=value();
-            if(format=="f16")options.kv_format=g4::KvFormat::f16;
-            else if(format=="f32")options.kv_format=g4::KvFormat::f32;
-            else throw std::invalid_argument("unsupported KV format: "+format);}
+            if(!g4::parse_kv_format(format,options.kv_format))
+                throw std::invalid_argument("unsupported KV format: "+format);}
+        else if(a=="--kv-k-format"){auto format=value();g4::KvFormat fmt{};
+            if(!g4::parse_kv_format(format,fmt))
+                throw std::invalid_argument("unsupported K KV format: "+format);
+            options.kv_k_format=fmt;}
+        else if(a=="--kv-v-format"){auto format=value();g4::KvFormat fmt{};
+            if(!g4::parse_kv_format(format,fmt))
+                throw std::invalid_argument("unsupported V KV format: "+format);
+            options.kv_v_format=fmt;}
         else if(a=="--prefill-backend"){auto b=value();
             if(b=="sequential")options.prefill_backend=g4::PrefillBackend::sequential;
             else if(b=="rocblas")options.prefill_backend=g4::PrefillBackend::rocblas;
@@ -70,7 +77,7 @@ int main(int argc,char** argv){try{
         else if(a=="--help"){std::cout<<"--model PATH [--inspect] [--tokens 2,123 | --text TEXT [--chat-user]] [--max-output 16]\n"
             "[--temp 0.3] [--top-k 64] [--top-p 0.95] [--min-p 0.05] [--seed 42] [--greedy]\n"
             "[--context N --diagnostic NAME] [--sessions 1..4] [--dump-dir DIR | --dump-prefix PATH]\n"
-            "[--kv-format f16|f32 (f32 requires --diagnostic NAME)] [--backend reference|wave32|packed4]\n"
+            "[--kv-format f16|q8_0|q4_0|f32] [--kv-k-format f16|q8_0|q4_0|f32] [--kv-v-format f16|q8_0|q4_0|f32] [--backend reference|wave32|packed4]\n"
             "[--prefill-backend sequential|rocblas|wmma|ggml] [--prefill-chunk N (rocblas<=128, wmma<=1024, ggml<=1024)]\n"
             "[--prefill-passes 1..3 (ggml)] [--decode-graph] [--fast-attention] [--tiled-prefill-attention] [--local-attention-splits 2..128] [--global-attention-splits 2..128] [--parallel-ffn | --fused-ffn-dag] [--repack-global-output]\n";return 0;}
         else throw std::invalid_argument("unsupported feature or option: "+a);
@@ -84,10 +91,12 @@ int main(int argc,char** argv){try{
         if(options.diagnostic_name.empty())throw std::invalid_argument("--dump-prefix requires --diagnostic");
         if(options.sessions!=1)throw std::invalid_argument("reference dump requires one session");
     }
-    const std::string kv_format=options.kv_format==g4::KvFormat::f32?"f32":"f16";
+    const std::string kv_k_fmt=g4::kv_format_name(options.effective_kv_k_format());
+    const std::string kv_v_fmt=g4::kv_format_name(options.effective_kv_v_format());
+    const std::string kv_format=(kv_k_fmt==kv_v_fmt)?kv_k_fmt:(kv_k_fmt+"/"+kv_v_fmt);
     const std::string prefill_backend=options.prefill_backend==g4::PrefillBackend::ggml?"ggml":options.prefill_backend==g4::PrefillBackend::wmma?"wmma":options.prefill_backend==g4::PrefillBackend::rocblas?"rocblas":"sequential";
     g4::GgufReader reader(path);auto plan=g4::inspect_model(reader,options);
-    std::cout<<"{\"kind\":\"inspection\",\"weight_bytes\":"<<plan.weight_bytes<<",\"kv_bytes\":"<<plan.kv_bytes<<",\"workspace_bytes\":"<<plan.workspace_bytes<<",\"required_bytes\":"<<plan.total_bytes()<<",\"context\":"<<options.context<<",\"sessions\":"<<options.sessions<<",\"kv_format\":"<<json_string(kv_format)<<",\"diagnostic\":"<<json_string(options.diagnostic_name)<<"}\n";
+    std::cout<<"{\"kind\":\"inspection\",\"weight_bytes\":"<<plan.weight_bytes<<",\"kv_bytes\":"<<plan.kv_bytes<<",\"workspace_bytes\":"<<plan.workspace_bytes<<",\"required_bytes\":"<<plan.total_bytes()<<",\"context\":"<<options.context<<",\"sessions\":"<<options.sessions<<",\"kv_format\":"<<json_string(kv_format)<<",\"kv_k_format\":"<<json_string(kv_k_fmt)<<",\"kv_v_format\":"<<json_string(kv_v_fmt)<<",\"diagnostic\":"<<json_string(options.diagnostic_name)<<"}\n";
     if(inspect)return 0;
     if(chat && !text_given)throw std::invalid_argument("--chat requires --text");
     if(text_given && !tokens.empty())throw std::invalid_argument("choose --tokens or --text");

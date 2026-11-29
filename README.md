@@ -5,10 +5,10 @@
 Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF, tested on official Unsloth **`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`**) optimized for **AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB VRAM)** on ROCm 10.2.
 
 - **Zero Drafting / No Speculative Decoding**: All throughput figures are achieved with pure autoregressive decoding (`draft_enabled: false`, `0` MTP tensors).
-- **Native Model Contract Preserved**: Full 30 layers (25 local 1024-token sliding-window ring layers + 5 global full-attention layers), all 128 routed experts (`top-8`), original `Q4_0` weights, FP16 KV cache, FP32 residual/norm/RoPE/softmax/accumulation/router arithmetic. No CPU offload, no extra weight quantization, no context truncation.
+- **Native Model Contract Preserved**: Full 30 layers (25 local 1024-token sliding-window ring layers + 5 global full-attention layers), all 128 routed experts (`top-8`), original `Q4_0` weights, FP16 KV cache by default (plus optional independent K/V KV-cache quantization: `f16`, `q8_0`, `q4_0`), FP32 residual/norm/RoPE/softmax/accumulation/router arithmetic. No CPU offload, no extra weight quantization, no context truncation.
 - **Standard `Q4_0` & Official Template Support**: Full vectorized FP16 WMMA prefill support for standard FP16-scale `Q4_0` checkpoints (including `unsloth/gemma-4-26B-A4B-it-qat-GGUF` and compatible `Q4_0` variants) and official Gemma 4 no-thinking chat templates.
 - **Zero-Overhead GPU Sampling (Non-Greedy Default)**: 100% GPU-side 2-pass top-K / min-P / top-P / temperature sampler (`--decode-graph` capture-safe, `0 B` extra VRAM, `0.4%` step overhead) enabled by default, with deterministic `--greedy` opt-in.
-- **Memory-Optimized Workspace (`-1.0 GiB` VRAM)**: Shared `hipBLASLt` handle, lazy `rocBLAS` initialization, intra-lane prefill phase aliasing, compact FP16 attention scratch, and lazy dual-lane allocation fit 128K single-session context in `16.5 GiB` (`7.5 GiB` free) and 4 concurrent sessions up to `118,528` context each on a single 24 GB GPU.
+- **Independent K/V KV-Cache Quantization & 256K Context**: Supports independent `--kv-k-format` and `--kv-v-format` (`f16`, `q8_0`, `q4_0`, default `f16/f16`) with zero-barrier wave32 split-K decode and WMMA tiled prefill, enabling up to `B=1 × 256K` (`f16/f16`), `B=2 × 256K` (`f16/q8_0` or `q8_0/q8_0`), `B=4 × 200K` (`q8_0/q8_0`, `508.5 tok/s`), and `B=4 × 256K` (`q8_0/q4_0` or `q4_0/q4_0`) on a single 24 GB GPU.
 
 ---
 
@@ -26,6 +26,18 @@ Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF, tested o
 |---|---|---|
 | **Default (Non-Greedy)** | *(default: `--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`)* | GPU-side top-K / min-P / top-P / temperature sampler with SplitMix64 RNG indexed by `(seed, session, position)`. Recommended for translation and natural text generation. |
 | **Greedy (Opt-In)** | `--greedy` *(or `--temp 0`)* | Deterministic exact argmax decoding on softcapped logits (`30.0 * tanh(x / 30.0)`). Recommended for exact regression checks and deterministic benchmarking. |
+
+### Independent K/V KV-Cache Quantization & Single-Card (24 GB) Recommended Presets
+- **CLI Flags**: `--kv-format <f16|q8_0|q4_0|f32>` sets both K and V (default: `f16`); `--kv-k-format <fmt>` and `--kv-v-format <fmt>` override Key and Value independently (e.g., `--kv-k-format f16 --kv-v-format q8_0`).
+- **Context Range**: Up to `262,144` (256K) tokens per session. Keep at least `3–4 GiB` free VRAM if sharing the GPU with a desktop compositor/browser.
+
+| Batch | Context / Session | Recommended KV (`K / V`) | Measured VRAM Used / Free | Notes |
+|---:|---:|---|---:|---|
+| **B=1** | Up to **256K** (`262,144`) | **`f16 / f16`** *(default)* | `19,462 / 5,098 MiB` | Full FP16 precision + fastest native decode (`227.8 tok/s`). |
+| **B=2** | Up to **256K** (`262,144`) | **`q8_0 / q8_0`** *(desktop safe)* / **`f16 / q8_0`** *(max quality)* | `19,802 / 4,758 MiB` / `22,342 / 2,218 MiB` | `f16/q8_0` preserves `65/65` greedy match on 10k EN→KO; `q8_0/q8_0` keeps `4.7 GiB` free. |
+| **B=4** | Up to **64K** (`65,536`) | **`f16 / f16`** *(default)* | `20,384 / 4,176 MiB` | Full FP16 precision, `4.1 GiB` free. |
+| **B=4** | **200K** (`200,000`) | **`q8_0 / q4_0`** *(desktop safe)* / **`q8_0 / q8_0`** *(dedicated GPU)* | `20,892 / 3,668 MiB` / `22,994 / 1,566 MiB` | `4 × 200K` on 1 card; `q8_0/q8_0` hits `508.5 tok/s` aggregate decode. |
+| **B=4** | **256K** (`262,144`) | **`q4_0 / q4_0`** *(desktop safe)* / **`q8_0 / q4_0`** *(dedicated GPU)* | `20,154 / 4,406 MiB` / `22,864 / 1,696 MiB` | `1,048,576` total context tokens on a single 24 GB GPU (`491.1` / `475.8 tok/s`). |
 
 ---
 
@@ -110,8 +122,33 @@ Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF, tested o
 | **Native Default (`skip0`)** | **4,153.4 (2,408 ms)** | **4,146.7 (2,412 ms)** | **215.2** | **65/65 (Exact)** |
 | **Native Ultra-Fast (`G4_ULTRA_FAST=1`)** | **6,424.5 (1,557 ms)** | **6,399.7 (1,563 ms)** | **216.7** | **54/65** |
 
+### 8. Independent K/V KV-Cache Quantization Benchmarks (`Default skip0`, `--greedy`)
+- **10k EN→KO Precision & Speed (`B=1`, `P=10,000`, `G=64`, `C=16,384`, `01_tls_networking.txt`)**:
+
+| KV Format (`K / V`) | Warm Prefill (tok/s) | Warm Decode (tok/s) | VRAM Used / Free | 65-tok Greedy Match vs `f16/f16` |
+|---|---:|---:|---:|---:|
+| **`f16 / f16`** *(default)* | 4,144.4 | **216.9** | 14,662 / 9,898 MiB | Reference (65/65) |
+| **`f16 / q8_0`** | 4,131.8 | **175.3** | 14,512 / 10,048 MiB | **65/65 (Exact)** |
+| **`q8_0 / q8_0`** | 4,150.2 | **174.8** | 14,366 / 10,194 MiB | 54/65 |
+| **`q8_0 / q4_0`** | 4,136.6 | **169.8** | 14,288 / 10,272 MiB | 53/65 |
+| **`q4_0 / q4_0`** | 4,138.5 | **170.9** | 14,212 / 10,348 MiB | 53/65 |
+
+- **Single-Card 24 GB High-Context Capacity & 128K Depth (`--ignore-eos`, `--warmup 1 --repetitions 1`, `--greedy`)**:
+
+| Configuration | Prompt / Gen | Warm Prefill (tok/s) | Warm Decode (tok/s) | VRAM Used / Free |
+|---|---|---:|---:|---:|
+| `B=1`, `C=262,144` (256K), `f16 / f16` | `P=1,024 / G=64` | 4,648.8 | **227.8** | **19,462 / 5,098 MiB** |
+| `B=2`, `C=262,144` (256K), `f16 / q8_0` | `P=1,024 / G=64` | 4,634.2 | **313.1** | **22,342 / 2,218 MiB** |
+| `B=2`, `C=262,144` (256K), `q8_0 / q8_0` | `P=1,024 / G=64` | 4,631.4 | **331.7** | **19,802 / 4,758 MiB** |
+| `B=4`, `C=200,000` (200K), `q8_0 / q8_0` | `P=1,024 / G=64` | 4,626.2 | **508.5** | **22,994 / 1,566 MiB** |
+| `B=4`, `C=200,000` (200K), `q8_0 / q4_0` | `P=1,024 / G=64` | 4,622.9 | **476.4** | **20,892 / 3,668 MiB** |
+| `B=4`, `C=262,144` (256K), `q8_0 / q4_0` | `P=1,024 / G=64` | 4,625.6 | **475.8** | **22,864 / 1,696 MiB** |
+| `B=4`, `C=262,144` (256K), `q4_0 / q4_0` | `P=1,024 / G=64` | 4,613.9 | **491.1** | **20,154 / 4,406 MiB** |
+| `B=1`, `C=131,200` (128K), `f16 / q8_0` | `P=131,072 / G=64` | 2,408.2 | **82.1** | **16,228 / 8,332 MiB** |
+| `B=1`, `C=131,200` (128K), `q8_0 / q8_0` | `P=131,072 / G=64` | 2,402.2 | **79.9** | **15,558 / 9,002 MiB** |
+
 ### Test Suite Verification
-- `ctest --test-dir build --output-on-failure`: **25/25 PASS** (`#3 memory` skipped without checkpoint arg; `local_memory`, `blas_local_attention`, `blas_attention`, `fast_misc` GPU sampling tests, `local_fp16_cache`, and `blas` all PASS).
+- `ctest --test-dir build --output-on-failure`: **26/26 PASS** (`#3 memory` skipped without checkpoint arg; `#17 kv_quant` covering all 9 `{f16,q8_0,q4_0}` K/V pairs + `B=4` + HIP-Graph + WMMA prefill, `local_memory`, `blas_local_attention`, `blas_attention`, `fast_misc` GPU sampling tests, `local_fp16_cache`, and `blas` all PASS).
 
 ---
 
@@ -137,6 +174,11 @@ source /opt/gemma4-rocm10.2/env.sh
   --chat --max-output 256 \
   --text 'Translate into Korean: The meeting starts at nine tomorrow morning.'
 
+# Independent K/V KV-cache quantization (default: --kv-format f16):
+#   --kv-k-format f16 --kv-v-format q8_0    (lossless 10k match, B=2 256K)
+#   --kv-k-format q8_0 --kv-v-format q8_0   (B=2 256K desktop-safe / B=4 200K dedicated)
+#   --kv-k-format q8_0 --kv-v-format q4_0   (B=4 200K desktop-safe / B=4 256K dedicated)
+#   --kv-k-format q4_0 --kv-v-format q4_0   (B=4 256K desktop-safe)
 # Custom non-greedy sampling parameters:
 #   --temp 0.6 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 123
 # Deterministic greedy mode:
