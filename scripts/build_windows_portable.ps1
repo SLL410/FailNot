@@ -11,7 +11,12 @@ $ErrorActionPreference = "Stop"
 
 function Resolve-HipRoot {
     param([string]$Requested)
-    if ($Requested -and (Test-Path $Requested)) { return (Resolve-Path $Requested).Path }
+    if ($Requested) {
+        if (-not (Test-Path -LiteralPath $Requested -PathType Container)) {
+            throw "AMD HIP SDK directory does not exist: $Requested"
+        }
+        return (Resolve-Path -LiteralPath $Requested).Path
+    }
     foreach ($envVar in @($env:HIP_PATH, $env:ROCM_PATH)) {
         if ($envVar -and (Test-Path $envVar)) { return (Resolve-Path $envVar).Path }
     }
@@ -36,26 +41,36 @@ if (-not $ClangExe) {
 
 $env:HIP_PATH = $HipRoot
 $env:ROCM_PATH = $HipRoot
+$env:HIP_PLATFORM = "amd"
+$DeviceLibPath = Join-Path $HipRoot "lib\llvm\amdgcn\bitcode"
+if (Test-Path -LiteralPath $DeviceLibPath -PathType Container) {
+    $env:HIP_DEVICE_LIB_PATH = $DeviceLibPath
+}
 $env:PATH = "$(Join-Path $HipRoot 'bin');$(Join-Path $HipRoot 'lib\llvm\bin');$env:PATH"
 
 $BuildPath = Join-Path $RepoRoot $BuildDir
 $DistPath = Join-Path $RepoRoot $DistDir
 $ZipFullPath = Join-Path $RepoRoot $ZipPath
 
+if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+    throw "Windows SDK resource compiler (rc.exe) was not found. Run this script in an x64 Developer PowerShell for Visual Studio."
+}
+
+$CMakeHipRoot = $HipRoot.Replace('\', '/')
 Write-Host "Configuring CMake in $BuildPath (HIP arch: $HipArch)..."
 & cmake -S $RepoRoot -B $BuildPath -G Ninja `
     "-DCMAKE_BUILD_TYPE=Release" `
-    "-DCMAKE_C_COMPILER=$($ClangExe -replace 'clang\+\+\.exe$','clang.exe')" `
     "-DCMAKE_CXX_COMPILER=$ClangExe" `
     "-DCMAKE_HIP_COMPILER=$ClangExe" `
-    "-DCMAKE_PREFIX_PATH=$HipRoot" `
+    "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$CMakeHipRoot" `
+    "-DCMAKE_PREFIX_PATH=$CMakeHipRoot" `
     "-DCMAKE_HIP_ARCHITECTURES=$HipArch" `
     "-DG4_ENABLE_HIP=ON" `
     "-DBUILD_TESTING=OFF"
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
 Write-Host "Building portable executables..."
-& cmake --build $BuildPath --target g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe -j
+& cmake --build $BuildPath --target g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
 
 if (Test-Path $DistPath) { Remove-Item -Recurse -Force $DistPath }
@@ -72,8 +87,11 @@ $DllPatterns = @(
     "amdhip64*.dll",
     "hiprtc*.dll",
     "rocblas*.dll",
-    "hipblaslt*.dll",
+    "libhipblaslt*.dll",
     "hipblas*.dll",
+    "libtensilelite-host.dll",
+    "origami.dll",
+    "rocm_kpack.dll",
     "amd_comgr*.dll",
     "roctx*.dll",
     "libomp*.dll"
@@ -106,6 +124,12 @@ Copy-Item (Join-Path $RepoRoot "scripts\bench_gemma4.bat") $DistPath -Force
 foreach ($doc in @("README.md", "README.ko.md", "README.ja.md", "README.zh-CN.md")) {
     $srcDoc = Join-Path $RepoRoot $doc
     if (Test-Path $srcDoc) { Copy-Item $srcDoc $DistPath -Force }
+}
+foreach ($library in @("rocblas", "hipblaslt")) {
+    $license = Join-Path $HipRoot "share\doc\$library\LICENSE.md"
+    if (Test-Path -LiteralPath $license -PathType Leaf) {
+        Copy-Item -LiteralPath $license -Destination (Join-Path $DistPath "LICENSE.$library.md")
+    }
 }
 $PvLicense = Join-Path $RepoRoot "src\blas_local_pv\LICENSE"
 if (Test-Path $PvLicense) { Copy-Item $PvLicense (Join-Path $DistPath "LICENSE.blas_local_pv.txt") -Force }

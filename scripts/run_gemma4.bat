@@ -3,6 +3,7 @@ setlocal
 set "ROOT=%~dp0"
 set "ROCBLAS_TENSILE_LIBPATH=%ROOT%rocblas\library"
 set "HIPBLASLT_TENSILE_LIBPATH=%ROOT%hipblaslt\library"
+if exist "%ROOT%hipblaslt\library\gfx1100" set "HIPBLASLT_TENSILE_LIBPATH=%ROOT%hipblaslt\library\gfx1100"
 
 if "%~1"=="" (
     echo Usage: run_gemma4.bat ^<path\to\model.gguf^> [extra g4_infer args...]
@@ -24,10 +25,7 @@ if "%~1"=="" (
     exit /b 1
 )
 
-set "MODEL=%~1"
-shift
-
-"%ROOT%g4_infer.exe" --model "%MODEL%" ^
+"%ROOT%g4_infer.exe" ^
     --kv-format f16 --backend packed4 --prefill-backend wmma ^
     --prefill-chunk 1024 --fast-attention --tiled-prefill-attention ^
-    --decode-graph %*
+    --decode-graph --model %*

@@ -63,13 +63,21 @@ if(G4_ENABLE_HIP)
   set(CMAKE_HIP_STANDARD_REQUIRED ON)
   find_package(hip CONFIG REQUIRED)
   find_package(rocblas CONFIG REQUIRED)
-  find_library(G4_HIPBLASLT NAMES hipblaslt libhipblaslt REQUIRED HINTS
-    "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib"
-    "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib64"
-    "$ENV{ROCM_PATH}/lib"
-    "$ENV{ROCM_HOME}/lib"
-    "$ENV{HIP_PATH}/lib"
-    "/opt/rocm/lib")
+  if(WIN32 AND NOT G4_HIPBLASLT)
+    find_package(hipblaslt CONFIG QUIET)
+    if(TARGET roc::hipblaslt)
+      set(G4_HIPBLASLT roc::hipblaslt)
+    endif()
+  endif()
+  if(NOT G4_HIPBLASLT)
+    find_library(G4_HIPBLASLT NAMES hipblaslt libhipblaslt REQUIRED HINTS
+      "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib"
+      "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib64"
+      "$ENV{ROCM_PATH}/lib"
+      "$ENV{ROCM_HOME}/lib"
+      "$ENV{HIP_PATH}/lib"
+      "/opt/rocm/lib")
+  endif()
   if(NOT WIN32 AND CMAKE_HIP_COMPILER_ROCM_ROOT)
     list(APPEND CMAKE_BUILD_RPATH "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib")
   endif()

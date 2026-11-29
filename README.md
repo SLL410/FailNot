@@ -19,10 +19,13 @@ Native Windows x64 HIP port and self-contained portable ZIP packager for **Gemma
 - **Building Locally**: AMD HIP SDK / ROCm for Windows (`clang++`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CMake >= 3.25, Ninja, Python 3
 
 ### Build Portable ZIP Locally
+
+Open an x64 Developer PowerShell for Visual Studio with the C++ build tools and Windows SDK available. For the [ROCm 10.2 Windows tarball](https://rocm.docs.amd.com/en/docs-10.2.0/install/rocm.html), pass the extracted SDK directory to the packager. Use the `gfx110X` tarball and a compatible AMD driver on an RX 7900 XTX.
+
 ```powershell
+.\scripts\build_windows_portable.ps1 -HipPath "C:\TheRock\build"
+# Auto-detect an existing AMD HIP SDK installation:
 .\scripts\build_windows_portable.ps1
-# Or specify an explicit HIP SDK directory:
-.\scripts\build_windows_portable.ps1 -HipPath "C:\Program Files\AMD\ROCm\6.4"
 ```
 Outputs: `dist\gemma4-26b-a4b-win64-portable\` and `dist\gemma4-26b-a4b-win64-portable.zip`.
 
