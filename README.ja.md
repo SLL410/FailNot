@@ -2,77 +2,33 @@
 
 **言語**: [English](README.md) | [한국어](README.ko.md) | **日本語** | [简体中文](README.zh-CN.md)
 
-**AMD RDNA3 (`gfx1100`, wave32)** GPU 向けの **Gemma 4 26B-A4B** (`Q4_0` GGUF) ネイティブ Windows 64-bit HIP ポートおよびポータブル ZIP パッケージャーです。
+**AMD RDNA3 (`gfx1100`, wave32)** GPU 向けの **Gemma 4 26B-A4B** (`Q4_0` GGUF) ネイティブ Windows x64 HIP ポートおよびポータブル ZIP パッケージャーです。
 
-- **ドラフティング / 投機的デコード不使用**: MTP・ドラフティングなしの純粋な自己回帰デコードのみ使用します（`draft_enabled: false`、MTP テンソル `0` 個）。
-- **ネイティブモデル構造を完全維持**: 全 30 層（ローカル 1024 スライディングウィンドウ・リングキャッシュ 25 層 + グローバルフルアテンション 5 層）、全 128 ルーテッドエキスパート（`top-8`）、元の `Q4_0` 重み、既定 FP16 KV キャッシュ（選択可能な K/V 独立 KV キャッシュ量子化 `f16`/`q8_0`/`q4_0` 対応）、FP32 残差/正規化/RoPE/ソフトマックス/累積/ルーター演算を保持。CPU オフロード、追加重み量子化、コンテキスト切り捨てはありません。
-- **ポータブルビルドと広範な Gemma 4 チェックポイント対応**: 固定 ROCm バージョンやモデル名のハードコードなしに AMD HIP SDK / ROCm for Windows を自動検出し、互換 Gemma 4 26B-A4B `Q4_0` GGUF と標準 Gemma 4 ターン/チャネル チャットテンプレートをサポートします。
-- **ゼロオーバーヘッド GPU サンプラー（非グリーディ既定）**: 100% GPU 側 2-pass top-K / min-P / top-P / temperature サンプラー（`--decode-graph` キャプチャ対応、追加 VRAM `0 B`、ステップあたり `0.4%` オーバーヘッド）を既定で有効化し、決定論的な `--greedy` をオプション選択できます。
-- **デバイス Paged グローバル KV キャッシュ・K/V 独立量子化（最大 256K）**: 選択式の 64 トークン単位共有 Paged グローバル KV プール（`--paged-kv`、`--kv-pool-tokens <N|auto>`）により同時セッション間でグローバル KV 容量を動的に共有し、`reset()` で即時回収します。K/V 独立指定（`--kv-k-format` / `--kv-v-format`: `f16`、`q8_0`、`q4_0`）と組み合わせ、単一 24 GB GPU で 4 セッションが **256K–474K FP16**（`524.0–524.6 tok/s`）や **512K Q8_0**（`505.0 tok/s`）プールを柔軟共有でき、最大 `B=4 × 256K`（`q8_0/q4_0` または `q4_0/q4_0`）まで収容します。
-- **Windows ポートの主な特徴**:
-  - Win32 メモリマップ GGUF ローダー（`CreateFileW` / `CreateFileMappingW` / `MapViewOfFile`、15 GB 超のチェックポイント対応）
-  - `g4_engine_bench.exe` 内の純粋 C++20 ストリーミング SHA-256（外部ハッシュバイナリ不要）
-  - ポータブル ZIP パッケージャー（`scripts/build_windows_portable.ps1`）：`g4_infer.exe`、`g4_engine_bench.exe`、`g4_inspect.exe`、`g4_device_probe.exe`、HIP/rocBLAS/hipBLASLt DLL、Tensile カーネルテーブル、バッチランチャーを一括同梱
-  - GitHub Actions ワークフロー（`.github/workflows/build-windows-portable.yml`）による `gemma4-26b-a4b-win64-portable.zip` 自動ビルド
+- **純粋な自己回帰・ネイティブ構造維持**: ドラフティング不使用（`draft_enabled: false`、MTP `0` 個）、全 30 層（ローカル 1024 リング 25 層 + グローバル 5 層）、全 128 エキスパート（`top-8`）、元の `Q4_0` 重み、FP32 正規化/RoPE/ソフトマックス/累積を保持し、CPU オフロードやコンテキスト切り捨てはありません。
+- **デバイス Paged グローバル KV キャッシュ・K/V 独立量子化**: 64 トークン単位の共有 Paged グローバル KV プール（`--paged-kv`、`--kv-pool-tokens <N|auto>`）でセッション間の容量を動的共有・`reset()` 即時回収し、`--kv-k-format` / `--kv-v-format`（`f16`/`q8_0`/`q4_0`）で最大 **256K** コンテキストに対応します。
+- **ゼロオーバーヘッド GPU サンプラー**: 100% GPU 側 top-K / min-P / top-P / temperature サンプラー（`--decode-graph` 対応、追加 VRAM `0 B`）を既定有効化し、`--greedy` も選択可能です。
+- **Windows ポートの特徴**: Win32 メモリマップ GGUF ローダー（15 GB 超対応）、内蔵 C++20 SHA-256、実行ファイル・HIP/rocBLAS/hipBLASLt DLL・Tensile テーブル・バッチランチャーを同梱する ZIP パッケージャー（`scripts/build_windows_portable.ps1`）。ビルド済みリリースは [GitHub Releases](https://github.com/ALV0118/Fail-Not/releases) で公開されています。
 
 ---
 
-## 実行モードおよびサンプリングモード
+## 実行環境とクイックスタート (Windows 10/11 x64)
 
-### プリフィル実行モード
-| モード | 環境変数 | 説明 |
-|---|---|---|
-| **既定 (`skip0`)** | *(設定不要)* | Full 2-pass (`hi + lo/256`) Dense + MoE (`BN=64`、Fused GELU→FP16 分割) + FP16 WMMA Global/Local Attention (`hipBLASLt` `1982`/`1969`、FP32 ソフトマックス・累積)。 |
-| **超高速 (`skip3`)** | `set G4_ULTRA_FAST=1` *(または `set G4_FAST_WMMA_SKIP_LO=3`)* | 1-pass `hi` Dense + MoE (`BN=64`、8 KB LDS) + FP16 WMMA Global/Local Attention。 |
-| **0-Bit 厳密 (`MODE=0`)** | `set G4_FP16_PREFILL_FAST_WMMA=0` | 独立 FP16-KV オラクルとビット単位で一致する FP32 順序 Dense/MoE および FP32 アテンション。 |
-
-### デコード / サンプリングモード (`g4_infer.exe`・`g4_engine_bench.exe`)
-| モード | CLI フラグ | 説明 |
-|---|---|---|
-| **既定（非グリーディ）** | *(既定: `--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`)* | `(seed, session, position)` ベースの SplitMix64 RNG を用いる GPU 側 top-K / min-P / top-P / temperature サンプラー。翻訳や自然な長文生成に推奨。 |
-| **グリーディ（選択オプション）** | `--greedy` *(または `--temp 0`)* | Softcap ロジット（`30.0 * tanh(x / 30.0)`）上の決定論的 argmax デコード。厳密な回帰確認や再現性ベンチマークに推奨。 |
-
-### K/V 独立 KV キャッシュ量子化・Paged グローバル KV プール・単一 24 GB 推奨設定
-- **KV 形式フラグ**: `--kv-format <f16|q8_0|q4_0|f32>` で K/V を同時設定（既定 `f16`）、`--kv-k-format <fmt>` と `--kv-v-format <fmt>` で Key と Value を個別に上書きできます（例: `--kv-k-format f16 --kv-v-format q8_0`）。
-- **デバイス Paged グローバル KV プール**: `--paged-kv` と `--kv-pool-tokens <N|auto>` で全 5 グローバル層に 64 トークン単位の物理ページプールを共有割り当てします（ローカル 1,024 スライディングウィンドウ 25 層はセッション別リングを維持）。短いセッションは必要なページのみ消費し、余剰容量を長文セッションへ即座に提供、`reset()` 時に即時回収します。
-- **コンテキスト範囲**: セッションあたり最大 `262,144` (256K) トークン。Windows デスクトップ（DWM・ブラウザが同一 GPU を共有）では、空き VRAM を最低 `3–4 GiB` 残すデスクトップ安全プリセットを推奨します。
-
-| バッチ | セッション別コンテキスト | 推奨 KV (`K / V`・プール) | 実測 VRAM 使用 / 空き | 備考 |
-|---:|---:|---|---:|---|
-| **B=1** | 最大 **256K** (`262,144`) | **`f16 / f16`** *(既定)* | `19,462 / 5,098 MiB` | 無劣化 FP16 精度 + 最速ネイティブデコード (`227.8 tok/s`)。 |
-| **B=2** | 最大 **256K** (`262,144`) | **`q8_0 / q8_0`** *(デスクトップ安全)* / **`f16 / q8_0`** *(最高品質)* | `19,802 / 4,758 MiB` / `22,342 / 2,218 MiB` | `f16/q8_0` は 10k EN→KO で `65/65` 完全一致、`q8_0/q8_0` は `4.7 GiB` 空きを確保。 |
-| **B=4** | 混在 最大 **256K** *(共有プール)* | **`f16 / f16` + `--paged-kv --kv-pool-tokens 262144`** *(デスクトップ)* / **`auto`** *(474K)* | `20,384 / 4,176 MiB` / `24,398 / 162 MiB` | 4 セッションで無劣化 FP16 を動的共有 (`524.0` / `524.6 tok/s`、例: `200K + 3×16K`)。 |
-| **B=4** | 混在 最大 **256K** *(共有プール)* | **`q8_0 / q8_0` + `--paged-kv --kv-pool-tokens 524288`** *(デスクトップ安全)* | `20,134 / 4,426 MiB` | 4 セッションで 512K Q8_0 プールを共有 (`505.0 tok/s`、例: `256K + 128K + 64K + 64K`)。 |
-| **B=4** | 全セッション **200K** (`4 × 200K`) | **`q8_0 / q4_0`** *(デスクトップ安全)* / **`q8_0 / q8_0`** *(専用 GPU)* | `20,892 / 3,668 MiB` / `22,994 / 1,566 MiB` | 全 4 セッション同時 200K 収容、`q8_0/q8_0` は合計 `508.5 tok/s` を記録。 |
-| **B=4** | 全セッション **256K** (`4 × 256K`) | **`q4_0 / q4_0`** *(デスクトップ安全)* / **`q8_0 / q4_0`** *(専用 GPU)* | `20,154 / 4,406 MiB` / `22,864 / 1,696 MiB` | 単一 24 GB カードで合計 `1,048,576` コンテキストトークンを収容 (`491.1` / `475.8 tok/s`)。 |
-
----
-
-## 動作要件とビルド (Windows 10/11 x64)
-
-### 実行環境 (ポータブル ZIP)
-- 最新 AMD Software: Adrenalin Edition ドライバー導入済み AMD RDNA3 `gfx1100` GPU
-- Visual C++ 2022 再頒布可能パッケージ (x64)
-- ローカルチェックポイント: 互換 Gemma 4 26B-A4B `Q4_0` GGUF
+### 要件
+- **GPU**: 最新 AMD Adrenalin ドライバー導入済み AMD RDNA3 `gfx1100` (wave32、例: Radeon RX 7900 XTX 24 GB)
+- **実行環境**: Visual C++ 2022 再頒布可能パッケージ (x64) + 互換 Gemma 4 26B-A4B `Q4_0` GGUF チェックポイント
+- **ローカルビルド**: AMD HIP SDK / ROCm for Windows（`clang++`、`ld.lld`、`rocBLAS`、`hipBLASLt`）、CMake >= 3.25、Ninja、Python 3
 
 ### ローカルでのポータブル ZIP ビルド
-AMD HIP SDK / ROCm for Windows (`clang++`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CMake >= 3.25, Ninja, Python 3 が必要です:
-
 ```powershell
 .\scripts\build_windows_portable.ps1
 # HIP SDK パスを明示する場合:
 .\scripts\build_windows_portable.ps1 -HipPath "C:\Program Files\AMD\ROCm\6.4"
 ```
-
-出力先:
-- ポータブルディレクトリ: `dist\gemma4-26b-a4b-win64-portable\`
-- ポータブルアーカイブ: `dist\gemma4-26b-a4b-win64-portable.zip`
+出力先: `dist\gemma4-26b-a4b-win64-portable\` および `dist\gemma4-26b-a4b-win64-portable.zip`。
 
 ### ポータブルバンドルの実行
-`gemma4-26b-a4b-win64-portable.zip` を展開して実行します:
-
 ```bat
-:: 既定モード (skip0 + 非グリーディ GPU サンプリング: temp=0.3, top_k=64, top_p=0.95, min_p=0.05)
+:: 既定モード (skip0 + 非グリーディ GPU サンプリング)
 run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Translate into Japanese: The meeting starts at nine tomorrow morning."
@@ -82,140 +38,49 @@ run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144 ^
   --diagnostic run --chat --max-output 256 --text "Hello"
 
-:: 決定論的グリーディモード
-run_gemma4.bat C:\path\to\model.gguf ^
-  --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 --greedy ^
-  --text "Hello"
-
-:: 超高速プリフィルモード (skip3)
-set G4_ULTRA_FAST=1
-run_gemma4.bat C:\path\to\model.gguf ^
-  --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
-  --text "Hello"
-
-:: K/V 独立 KV キャッシュ量子化例 (例: B=2 256K デスクトップ安全)
-run_gemma4.bat C:\path\to\model.gguf ^
-  --sessions 2 --context 262144 --kv-k-format q8_0 --kv-v-format q8_0 ^
-  --diagnostic run --chat --max-output 256 --text "Hello"
-
-:: ベンチマーク (既定 5k トークン、決定論実行時は --greedy を追加)
+:: ベンチマーク
 bench_gemma4.bat C:\path\to\model.gguf --greedy
 ```
 
+### 主な実行オプション
+- **プリフィル**: 既定 `skip0` (無劣化 2-pass FP16 WMMA) | `set G4_ULTRA_FAST=1` (`skip3`、1.5 倍高速) | `set G4_FP16_PREFILL_FAST_WMMA=0` (0-bit 厳密 FP32)
+- **サンプリング**: 既定 非グリーディ (`--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`) | `--greedy` (決定論 argmax)
+- **KV キャッシュ**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
+
 ---
 
-## 参考ベンチマークおよび測定条件 (Linux ROCm 10.2 実測)
+## 推奨設定（単一 24 GB GPU）
 
-> **測定環境**: 以下の数値はすべて共通エンジンコードベースを **Linux ROCm `10.2.0a20261022`** および単体 **AMD Radeon RX 7900 XTX (`gfx1100`, `24,560 MiB` VRAM)** で実測した結果です（`ctest`: **28/28 PASS**）。
+Windows デスクトップ（DWM・ブラウザが同一 GPU を共有）では、空き VRAM を最低 `3–4 GiB` 残す設定を推奨します。
 
-### 共通測定条件
-- **チェックポイント**: Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (SHA-256 `a7c5bc715f5ff8e99a3e8901ce7d2b42b402c669bf24f7c5250747633d0f5891`、`Q4_0` 266 個 + `F32` 392 個、MTP 0 個)
-- **フラグ**: `--kv-format f16 --backend packed4 --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 --fast-attention --tiled-prefill-attention --decode-graph --execution batched_decode --local-attention-splits 32 --global-attention-splits 32`
+| バッチ | 目標コンテキスト | 推奨フラグ | 実測 VRAM (使用 / 空き) | 備考 |
+|---:|---|---|---:|---|
+| **B=1** | 最大 **256K** | `--kv-format f16` *(既定)* | `19,462 / 5,098 MiB` | 無劣化 FP16 + 最速デコード (`227.8 tok/s`) |
+| **B=2** | 最大 **256K** | `--kv-format q8_0` *(デスクトップ)* / `--kv-k-format f16 --kv-v-format q8_0` *(高品質)* | `19,802 / 4,758 MiB` / `22,342 / 2,218 MiB` | `f16/q8_0` は 10K EN→KO で `65/65` 完全一致 |
+| **B=4** | 混在 最大 **256K** *(Paged)* | `--kv-format f16 --paged-kv --kv-pool-tokens 262144` *(デスクトップ)* / `auto` *(474K)* | `20,384 / 4,176 MiB` / `24,398 / 162 MiB` | 4 セッションで無劣化 FP16 を動的共有 (`524.0–524.6 tok/s`) |
+| **B=4** | 混在 最大 **256K** *(Paged)* | `--kv-format q8_0 --paged-kv --kv-pool-tokens 524288` *(デスクトップ)* | `20,134 / 4,426 MiB` | 4 セッションで 512K Q8_0 プール共有 (`505.0 tok/s`) |
+| **B=4** | 全 **4 × 200K** | `--kv-k-format q8_0 --kv-v-format q4_0` *(デスクトップ)* / `q8_0/q8_0` *(専用 GPU)* | `20,892 / 3,668 MiB` / `22,994 / 1,566 MiB` | 4 セッション同時 200K (`476.4` / `508.5 tok/s`) |
+| **B=4** | 全 **4 × 256K** | `--kv-format q4_0` *(デスクトップ)* / `--kv-k-format q8_0 --kv-v-format q4_0` *(専用 GPU)* | `20,154 / 4,406 MiB` / `22,864 / 1,696 MiB` | 単一カードで計 1,048,576 トークン収容 (`491.1` / `475.8 tok/s`) |
 
-### 1. 実 EN→KO P=10,000 / G=64 5 回反復ベンチマーク (`B=1, 2, 4`)
-ワークロード: 10,000 トークンの実英韓翻訳プロンプト 4 種 (`tools/fixtures/translation_en_ko_p10k/`, `--chat-user`)、`--context 16384`、`--warmup 1 --repetitions 5`、`--greedy`、熱平衡連続実行。
+---
 
-#### 既定モード (`skip0`)
-| 同時セッション | Cold プリフィル (tok/s / ms) | Warm プリフィル中央値 (最小–最大, tok/s / ms) | Warm デコード中央値 (tok/s) | VRAM 使用 / 空き |
-|---:|---:|---:|---:|---:|
-| B=1 | 4,151.0 (2,409.0 ms) | 4,131.7 (4,130.2–4,137.1 / 2,420.3 ms) | **214.4** | 14,662 / 9,898 MiB |
-| B=2 | 4,135.2 (4,836.5 ms) | 4,111.2 (4,104.6–4,127.4 / 4,864.8 ms) | **324.9** | 15,288 / 9,272 MiB |
-| B=4 | 4,114.0 (9,723.0 ms) | 4,084.7 (4,073.8–4,100.1 / 9,792.7 ms) | **434.9** | 16,542 / 8,018 MiB |
+## 代表的な性能（参考 — Linux 実測）
 
-#### 超高速モード (`G4_ULTRA_FAST=1` / `skip3`)
-| 同時セッション | Cold プリフィル (tok/s / ms) | Warm プリフィル中央値 (最小–最大, tok/s / ms) | Warm デコード中央値 (tok/s) | VRAM 使用 / 空き |
-|---:|---:|---:|---:|---:|
-| B=1 | 6,332.4 (1,579.2 ms) | 6,298.0 (6,291.6–6,313.3 / 1,587.8 ms) | **214.8** | 14,662 / 9,898 MiB |
-| B=2 | 6,329.7 (3,159.7 ms) | 6,298.6 (6,289.2–6,313.2 / 3,175.3 ms) | **325.1** | 15,288 / 9,272 MiB |
-| B=4 | 6,315.5 (6,333.6 ms) | 6,280.5 (6,268.4–6,294.3 / 6,368.9 ms) | **435.1** | 16,542 / 8,018 MiB |
+共通エンジンコードベースを単体 **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM)**、Linux ROCm、公式 Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`（`Q4_0`、MTP `0` 個、`--decode-graph`、`--greedy`）で実測。テストスイート: `ctest` **28/28 PASS**。
 
-### 2. 128K 長文プリフィルおよびデコード (`P=131,072`, `G=64`, `B=1`)
-- **条件**: `--concurrency 1 --context 131200 --prompt-tokens 131072 --generated-tokens 64 --ignore-eos --warmup 1 --repetitions 1 --greedy`。
-
-| モード | Cold プリフィル (tok/s / 秒) | Warm プリフィル (tok/s / 秒) | 128K 深度デコード (tok/s) | VRAM 使用 / 空き |
-|---|---:|---:|---:|---:|
-| **既定 (`skip0`)** | **2,400.6** (54.60 s) | **2,389.4** (54.86 s) | **130.0** | 16,906 / 7,654 MiB |
-| **超高速 (`G4_ULTRA_FAST=1`)** | **2,997.0** (43.73 s) | **2,987.9** (43.87 s) | **130.4** | 16,906 / 7,654 MiB |
-
-### 3. 20K 長文デコード (`既定 skip0`)
-- **条件**: `--ignore-eos --warmup 0 --repetitions 1 --greedy`、`P=1,024`。
-
-| 構成 | 総生成トークン | プリフィル (tok/s / 秒) | 合計デコード (tok/s / 所要時間) | VRAM 使用 / 空き |
-|---|---:|---:|---:|---:|
-| `B=1`, `G=20,000`, `--context 24576` | 20,000 tok | 4,502.0 (0.23 s) | **211.5 tok/s** (94.54 s) | 14,830 / 9,730 MiB |
-| `B=4`, `G=5,000 × 4`, `--context 8192` | 20,000 tok | 4,526.1 (0.90 s) | **503.4 tok/s** (39.73 s) | 15,918 / 8,642 MiB |
-
-### 4. 非グリーディ既定 vs グリーディ・デコード比較 (`B=1`, `P=1,024`, `G=128`)
-- **条件**: `--context 4096 --ignore-eos --warmup 1 --repetitions 5`、`--decode-graph`、既定 `skip0`。
-
-| サンプリングモード | Warm デコード中央値 (tok/s) | VRAM 使用 (`hipMemGetInfo`) | 追加 VRAM |
-|---|---:|---:|---:|
-| **既定 非グリーディ** (`temp=0.3, top_k=64, top_p=0.95, min_p=0.05`) | **223.0** | 14,422 MiB | **0 MiB** |
-| **グリーディ (`--greedy`)** | **223.9** | 14,422 MiB | — |
-
-### 5. VRAM 使用量およびコンテキスト容量 (`24,560 MiB` RX 7900 XTX)
-
-| 構成 | VRAM 使用 | VRAM 空き | 最適化前比の削減量 |
-|---|---:|---:|---:|
-| `B=1`, `C=16,384` | **14,662 MiB** | 9,898 MiB | -1,024 MiB |
-| `B=2`, `C=16,384` | **15,288 MiB** | 9,272 MiB | -1,034 MiB |
-| `B=4`, `C=16,384` | **16,542 MiB** | 8,018 MiB | -1,050 MiB |
-| `B=1`, `C=131,200` (128K) | **16,906 MiB** | 7,654 MiB | — |
-| `B=4`, `C=65,536` | **20,384 MiB** | 4,176 MiB | -1,048 MiB |
-| `B=4`, `C=118,528` (単一 24 GB 最大収容) | **24,384 MiB** | 176 MiB | +7,680 ctx/sess |
-
-### 6. プロンプト長別 TTFT 推移 (`B=1`, `G=1`, `--context 12000`, 5 回中央値)
-
-| プロンプト長 | 既定 (`skip0`) Cold / Warm | 超高速 (`G4_ULTRA_FAST=1`) Cold / Warm |
-|---:|---:|---:|
-| 128 tok | 63.5 ms / **56.1 ms** (2,280 tok/s) | 45.8 ms / **38.1 ms** (3,358 tok/s) |
-| 512 tok | 130.4 ms / **126.0 ms** (4,065 tok/s) | 84.6 ms / **79.7 ms** (6,426 tok/s) |
-| 1,024 tok | 223.7 ms / **223.7 ms** (4,578 tok/s) | 139.0 ms / **136.9 ms** (7,479 tok/s) |
-| 5,000 tok | 1,162.8 ms / **1,165.7 ms** (4,289 tok/s) | 727.9 ms / **732.4 ms** (6,827 tok/s) |
-| 10,000 tok | 2,361.2 ms / **2,373.0 ms** (4,214 tok/s) | 1,516.8 ms / **1,525.5 ms** (6,555 tok/s) |
-
-### 7. 10,000 トークン EN→KO モード別精度・速度比較 (`B=1`, `--greedy`, `01_tls_networking.txt`)
-- **条件**: `--context 16384 --chat-user --prompt-tokens 10000 --generated-tokens 64 --warmup 1 --repetitions 1 --greedy`。
-
-| モード | 10k Cold (tok/s / ms) | 10k Warm (tok/s / ms) | B=1 デコード (tok/s) | `MODE=0` 比 65 トークン一致 |
-|---|---:|---:|---:|---:|
-| Native `MODE=0` (`G4_FP16_PREFILL_FAST_WMMA=0`) | 1,884.9 (5,305 ms) | 1,882.3 (5,313 ms) | 213.3 | 基準 (65/65) |
-| **Native 既定 (`skip0`)** | **4,153.4 (2,408 ms)** | **4,146.7 (2,412 ms)** | **215.2** | **65/65 (完全一致)** |
-| **Native 超高速 (`G4_ULTRA_FAST=1`)** | **6,424.5 (1,557 ms)** | **6,399.7 (1,563 ms)** | **216.7** | **54/65** |
-
-### 8. K/V 独立 KV キャッシュ量子化ベンチマーク (`既定 skip0`、`--greedy`)
-- **10k EN→KO 精度・速度比較 (`B=1`, `P=10,000`, `G=64`, `C=16,384`, `01_tls_networking.txt`)**:
-
-| KV 形式 (`K / V`) | Warm プリフィル (tok/s) | Warm デコード (tok/s) | VRAM 使用 / 空き | `f16/f16` 比 65 トークン一致 |
-|---|---:|---:|---:|---:|
-| **`f16 / f16`** *(既定)* | 4,144.4 | **216.9** | 14,662 / 9,898 MiB | 基準 (65/65) |
-| **`f16 / q8_0`** | 4,131.8 | **175.3** | 14,512 / 10,048 MiB | **65/65 (完全一致)** |
-| **`q8_0 / q8_0`** | 4,150.2 | **174.8** | 14,366 / 10,194 MiB | 54/65 |
-| **`q8_0 / q4_0`** | 4,136.6 | **169.8** | 14,288 / 10,272 MiB | 53/65 |
-| **`q4_0 / q4_0`** | 4,138.5 | **170.9** | 14,212 / 10,348 MiB | 53/65 |
-
-- **単一 24 GB 高コンテキスト容量および 128K 深度 (`--ignore-eos`, `--warmup 1 --repetitions 1`, `--greedy`)**:
-
-| 構成 | プロンプト / 生成 | Warm プリフィル (tok/s) | Warm デコード (tok/s) | VRAM 使用 / 空き |
-|---|---|---:|---:|---:|
-| `B=1`, `C=262,144` (256K), `f16 / f16` | `P=1,024 / G=64` | 4,648.8 | **227.8** | **19,462 / 5,098 MiB** |
-| `B=2`, `C=262,144` (256K), `f16 / q8_0` | `P=1,024 / G=64` | 4,634.2 | **313.1** | **22,342 / 2,218 MiB** |
-| `B=2`, `C=262,144` (256K), `q8_0 / q8_0` | `P=1,024 / G=64` | 4,631.4 | **331.7** | **19,802 / 4,758 MiB** |
-| `B=4`, `C=200,000` (200K), `q8_0 / q8_0` | `P=1,024 / G=64` | 4,626.2 | **508.5** | **22,994 / 1,566 MiB** |
-| `B=4`, `C=200,000` (200K), `q8_0 / q4_0` | `P=1,024 / G=64` | 4,622.9 | **476.4** | **20,892 / 3,668 MiB** |
-| `B=4`, `C=262,144` (256K), `q8_0 / q4_0` | `P=1,024 / G=64` | 4,625.6 | **475.8** | **22,864 / 1,696 MiB** |
-| `B=4`, `C=262,144` (256K), `q4_0 / q4_0` | `P=1,024 / G=64` | 4,613.9 | **491.1** | **20,154 / 4,406 MiB** |
-| `B=1`, `C=131,200` (128K), `f16 / q8_0` | `P=131,072 / G=64` | 2,408.2 | **82.1** | **16,228 / 8,332 MiB** |
-| `B=1`, `C=131,200` (128K), `q8_0 / q8_0` | `P=131,072 / G=64` | 2,402.2 | **79.9** | **15,558 / 9,002 MiB** |
-
-- **デバイス Paged グローバル KV キャッシュ (`--paged-kv`, 64 トークンページ, `--decode-graph`, `--greedy`)**:
-
-| 構成 | 共有プール (ページ) | Warm プリフィル (tok/s) | Warm デコード (tok/s) | VRAM 使用 / 空き | 一致 / 条件 |
+| シナリオ | モード / KV 設定 | Warm プリフィル (tok/s) | Warm デコード (tok/s) | VRAM (使用 / 空き) | 一致 / 備考 |
 |---|---|---:|---:|---:|---|
-| `B=1`, `C=16,384`, `f16/f16`, `P=10,000` (連続) | — | 4,179.3 | **217.4** | 14,662 / 9,898 MiB | 基準 (`65/65`) |
-| `B=1`, `C=16,384`, `f16/f16`, `P=10,000` (`--paged-kv`) | 16,384 tok (256p) | 4,171.9 | **211.8** | 14,664 / 9,896 MiB | **65/65 (完全一致)** |
-| `B=4`, `C=262,144`, `f16/f16`, `--kv-pool-tokens 262144` | 262,144 tok (4,096p) | 4,661.6 | **524.0** | **20,384 / 4,176 MiB** | `P=1,024 / G=64` |
-| `B=4`, `C=262,144`, `f16/f16`, `--kv-pool-tokens auto` | 474,816 tok (7,419p) | 4,650.2 | **524.6** | **24,398 / 162 MiB** | `P=1,024 / G=64` |
-| `B=4`, `C=262,144`, `q8_0/q8_0`, `--kv-pool-tokens 524288` | 524,288 tok (8,192p) | 4,631.4 | **505.0** | **20,134 / 4,426 MiB** | `P=1,024 / G=64` |
+| `10K EN→KO` (`B=1`, `C=16K`) | 既定 (`skip0`), `f16/f16` | 4,131.7 | **214.4** | 14,662 / 9,898 MiB | `MODE=0` 比 **65/65** (5 回中央値) |
+| `10K EN→KO` (`B=4`, `C=16K`) | 既定 (`skip0`), `f16/f16` | 4,084.7 | **434.9** | 16,542 / 8,018 MiB | 5 回中央値 |
+| `10K EN→KO` (`B=1`, `C=16K`) | 超高速 (`skip3`), `f16/f16` | **6,298.0** | **214.8** | 14,662 / 9,898 MiB | `MODE=0` 比 54/65 (5 回中央値) |
+| `10K EN→KO` (`B=4`, `C=16K`) | 超高速 (`skip3`), `f16/f16` | **6,280.5** | **435.1** | 16,542 / 8,018 MiB | 5 回中央値 |
+| `10K EN→KO` (`B=1`, `C=16K`) | 既定, `f16/f16` + `--paged-kv` | 4,171.9 | **211.8** | 14,664 / 9,896 MiB | 連続キャッシュ比 **65/65** 完全一致 |
+| `10K EN→KO` (`B=1`, `C=16K`) | 既定, `f16/q8_0` | 4,131.8 | **175.3** | 14,512 / 10,048 MiB | `f16/f16` 比 **65/65** 完全一致 |
+| `128K 長文` (`B=1`, `P=131K`) | 既定 / 超高速, `f16/f16` | 2,389.4 / **2,987.9** | **130.0** / **130.4** | 16,906 / 7,654 MiB | 128K 深度デコード |
+| `20K 長文生成` (`B=1` / `B=4`) | 既定, `f16/f16` (`P=1K`) | 4,502.0 / 4,526.1 | **211.5** / **503.4** | 14,830 / 15,918 MiB | `G=20,000` / `G=5,000×4` |
+| `Paged プール` (`B=4`, `C=256K`) | `f16/f16`, `--kv-pool-tokens 262144` | 4,661.6 | **524.0** | 20,384 / 4,176 MiB | 4,096 ページ共有 (`P=1K / G=64`) |
+| `Paged プール` (`B=4`, `C=256K`) | `q8_0/q8_0`, `--kv-pool-tokens 524288` | 4,631.4 | **505.0** | 20,134 / 4,426 MiB | 8,192 ページ共有 (`P=1K / G=64`) |
+| `4 × 200K` (`B=4`, `C=200K`) | 既定, `q8_0/q8_0` | 4,626.2 | **508.5** | 22,994 / 1,566 MiB | 単一 GPU `4 × 200K` (`P=1K / G=64`) |
+| `非グリーディ` (`B=1`, `P=1K`) | 既定サンプラー vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | ステップ遅延 `0.4%` (`G=128`) |
 
-> **Linux ユーザー向け**: [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) ブランチをご覧ください。
+> **Linux ユーザー向け**: [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) ブランチおよび [GitHub Releases](https://github.com/ALV0118/Fail-Not/releases) をご覧ください。
