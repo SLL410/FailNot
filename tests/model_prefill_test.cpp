@@ -22,14 +22,16 @@ namespace {
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 template<class F>void rejects(F fn){bool caught=false;try{fn();}catch(const std::exception&){caught=true;}require(caught,"expected rejection");}
 uint64_t align256(uint64_t n){return (n+255)/256*256;}
-uint64_t prefill_activations(unsigned rows=128){
-    uint64_t result=0;
-    // All per-token activation regions, excluding vocabulary logits. IDs and upload
-    // arrays have the same four-byte element size as FP32 activations.
-    for(uint64_t n:{2816ull,2816ull,8192ull,2048ull,2048ull,8192ull,2816ull,2816ull,
-                   2112ull,2112ull,128ull,8ull,8ull*1408,8ull*704,8ull*2816,2816ull,8ull,1ull,1ull,1ull})
-        result+=align256(n*rows*4);
-    return result;
+uint64_t prefill_lane_aliased(uint64_t attention_bytes, unsigned rows=128){
+    auto sz=[&](uint64_t n){return align256(n*rows*4);};
+    // Persistent lane state (carried across layer phases).
+    uint64_t persistent=sz(2816)+sz(2816)+sz(128)+sz(8)+sz(8)+sz(1)+sz(1)+align256(uint64_t(rows)*768*4);
+    // Phase 1: Q, K, V, Att + max(attention workspace, Q4Blas workspace).
+    const uint64_t phase1=sz(8192)+sz(2048)+sz(2048)+sz(8192)+
+        std::max(align256(attention_bytes),uint64_t(g4::gpu::Q4Blas::workspace_bytes));
+    // Phase 2B: tmp, dense, moe + max(exgu+exdown, exdown+exact).
+    const uint64_t phase2=sz(2816)+sz(2816)+sz(2816)+sz(8ull*1408)+sz(8ull*2816);
+    return persistent+std::max(phase1,phase2);
 }
 void inspection(const g4::GgufReader& r){
     g4::ModelOptions o;
@@ -43,10 +45,8 @@ void inspection(const g4::GgufReader& r){
     a.N=128;a.start_position=o.context-128;a.kv_end=a.capacity=o.context;a.max_splits=64;
     const auto attention=g4::gpu::attention_prefill_workspace_bytes(a);
     require(attention==uint64_t(128)*16*64*514*4,"exact attention workspace");
-    // Each prompt row retains local/global sine and cosine tables (768 FP32 values).
-    const uint64_t rope_tables=align256(128ull*768*4);
     const uint64_t probability_bytes=uint64_t(o.context)*16*sizeof(float);
-    require(chunk.workspace_bytes-serial.workspace_bytes==g4::gpu::Q4Blas::workspace_bytes+prefill_activations()+rope_tables+align256(probability_bytes),"FP16 prefill workspace accounting");
+    require(chunk.workspace_bytes-serial.workspace_bytes==prefill_lane_aliased(probability_bytes),"FP16 prefill workspace accounting");
     g4::require_memory(chunk,chunk.total_bytes());
     rejects([&]{g4::require_memory(chunk,chunk.total_bytes()-1);});
     for(auto n:{0u,129u,UINT32_MAX}){o.prefill_chunk=n;rejects([&]{g4::inspect_model(r,o);});}
@@ -58,8 +58,7 @@ void inspection(const g4::GgufReader& r){
     o.prefill_backend=g4::PrefillBackend::sequential;
     const auto fast_serial=g4::inspect_model(r,o);
     const auto tail=g4::gpu::fast_attention_workspace_bytes(2,16,512,o.context);
-    require(tail>0 && fast.workspace_bytes-fast_serial.workspace_bytes>=
-        g4::gpu::Q4Blas::workspace_bytes+prefill_activations()+rope_tables+tail,
+    require(tail>0 && fast.workspace_bytes-fast_serial.workspace_bytes>=prefill_lane_aliased(tail),
         "fast attention omitted short final chunk workspace");
     o.fast_attention=false;
     o.prefill_backend=static_cast<g4::PrefillBackend>(99);rejects([&]{g4::inspect_model(r,o);});
@@ -67,13 +66,13 @@ void inspection(const g4::GgufReader& r){
     o.kv_format=g4::KvFormat::f32;rejects([&]{g4::inspect_model(r,o);});
     o.diagnostic_name="prefill-f32-memory";auto fp32=g4::inspect_model(r,o);
     require(fp32.kv_bytes==2*chunk.kv_bytes &&
-        fp32.workspace_bytes==chunk.workspace_bytes-align256(probability_bytes)+align256(attention),
+        fp32.workspace_bytes-serial.workspace_bytes==prefill_lane_aliased(attention),
         "FP32 diagnostic accounting");
     // A short context clamps both cache capacities rather than charging a full ring.
     o.context=32;o.sessions=1;const auto short_chunk=g4::inspect_model(r,o);
     o.prefill_backend=g4::PrefillBackend::sequential;const auto short_serial=g4::inspect_model(r,o);
     require(short_chunk.kv_bytes==short_serial.kv_bytes,"short ring clamp");
-    std::cout<<"prefill_memory_preflight PASS activation_bytes="<<prefill_activations()
+    std::cout<<"prefill_memory_preflight PASS aliased_f16_lane="<<prefill_lane_aliased(probability_bytes)
              <<" attention_bytes="<<attention<<" blas_bytes="<<g4::gpu::Q4Blas::workspace_bytes<<std::endl;
 }
 float difference(const std::vector<float>& expected,const std::vector<float>& actual){

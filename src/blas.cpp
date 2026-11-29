@@ -52,6 +52,7 @@ bool overlaps(const void* a, size_t na, const void* b, size_t nb) {
 }
 struct Q4Blas::LtState {
     hipblasLtHandle_t handle=nullptr;
+    bool owns_handle=true;
     struct Plan {
         hipblasLtMatmulDesc_t op=nullptr;
         hipblasLtMatrixLayout_t a=nullptr,b=nullptr,c=nullptr;
@@ -120,10 +121,16 @@ struct Q4Blas::LtState {
         return *pair_queue;
     }
     static void check(hipblasStatus_t s){if(s!=HIPBLAS_STATUS_SUCCESS)throw std::runtime_error("hipBLASLt status="+std::to_string(s));}
-    explicit LtState(int device) {
+    explicit LtState(int device, hipblasLtHandle_t shared_handle = nullptr) {
         max_k_slice_=parse_k_slice_env("G4_BLAS_K_SLICE",default_max_k_slice);
         max_k_slice_large_=parse_k_slice_env("G4_BLAS_K_SLICE_LARGE",max_k_slice_);
-        check(hipblasLtCreate(&handle));
+        if (shared_handle) {
+            handle = shared_handle;
+            owns_handle = false;
+        } else {
+            check(hipblasLtCreate(&handle));
+            owns_handle = true;
+        }
         // The selected solution's accumulation order and performance were
         // validated on this architecture and hipBLASLt build.
         hipDeviceProp_t properties{};
@@ -153,7 +160,7 @@ struct Q4Blas::LtState {
             }
         }
     }
-    ~LtState(){ordered_f32_plans.clear();dense_plans.clear();plans.clear();if(handle)hipblasLtDestroy(handle);}
+    ~LtState(){ordered_f32_plans.clear();dense_plans.clear();plans.clear();if(owns_handle && handle)hipblasLtDestroy(handle);}
     static std::unique_ptr<Plan> describe_f32(int M,int N,int K,int ldc) {
         auto p=std::make_unique<Plan>();
         check(hipblasLtMatmulDescCreate(&p->op,HIPBLAS_COMPUTE_32F,HIP_R_32F));
@@ -306,20 +313,25 @@ struct Q4Blas::LtState {
         return found==dense_plans.end()?nullptr:found->second.get();
     }
 };
-Q4Blas::Q4Blas(size_t target_tile_rows) : target_rows_(target_tile_rows) {
+Q4Blas::Q4Blas(size_t target_tile_rows, void* external_workspace, size_t external_workspace_bytes,
+               void* shared_lt_handle, bool skip_warmup)
+    : owns_scratch_(external_workspace == nullptr), skip_warmup_(skip_warmup), target_rows_(target_tile_rows) {
     if (!target_rows_) throw std::invalid_argument("Q4Blas zero target rows");
+    if (external_workspace) {
+        if ((reinterpret_cast<uintptr_t>(external_workspace) % 256) != 0 ||
+            external_workspace_bytes < workspace_bytes)
+            throw std::invalid_argument("Q4Blas invalid external workspace");
+    }
     hip_check(hipGetDevice(&device_));
     try {
-        blas_check(rocblas_create_handle(&handle_));
-        hip_check(hipMalloc(&scratch_, workspace_bytes));
-        blas_check(rocblas_set_workspace(handle_, static_cast<unsigned char*>(scratch_)+tile_bytes, blas_bytes));
-        blas_check(rocblas_set_pointer_mode(handle_, rocblas_pointer_mode_host));
-        blas_check(rocblas_set_atomics_mode(handle_, rocblas_atomics_not_allowed));
-        blas_check(rocblas_set_math_mode(handle_, rocblas_default_math));
-        lt_=std::make_unique<LtState>(device_);
+        if (external_workspace) {
+            scratch_ = external_workspace;
+        } else {
+            hip_check(hipMalloc(&scratch_, workspace_bytes));
+        }
+        lt_=std::make_unique<LtState>(device_, static_cast<hipblasLtHandle_t>(shared_lt_handle));
         if(lt_->dense_512_supported && lt_->has_dense_algo_ && target_rows_==4096) {
             constexpr size_t full_tile_blas_bytes=4ull<<20;
-            auto& queue=lt_->pair_stream();
             auto prebuild=[&](size_t M,size_t N,size_t K,size_t lt_bytes) {
                 const size_t main_k=lt_->k_slice_step(K);
                 const size_t tail_k=K>main_k ? K%main_k : 0;
@@ -337,44 +349,67 @@ Q4Blas::Q4Blas(size_t target_tile_rows) : target_rows_(target_tile_rows) {
             prebuild(2816,512,2112,blas_bytes);
             prebuild(2816,512,4096,blas_bytes);
             prebuild(2816,512,8192,full_tile_blas_bytes);
-            if(auto* warm=lt_->dense_plan(1024,512,lt_->k_slice_step(2816),2816,blas_bytes)) {
-                auto* base=static_cast<unsigned char*>(scratch_);
-                hip_check(hipMemsetAsync(base,0,12ull<<20,queue.stream));
-                auto* warm_status=reinterpret_cast<uint32_t*>(base+(11ull<<20));
-                split_blas_input(reinterpret_cast<const float*>(base),base+1024,base+2048,32,warm_status,queue.stream);
-                dequant_q4_half_pairs(base,base+4096,32,warm_status,queue.stream);
-                dequant_q4_half_pair_group(base,base+64,base+8192,32,warm_status,queue.stream);
-                lt_->run(*warm,base,base+(6ull<<20),reinterpret_cast<float*>(base+(9ull<<20)),
-                         1.f,0.f,base+tile_bytes,blas_bytes,queue.stream);
-                if(lt_->has_ordered_f32_algo_) {
-                    for(int n:{512,1024}) {
-                        (void)lt_->ordered_f32_plan(2048,n,2816,2048);
-                        (void)lt_->ordered_f32_plan(2112,n,2816,2112);
-                        (void)lt_->ordered_f32_plan(2816,n,2112,2816);
-                        (void)lt_->ordered_f32_plan(2816,n,4096,2816);
-                        (void)lt_->ordered_f32_plan(4096,n,2816,4096);
-                        (void)lt_->ordered_f32_plan(4096,n,2816,8192);
-                        (void)lt_->ordered_f32_plan(2048,n,8192,2816);
-                        (void)lt_->ordered_f32_plan(768,n,8192,2816);
-                    }
-                    if(auto* warm_f32=lt_->ordered_f32_plan(2048,512,2816,2048)) {
-                        dequant_q4_f32_fast(base,reinterpret_cast<float*>(base+(1ull<<20)),64,64,warm_status,queue.stream);
-                        lt_->run(*warm_f32,base,base+(24ull<<20),reinterpret_cast<float*>(base+(32ull<<20)),
-                                 1.f,0.f,nullptr,0,queue.stream);
-                    }
+            if(lt_->has_ordered_f32_algo_) {
+                for(int n:{512,1024}) {
+                    (void)lt_->ordered_f32_plan(2048,n,2816,2048);
+                    (void)lt_->ordered_f32_plan(2112,n,2816,2112);
+                    (void)lt_->ordered_f32_plan(2816,n,2112,2816);
+                    (void)lt_->ordered_f32_plan(2816,n,4096,2816);
+                    (void)lt_->ordered_f32_plan(4096,n,2816,4096);
+                    (void)lt_->ordered_f32_plan(4096,n,2816,8192);
+                    (void)lt_->ordered_f32_plan(2048,n,8192,2816);
+                    (void)lt_->ordered_f32_plan(768,n,8192,2816);
                 }
-                hip_check(hipStreamSynchronize(queue.stream));
+            }
+            if(!skip_warmup_) {
+                auto& queue=lt_->pair_stream();
+                if(auto* warm=lt_->dense_plan(1024,512,lt_->k_slice_step(2816),2816,blas_bytes)) {
+                    auto* base=static_cast<unsigned char*>(scratch_);
+                    hip_check(hipMemsetAsync(base,0,12ull<<20,queue.stream));
+                    auto* warm_status=reinterpret_cast<uint32_t*>(base+(11ull<<20));
+                    split_blas_input(reinterpret_cast<const float*>(base),base+1024,base+2048,32,warm_status,queue.stream);
+                    dequant_q4_half_pairs(base,base+4096,32,warm_status,queue.stream);
+                    dequant_q4_half_pair_group(base,base+64,base+8192,32,warm_status,queue.stream);
+                    lt_->run(*warm,base,base+(6ull<<20),reinterpret_cast<float*>(base+(9ull<<20)),
+                             1.f,0.f,base+tile_bytes,blas_bytes,queue.stream);
+                    if(lt_->has_ordered_f32_algo_) {
+                        if(auto* warm_f32=lt_->ordered_f32_plan(2048,512,2816,2048)) {
+                            dequant_q4_f32_fast(base,reinterpret_cast<float*>(base+(1ull<<20)),64,64,warm_status,queue.stream);
+                            lt_->run(*warm_f32,base,base+(24ull<<20),reinterpret_cast<float*>(base+(32ull<<20)),
+                                     1.f,0.f,nullptr,0,queue.stream);
+                        }
+                    }
+                    hip_check(hipStreamSynchronize(queue.stream));
+                }
             }
         }
     } catch (...) {
         if (handle_) (void)rocblas_destroy_handle(handle_);
-        if (scratch_) (void)hipFree(scratch_);
+        if (owns_scratch_ && scratch_) (void)hipFree(scratch_);
         throw;
     }
 }
 Q4Blas::~Q4Blas() noexcept {
     if (handle_) (void)rocblas_destroy_handle(handle_);
-    if (scratch_) (void)hipFree(scratch_);
+    if (owns_scratch_ && scratch_) (void)hipFree(scratch_);
+}
+void* Q4Blas::lt_handle() const noexcept {
+    return lt_ ? static_cast<void*>(lt_->handle) : nullptr;
+}
+void Q4Blas::ensure_rocblas() {
+    if (handle_) return;
+    blas_check(rocblas_create_handle(&handle_));
+    try {
+        blas_check(rocblas_set_workspace(handle_, static_cast<unsigned char*>(scratch_)+tile_bytes, blas_bytes));
+        blas_check(rocblas_set_pointer_mode(handle_, rocblas_pointer_mode_host));
+        blas_check(rocblas_set_atomics_mode(handle_, rocblas_atomics_not_allowed));
+        blas_check(rocblas_set_math_mode(handle_, rocblas_default_math));
+        if (bound_) blas_check(rocblas_set_stream(handle_, stream_));
+    } catch (...) {
+        (void)rocblas_destroy_handle(handle_);
+        handle_ = nullptr;
+        throw;
+    }
 }
 void Q4Blas::set_fast_mode(bool single_k, bool skip_lo) {
     if (!lt_) return;
@@ -404,12 +439,14 @@ void Q4Blas::set_fast_mode(bool single_k, bool skip_lo) {
                 prebuild(2816, n, 4096, blas_bytes);
                 prebuild(2816, n, 8192, full_tile_blas_bytes);
             }
-            if (auto* warm = lt_->dense_plan(1024, 1024, lt_->k_slice_step(2816), 2816, blas_bytes)) {
-                auto& queue = lt_->pair_stream();
-                auto* base = static_cast<unsigned char*>(scratch_);
-                lt_->run(*warm, base, base + (6ull << 20), reinterpret_cast<float*>(base + (12ull << 20)),
-                         1.f, 0.f, base + tile_bytes, blas_bytes, queue.stream);
-                hip_check(hipStreamSynchronize(queue.stream));
+            if (!skip_warmup_) {
+                if (auto* warm = lt_->dense_plan(1024, 1024, lt_->k_slice_step(2816), 2816, blas_bytes)) {
+                    auto& queue = lt_->pair_stream();
+                    auto* base = static_cast<unsigned char*>(scratch_);
+                    lt_->run(*warm, base, base + (6ull << 20), reinterpret_cast<float*>(base + (12ull << 20)),
+                             1.f, 0.f, base + tile_bytes, blas_bytes, queue.stream);
+                    hip_check(hipStreamSynchronize(queue.stream));
+                }
             }
         }
     }
@@ -420,7 +457,8 @@ void Q4Blas::bind_half_stream(hipStream_t stream) {
     if(device!=device_)throw std::invalid_argument("Q4Blas device changed");
     hipStreamCaptureStatus capture;hip_check(hipStreamIsCapturing(stream,&capture));
     if(capture!=hipStreamCaptureStatusNone)throw std::invalid_argument("Q4Blas capture unsupported");
-    blas_check(rocblas_set_stream(handle_,stream));stream_=stream;bound_=true;
+    if(handle_)blas_check(rocblas_set_stream(handle_,stream));
+    stream_=stream;bound_=true;
 }
 void Q4Blas::enqueue_half(const void* w,const float* x,float* y,size_t N,size_t M,size_t K,
                           uint32_t* status,hipStream_t stream){
@@ -692,6 +730,7 @@ void Q4Blas::enqueue(const void* w, const float* x, float* y,
     hipStreamCaptureStatus capture;
     hip_check(hipStreamIsCapturing(stream,&capture));
     if (capture!=hipStreamCaptureStatusNone) throw std::invalid_argument("Q4Blas capture unsupported");
+    ensure_rocblas();
     blas_check(rocblas_set_stream(handle_,stream));
     stream_=stream; bound_=true;
     const float alpha=1.0f, beta=0.0f;
