@@ -6,8 +6,8 @@ Native Windows x64 HIP port and self-contained portable ZIP packager for **Gemma
 
 - **Pure Autoregressive & Native Contract**: Zero drafting (`draft_enabled: false`, `0` MTP tensors), full 30 layers (25 local 1024-token sliding-window rings + 5 global full-attention layers), all 128 routed experts (`top-8`), original `Q4_0` weights, FP32 norm/RoPE/softmax/accumulation, no CPU offload or context truncation.
 - **Device Paged Global KV Cache & Independent K/V Quantization**: Optional 64-token shared paged global KV pool (`--paged-kv`, `--kv-pool-tokens <N|auto>`) dynamically shares global KV capacity across sessions with instant reclamation on `reset()`, alongside independent `--kv-k-format` / `--kv-v-format` (`f16`, `q8_0`, `q4_0`) up to **256K** context.
-- **Zero-Overhead GPU Sampler**: 100% GPU-side top-K / min-P / top-P / temperature sampler (`--decode-graph` capture-safe, `0 B` extra VRAM) enabled by default, with deterministic `--greedy` opt-in.
-- **Windows Port Highlights**: Win32 memory-mapped GGUF loader (>15 GB support), built-in C++20 SHA-256, and self-contained ZIP packager (`scripts/build_windows_portable.ps1`) bundling executables, HIP/rocBLAS/hipBLASLt DLLs, Tensile kernel tables, and batch launchers. Prebuilt releases are published on [GitHub Releases](https://github.com/ALV0118/Fail-Not/releases).
+- **OpenAI HTTP/SSE Server, Thinking Control & Tool Calling**: Built-in `g4_server.exe` (default `http://127.0.0.1:8080`) with `/v1/chat/completions` (SSE streaming), `/v1/completions`, `/v1/models`, `/health`, continuous 4-session batching, Thinking ON/OFF (`--thinking`, `enable_thinking`) with `reasoning_content` separation and `--thinking-budget <N>` force-close, Gemma 4 tool calling (`tools` / `tool_calls`), and GPU repeat/presence/frequency penalties.
+- **Windows Port Highlights**: Win32 memory-mapped GGUF loader (>15 GB support), built-in C++20 SHA-256, and self-contained local ZIP packager (`scripts/build_windows_portable.ps1`) bundling executables, HIP/rocBLAS/hipBLASLt DLLs, Tensile kernel tables, and batch launchers.
 
 ---
 
@@ -28,15 +28,15 @@ Outputs: `dist\gemma4-26b-a4b-win64-portable\` and `dist\gemma4-26b-a4b-win64-po
 
 ### Run Portable Bundle
 ```bat
-:: Default mode (skip0 + non-greedy GPU sampling)
+:: Start OpenAI-compatible HTTP/SSE server (default http://127.0.0.1:8080, 4-session paged KV)
+serve_gemma4.bat C:\path\to\model.gguf ^
+  --host 127.0.0.1 --port 8080 --sessions 4 --context 262144 ^
+  --paged-kv --kv-pool-tokens 262144
+
+:: One-shot CLI inference (supports --thinking, --thinking-budget N, --system, --tools-json)
 run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Translate into Korean: The meeting starts at nine tomorrow morning."
-
-:: 4-session shared paged global KV pool (256K FP16 desktop-safe, or --kv-pool-tokens auto)
-run_gemma4.bat C:\path\to\model.gguf ^
-  --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144 ^
-  --diagnostic run --chat --max-output 256 --text "Hello"
 
 :: Benchmark
 bench_gemma4.bat C:\path\to\model.gguf --greedy
@@ -44,7 +44,8 @@ bench_gemma4.bat C:\path\to\model.gguf --greedy
 
 ### Key Runtime Modes
 - **Prefill**: Default `skip0` (exact 2-pass FP16 WMMA) | `set G4_ULTRA_FAST=1` (`skip3`, 1.5× faster) | `set G4_FP16_PREFILL_FAST_WMMA=0` (0-bit exact FP32)
-- **Sampling**: Default non-greedy (`--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`) | `--greedy` (deterministic argmax)
+- **Thinking & Tools**: `--thinking` / `--no-thinking` (default off; API `chat_template_kwargs.enable_thinking`), `--thinking-budget <N>` (force-closes `<channel|>` after N reasoning tokens), `--system <text>`, OpenAI `tools` / `tool_calls`
+- **Sampling**: `g4_server.exe` uses official Gemma 4 defaults (`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`); supports `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--stop`, `--greedy`
 - **KV Cache**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -66,7 +67,7 @@ On Windows desktop (DWM + browser sharing the GPU), keep at least `3–4 GiB` fr
 
 ## Representative Benchmarks (Reference — Measured on Linux)
 
-Measured on standalone **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM)** running Linux ROCm on the shared engine codebase with official Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`Q4_0`, `0` MTP tensors, `--decode-graph`, `--greedy`). Test suite: `ctest` **28/28 PASS**.
+Measured on standalone **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM)** running Linux ROCm on the shared engine codebase with official Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`Q4_0`, `0` MTP tensors, `--decode-graph`, `--greedy`). Test suite: `ctest` **30/30 PASS**.
 
 | Scenario | Mode / KV Config | Warm Prefill (tok/s) | Warm Decode (tok/s) | VRAM (Used / Free) | Parity / Notes |
 |---|---|---:|---:|---:|---|

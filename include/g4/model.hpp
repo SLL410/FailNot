@@ -18,6 +18,14 @@ struct SamplingOptions {
     float top_p = 0.95f;
     float min_p = 0.05f;
     uint64_t seed = 42;
+    float repeat_penalty = 1.0f;    // >1.0 penalizes repeated tokens in the recent window.
+    float presence_penalty = 0.0f;  // OpenAI presence_penalty in [-2.0, 2.0].
+    float frequency_penalty = 0.0f; // OpenAI frequency_penalty in [-2.0, 2.0].
+    uint32_t repeat_last_n = 64;    // Recent token window for penalties (capped at 512 unique tokens on device).
+    bool is_greedy() const noexcept { return greedy || temperature <= 0.f || top_k == 1; }
+    bool has_penalties() const noexcept {
+        return repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
+    }
 };
 struct ModelOptions {
     uint32_t context = 200000;
@@ -98,6 +106,9 @@ public:
         std::vector<uint32_t> session_pages;
     };
     PagedKvStats paged_kv_stats() const;
+    void set_sampling(const SamplingOptions& sampling);
+    void set_session_sampling(uint32_t session, const SamplingOptions& sampling);
+    SamplingOptions session_sampling(uint32_t session) const;
     void reset(uint32_t session);
     // Number of successfully consumed tokens, excluding an unconsumed successor.
     uint32_t position(uint32_t session) const;

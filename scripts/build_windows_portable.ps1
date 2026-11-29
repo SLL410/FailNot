@@ -55,14 +55,14 @@ Write-Host "Configuring CMake in $BuildPath (HIP arch: $HipArch)..."
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
 Write-Host "Building portable executables..."
-& cmake --build $BuildPath --target g4_infer g4_engine_bench g4_inspect g4_device_probe -j
+& cmake --build $BuildPath --target g4_infer g4_server g4_engine_bench g4_inspect g4_device_probe -j
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
 
 if (Test-Path $DistPath) { Remove-Item -Recurse -Force $DistPath }
 New-Item -ItemType Directory -Force -Path $DistPath | Out-Null
 
 # 1. Copy compiled executables
-foreach ($exe in @("g4_infer.exe", "g4_engine_bench.exe", "g4_inspect.exe", "g4_device_probe.exe")) {
+foreach ($exe in @("g4_infer.exe", "g4_server.exe", "g4_engine_bench.exe", "g4_inspect.exe", "g4_device_probe.exe")) {
     $src = Join-Path $BuildPath $exe
     if (Test-Path $src) { Copy-Item $src $DistPath -Force }
 }
@@ -101,6 +101,7 @@ foreach ($libRel in @("bin\rocblas\library", "bin\hipblaslt\library", "lib\rocbl
 
 # 4. Copy portable launchers and docs
 Copy-Item (Join-Path $RepoRoot "scripts\run_gemma4.bat") $DistPath -Force
+Copy-Item (Join-Path $RepoRoot "scripts\serve_gemma4.bat") $DistPath -Force
 Copy-Item (Join-Path $RepoRoot "scripts\bench_gemma4.bat") $DistPath -Force
 foreach ($doc in @("README.md", "README.ko.md", "README.ja.md", "README.zh-CN.md")) {
     $srcDoc = Join-Path $RepoRoot $doc
