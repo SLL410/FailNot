@@ -7,8 +7,7 @@
 namespace g4::gpu {
 // Explicit Model prefill adapters: native FP32 rocBLAS SGEMM and hipBLASLt.
 // Q4_0: 32 values / 18 bytes, little-endian FP16 scale.
-// Original adapter; installed rocBLAS 5.8.0.d8756483 (MIT), no vendored code.
-// Header revision: d8756483d66d58e7eac956decdc3abbfeb4b05fd.
+// Original adapter; uses installed rocBLAS/hipBLASLt (MIT), no vendored code.
 class Q4Blas {
 public:
     static constexpr size_t tile_bytes = 48ull << 20;
@@ -43,8 +42,8 @@ public:
                          uint32_t* device_status = nullptr);
     // Exact FP16-representable checkpoint weights; FP32 input is decomposed
     // into high/low halves with bounded-K FP32 accumulation on the high half
-    // to prevent chained gfx1100 WMMA RTZ drift, plus the scaled low residual.
-    // Validated gfx1100 shapes reuse full-width tiles in the same workspace.
+    // to prevent chained WMMA RTZ drift, plus the scaled low residual.
+    // Supported dense shapes reuse full-width tiles in the same workspace.
     // Any non-exact weight or nonfinite input ORs an error into device_status.
     // Caller clears and checks device_status; it is a disjoint aligned uint32.
     // Same buffer/stream/device lifetime rules as enqueue; N<=512, K<=8192.
@@ -70,6 +69,7 @@ public:
     void set_fast_mode(bool single_k, bool skip_lo);
 private:
     void bind_half_stream(hipStream_t stream);
+    void ensure_dense_algo(hipStream_t stream);
     void ensure_rocblas();
     struct LtState;
     std::unique_ptr<LtState> lt_;

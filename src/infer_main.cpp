@@ -176,14 +176,14 @@ int main(int argc, char** argv) {
         const std::string prefill_backend = options.prefill_backend == g4::PrefillBackend::ggml ? "ggml" :
                                             options.prefill_backend == g4::PrefillBackend::wmma ? "wmma" :
                                             options.prefill_backend == g4::PrefillBackend::rocblas ? "rocblas" : "sequential";
-        g4::GgufReader reader(path);
+        auto reader = std::make_unique<g4::GgufReader>(path);
         if (kv_pool_auto) {
             size_t free_bytes = 0, total_bytes = 0;
             const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
             if (err != hipSuccess) throw std::runtime_error(std::string("hipMemGetInfo failed: ") + hipGetErrorString(err));
-            options.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(reader, options, free_bytes);
+            options.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(*reader, options, free_bytes);
         }
-        auto plan = g4::inspect_model(reader, options);
+        auto plan = g4::inspect_model(*reader, options);
         std::cout << "{\"kind\":\"inspection\",\"weight_bytes\":" << plan.weight_bytes
                   << ",\"kv_bytes\":" << plan.kv_bytes << ",\"workspace_bytes\":" << plan.workspace_bytes
                   << ",\"required_bytes\":" << plan.total_bytes() << ",\"context\":" << options.context
@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
         if (text_given && !tokens.empty()) throw std::invalid_argument("choose --tokens or --text");
         std::unique_ptr<g4::Tokenizer> tokenizer;
         if (text_given) {
-            tokenizer = std::make_unique<g4::Tokenizer>(reader);
+            tokenizer = std::make_unique<g4::Tokenizer>(*reader);
             std::vector<g4::TokenId> encoded;
             if (chat) {
                 if (!enable_thinking && system_text.empty() && tools_json_path.empty()) {
@@ -223,7 +223,10 @@ int main(int argc, char** argv) {
         }
         g4::validate_request(options.context, tokens, (!options.dump_dir.empty() || !dump_prefix.empty()) ? 0 : output);
         g4::gpu::set_linear_backend(backend);
-        g4::Model model(reader, options);
+        g4::Model model(*reader, options);
+        // Release the GGUF file mapping immediately after Tokenizer and Model
+        // construction so mapped pages do not remain pinned in host RAM.
+        reader.reset();
         std::cout << "{\"kind\":\"backend_dispatch\",\"backend\":" << json_string(g4::gpu::linear_backend_name())
                   << ",\"kv_format\":" << json_string(kv_format)
                   << ",\"prefill_backend\":" << json_string(prefill_backend)

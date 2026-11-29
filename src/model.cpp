@@ -120,7 +120,7 @@ gpu::BlasAttentionConfig blas_attention_config(const ModelOptions& o) {
     if(fast_wmma) {
         c.online_softmax=true;
         if(c.max_queries>=64 && env_flag("G4_GLOBAL_ATTN_WMMA",true) && env_flag("G4_LOCAL_ATTN_WMMA",true)) {
-            c.blas_workspace_bytes=256;
+            c.blas_workspace_bytes=4ull<<20;
         }
     }
     return c;

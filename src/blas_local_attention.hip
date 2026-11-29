@@ -7,10 +7,12 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 // Original project code adapted from the local global-attention candidate:
@@ -544,6 +546,140 @@ bool local_wmma_enabled() {
 } // namespace
 
 namespace detail {
+namespace {
+struct LocalLtAlgoEntry {
+    hipblasLtMatmulAlgo_t qk_algo{};
+    hipblasLtMatmulAlgo_t pv_algo{};
+    bool has_qk = false;
+    bool has_pv = false;
+};
+struct LocalLtAlgoCache {
+    std::mutex mu;
+    std::map<std::pair<hipblasLtHandle_t, int>, LocalLtAlgoEntry> entries;
+};
+LocalLtAlgoCache& local_lt_algo_cache() {
+    static LocalLtAlgoCache cache;
+    return cache;
+}
+bool discover_local_algo(hipblasLtHandle_t handle, int kind,
+                         int M, int N, int K, int lda, int ldb, int ldc,
+                         int64_t stride_a, int64_t stride_b, int64_t stride_c,
+                         const void* ptr_a, const void* ptr_b, void* ptr_c,
+                         void* blas_ws, size_t max_ws, hipStream_t stream,
+                         hipblasLtMatmulAlgo_t& out_algo) {
+    hipblasLtMatmulDesc_t op = nullptr;
+    hipblasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    hipblasLtMatmulPreference_t pref = nullptr;
+    struct Guard {
+        hipblasLtMatmulDesc_t& op;
+        hipblasLtMatrixLayout_t &la, &lb, &lc;
+        hipblasLtMatmulPreference_t& pref;
+        hipEvent_t ev0 = nullptr, ev1 = nullptr;
+        ~Guard() {
+            if (ev0) (void)hipEventDestroy(ev0);
+            if (ev1) (void)hipEventDestroy(ev1);
+            if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);
+            if (lc) (void)hipblasLtMatrixLayoutDestroy(lc);
+            if (lb) (void)hipblasLtMatrixLayoutDestroy(lb);
+            if (la) (void)hipblasLtMatrixLayoutDestroy(la);
+            if (op) (void)hipblasLtMatmulDescDestroy(op);
+        }
+    } guard{op, la, lb, lc, pref};
+
+    if (hipblasLtMatmulDescCreate(&op, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS)
+        return false;
+    const hipblasOperation_t ta = (kind == 0) ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+    const hipblasOperation_t tb = HIPBLAS_OP_N;
+    hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+    hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+    const int a_r = (kind == 0) ? K : M, a_c = (kind == 0) ? M : K;
+    if (hipblasLtMatrixLayoutCreate(&la, HIP_R_16F, a_r, a_c, lda) != HIPBLAS_STATUS_SUCCESS ||
+        hipblasLtMatrixLayoutCreate(&lb, HIP_R_16F, K, N, ldb) != HIPBLAS_STATUS_SUCCESS ||
+        hipblasLtMatrixLayoutCreate(&lc, HIP_R_32F, M, N, ldc) != HIPBLAS_STATUS_SUCCESS)
+        return false;
+    const int batch = KH;
+    hipblasLtMatrixLayoutSetAttribute(la, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
+    hipblasLtMatrixLayoutSetAttribute(lb, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
+    hipblasLtMatrixLayoutSetAttribute(lc, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
+    hipblasLtMatrixLayoutSetAttribute(la, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_a, sizeof(stride_a));
+    hipblasLtMatrixLayoutSetAttribute(lb, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_b, sizeof(stride_b));
+    hipblasLtMatrixLayoutSetAttribute(lc, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_c, sizeof(stride_c));
+
+    if (hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS)
+        return false;
+    hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+    hipblasLtMatmulHeuristicResult_t hres[16]{};
+    int hcnt = 0;
+    if (hipblasLtMatmulAlgoGetHeuristic(handle, op, la, lb, lc, lc, pref, 16, hres, &hcnt) != HIPBLAS_STATUS_SUCCESS || hcnt <= 0)
+        return false;
+
+    const float one = 1.f, zero = 0.f;
+    std::vector<hipblasLtMatmulAlgo_t> cands;
+    cands.reserve(size_t(hcnt));
+    for (int i = 0; i < hcnt; ++i) {
+        if (hres[i].state != HIPBLAS_STATUS_SUCCESS || hres[i].workspaceSize > max_ws) continue;
+        size_t req = 0;
+        if (hipblaslt_ext::matmulIsAlgoSupported(handle, op, &one, la, lb, &zero, lc, lc, hres[i].algo, req) == HIPBLAS_STATUS_SUCCESS &&
+            std::max(req, hres[i].workspaceSize) <= max_ws) {
+            cands.push_back(hres[i].algo);
+        }
+    }
+    if (cands.empty()) return false;
+    if (cands.size() == 1 || !ptr_a || !ptr_b || !ptr_c) {
+        out_algo = cands.front();
+        return true;
+    }
+    if (hipEventCreate(&guard.ev0) != hipSuccess || hipEventCreate(&guard.ev1) != hipSuccess) {
+        (void)hipGetLastError();
+        out_algo = cands.front();
+        return true;
+    }
+
+    float best_ms = std::numeric_limits<float>::infinity();
+    bool found = false;
+    for (const auto& cand : cands) {
+        // 1 warmup + 2 timed trials on the preallocated scratch buffers.
+        if (hipblasLtMatmul(handle, op, &one, ptr_a, la, ptr_b, lb, &zero, ptr_c, lc, ptr_c, lc,
+                            &cand, blas_ws, max_ws, stream) != HIPBLAS_STATUS_SUCCESS) {
+            (void)hipGetLastError();
+            continue;
+        }
+        if (hipEventRecord(guard.ev0, stream) != hipSuccess) {
+            (void)hipGetLastError();
+            continue;
+        }
+        bool ok = true;
+        for (int rep = 0; rep < 2; ++rep) {
+            if (hipblasLtMatmul(handle, op, &one, ptr_a, la, ptr_b, lb, &zero, ptr_c, lc, ptr_c, lc,
+                                &cand, blas_ws, max_ws, stream) != HIPBLAS_STATUS_SUCCESS) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok || hipEventRecord(guard.ev1, stream) != hipSuccess ||
+            hipEventSynchronize(guard.ev1) != hipSuccess || hipGetLastError() != hipSuccess) {
+            (void)hipGetLastError();
+            continue;
+        }
+        float ms = 0.f;
+        if (hipEventElapsedTime(&ms, guard.ev0, guard.ev1) != hipSuccess || !(ms >= 0.f)) {
+            (void)hipGetLastError();
+            continue;
+        }
+        if (ms < best_ms) {
+            best_ms = ms;
+            out_algo = cand;
+            found = true;
+        }
+    }
+    if (!found) {
+        out_algo = cands.front();
+        found = true;
+    }
+    return found;
+}
+} // namespace
+
 struct LocalLtState {
     struct LtPlan {
         hipblasLtMatmulDesc_t op = nullptr;
@@ -559,13 +695,16 @@ struct LocalLtState {
     };
     using Key = std::tuple<int, int, int, int, int, int, int>;
     hipblasLtHandle_t handle = nullptr;
+    int device = -1;
     bool owns_handle = true;
     hipblasLtMatmulAlgo_t qk_algo{}, pv_algo{};
     bool has_qk = false, has_pv = false;
+    bool discovered = false;
     size_t max_ws = 0;
     std::map<Key, std::unique_ptr<LtPlan>> plans;
 
     explicit LocalLtState(size_t blas_ws_bytes, hipblasLtHandle_t shared_handle = nullptr) : max_ws(blas_ws_bytes) {
+        (void)hipGetDevice(&device);
         if (shared_handle) {
             handle = shared_handle;
             owns_handle = false;
@@ -573,20 +712,90 @@ struct LocalLtState {
             if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) { handle = nullptr; return; }
             owns_handle = true;
         }
-        std::vector<int> qk_idx{1982}, pv_idx{1969};
-        std::vector<hipblasLtMatmulHeuristicResult_t> qk_sol, pv_sol;
-        if (hipblaslt_ext::getAlgosFromIndex(handle, qk_idx, qk_sol) == HIPBLAS_STATUS_SUCCESS && !qk_sol.empty()) {
-            qk_algo = qk_sol.front().algo;
-            has_qk = true;
-        }
-        if (hipblaslt_ext::getAlgosFromIndex(handle, pv_idx, pv_sol) == HIPBLAS_STATUS_SUCCESS && !pv_sol.empty()) {
-            pv_algo = pv_sol.front().algo;
-            has_pv = true;
-        }
+        load_cached_algos();
     }
     ~LocalLtState() {
         plans.clear();
-        if (owns_handle && handle) (void)hipblasLtDestroy(handle);
+        if (owns_handle && handle) {
+            auto& cache = local_lt_algo_cache();
+            {
+                std::lock_guard<std::mutex> lock(cache.mu);
+                cache.entries.erase({handle, device});
+            }
+            (void)hipblasLtDestroy(handle);
+        }
+    }
+
+    bool load_cached_algos() {
+        if (!handle) return false;
+        auto& cache = local_lt_algo_cache();
+        std::lock_guard<std::mutex> lock(cache.mu);
+        auto it = cache.entries.find({handle, device});
+        if (it == cache.entries.end()) return false;
+        qk_algo = it->second.qk_algo;
+        pv_algo = it->second.pv_algo;
+        has_qk = it->second.has_qk;
+        has_pv = it->second.has_pv;
+        discovered = true;
+        return true;
+    }
+
+    void ensure_discovered(void* scratch, size_t scratch_bytes, void* blas_ws, size_t blas_ws_bytes,
+                           hipStream_t stream, int fallback_rows = 0, int fallback_count = 0) {
+        if (discovered || !handle) return;
+        if (load_cached_algos()) return;
+        auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+        auto calc_offsets = [&](int rows_pad, int count_pad,
+                                size_t& q_off, size_t& k_off, size_t& v_off, size_t& s_off, size_t& a_off) -> size_t {
+            size_t off = 0;
+            q_off = off; off += align256(size_t(KH) * rows_pad * D * sizeof(__half));
+            k_off = off; off += align256(size_t(KH) * count_pad * D * sizeof(__half));
+            v_off = off; off += align256(size_t(KH) * count_pad * D * sizeof(__half));
+            s_off = off; off += align256(size_t(KH) * rows_pad * count_pad * sizeof(float));
+            a_off = off; off += align256(size_t(KH) * rows_pad * D * sizeof(float));
+            return off;
+        };
+        int probe_rows = 0, probe_count = 0;
+        size_t q_off = 0, k_off = 0, v_off = 0, s_off = 0, a_off = 0, need_bytes = 0;
+        const std::pair<int, int> presets[] = {
+            {1024, 1536}, {512, 1280}, {256, 1152}, {128, 1088}, {64, 1056}, {16, 1024},
+            {fallback_rows, fallback_count}
+        };
+        for (const auto [pr, pc] : presets) {
+            if (pr <= 0 || pc <= 0) continue;
+            const size_t off = calc_offsets(pr, pc, q_off, k_off, v_off, s_off, a_off);
+            if (off <= scratch_bytes) {
+                probe_rows = pr;
+                probe_count = pc;
+                need_bytes = off;
+                break;
+            }
+        }
+        discovered = true;
+        if (probe_rows <= 0 || !scratch) return;
+        const size_t effective_ws = blas_ws ? std::min(max_ws, blas_ws_bytes) : 0;
+        if (hipMemsetAsync(scratch, 0, need_bytes, stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return;
+        }
+        auto* base = static_cast<unsigned char*>(scratch);
+        has_qk = discover_local_algo(
+            handle, 0, probe_count, probe_rows, D, D, D, probe_count,
+            int64_t(probe_count) * D, int64_t(probe_rows) * D, int64_t(probe_count) * probe_rows,
+            base + k_off, base + q_off, base + s_off,
+            blas_ws, effective_ws, stream, qk_algo);
+        has_pv = discover_local_algo(
+            handle, 1, D, probe_rows, probe_count, D, 2 * probe_count, D,
+            int64_t(probe_count) * D, int64_t(2 * probe_count) * probe_rows, int64_t(probe_rows) * D,
+            base + v_off, base + s_off, base + a_off,
+            blas_ws, effective_ws, stream, pv_algo);
+        (void)hipStreamSynchronize(stream);
+        if (has_qk || has_pv) {
+            auto& cache = local_lt_algo_cache();
+            std::lock_guard<std::mutex> lock(cache.mu);
+            if (cache.entries.size() >= 64) cache.entries.clear();
+            cache.entries[{handle, device}] = LocalLtAlgoEntry{qk_algo, pv_algo, has_qk, has_pv};
+        }
     }
 
     LtPlan* get_plan(int kind, int M, int N, int K, int lda, int ldb, int ldc,
@@ -663,6 +872,7 @@ bool local_wmma_layout_enabled() {
 void warmup_local_lt(LocalLtState* lt, void* scratch, size_t scratch_bytes,
                      void* blas_ws, size_t blas_ws_bytes, hipStream_t stream) {
     if (!lt || !lt->handle) return;
+    lt->ensure_discovered(scratch, scratch_bytes, blas_ws, blas_ws_bytes, stream);
     auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
     const float one = 1.f, zero = 0.f;
     auto run_pair = [&](int rows_pad, int count_pad) {
@@ -716,7 +926,7 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
 
     // FP16 WMMA Local Attention via hipBLASLt (online_softmax fast path only):
     // uses direct __half KV gather (no FP32 expansion/transpose), in-place FP16 P
-    // softmax (zero extra workspace), and validated gfx1100 algos 1982 (QK) / 1969 (PV).
+    // softmax (zero extra workspace), and per-handle discovered canonical QK/PV algos.
     if constexpr (std::is_same_v<S, __half>) {
         if (c.online_softmax && local_wmma_enabled() && lt && lt->handle) {
             const int rows_pad = (rows + 15) & ~15;
@@ -729,6 +939,9 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
             const size_t s_off = off; off += align256(size_t(KH) * rows_pad * count_pad * sizeof(float));
             const size_t a_off = off; off += align256(size_t(KH) * rows_pad * D * sizeof(float));
             if (off <= bytes) {
+                if (!lt->discovered) {
+                    lt->ensure_discovered(ws, bytes, lt_ws, lt_ws_bytes, stream, rows_pad, count_pad);
+                }
                 auto* qk_plan = lt->get_plan(0, count_pad, rows_pad, D, D, D, count_pad,
                                              int64_t(count_pad) * D, int64_t(rows_pad) * D, int64_t(count_pad) * rows_pad);
                 auto* pv_plan = lt->get_plan(1, D, rows_pad, count_pad, D, 2 * count_pad, D,
@@ -946,6 +1159,9 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
         const size_t s_off = off; off += align256(size_t(KH) * rows_pad * count_pad * sizeof(float));
         const size_t a_off = off; off += align256(size_t(KH) * rows_pad * D * sizeof(float));
         if (off <= bytes) {
+            if (!lt->discovered) {
+                lt->ensure_discovered(ws, bytes, lt_ws, lt_ws_bytes, stream, rows_pad, count_pad);
+            }
             auto* qk_plan = lt->get_plan(0, count_pad, rows_pad, D, D, D, count_pad,
                                          int64_t(count_pad) * D, int64_t(rows_pad) * D, int64_t(count_pad) * rows_pad);
             auto* pv_plan = lt->get_plan(1, D, rows_pad, count_pad, D, 2 * count_pad, D,
@@ -1041,8 +1257,7 @@ BlasLocalAttention::BlasLocalAttention(const BlasLocalAttentionConfig& c, void* 
     auto p = std::make_unique<Impl>(c, ws, stream);
     hip_check(hipGetDevice(&p->device));
     hipDeviceProp_t prop{}; hip_check(hipGetDeviceProperties(&prop, p->device));
-    require(!std::strncmp(prop.gcnArchName, "gfx1100", 7) &&
-        (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':') && prop.warpSize == 32);
+    require(prop.warpSize == 32);
     hipStreamCaptureStatus capture; hip_check(hipStreamIsCapturing(stream, &capture));
     require(capture == hipStreamCaptureStatusNone);
     blas_check(rocblas_create_handle(&p->handle));
@@ -1052,7 +1267,14 @@ BlasLocalAttention::BlasLocalAttention(const BlasLocalAttentionConfig& c, void* 
     blas_check(rocblas_set_atomics_mode(p->handle, rocblas_atomics_not_allowed));
     blas_check(rocblas_set_math_mode(p->handle, rocblas_default_math));
     if (c.max_queries == 512) p->native_pv.load_supported(c.native_pv, c.native_qk);
-    if (c.online_softmax) p->lt = detail::create_local_lt(c.blas_workspace_bytes);
+    if (c.online_softmax) {
+        p->lt = detail::create_local_lt(c.blas_workspace_bytes);
+        if (p->lt && local_wmma_enabled()) {
+            p->lt->ensure_discovered(ws, p->layout.blas,
+                                     static_cast<unsigned char*>(ws) + p->layout.blas,
+                                     c.blas_workspace_bytes, stream);
+        }
+    }
     impl_ = std::move(p);
 }
 BlasLocalAttention::~BlasLocalAttention() = default;

@@ -1185,17 +1185,20 @@ int main(int argc, char** argv) {
         if (cfg.model_path.empty()) throw std::invalid_argument("--model is required");
         if (cfg.model_name.empty()) cfg.model_name = basename_of(cfg.model_path);
 
-        g4::GgufReader reader(cfg.model_path);
+        auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);
         if (cfg.kv_pool_auto) {
             size_t free_bytes = 0, total_bytes = 0;
             const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
             if (err != hipSuccess) throw std::runtime_error(std::string("hipMemGetInfo failed: ") + hipGetErrorString(err));
-            cfg.model_opts.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(reader, cfg.model_opts, free_bytes);
+            cfg.model_opts.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(*reader, cfg.model_opts, free_bytes);
         }
 
-        g4::Tokenizer tokenizer(reader);
+        g4::Tokenizer tokenizer(*reader);
         g4::gpu::set_linear_backend(cfg.linear_backend);
-        g4::Model model(reader, cfg.model_opts);
+        g4::Model model(*reader, cfg.model_opts);
+        // Release the GGUF file mapping immediately after Tokenizer and Model
+        // construction so mapped pages do not remain pinned in host RAM.
+        reader.reset();
         const auto plan = model.inspection();
         const auto kv_stats = model.paged_kv_stats();
 

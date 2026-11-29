@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -241,10 +242,9 @@ int main() {
                 const bool used=half_adapter.try_enqueue_half_1024(f.weights(),static_cast<float*>(f.dx.p),
                                                                    f.output(),m,k,status,stream);
                 if(read_status()!=0) throw std::runtime_error("try_enqueue_half_1024 non-zero status");
-                if(used) {
-                    f.verify_guards();
-                    f.verify_output(f.output(),"try_enqueue_half_1024",256);
-                }
+                if(!used) throw std::runtime_error("try_enqueue_half_1024 unexpectedly returned false");
+                f.verify_guards();
+                f.verify_output(f.output(),"try_enqueue_half_1024",256);
             }
             // Verify try_enqueue_half_pair (dual-stream shared-input K/V & gate/up projections, incl. N=272 tail).
             for(size_t n:{size_t(272),size_t(512),size_t(1024)}) {
@@ -260,14 +260,36 @@ int main() {
                 const bool used=half_adapter.try_enqueue_half_pair(f0.weights(),f1.weights(),
                     static_cast<float*>(f0.dx.p),y,stride,n,m,k,status,stream);
                 if(read_status()!=0) throw std::runtime_error("try_enqueue_half_pair non-zero status");
-                if(used) {
-                    float guards[2];
-                    check(hipMemcpy(guards,pair_out.p,4,hipMemcpyDeviceToHost));
-                    check(hipMemcpy(guards+1,y+2*stride,4,hipMemcpyDeviceToHost));
-                    if(guards[0]!=123456.f || guards[1]!=123456.f) throw std::runtime_error("pair guard overwritten");
-                    f0.verify_output(y,"try_enqueue_half_pair_0",128);
-                    f1.verify_output(y+stride,"try_enqueue_half_pair_1",128);
-                }
+                if(!used) throw std::runtime_error("try_enqueue_half_pair unexpectedly returned false");
+                float guards[2];
+                check(hipMemcpy(guards,pair_out.p,4,hipMemcpyDeviceToHost));
+                check(hipMemcpy(guards+1,y+2*stride,4,hipMemcpyDeviceToHost));
+                if(guards[0]!=123456.f || guards[1]!=123456.f) throw std::runtime_error("pair guard overwritten");
+                f0.verify_output(y,"try_enqueue_half_pair_0",128);
+                f1.verify_output(y+stride,"try_enqueue_half_pair_1",128);
+            }
+            // Verify shared-handle second lane (skip_warmup=true) reuses discovered
+            // canonical algo/plans across both default and single-shot fast_1024 modes.
+            {
+                g4::gpu::Q4Blas lane1(4096,nullptr,0,half_adapter.lt_handle(),true);
+                HalfFixture f1024(1024,1024,2816,11);
+                clear_status();
+                if(!lane1.try_enqueue_half_1024(f1024.weights(),static_cast<float*>(f1024.dx.p),
+                                                f1024.output(),1024,2816,status,stream))
+                    throw std::runtime_error("shared lane1 try_enqueue_half_1024 returned false");
+                if(read_status()!=0) throw std::runtime_error("shared lane1 try_enqueue_half_1024 non-zero status");
+                f1024.verify_guards();
+                f1024.verify_output(f1024.output(),"shared_lane1_1024",128);
+
+                lane1.set_fast_mode(true,false);
+                HalfFixture ffast(1024,1024,1408,13);
+                clear_status();
+                if(!lane1.try_enqueue_half_1024(ffast.weights(),static_cast<float*>(ffast.dx.p),
+                                                ffast.output(),1024,1408,status,stream))
+                    throw std::runtime_error("shared lane1 fast_1024 try_enqueue_half_1024 returned false");
+                if(read_status()!=0) throw std::runtime_error("shared lane1 fast_1024 non-zero status");
+                ffast.verify_guards();
+                ffast.verify_output(ffast.output(),"shared_lane1_fast_1024",128);
             }
             // Negative status checks: non-exact FP16 weight (0x3c01) and out-of-range input (>65504).
             {

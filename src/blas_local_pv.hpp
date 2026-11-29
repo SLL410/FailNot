@@ -1,7 +1,6 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
-#include <rocblas/rocblas.h>
 #include "local_pv_image.hpp"
 #include "local_qk_image.hpp"
 #include <cstring>
@@ -20,11 +19,13 @@ public:
     LocalPvModule& operator=(const LocalPvModule&) = delete;
 
     void load_supported(bool pv = true, bool qk = true) {
-        // The retained FP32 accumulation order was checked against this
-        // rocBLAS build's non-staggered saturated-window PV solution.
-        char version[64]{};
-        if (rocblas_get_version_string(version, sizeof(version)) != rocblas_status_success ||
-            std::strcmp(version, "5.8.0.d8756483"))
+        // Embedded g4_local_d256_pv / g4_local_d256_qk are self-contained gfx1100 HSACOs.
+        int device = -1;
+        hipDeviceProp_t prop{};
+        if (hipGetDevice(&device) != hipSuccess ||
+            hipGetDeviceProperties(&prop, device) != hipSuccess ||
+            std::strncmp(prop.gcnArchName, "gfx1100", 7) != 0 ||
+            (prop.gcnArchName[7] != '\0' && prop.gcnArchName[7] != ':'))
             return;
         if (pv) {
             check(hipModuleLoadData(&module_, local_pv_image));

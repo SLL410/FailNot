@@ -17,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -491,7 +492,9 @@ int main(int argc,char** argv) {
                 throw std::invalid_argument("dump-output aliases model checkpoint");
         }
         auto& out=*output; out<<std::setprecision(17);
-        g4::GgufReader reader(o.model); g4::Tokenizer tokenizer(reader); auto bundle=load_prompts(tokenizer,o);
+        auto reader=std::make_unique<g4::GgufReader>(o.model);
+        g4::Tokenizer tokenizer(*reader);
+        auto bundle=load_prompts(tokenizer,o);
         if(o.check_prompts_only) return 0;
         const auto hash=sha256(o.model);
         if(!o.expected_sha.empty() && o.expected_sha!=hash) throw std::runtime_error("model SHA256 mismatch: actual "+hash);
@@ -518,8 +521,8 @@ int main(int argc,char** argv) {
         mo.paged_kv=o.paged_kv;
         mo.kv_pool_tokens=o.kv_pool_tokens;
         const auto before=memory();
-        if(o.kv_pool_auto) mo.kv_pool_tokens=g4::recommend_paged_kv_pool_tokens(reader,mo,before.free);
-        const auto inspection=g4::inspect_model(reader,mo);
+        if(o.kv_pool_auto) mo.kv_pool_tokens=g4::recommend_paged_kv_pool_tokens(*reader,mo,before.free);
+        const auto inspection=g4::inspect_model(*reader,mo);
         g4::require_memory(inspection,before.free);
         g4::gpu::set_linear_backend(o.backend=="packed4"?g4::gpu::LinearBackend::packed4:o.backend=="reference"?g4::gpu::LinearBackend::reference:g4::gpu::LinearBackend::wave32);
         int device=0; check(hipGetDevice(&device)); hipDeviceProp_t prop{}; check(hipGetDeviceProperties(&prop,device));
@@ -574,8 +577,11 @@ int main(int argc,char** argv) {
             <<",\"required_device_bytes_estimate\":"<<inspection.total_bytes()<<",\"device_total_bytes\":"<<before.total
             <<",\"device_free_before_load\":"<<before.free<<"}\n"; out.flush();
         const auto load_start=Clock::now();
-        g4::Model model(reader,mo);
+        g4::Model model(*reader,mo);
         const double model_load_seconds=seconds(load_start,Clock::now());
+        // Release the GGUF file mapping immediately after Tokenizer and Model
+        // construction so mapped pages do not remain pinned in host RAM.
+        reader.reset();
         const auto loaded=memory();
         size_t min_free=std::min(before.free,loaded.free);
         if(o.warmup>0) {
