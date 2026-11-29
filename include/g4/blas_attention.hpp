@@ -34,7 +34,8 @@ public:
     // bookkeeping/code objects. Full model configs (include_local, max_queries==512)
     // may eagerly warm up BLAS code objects on stream using workspace.
     BlasAttention(const BlasAttentionConfig& config, void* workspace, size_t bytes,
-                  hipStream_t stream = nullptr);
+                  hipStream_t stream = nullptr, void* shared_lt_handle = nullptr,
+                  bool skip_warmup = false);
     ~BlasAttention();
     BlasAttention(const BlasAttention&) = delete;
     BlasAttention& operator=(const BlasAttention&) = delete;
@@ -58,6 +59,7 @@ namespace detail {
 // Internal layout shared by the host-only sizing code and HIP implementation.
 struct BlasAttentionLayout {
     size_t q, acc, k, v, scores, stats, blas, total;
+    bool compact_wmma = false;
     explicit BlasAttentionLayout(const BlasAttentionConfig& config);
 };
 } // namespace detail
