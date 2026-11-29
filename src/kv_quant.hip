@@ -97,11 +97,14 @@ __global__ __launch_bounds__(256)
 void kv_store_prefill_kernel(const float* __restrict__ k, const float* __restrict__ v,
                              unsigned char* __restrict__ ck, unsigned char* __restrict__ cv,
                              int kv_heads, int head_dim, uint32_t start_pos,
-                             uint32_t capacity, bool ring) {
+                             uint32_t capacity, bool ring,
+                             const int32_t* __restrict__ page_table) {
     const int tok = blockIdx.x;
     const int kh = blockIdx.y;
     const uint32_t pos = start_pos + uint32_t(tok);
-    const uint32_t slot = ring ? (pos % capacity) : pos;
+    const uint32_t slot = page_table
+        ? ((uint32_t(page_table[pos >> kKvPageShift]) << kKvPageShift) | (pos & kKvPageMask))
+        : (ring ? (pos % capacity) : pos);
     const size_t src_off = (size_t(tok) * kv_heads + kh) * head_dim;
     const size_t k_row_bytes = kv_head_row_bytes(KFmt, uint32_t(head_dim));
     const size_t v_row_bytes = kv_head_row_bytes(VFmt, uint32_t(head_dim));
@@ -112,6 +115,7 @@ void kv_store_prefill_kernel(const float* __restrict__ k, const float* __restric
 }
 
 struct ByteOffsets4 { int64_t o[4]; };
+struct Sessions4 { uint32_t s[4]; };
 
 template<KvFormat KFmt, KvFormat VFmt>
 __global__ __launch_bounds__(256)
@@ -119,16 +123,20 @@ void kv_store_decode_kernel(const float* __restrict__ k, const float* __restrict
                             unsigned char* __restrict__ ck, unsigned char* __restrict__ cv,
                             const uint32_t* __restrict__ positions,
                             int kv_heads, int head_dim, uint32_t capacity, bool ring,
-                            ByteOffsets4 k_offs, ByteOffsets4 v_offs) {
+                            ByteOffsets4 k_offs, ByteOffsets4 v_offs,
+                            const int32_t* __restrict__ page_table,
+                            uint32_t page_table_stride, Sessions4 sessions) {
     const int row = blockIdx.x;
     const int kh = blockIdx.y;
     const uint32_t pos = positions[row];
-    const uint32_t slot = ring ? (pos % capacity) : pos;
+    const uint32_t slot = page_table
+        ? ((uint32_t(page_table[size_t(sessions.s[row]) * page_table_stride + (pos >> kKvPageShift)]) << kKvPageShift) | (pos & kKvPageMask))
+        : (ring ? (pos % capacity) : pos);
     const size_t src_off = (size_t(row) * kv_heads + kh) * head_dim;
     const size_t k_row_bytes = kv_head_row_bytes(KFmt, uint32_t(head_dim));
     const size_t v_row_bytes = kv_head_row_bytes(VFmt, uint32_t(head_dim));
-    unsigned char* dst_k = ck + k_offs.o[row] + (size_t(slot) * kv_heads + kh) * k_row_bytes;
-    unsigned char* dst_v = cv + v_offs.o[row] + (size_t(slot) * kv_heads + kh) * v_row_bytes;
+    unsigned char* dst_k = ck + (page_table ? 0 : k_offs.o[row]) + (size_t(slot) * kv_heads + kh) * k_row_bytes;
+    unsigned char* dst_v = cv + (page_table ? 0 : v_offs.o[row]) + (size_t(slot) * kv_heads + kh) * v_row_bytes;
     store_head_row<KFmt>(k + src_off, dst_k, head_dim);
     store_head_row<VFmt>(v + src_off, dst_v, head_dim);
 }
@@ -147,7 +155,9 @@ void decode_attn_quant_split(const float* __restrict__ q,
                              float* __restrict__ partials,
                              int kv_heads, uint32_t capacity, uint32_t window,
                              bool ring, int splits,
-                             ByteOffsets4 k_offs, ByteOffsets4 v_offs) {
+                             ByteOffsets4 k_offs, ByteOffsets4 v_offs,
+                             const int32_t* __restrict__ page_table,
+                             uint32_t page_table_stride, Sessions4 sessions) {
     constexpr int Blocks = Dim / 32; // 8 (local) or 16 (global)
     constexpr int HeadsPerWave = 2;
 
@@ -199,11 +209,16 @@ void decode_attn_quant_split(const float* __restrict__ q,
     const size_t v_row_bytes = kv_head_row_bytes(VFmt, uint32_t(Dim));
     const size_t k_tok_bytes = size_t(kv_heads) * k_row_bytes;
     const size_t v_tok_bytes = size_t(kv_heads) * v_row_bytes;
-    const unsigned char* base_k = ck + k_offs.o[row] + size_t(kh) * k_row_bytes;
-    const unsigned char* base_v = cv + v_offs.o[row] + size_t(kh) * v_row_bytes;
+    const int32_t* __restrict__ pt = page_table
+        ? (page_table + size_t(sessions.s[row]) * page_table_stride)
+        : nullptr;
+    const unsigned char* base_k = ck + (pt ? 0 : k_offs.o[row]) + size_t(kh) * k_row_bytes;
+    const unsigned char* base_v = cv + (pt ? 0 : v_offs.o[row]) + size_t(kh) * v_row_bytes;
 
     for (uint32_t t = s_begin; t < s_end; ++t) {
-        const uint32_t slot = ring ? (t % capacity) : t;
+        const uint32_t slot = pt
+            ? ((uint32_t(pt[t >> kKvPageShift]) << kKvPageShift) | (t & kKvPageMask))
+            : (ring ? (t % capacity) : t);
         const unsigned char* krow = base_k + size_t(slot) * k_tok_bytes;
         float dot0 = 0.f, dot1 = 0.f;
         #pragma unroll
@@ -295,10 +310,11 @@ void decode_attn_quant_reduce(const float* __restrict__ partials,
 template<KvFormat KFmt, KvFormat VFmt>
 void launch_store_prefill(const float* k, const float* v, void* ck, void* cv,
                           int kv_heads, int head_dim, uint32_t start_pos, int tokens,
-                          uint32_t capacity, bool ring, hipStream_t stream) {
+                          uint32_t capacity, bool ring, hipStream_t stream,
+                          const int32_t* page_table) {
     kv_store_prefill_kernel<KFmt, VFmt><<<dim3(tokens, kv_heads), 256, 0, stream>>>(
         k, v, static_cast<unsigned char*>(ck), static_cast<unsigned char*>(cv),
-        kv_heads, head_dim, start_pos, capacity, ring);
+        kv_heads, head_dim, start_pos, capacity, ring, page_table);
     check(hipGetLastError());
 }
 
@@ -310,9 +326,11 @@ void launch_store_decode(const float* k, const float* v, void* ck, void* cv,
                      p.cache_k_byte_offsets[2], p.cache_k_byte_offsets[3]}};
     ByteOffsets4 vo{{p.cache_v_byte_offsets[0], p.cache_v_byte_offsets[1],
                      p.cache_v_byte_offsets[2], p.cache_v_byte_offsets[3]}};
+    Sessions4 sess{{p.sessions[0], p.sessions[1], p.sessions[2], p.sessions[3]}};
     kv_store_decode_kernel<KFmt, VFmt><<<dim3(p.batch, p.kv_heads), 256, 0, stream>>>(
         k, v, static_cast<unsigned char*>(ck), static_cast<unsigned char*>(cv),
-        pos, p.kv_heads, p.head_dim, p.capacity, p.ring, ko, vo);
+        pos, p.kv_heads, p.head_dim, p.capacity, p.ring, ko, vo,
+        p.page_table, p.page_table_stride, sess);
     check(hipGetLastError());
 }
 
@@ -324,16 +342,19 @@ void launch_decode_attn(const float* q, const void* ck, const void* cv,
                      p.cache_k_byte_offsets[2], p.cache_k_byte_offsets[3]}};
     ByteOffsets4 vo{{p.cache_v_byte_offsets[0], p.cache_v_byte_offsets[1],
                      p.cache_v_byte_offsets[2], p.cache_v_byte_offsets[3]}};
+    Sessions4 sess{{p.sessions[0], p.sessions[1], p.sessions[2], p.sessions[3]}};
     const auto* ckb = static_cast<const unsigned char*>(ck);
     const auto* cvb = static_cast<const unsigned char*>(cv);
     if (p.head_dim == 512) {
         decode_attn_quant_split<KFmt, VFmt, 512, 4><<<dim3(splits, p.kv_heads, p.batch), 128, 0, stream>>>(
-            q, ckb, cvb, pos, partials, p.kv_heads, p.capacity, p.window, p.ring, splits, ko, vo);
+            q, ckb, cvb, pos, partials, p.kv_heads, p.capacity, p.window, p.ring, splits, ko, vo,
+            p.page_table, p.page_table_stride, sess);
         check(hipGetLastError());
         decode_attn_quant_reduce<512><<<dim3(16, p.batch), 256, 0, stream>>>(partials, out, splits);
     } else {
         decode_attn_quant_split<KFmt, VFmt, 256, 1><<<dim3(splits, p.kv_heads, p.batch), 32, 0, stream>>>(
-            q, ckb, cvb, pos, partials, p.kv_heads, p.capacity, p.window, p.ring, splits, ko, vo);
+            q, ckb, cvb, pos, partials, p.kv_heads, p.capacity, p.window, p.ring, splits, ko, vo,
+            p.page_table, p.page_table_stride, sess);
         check(hipGetLastError());
         decode_attn_quant_reduce<256><<<dim3(16, p.batch), 256, 0, stream>>>(partials, out, splits);
     }
@@ -367,11 +388,13 @@ void kv_store_prefill_quant(const float* k, const float* v,
                             int kv_heads, int head_dim,
                             uint32_t start_pos, int tokens,
                             uint32_t capacity, bool ring,
-                            hipStream_t stream) {
+                            hipStream_t stream,
+                            const int32_t* page_table) {
     require(k && v && cache_k && cache_v, "null pointer");
     require(tokens > 0 && kv_heads > 0 && (head_dim == 256 || head_dim == 512) && capacity > 0, "invalid shape");
+    require(!page_table || !ring, "paged KV does not support ring mode");
     dispatch_kv_pair(k_fmt, v_fmt, [&]<KvFormat K, KvFormat V>() {
-        launch_store_prefill<K, V>(k, v, cache_k, cache_v, kv_heads, head_dim, start_pos, tokens, capacity, ring, stream);
+        launch_store_prefill<K, V>(k, v, cache_k, cache_v, kv_heads, head_dim, start_pos, tokens, capacity, ring, stream, page_table);
     });
 }
 

@@ -2,13 +2,13 @@
 
 **语言**: [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | **简体中文**
 
-面向 **AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB 显存)** 的 **Gemma 4 26B-A4B** (`Q4_0` GGUF，基于官方 Unsloth **`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`** 实测) 原生 Windows 64 位 HIP 移植与自包含便携版 ZIP 打包方案。
+面向 **AMD RDNA3 (`gfx1100`, wave32)** GPU 的 **Gemma 4 26B-A4B** (`Q4_0` GGUF) 原生 Windows 64 位 HIP 移植与自包含便携版 ZIP 打包方案。
 
 - **零草稿 / 无投机解码**: 仅使用无 MTP、无草稿模型的纯自回归解码（`draft_enabled: false`，`0` 个 MTP 张量）。
 - **完整保留原生模型契约**: 完整 30 层（25 层局部 1024 滑动窗口环形缓存 + 5 层全局完整注意力）、全部 128 个路由专家（`top-8`）、原始 `Q4_0` 权重、默认 FP16 KV 缓存（支持可选 K/V 独立 KV 缓存量化 `f16`/`q8_0`/`q4_0`）、FP32 残差/归一化/RoPE/Softmax/累加/路由计算。无 CPU 卸载、无额外权重量化、无上下文截断。
-- **标准 `Q4_0` 与官方聊天模板支持**: 完整支持标准 FP16 缩放 `Q4_0` 权重（包括 `unsloth/gemma-4-26B-A4B-it-qat-GGUF` 及兼容 `Q4_0` 衍生模型）的向量化 FP16 WMMA Prefill 与官方 Gemma 4 无思考聊天模板。
+- **便携构建与广泛 Gemma 4 权重兼容**: 自动检测 AMD HIP SDK / ROCm for Windows，不绑定固定 ROCm 版本或硬编码权重文件名；支持任意兼容 Gemma 4 26B-A4B `Q4_0` GGUF 及标准 Gemma 4 轮次/通道聊天模板。
 - **零显存开销 GPU 采样器（默认非贪婪）**: 默认启用 100% GPU 端双遍 top-K / min-P / top-P / temperature 采样器（兼容 `--decode-graph` 图捕获，额外显存 `0 B`，单步开销 `0.4%`），同时支持 `--greedy` 确定性贪婪解码选项。
-- **K/V 独立 KV 缓存量化与 256K 上下文**: 支持独立配置 `--kv-k-format` 与 `--kv-v-format`（`f16`、`q8_0`、`q4_0`，默认 `f16/f16`），结合无屏障 wave32 split-K 解码与 WMMA 分块 Prefill，使单张 24 GB 显卡可承载 `B=1 × 256K`（`f16/f16`）、`B=2 × 256K`（`f16/q8_0` 或 `q8_0/q8_0`）、`B=4 × 200K`（`q8_0/q8_0`，`508.5 tok/s`）与 `B=4 × 256K`（`q8_0/q4_0` 或 `q4_0/q4_0`）。
+- **设备端 Paged 全局 KV 缓存与 K/V 独立量化（最高 256K 上下文）**: 可选的 64-token 共享分页全局 KV 池（`--paged-kv`、`--kv-pool-tokens <N|auto>`）在并发会话间动态共享全局 KV 容量，并在 `reset()` 时即时回收；结合 `--kv-k-format` / `--kv-v-format`（`f16`、`q8_0`、`q4_0`），单张 24 GB 显卡上 4 会话可灵活共享 **256K–474K FP16**（`524.0–524.6 tok/s`）或 **512K Q8_0**（`505.0 tok/s`）池，也可运行高达 `B=4 × 256K`（`q8_0/q4_0` 或 `q4_0/q4_0`）。
 - **Windows 移植亮点**:
   - Win32 内存映射 GGUF 加载器（`CreateFileW` / `CreateFileMappingW` / `MapViewOfFile`，支持 >15 GB 权重文件）
   - `g4_engine_bench.exe` 内置纯 C++20 流式 SHA-256（无需外部哈希程序）
@@ -32,26 +32,28 @@
 | **默认（非贪婪）** | *(默认: `--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`)* | 基于 `(seed, session, position)` SplitMix64 RNG 的 GPU 端 top-K / min-P / top-P / temperature 采样器，适合翻译与自然长文生成。 |
 | **贪婪模式（可选）** | `--greedy` *(或 `--temp 0`)* | 基于 Softcap logits（`30.0 * tanh(x / 30.0)`）的确定性 argmax 解码，适合精确回归验证与确定性基准测试。 |
 
-### K/V 独立 KV 缓存量化与单卡 (24 GB) 各并发推荐配置
-- **命令行参数**: `--kv-format <f16|q8_0|q4_0|f32>` 同时设置 K/V（默认 `f16`）；`--kv-k-format <fmt>` 与 `--kv-v-format <fmt>` 可独立覆盖 Key 与 Value 格式（如 `--kv-k-format f16 --kv-v-format q8_0`）。
+### K/V 独立 KV 缓存量化、Paged 全局 KV 池与单卡 (24 GB) 推荐配置
+- **KV 格式参数**: `--kv-format <f16|q8_0|q4_0|f32>` 同时设置 K/V（默认 `f16`）；`--kv-k-format <fmt>` 与 `--kv-v-format <fmt>` 可独立覆盖 Key 与 Value 格式（如 `--kv-k-format f16 --kv-v-format q8_0`）。
+- **设备端 Paged 全局 KV 池**: `--paged-kv` 与 `--kv-pool-tokens <N|auto>` 为全部 5 个全局层分配共享的 64-token 物理页池（25 个局部 1,024 滑动窗口层保持按会话环形缓冲）。短会话仅占用实际所需页数，剩余容量可立即供长上下文会话使用，并在 `reset()` 时即时回收。
 - **上下文上限**: 每会话最高支持 `262,144` (256K) token。在 Windows 桌面环境（DWM 与浏览器共用同一显卡）下，建议使用保留 `3–4 GiB` 以上余量的桌面安全配置。
 
-| 并发 | 单会话上下文 | 推荐 KV (`K / V`) | 实测显存占用 / 剩余 | 说明 |
+| 并发 | 单会话上下文 | 推荐 KV (`K / V` 与池) | 实测显存占用 / 剩余 | 说明 |
 |---:|---:|---|---:|---|
 | **B=1** | 最高 **256K** (`262,144`) | **`f16 / f16`** *(默认)* | `19,462 / 5,098 MiB` | 无损 FP16 精度 + 最快原生解码 (`227.8 tok/s`)。 |
 | **B=2** | 最高 **256K** (`262,144`) | **`q8_0 / q8_0`** *(桌面安全)* / **`f16 / q8_0`** *(最高质量)* | `19,802 / 4,758 MiB` / `22,342 / 2,218 MiB` | `f16/q8_0` 在 10k EN→KO 保持 `65/65` 完全一致；`q8_0/q8_0` 保留 `4.7 GiB` 余量。 |
-| **B=4** | 最高 **64K** (`65,536`) | **`f16 / f16`** *(默认)* | `20,384 / 4,176 MiB` | 无损 FP16 精度，剩余 `4.1 GiB`。 |
-| **B=4** | **200K** (`200,000`) | **`q8_0 / q4_0`** *(桌面安全)* / **`q8_0 / q8_0`** *(独享 GPU)* | `20,892 / 3,668 MiB` / `22,994 / 1,566 MiB` | 单卡承载 `4 × 200K`；`q8_0/q8_0` 汇总解码吞吐达 `508.5 tok/s`。 |
-| **B=4** | **256K** (`262,144`) | **`q4_0 / q4_0`** *(桌面安全)* / **`q8_0 / q4_0`** *(独享 GPU)* | `20,154 / 4,406 MiB` / `22,864 / 1,696 MiB` | 单张 24 GB 显卡承载总计 `1,048,576` 上下文 token (`491.1` / `475.8 tok/s`)。 |
+| **B=4** | 混合最高 **256K** *(共享池)* | **`f16 / f16` + `--paged-kv --kv-pool-tokens 262144`** *(桌面)* / **`auto`** *(474K)* | `20,384 / 4,176 MiB` / `24,398 / 162 MiB` | 4 会话动态共享无损 FP16 池 (`524.0` / `524.6 tok/s`，如 `200K + 3×16K`)。 |
+| **B=4** | 混合最高 **256K** *(共享池)* | **`q8_0 / q8_0` + `--paged-kv --kv-pool-tokens 524288`** *(桌面安全)* | `20,134 / 4,426 MiB` | 4 会话共享 512K Q8_0 池 (`505.0 tok/s`，如 `256K + 128K + 64K + 64K`)。 |
+| **B=4** | 全并发 **200K** (`4 × 200K`) | **`q8_0 / q4_0`** *(桌面安全)* / **`q8_0 / q8_0`** *(独享 GPU)* | `20,892 / 3,668 MiB` / `22,994 / 1,566 MiB` | 4 会话同时满载 200K；`q8_0/q8_0` 汇总解码吞吐达 `508.5 tok/s`。 |
+| **B=4** | 全并发 **256K** (`4 × 256K`) | **`q4_0 / q4_0`** *(桌面安全)* / **`q8_0 / q4_0`** *(独享 GPU)* | `20,154 / 4,406 MiB` / `22,864 / 1,696 MiB` | 单张 24 GB 显卡承载总计 `1,048,576` 上下文 token (`491.1` / `475.8 tok/s`)。 |
 
 ---
 
 ## 环境要求与构建 (Windows 10/11 x64)
 
 ### 运行环境（便携版 ZIP）
-- 安装最新 AMD Software: Adrenalin Edition 驱动的 AMD Radeon RX 7900 XTX (`gfx1100`)
+- 安装最新 AMD Software: Adrenalin Edition 驱动的 AMD RDNA3 `gfx1100` GPU
 - Visual C++ 2022 Redistributable (x64)
-- 本地权重文件: `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`unsloth/gemma-4-26B-A4B-it-qat-GGUF`)
+- 本地权重文件: 任意兼容 Gemma 4 26B-A4B `Q4_0` GGUF
 
 ### 本地构建便携版 ZIP
 需要 AMD HIP SDK / ROCm for Windows (`clang++`, `ld.lld`, `rocBLAS`, `hipBLASLt`)、CMake >= 3.25、Ninja、Python 3：
@@ -71,35 +73,40 @@
 
 ```bat
 :: 默认模式 (skip0 + 非贪婪 GPU 采样: temp=0.3, top_k=64, top_p=0.95, min_p=0.05)
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Translate into Chinese: The meeting starts at nine tomorrow morning."
 
+:: 4 会话共享 Paged 全局 KV 池（256K FP16 桌面安全，或 --kv-pool-tokens auto）
+run_gemma4.bat C:\path\to\model.gguf ^
+  --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144 ^
+  --diagnostic run --chat --max-output 256 --text "Hello"
+
 :: 确定性贪婪模式
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 --greedy ^
   --text "Hello"
 
 :: 超高速 Prefill 模式 (skip3)
 set G4_ULTRA_FAST=1
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Hello"
 
 :: K/V 独立 KV 缓存量化示例（例如 B=2 256K 桌面安全配置）
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 2 --context 262144 --kv-k-format q8_0 --kv-v-format q8_0 ^
   --diagnostic run --chat --max-output 256 --text "Hello"
 
 :: 基准测试（默认 5k token，确定性测试请附加 --greedy）
-bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --greedy
+bench_gemma4.bat C:\path\to\model.gguf --greedy
 ```
 
 ---
 
 ## 参考基准测试与测量条件（Linux ROCm 10.2 实测）
 
-> **测量平台说明**: 以下全部数据均在共享引擎代码库上，使用 **Linux ROCm `10.2.0a20261022`** 与独立 **AMD Radeon RX 7900 XTX (`gfx1100`, `24,560 MiB` 显存)** 实测获得（`ctest`: **26/26 PASS**）。
+> **测量平台说明**: 以下全部数据均在共享引擎代码库上，使用 **Linux ROCm `10.2.0a20261022`** 与独立 **AMD Radeon RX 7900 XTX (`gfx1100`, `24,560 MiB` 显存)** 实测获得（`ctest`: **28/28 PASS**）。
 
 ### 通用测试条件
 - **权重文件**: Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (SHA-256 `a7c5bc715f5ff8e99a3e8901ce7d2b42b402c669bf24f7c5250747633d0f5891`，266 个 `Q4_0` + 392 个 `F32`，0 个 MTP 张量)
@@ -200,5 +207,15 @@ bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --greedy
 | `B=4`, `C=262,144` (256K), `q4_0 / q4_0` | `P=1,024 / G=64` | 4,613.9 | **491.1** | **20,154 / 4,406 MiB** |
 | `B=1`, `C=131,200` (128K), `f16 / q8_0` | `P=131,072 / G=64` | 2,408.2 | **82.1** | **16,228 / 8,332 MiB** |
 | `B=1`, `C=131,200` (128K), `q8_0 / q8_0` | `P=131,072 / G=64` | 2,402.2 | **79.9** | **15,558 / 9,002 MiB** |
+
+- **设备端 Paged 全局 KV 缓存 (`--paged-kv`, 64-token 页, `--decode-graph`, `--greedy`)**:
+
+| 配置 | 共享池 (页数) | Warm Prefill (tok/s) | Warm Decode (tok/s) | 显存占用 / 剩余 | 一致性 / 条件 |
+|---|---|---:|---:|---:|---|
+| `B=1`, `C=16,384`, `f16/f16`, `P=10,000` (连续) | — | 4,179.3 | **217.4** | 14,662 / 9,898 MiB | 基准 (`65/65`) |
+| `B=1`, `C=16,384`, `f16/f16`, `P=10,000` (`--paged-kv`) | 16,384 tok (256p) | 4,171.9 | **211.8** | 14,664 / 9,896 MiB | **65/65 (完全一致)** |
+| `B=4`, `C=262,144`, `f16/f16`, `--kv-pool-tokens 262144` | 262,144 tok (4,096p) | 4,661.6 | **524.0** | **20,384 / 4,176 MiB** | `P=1,024 / G=64` |
+| `B=4`, `C=262,144`, `f16/f16`, `--kv-pool-tokens auto` | 474,816 tok (7,419p) | 4,650.2 | **524.6** | **24,398 / 162 MiB** | `P=1,024 / G=64` |
+| `B=4`, `C=262,144`, `q8_0/q8_0`, `--kv-pool-tokens 524288` | 524,288 tok (8,192p) | 4,631.4 | **505.0** | **20,134 / 4,426 MiB** | `P=1,024 / G=64` |
 
 > **Linux 用户**: 请参见 [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) 分支。

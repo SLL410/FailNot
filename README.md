@@ -2,13 +2,13 @@
 
 **Languages**: **English** | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-Native Windows 64-bit HIP port and self-contained portable ZIP packager for **Gemma 4 26B-A4B** (`Q4_0` GGUF, tested on official Unsloth **`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`**) targeting **AMD Radeon RX 7900 XTX (`gfx1100`, RDNA3, 24 GB VRAM)**.
+Native Windows 64-bit HIP port and self-contained portable ZIP packager for **Gemma 4 26B-A4B** (`Q4_0` GGUF) targeting **AMD RDNA3 (`gfx1100`, wave32)** GPUs.
 
 - **Zero Drafting / No Speculative Decoding**: Pure autoregressive decoding only (`draft_enabled: false`, `0` MTP tensors).
 - **Native Model Contract Preserved**: Full 30 layers (25 local 1024-token sliding-window ring layers + 5 global full-attention layers), all 128 routed experts (`top-8`), original `Q4_0` weights, FP16 KV cache by default (plus optional independent K/V KV-cache quantization: `f16`, `q8_0`, `q4_0`), FP32 residual/norm/RoPE/softmax/accumulation/router arithmetic. No CPU offload, no extra weight quantization, no context truncation.
-- **Standard `Q4_0` & Official Template Support**: Full vectorized FP16 WMMA prefill support for standard FP16-scale `Q4_0` checkpoints (including `unsloth/gemma-4-26B-A4B-it-qat-GGUF` and compatible `Q4_0` variants) and official Gemma 4 no-thinking chat templates.
+- **Portable Build & Broad Gemma 4 Checkpoint Support**: Auto-detects AMD HIP SDK / ROCm for Windows with no fixed ROCm version or hardcoded checkpoint name; supports any compatible Gemma 4 26B-A4B `Q4_0` GGUF and standard Gemma 4 turn/channel chat templates.
 - **Zero-Overhead GPU Sampling (Non-Greedy Default)**: 100% GPU-side 2-pass top-K / min-P / top-P / temperature sampler (`--decode-graph` capture-safe, `0 B` extra VRAM, `0.4%` step overhead) enabled by default, with deterministic `--greedy` opt-in.
-- **Independent K/V KV-Cache Quantization & 256K Context**: Supports independent `--kv-k-format` and `--kv-v-format` (`f16`, `q8_0`, `q4_0`, default `f16/f16`) with zero-barrier wave32 split-K decode and WMMA tiled prefill, enabling up to `B=1 × 256K` (`f16/f16`), `B=2 × 256K` (`f16/q8_0` or `q8_0/q8_0`), `B=4 × 200K` (`q8_0/q8_0`, `508.5 tok/s`), and `B=4 × 256K` (`q8_0/q4_0` or `q4_0/q4_0`) on a single 24 GB GPU.
+- **Device Paged Global KV Cache & Independent K/V Quantization (Up to 256K Context)**: Optional shared 64-token paged global KV pool (`--paged-kv`, `--kv-pool-tokens <N|auto>`) dynamically shares global KV capacity across concurrent sessions with instant reclamation on `reset()`, alongside independent `--kv-k-format` / `--kv-v-format` (`f16`, `q8_0`, `q4_0`). On a single 24 GB GPU, 4 sessions can flexibly share a **256K–474K FP16** (`524.0–524.6 tok/s`) or **512K Q8_0** (`505.0 tok/s`) pool, or run up to `B=4 × 256K` (`q8_0/q4_0` or `q4_0/q4_0`).
 - **Windows Port Highlights**:
   - Win32 memory-mapped GGUF loader (`CreateFileW` / `CreateFileMappingW` / `MapViewOfFile`, supports >15 GB checkpoints)
   - Pure C++20 streaming SHA-256 in `g4_engine_bench.exe` (no external hash binary)
@@ -32,26 +32,28 @@ Native Windows 64-bit HIP port and self-contained portable ZIP packager for **Ge
 | **Default (Non-Greedy)** | *(default: `--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`)* | GPU-side top-K / min-P / top-P / temperature sampler with SplitMix64 RNG indexed by `(seed, session, position)`. Recommended for translation and natural text generation. |
 | **Greedy (Opt-In)** | `--greedy` *(or `--temp 0`)* | Deterministic exact argmax decoding on softcapped logits (`30.0 * tanh(x / 30.0)`). Recommended for exact regression checks and deterministic benchmarking. |
 
-### Independent K/V KV-Cache Quantization & Single-Card (24 GB) Recommended Presets
-- **CLI Flags**: `--kv-format <f16|q8_0|q4_0|f32>` sets both K and V (default: `f16`); `--kv-k-format <fmt>` and `--kv-v-format <fmt>` override Key and Value independently (e.g., `--kv-k-format f16 --kv-v-format q8_0`).
+### Independent K/V KV-Cache Quantization, Paged Global KV Pool & Single-Card (24 GB) Presets
+- **KV Format Flags**: `--kv-format <f16|q8_0|q4_0|f32>` sets both K and V (default: `f16`); `--kv-k-format <fmt>` and `--kv-v-format <fmt>` override Key and Value independently (e.g., `--kv-k-format f16 --kv-v-format q8_0`).
+- **Device Paged Global KV Pool**: `--paged-kv` and `--kv-pool-tokens <N|auto>` allocate a shared 64-token physical page pool across all 5 global layers (local 1,024-token sliding-window layers stay per-session rings). Short sessions consume only the pages they need, leaving remaining capacity immediately available to long-context sessions and reclaiming pages on `reset()`.
 - **Context Range**: Up to `262,144` (256K) tokens per session. On Windows desktop (DWM + browser sharing the same GPU), keep at least `3–4 GiB` free VRAM using the desktop-safe presets below.
 
-| Batch | Context / Session | Recommended KV (`K / V`) | Measured VRAM Used / Free | Notes |
+| Batch | Context / Session | Recommended KV (`K / V` & Pool) | Measured VRAM Used / Free | Notes |
 |---:|---:|---|---:|---|
 | **B=1** | Up to **256K** (`262,144`) | **`f16 / f16`** *(default)* | `19,462 / 5,098 MiB` | Full FP16 precision + fastest native decode (`227.8 tok/s`). |
 | **B=2** | Up to **256K** (`262,144`) | **`q8_0 / q8_0`** *(desktop safe)* / **`f16 / q8_0`** *(max quality)* | `19,802 / 4,758 MiB` / `22,342 / 2,218 MiB` | `f16/q8_0` preserves `65/65` greedy match on 10k EN→KO; `q8_0/q8_0` keeps `4.7 GiB` free. |
-| **B=4** | Up to **64K** (`65,536`) | **`f16 / f16`** *(default)* | `20,384 / 4,176 MiB` | Full FP16 precision, `4.1 GiB` free. |
-| **B=4** | **200K** (`200,000`) | **`q8_0 / q4_0`** *(desktop safe)* / **`q8_0 / q8_0`** *(dedicated GPU)* | `20,892 / 3,668 MiB` / `22,994 / 1,566 MiB` | `4 × 200K` on 1 card; `q8_0/q8_0` hits `508.5 tok/s` aggregate decode. |
-| **B=4** | **256K** (`262,144`) | **`q4_0 / q4_0`** *(desktop safe)* / **`q8_0 / q4_0`** *(dedicated GPU)* | `20,154 / 4,406 MiB` / `22,864 / 1,696 MiB` | `1,048,576` total context tokens on a single 24 GB GPU (`491.1` / `475.8 tok/s`). |
+| **B=4** | Mixed up to **256K** *(shared pool)* | **`f16 / f16` + `--paged-kv --kv-pool-tokens 262144`** *(desktop)* / **`auto`** *(474K)* | `20,384 / 4,176 MiB` / `24,398 / 162 MiB` | Lossless FP16 dynamically shared across 4 sessions (`524.0` / `524.6 tok/s`, e.g. `200K + 3×16K`). |
+| **B=4** | Mixed up to **256K** *(shared pool)* | **`q8_0 / q8_0` + `--paged-kv --kv-pool-tokens 524288`** *(desktop safe)* | `20,134 / 4,426 MiB` | 512K shared Q8_0 pool across 4 sessions (`505.0 tok/s`, e.g. `256K + 128K + 64K + 64K`). |
+| **B=4** | Full **200K** (`4 × 200K`) | **`q8_0 / q4_0`** *(desktop safe)* / **`q8_0 / q8_0`** *(dedicated GPU)* | `20,892 / 3,668 MiB` / `22,994 / 1,566 MiB` | All 4 sessions simultaneously at 200K; `q8_0/q8_0` hits `508.5 tok/s`. |
+| **B=4** | Full **256K** (`4 × 256K`) | **`q4_0 / q4_0`** *(desktop safe)* / **`q8_0 / q4_0`** *(dedicated GPU)* | `20,154 / 4,406 MiB` / `22,864 / 1,696 MiB` | `1,048,576` total context tokens on a single 24 GB GPU (`491.1` / `475.8 tok/s`). |
 
 ---
 
 ## Requirements & Build (Windows 10/11 x64)
 
 ### Runtime (Portable ZIP)
-- AMD Radeon RX 7900 XTX (`gfx1100`) with up-to-date AMD Software: Adrenalin Edition driver
+- AMD RDNA3 `gfx1100` GPU with up-to-date AMD Software: Adrenalin Edition driver
 - Visual C++ 2022 Redistributable (x64)
-- Local checkpoint: `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`unsloth/gemma-4-26B-A4B-it-qat-GGUF`)
+- Local checkpoint: Any compatible Gemma 4 26B-A4B `Q4_0` GGUF
 
 ### Build Compiled Portable ZIP Locally
 Requires AMD HIP SDK / ROCm for Windows (`clang++`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CMake >= 3.25, Ninja, and Python 3:
@@ -71,35 +73,40 @@ Extract `gemma4-26b-a4b-win64-portable.zip` anywhere and run:
 
 ```bat
 :: Default mode (skip0 + non-greedy GPU sampling: temp=0.3, top_k=64, top_p=0.95, min_p=0.05)
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Translate into Korean: The meeting starts at nine tomorrow morning."
 
+:: Shared paged global KV pool across 4 sessions (256K FP16 desktop-safe, or --kv-pool-tokens auto)
+run_gemma4.bat C:\path\to\model.gguf ^
+  --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144 ^
+  --diagnostic run --chat --max-output 256 --text "Hello"
+
 :: Deterministic greedy mode
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 --greedy ^
   --text "Hello"
 
 :: Ultra-Fast prefill mode (skip3)
 set G4_ULTRA_FAST=1
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 1 --context 16384 --diagnostic run --chat --max-output 256 ^
   --text "Hello"
 
 :: Independent K/V KV-cache quantization example (e.g., B=2 256K desktop-safe)
-run_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
+run_gemma4.bat C:\path\to\model.gguf ^
   --sessions 2 --context 262144 --kv-k-format q8_0 --kv-v-format q8_0 ^
   --diagnostic run --chat --max-output 256 --text "Hello"
 
 :: Benchmark (5k tokens default; add --greedy for deterministic runs)
-bench_gemma4.bat C:\path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --greedy
+bench_gemma4.bat C:\path\to\model.gguf --greedy
 ```
 
 ---
 
 ## Reference Benchmarks & Test Conditions (Measured on Linux ROCm 10.2)
 
-> **Measurement Platform**: All figures below were measured on standalone **AMD Radeon RX 7900 XTX (`gfx1100`, `24,560 MiB` VRAM)** running **Linux ROCm `10.2.0a20261022`** on the shared engine codebase (`ctest`: **26/26 PASS**).
+> **Measurement Platform**: All figures below were measured on standalone **AMD Radeon RX 7900 XTX (`gfx1100`, `24,560 MiB` VRAM)** running **Linux ROCm `10.2.0a20261022`** on the shared engine codebase (`ctest`: **28/28 PASS**).
 
 ### Shared Test Conditions
 - **Checkpoint**: Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (SHA-256 `a7c5bc715f5ff8e99a3e8901ce7d2b42b402c669bf24f7c5250747633d0f5891`, 266 `Q4_0` + 392 `F32`, 0 MTP tensors)
@@ -200,5 +207,15 @@ Workload: 4 authentic 10,000-token EN→KO prompts (`tools/fixtures/translation_
 | `B=4`, `C=262,144` (256K), `q4_0 / q4_0` | `P=1,024 / G=64` | 4,613.9 | **491.1** | **20,154 / 4,406 MiB** |
 | `B=1`, `C=131,200` (128K), `f16 / q8_0` | `P=131,072 / G=64` | 2,408.2 | **82.1** | **16,228 / 8,332 MiB** |
 | `B=1`, `C=131,200` (128K), `q8_0 / q8_0` | `P=131,072 / G=64` | 2,402.2 | **79.9** | **15,558 / 9,002 MiB** |
+
+- **Device Paged Global KV Cache (`--paged-kv`, 64-token pages, `--decode-graph`, `--greedy`)**:
+
+| Configuration | Shared Pool (Pages) | Warm Prefill (tok/s) | Warm Decode (tok/s) | VRAM Used / Free | Parity |
+|---|---|---:|---:|---:|---|
+| `B=1`, `C=16,384`, `f16/f16`, `P=10,000` (contiguous) | — | 4,179.3 | **217.4** | 14,662 / 9,898 MiB | Reference (`65/65`) |
+| `B=1`, `C=16,384`, `f16/f16`, `P=10,000` (`--paged-kv`) | 16,384 tok (256p) | 4,171.9 | **211.8** | 14,664 / 9,896 MiB | **65/65 (Exact)** |
+| `B=4`, `C=262,144`, `f16/f16`, `--kv-pool-tokens 262144` | 262,144 tok (4,096p) | 4,661.6 | **524.0** | **20,384 / 4,176 MiB** | `P=1,024 / G=64` |
+| `B=4`, `C=262,144`, `f16/f16`, `--kv-pool-tokens auto` | 474,816 tok (7,419p) | 4,650.2 | **524.6** | **24,398 / 162 MiB** | `P=1,024 / G=64` |
+| `B=4`, `C=262,144`, `q8_0/q8_0`, `--kv-pool-tokens 524288` | 524,288 tok (8,192p) | 4,631.4 | **505.0** | **20,134 / 4,426 MiB** | `P=1,024 / G=64` |
 
 > **Linux Users**: See the [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) branch.

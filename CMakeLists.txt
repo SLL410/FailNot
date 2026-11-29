@@ -62,9 +62,11 @@ if(G4_ENABLE_HIP)
   find_package(rocblas CONFIG REQUIRED)
   find_library(G4_HIPBLASLT NAMES hipblaslt libhipblaslt REQUIRED HINTS
     "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib"
+    "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib64"
+    "$ENV{ROCM_PATH}/lib"
+    "$ENV{ROCM_HOME}/lib"
     "$ENV{HIP_PATH}/lib"
-    "$ENV{ROCM_PATH}/lib")
-  # The isolated SDK's HIP link helper omits its runtime path for CXX-only callers.
+    "/opt/rocm/lib")
   if(NOT WIN32 AND CMAKE_HIP_COMPILER_ROCM_ROOT)
     list(APPEND CMAKE_BUILD_RPATH "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib")
   endif()
@@ -85,9 +87,14 @@ if(G4_ENABLE_HIP)
   get_filename_component(G4_LLVM_BIN "${CMAKE_HIP_COMPILER}" DIRECTORY)
   find_program(G4_AMDGPU_LINKER NAMES ld.lld ld.lld.exe HINTS
     "${G4_LLVM_BIN}"
+    "${CMAKE_HIP_COMPILER_ROCM_ROOT}/llvm/bin"
+    "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib/llvm/bin"
     "$ENV{HIP_PATH}/bin"
+    "$ENV{ROCM_PATH}/llvm/bin"
     "$ENV{ROCM_PATH}/lib/llvm/bin"
     "$ENV{ROCM_PATH}/bin"
+    "/opt/rocm/llvm/bin"
+    "/opt/rocm/lib/llvm/bin"
     REQUIRED)
   set(G4_LOCAL_PV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/blas_local_pv")
   set(G4_LOCAL_PV_BUILD "${CMAKE_CURRENT_BINARY_DIR}/local_pv")
@@ -202,6 +209,12 @@ if(G4_ENABLE_HIP)
     add_executable(kv_quant_test tests/kv_quant_test.hip)
     target_link_libraries(kv_quant_test PRIVATE g4_blas g4_fast_misc)
     add_test(NAME kv_quant COMMAND kv_quant_test)
+    add_executable(paged_kv_test tests/paged_kv_test.hip)
+    target_link_libraries(paged_kv_test PRIVATE g4_blas g4_fast_misc g4_model)
+    add_test(NAME paged_kv COMMAND paged_kv_test)
+    if(G4_MODEL)
+      add_test(NAME local_paged_kv_model COMMAND paged_kv_test "${G4_MODEL}")
+    endif()
     if(G4_BUILD_EXPERIMENTS)
       add_library(g4_decode_attention_wmma src/decode_attention_wmma.hip)
       target_include_directories(g4_decode_attention_wmma PUBLIC include)

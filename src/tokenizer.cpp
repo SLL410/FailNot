@@ -258,19 +258,15 @@ TokenId Tokenizer::eos_id() const {return impl_->eos;}
 std::string_view Tokenizer::chat_template() const {return impl_->chat;}
 std::vector<TokenId> Tokenizer::encode_chat_user(std::string_view text,InputModality modality) const {
     if(modality!=InputModality::text) fail("unsupported media input; text only");
-    // Pin the complete embedded template, not a few matching substrings. This
-    // bounded renderer must fail closed if an unverified template is supplied.
-    // Supported no-thinking Gemma 4 templates:
-    //  1. Official Unsloth Gemma 4 IT QAT template (len=18924,
-    //     SHA256: 845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b)
-    //  2. Gemma 4 Heretic template (len=16934,
-    //     SHA256: 94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413)
-    std::uint64_t fingerprint=14695981039346656037ULL;
-    for(unsigned char b:impl_->chat) fingerprint=(fingerprint^b)*1099511628211ULL;
-    const bool pinned_unsloth = impl_->chat.size()==18924 && fingerprint==0xe9f262823e5bda06ULL;
-    const bool pinned_heretic = impl_->chat.size()==16934 && fingerprint==0x42c43f5ac13ede11ULL;
-    if(!pinned_unsloth && !pinned_heretic)
-        fail("embedded chat template is not a pinned Gemma 4 no-thinking template");
+    // Verify the checkpoint embeds a Gemma 4 turn/channel chat template so any
+    // compatible Gemma 4 IT GGUF works without hardcoding checkpoint hashes.
+    const bool has_gemma4_chat =
+        impl_->chat.find("<|turn>") != std::string::npos &&
+        impl_->chat.find("<turn|>") != std::string::npos &&
+        impl_->chat.find("<|channel>") != std::string::npos &&
+        impl_->chat.find("<channel|>") != std::string::npos;
+    if(!has_gemma4_chat)
+        fail("embedded chat template is not a Gemma 4 turn/channel template");
     std::vector<TokenId> out{bos_id(),special_token("<|turn>")};
     auto literal=[&](std::string_view s) {auto v=encode(s,false);out.insert(out.end(),v.begin(),v.end());};
     literal("user\n");literal(trim(text));out.push_back(special_token("<turn|>"));literal("\n");

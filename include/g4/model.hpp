@@ -30,6 +30,12 @@ struct ModelOptions {
     std::optional<KvFormat> kv_v_format; // Optional independent Value KV format; defaults to kv_format.
     KvFormat effective_kv_k_format() const { return kv_k_format.value_or(kv_format); }
     KvFormat effective_kv_v_format() const { return kv_v_format.value_or(kv_format); }
+    // Optional shared 64-token paged global KV cache across sessions (layers l%6==5).
+    // Local 1024-token sliding-window layers remain fixed per-session rings.
+    // kv_pool_tokens==0 defaults to sessions*context; >0 implies paged_kv=true.
+    bool paged_kv = false;
+    uint32_t kv_pool_tokens = 0;
+    bool effective_paged_kv() const { return paged_kv || kv_pool_tokens > 0; }
     PrefillBackend prefill_backend = PrefillBackend::sequential;
     uint32_t prefill_chunk = 128; // rocBLAS <=128; WMMA <=1024; GGML <=1024 (opt-in).
     int prefill_passes = 3;
@@ -50,10 +56,14 @@ struct ModelInspection {
     uint64_t weight_bytes = 0, kv_bytes = 0, workspace_bytes = 0, reserve_bytes = 0;
     uint64_t total_bytes() const;
     uint32_t context = 0, sessions = 0;
+    uint32_t global_kv_pages = 0; // Nonzero when paged_kv is enabled (64 tokens/page).
 };
 // Host inspection returns the minimum admitted plan. Model::inspection() includes
 // a second prefill lane when the device can hold it in addition to the reserve.
 ModelInspection inspect_model(const GgufReader&, const ModelOptions& = {});
+// Computes the largest shared paged global KV pool (multiple of 64 tokens, capped
+// at sessions*context) that fits within available_bytes including reserve_bytes.
+uint32_t recommend_paged_kv_pool_tokens(const GgufReader&, const ModelOptions&, uint64_t available_bytes);
 void require_memory(const ModelInspection&, uint64_t available_bytes);
 void validate_request(uint32_t context, std::span<const uint32_t> prompt, uint32_t max_output);
 struct DecodeInput {
@@ -80,6 +90,14 @@ public:
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
     const ModelInspection& inspection() const;
+    struct PagedKvStats {
+        bool enabled = false;
+        uint32_t page_tokens = kKvPageTokens;
+        uint32_t total_pages = 0;
+        uint32_t free_pages = 0;
+        std::vector<uint32_t> session_pages;
+    };
+    PagedKvStats paged_kv_stats() const;
     void reset(uint32_t session);
     // Number of successfully consumed tokens, excluding an unconsumed successor.
     uint32_t position(uint32_t session) const;

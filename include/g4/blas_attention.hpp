@@ -48,12 +48,12 @@ public:
     // caller MUST synchronize the borrowed stream before destroying this object
     // or releasing workspace, including after a partially enqueued failure.
     void enqueue(const float* q, const __half* k, const __half* v, float* out,
-                 const PrefillAttention& a);
+                 const PrefillAttention& a, const int32_t* page_table = nullptr);
     void enqueue(const float* q, const float* k, const float* v, float* out,
-                 const PrefillAttention& a);
+                 const PrefillAttention& a, const int32_t* page_table = nullptr);
     void enqueue_quant(const float* q, const void* k, const void* v,
                        KvFormat k_fmt, KvFormat v_fmt, float* out,
-                       const PrefillAttention& a);
+                       const PrefillAttention& a, const int32_t* page_table = nullptr);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

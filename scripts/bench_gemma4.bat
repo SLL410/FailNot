@@ -16,6 +16,9 @@ if "%~1"=="" (
     echo.
     echo Independent K/V KV-cache quantization ^(default: --kv-format f16, max context 262144^):
     echo   --kv-k-format ^<f16^|q8_0^|q4_0^> --kv-v-format ^<f16^|q8_0^|q4_0^>
+    echo.
+    echo Device paged global KV cache ^(shared 64-token pages across sessions^):
+    echo   --paged-kv --kv-pool-tokens ^<N^|auto^>
     exit /b 1
 )
 
