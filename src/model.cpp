@@ -1202,7 +1202,10 @@ struct Model::Impl {
             bool grouped=false;
             if constexpr(Prefill)grouped=options.prefill_backend==PrefillBackend::wmma;
             const bool moe_skip_lo=fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0;
-            const bool fragments=grouped && (n>=257 || (fp16_prefill_fast_wmma>0 && n>=16));
+            const bool allow_fp16_round=fp16_prefill_fast_wmma>0;
+            const bool fragments=grouped &&
+                wmma_route_bytes>=gpu::q4_wmma_routed_fragment_bytes(704,true,{n,128,8}) &&
+                (n>=257 || (fp16_prefill_fast_wmma>0 && n>=1));
             const bool fused_moe_gelu=fragments && !ordered && options.dump_dir.empty();
             float* exdown=Prefill?(fused_moe_gelu?pf.exdown_fused:pf.exdown_unfused):this->exdown;
             const bool ggml_grouped=Prefill && options.prefill_backend==PrefillBackend::ggml;
@@ -1237,7 +1240,7 @@ struct Model::Impl {
 #endif
             else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
                 ids,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
-                fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0);
+                fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0,false,allow_fp16_round);
             else if(grouped){
                 gpu::q4_wmma_build_routes(ids,pf.wmma_routes,wmma_route_bytes,{n,128,8},execution_stream);
                 gpu::q4_wmma_grouped_exact_cached_routes(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
@@ -1300,7 +1303,7 @@ struct Model::Impl {
 #endif
             else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_down_exps_weight,fused_moe_gelu?exgu:exact,exdown,H,704,true,
                 nullptr,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
-                moe_skip_lo,fused_moe_gelu);
+                moe_skip_lo,fused_moe_gelu,allow_fp16_round);
             else if(grouped)gpu::q4_wmma_grouped(lw.ffn_down_exps_weight,exact,exdown,H,704,true,pf.wmma_routes,wmma_route_bytes,{n,128,8},
                     {gpu::Q4WmmaPrecision::exact_weight_half,static_cast<uint32_t*>(wmma_status.p),
                      n==512?gpu::Q4WmmaExpertTile::register64_k32:gpu::Q4WmmaExpertTile::validated32},execution_stream);

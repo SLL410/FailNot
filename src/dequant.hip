@@ -25,6 +25,7 @@ __global__ void q4_blas_dequant(const unsigned char* w, float* out, size_t value
     const int quant=static_cast<int>(lane<16 ? packed&15 : packed>>4)-8;
     out[i]=scale*static_cast<float>(quant);
 }
+template<bool AllowFp16Round>
 __global__ void q4_blas_half(const unsigned char* w,__half* out,size_t values,uint32_t* status){
     const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if(i>=values)return;
@@ -33,22 +34,24 @@ __global__ void q4_blas_half(const unsigned char* w,__half* out,size_t values,ui
     const unsigned lane=i%32,packed=b[2+lane%16];
     const float exact=scale*float(int(lane<16?packed&15:packed>>4)-8);
     const __half value=__float2half_rn(exact);
-    if(!isfinite(exact) || __half2float(value)!=exact)atomicOr(status,8u);
+    if(!isfinite(exact) || (!AllowFp16Round && __half2float(value)!=exact) ||
+       (AllowFp16Round && fabsf(exact)>65504.f))atomicOr(status,AllowFp16Round?4u:8u);
     out[i]=value;
 }
 __device__ inline uint32_t pair_from_nibbles(uint32_t bits,Half2Vec scale_v){
     const Half2Vec p=(__builtin_bit_cast(Half2Vec,bits)-Half2Vec{1032,1032})*scale_v;
     return __builtin_bit_cast(uint32_t,p);
 }
+template<bool AllowFp16Round>
 __device__ inline bool unpack_half8_words(uint16_t sb,uint32_t q0,uint32_t q1,
                                           uint4* __restrict__ out,
                                           size_t blk,unsigned half_sel) {
     uint4 lo_out{},hi_out{};
     bool bad=false;
     const unsigned exponent=(sb>>10)&31u;
-    if(exponent>0 && exponent<=27 && (sb&7u)==0) {
-        // Every signed nibble product in [-8, 7] is mathematically exact in FP16
-        // with no overflow or subnormal rounding; skip FP32 round-trip checks.
+    if(exponent>0 && exponent<=27 && (AllowFp16Round || (sb&7u)==0)) {
+        // For exponent in [1,27], Half2Vec(q)*Half2Vec(scale) equals RN_fp16(scale*q)
+        // with no overflow or subnormal rounding; exact without rounding when (sb&7)==0.
         const uint32_t sb2=uint32_t(sb)|(uint32_t(sb)<<16);
         const Half2Vec d=__builtin_bit_cast(Half2Vec,sb2);
         const uint32_t q0_hi=q0>>16,q1_hi=q1>>16;
@@ -68,8 +71,13 @@ __device__ inline bool unpack_half8_words(uint16_t sb,uint32_t q0,uint32_t q1,
             const float h0=scale*float(int(b0>>4)-8),h1=scale*float(int(b1>>4)-8);
             const __half2 lo=__floats2half2_rn(l0,l1);
             const __half2 hi=__floats2half2_rn(h0,h1);
-            bad|=(__low2float(lo)!=l0 || __high2float(lo)!=l1 ||
-                  __low2float(hi)!=h0 || __high2float(hi)!=h1);
+            if constexpr(AllowFp16Round) {
+                bad|=(!isfinite(l0) || !isfinite(l1) || !isfinite(h0) || !isfinite(h1) ||
+                      fabsf(l0)>65504.f || fabsf(l1)>65504.f || fabsf(h0)>65504.f || fabsf(h1)>65504.f);
+            } else {
+                bad|=(__low2float(lo)!=l0 || __high2float(lo)!=l1 ||
+                      __low2float(hi)!=h0 || __high2float(hi)!=h1);
+            }
             lo_w=half2_to_u32(lo);
             hi_w=half2_to_u32(hi);
         };
@@ -83,6 +91,7 @@ __device__ inline bool unpack_half8_words(uint16_t sb,uint32_t q0,uint32_t q1,
     out[base_vec+2]=hi_out;
     return bad;
 }
+template<bool AllowFp16Round>
 __device__ inline bool unpack_half8_block(const unsigned char* __restrict__ w,
                                           uint4* __restrict__ out,
                                           size_t idx) {
@@ -97,10 +106,11 @@ __device__ inline bool unpack_half8_block(const unsigned char* __restrict__ w,
     __builtin_memcpy(&sb,block,2);
     __builtin_memcpy(&q0,block+2+half_sel*8,4);
     __builtin_memcpy(&q1,block+6+half_sel*8,4);
-    return unpack_half8_words(sb,q0,q1,out,blk,half_sel);
+    return unpack_half8_words<AllowFp16Round>(sb,q0,q1,out,blk,half_sel);
 }
 // Coalesced 128-bit uint4 Q4_0 load via 2,304 B LDS for full 128-block CTAs:
 // replaces 10 byte loads/thread + duplicate scale reads with 144 coalesced uint4 loads.
+template<bool AllowFp16Round>
 __device__ inline bool unpack_cta_coalesced(const unsigned char* __restrict__ w,
                                             uint4* __restrict__ out,
                                             size_t blk0,
@@ -118,8 +128,9 @@ __device__ inline bool unpack_cta_coalesced(const unsigned char* __restrict__ w,
     const uint16_t* qp=bp+1+half_sel*4;
     const uint32_t q0=uint32_t(qp[0])|(uint32_t(qp[1])<<16);
     const uint32_t q1=uint32_t(qp[2])|(uint32_t(qp[3])<<16);
-    return unpack_half8_words(sb,q0,q1,out,blk0+local_blk,half_sel);
+    return unpack_half8_words<AllowFp16Round>(sb,q0,q1,out,blk0+local_blk,half_sel);
 }
+template<bool AllowFp16Round>
 __global__ __launch_bounds__(256) void q4_blas_half_pairs_vec8(const unsigned char* __restrict__ w,
                                                                uint4* __restrict__ out,
                                                                size_t half_blocks,
@@ -128,13 +139,14 @@ __global__ __launch_bounds__(256) void q4_blas_half_pairs_vec8(const unsigned ch
     const size_t cta_start=size_t(blockIdx.x)*256;
     bool bad=false;
     if(cta_start+256<=half_blocks && (uintptr_t(w+(cta_start>>1)*18)&15)==0) {
-        bad=unpack_cta_coalesced(w,out,cta_start>>1,s_raw);
+        bad=unpack_cta_coalesced<AllowFp16Round>(w,out,cta_start>>1,s_raw);
     } else {
         const size_t i=cta_start+threadIdx.x;
-        bad=(i<half_blocks) && unpack_half8_block(w,out,i);
+        bad=(i<half_blocks) && unpack_half8_block<AllowFp16Round>(w,out,i);
     }
-    if(__any(bad) && (threadIdx.x&31)==0)atomicOr(status,8u);
+    if(__any(bad) && (threadIdx.x&31)==0)atomicOr(status,AllowFp16Round?4u:8u);
 }
+template<bool AllowFp16Round>
 __global__ __launch_bounds__(256) void q4_blas_half_pair_group_vec8(const unsigned char* __restrict__ first,
                                                                     const unsigned char* __restrict__ second,
                                                                     uint4* __restrict__ output,
@@ -144,17 +156,17 @@ __global__ __launch_bounds__(256) void q4_blas_half_pair_group_vec8(const unsign
     const size_t cta_start=size_t(blockIdx.x)*256;
     bool bad=false;
     if(cta_start+256<=half_blocks && (uintptr_t(first+(cta_start>>1)*18)&15)==0) {
-        bad=unpack_cta_coalesced(first,output,cta_start>>1,s_raw);
+        bad=unpack_cta_coalesced<AllowFp16Round>(first,output,cta_start>>1,s_raw);
     } else if(cta_start>=half_blocks && cta_start+256<=2*half_blocks &&
               ((cta_start-half_blocks)&1)==0 &&
               (uintptr_t(second+((cta_start-half_blocks)>>1)*18)&15)==0) {
-        bad=unpack_cta_coalesced(second,output+2*half_blocks,(cta_start-half_blocks)>>1,s_raw);
+        bad=unpack_cta_coalesced<AllowFp16Round>(second,output+2*half_blocks,(cta_start-half_blocks)>>1,s_raw);
     } else {
         const size_t i=cta_start+threadIdx.x;
-        if(i<half_blocks)bad=unpack_half8_block(first,output,i);
-        else if(i<2*half_blocks)bad=unpack_half8_block(second,output+2*half_blocks,i-half_blocks);
+        if(i<half_blocks)bad=unpack_half8_block<AllowFp16Round>(first,output,i);
+        else if(i<2*half_blocks)bad=unpack_half8_block<AllowFp16Round>(second,output+2*half_blocks,i-half_blocks);
     }
-    if(__any(bad) && (threadIdx.x&31)==0)atomicOr(status,8u);
+    if(__any(bad) && (threadIdx.x&31)==0)atomicOr(status,AllowFp16Round?4u:8u);
 }
 __global__ void merge_residual(const float* partial,float* output,size_t values){
     const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -1088,29 +1100,45 @@ void dequant_q4_blas(const unsigned char* w, float* out, size_t rows, size_t col
     const auto status=hipGetLastError();
     if (status!=hipSuccess) throw std::runtime_error(std::string("Q4Blas dequant: ")+hipGetErrorString(status));
 }
-void dequant_q4_half(const void* w,void* out,size_t values,uint32_t* status,hipStream_t stream){
+void dequant_q4_half(const void* w,void* out,size_t values,uint32_t* status,hipStream_t stream,bool allow_fp16_round){
     if((values&31)==0 && (uintptr_t(out)&15)==0) {
         const size_t half_blocks=values/16;
-        q4_blas_half_pairs_vec8<<<(half_blocks+255)/256,256,0,stream>>>(
-            static_cast<const unsigned char*>(w),static_cast<uint4*>(out),half_blocks,status);
+        if(allow_fp16_round)
+            q4_blas_half_pairs_vec8<true><<<(half_blocks+255)/256,256,0,stream>>>(
+                static_cast<const unsigned char*>(w),static_cast<uint4*>(out),half_blocks,status);
+        else
+            q4_blas_half_pairs_vec8<false><<<(half_blocks+255)/256,256,0,stream>>>(
+                static_cast<const unsigned char*>(w),static_cast<uint4*>(out),half_blocks,status);
     } else {
-        q4_blas_half<<<(values+255)/256,256,0,stream>>>((const unsigned char*)w,(__half*)out,values,status);
+        if(allow_fp16_round)
+            q4_blas_half<true><<<(values+255)/256,256,0,stream>>>((const unsigned char*)w,(__half*)out,values,status);
+        else
+            q4_blas_half<false><<<(values+255)/256,256,0,stream>>>((const unsigned char*)w,(__half*)out,values,status);
     }
     const auto e=hipGetLastError();if(e!=hipSuccess)throw std::runtime_error(hipGetErrorString(e));
 }
-void dequant_q4_half_pairs(const void* w,void* out,size_t values,uint32_t* status,hipStream_t stream){
+void dequant_q4_half_pairs(const void* w,void* out,size_t values,uint32_t* status,hipStream_t stream,bool allow_fp16_round){
     const size_t half_blocks=values/16;
-    q4_blas_half_pairs_vec8<<<(half_blocks+255)/256,256,0,stream>>>(
-        static_cast<const unsigned char*>(w),static_cast<uint4*>(out),half_blocks,status);
+    if(allow_fp16_round)
+        q4_blas_half_pairs_vec8<true><<<(half_blocks+255)/256,256,0,stream>>>(
+            static_cast<const unsigned char*>(w),static_cast<uint4*>(out),half_blocks,status);
+    else
+        q4_blas_half_pairs_vec8<false><<<(half_blocks+255)/256,256,0,stream>>>(
+            static_cast<const unsigned char*>(w),static_cast<uint4*>(out),half_blocks,status);
     const auto e=hipGetLastError();
     if(e!=hipSuccess)throw std::runtime_error(std::string("Q4Blas pair unpack: ")+hipGetErrorString(e));
 }
 void dequant_q4_half_pair_group(const void* first,const void* second,void* output,size_t values,
-                                uint32_t* status,hipStream_t stream){
+                                uint32_t* status,hipStream_t stream,bool allow_fp16_round){
     const size_t half_blocks=values/16;
-    q4_blas_half_pair_group_vec8<<<(2*half_blocks+255)/256,256,0,stream>>>(
-        static_cast<const unsigned char*>(first),static_cast<const unsigned char*>(second),
-        static_cast<uint4*>(output),half_blocks,status);
+    if(allow_fp16_round)
+        q4_blas_half_pair_group_vec8<true><<<(2*half_blocks+255)/256,256,0,stream>>>(
+            static_cast<const unsigned char*>(first),static_cast<const unsigned char*>(second),
+            static_cast<uint4*>(output),half_blocks,status);
+    else
+        q4_blas_half_pair_group_vec8<false><<<(2*half_blocks+255)/256,256,0,stream>>>(
+            static_cast<const unsigned char*>(first),static_cast<const unsigned char*>(second),
+            static_cast<uint4*>(output),half_blocks,status);
     const auto e=hipGetLastError();
     if(e!=hipSuccess)throw std::runtime_error(std::string("Q4Blas pair assembly: ")+hipGetErrorString(e));
 }
