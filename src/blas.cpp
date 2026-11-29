@@ -21,11 +21,11 @@ void pack_ordered_blas_inputs(const float*,float*,int,int,int,int,bool,hipStream
 void ordered_q4_gemm(const void*,const float*,float*,int,int,int,uint32_t*,hipStream_t);
 void dequant_q4_f32_fast(const unsigned char*,float*,size_t,size_t,uint32_t*,hipStream_t);
 void dequant_q4_blas(const unsigned char*, float*, size_t, size_t, hipStream_t);
-void dequant_q4_half(const void*,void*,size_t,uint32_t*,hipStream_t);
+void dequant_q4_half(const void*,void*,size_t,uint32_t*,hipStream_t,bool allow_fp16_round=false);
 void split_blas_input(const float*,void*,void*,size_t,uint32_t*,hipStream_t);
 void cast_blas_input_half(const float*,void*,size_t,uint32_t*,hipStream_t);
-void dequant_q4_half_pairs(const void*,void*,size_t,uint32_t*,hipStream_t);
-void dequant_q4_half_pair_group(const void*,const void*,void*,size_t,uint32_t*,hipStream_t);
+void dequant_q4_half_pairs(const void*,void*,size_t,uint32_t*,hipStream_t,bool allow_fp16_round=false);
+void dequant_q4_half_pair_group(const void*,const void*,void*,size_t,uint32_t*,hipStream_t,bool allow_fp16_round=false);
 void merge_blas_residual(const float*,float*,size_t,size_t,hipStream_t);
 namespace {
 void hip_check(hipError_t s) {
@@ -503,7 +503,7 @@ void Q4Blas::enqueue_half(const void* w,const float* x,float* y,size_t N,size_t 
                 auto* lt_scratch=base+workspace_bytes-lt_bytes;
                 if(lt_->skip_lo_) cast_blas_input_half(x,base,N*K,status,stream);
                 else split_blas_input(x,base,lo,N*K,status,stream);
-                dequant_q4_half_pairs(w,tile,M*K,status,stream);
+                dequant_q4_half_pairs(w,tile,M*K,status,stream,lt_->fast_1024_);
                 lt_->run_split_k_hi_and_lo(*main_plan,*tail_plan,*lo_plan,
                     reinterpret_cast<const uint16_t*>(tile),
                     reinterpret_cast<const uint16_t*>(base),
@@ -518,10 +518,12 @@ void Q4Blas::enqueue_half(const void* w,const float* x,float* y,size_t N,size_t 
     auto* lt_scratch=base+tile_bytes;
     if(lt_->skip_lo_) cast_blas_input_half(x,base,N*K,status,stream);
     else split_blas_input(x,base,lo,N*K,status,stream);
-    const auto unpack=dense_fast ? dequant_q4_half_pairs : dequant_q4_half;
     for(size_t first=0;first<M;first+=baseline_rows){
         const size_t count=std::min(baseline_rows,M-first);
-        unpack(static_cast<const unsigned char*>(w)+first*(K/32)*18,tile,count*K,status,stream);
+        if(dense_fast)
+            dequant_q4_half_pairs(static_cast<const unsigned char*>(w)+first*(K/32)*18,tile,count*K,status,stream,lt_->fast_1024_);
+        else
+            dequant_q4_half(static_cast<const unsigned char*>(w)+first*(K/32)*18,tile,count*K,status,stream,lt_->fast_1024_);
         const auto* w_half=reinterpret_cast<const uint16_t*>(tile);
         const auto* hi_half=reinterpret_cast<const uint16_t*>(base);
         const auto* lo_half=reinterpret_cast<const uint16_t*>(lo);
@@ -583,7 +585,7 @@ bool Q4Blas::try_enqueue_half_1024(const void* w,const float* x,float* y,size_t 
     auto* lo=base+(single_shot ? single_hi_bytes : input_bytes/2);
     auto* weights=base+input_bytes;
     auto* lt_scratch=base+workspace_bytes-lt_bytes;
-    dequant_q4_half_pairs(w,weights,M*K,status,stream);
+    dequant_q4_half_pairs(w,weights,M*K,status,stream,lt_->fast_1024_);
     for(size_t t=0;t<2*tokens;t+=call_n) {
         auto* out=y+t*M;
         if(lt_->skip_lo_) cast_blas_input_half(x+t*K,base,call_n*K,status,stream);
@@ -644,7 +646,7 @@ bool Q4Blas::try_enqueue_half_pair(const void* first,const void* second,const fl
     auto* auxiliary_scratch=compute_scratch-library_bytes;
     if(lt_->skip_lo_) cast_blas_input_half(x,hi,N*K,status,stream);
     else split_blas_input(x,hi,lo,N*K,status,stream);
-    dequant_q4_half_pair_group(first,second,w0,M*K,status,stream);
+    dequant_q4_half_pair_group(first,second,w0,M*K,status,stream,lt_->fast_1024_);
     try {
         hip_check(hipEventRecord(queue.ready,stream));
         hip_check(hipStreamWaitEvent(queue.stream,queue.ready,0));

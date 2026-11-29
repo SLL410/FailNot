@@ -611,10 +611,11 @@ __device__ __forceinline__ HalfPair q4_pair(uint32_t bytes, unsigned shift) {
 }
 
 __device__ __forceinline__ void routed_weight_from_words(uint16_t scale, const uint32_t words[4],
-        Half16& low, Half16& high, uint32_t& err_bits) {
+        Half16& low, Half16& high, uint32_t& err_bits, bool allow_fp16_round) {
     const unsigned exponent=(scale>>10)&31u;
-    // This scale subset makes every signed nibble product exactly representable.
-    if (__builtin_expect((exponent>0 && exponent<=27 && (scale&7u)==0) || (scale&0x7fffu)==0, 1)) {
+    // For exponent in [1,27], HalfPair(q)*HalfPair(scale) equals RN_fp16(scale*q)
+    // with no overflow/subnormal rounding; exact without rounding when (scale&7)==0.
+    if (__builtin_expect((exponent>0 && exponent<=27 && (allow_fp16_round || (scale&7u)==0)) || (scale&0x7fffu)==0, 1)) {
         const auto factors=__builtin_bit_cast(HalfPair,uint32_t(scale)*0x10001u);
         FragmentWords lo,hi;
         #pragma unroll
@@ -630,21 +631,24 @@ __device__ __forceinline__ void routed_weight_from_words(uint16_t scale, const u
     }
     const float d=__half2float(__ushort_as_half(scale));
     bool mismatch=false;
+    bool overflow=false;
     #pragma unroll
     for (int j=0;j<16;++j) {
         const unsigned q=(words[j/4]>>(j%4*8))&255u;
         const float a=d*float(int(q&15u)-8),b=d*float(int(q>>4)-8);
         low[j]=_Float16(a);
         high[j]=_Float16(b);
+        overflow|=__builtin_fabsf(a)>65504.f || __builtin_fabsf(b)>65504.f;
         mismatch|=float(low[j])!=a || float(high[j])!=b;
     }
     if (!__builtin_isfinite(d)) err_bits|=q4_wmma_nonfinite;
-    if (mismatch) err_bits|=q4_wmma_weight_reconstruction;
+    else if (overflow) err_bits|=q4_wmma_half_overflow;
+    if (!allow_fp16_round && mismatch) err_bits|=q4_wmma_weight_reconstruction;
 }
 
 template<bool Aligned>
 __device__ __forceinline__ void routed_weight(const unsigned char* p, int lane, Half16& low,
-                                               Half16& high, uint32_t& err_bits) {
+                                               Half16& high, uint32_t& err_bits, bool allow_fp16_round) {
     uint32_t q0=0, q1=0;
     uint16_t scale=0;
     if (p) {
@@ -656,7 +660,7 @@ __device__ __forceinline__ void routed_weight(const unsigned char* p, int lane, 
     const int row=lane%16;
     const uint32_t words[4]={__shfl(q0,row,32),__shfl(q1,row,32),
                              __shfl(q0,row+16,32),__shfl(q1,row+16,32)};
-    routed_weight_from_words(scale,words,low,high,err_bits);
+    routed_weight_from_words(scale,words,low,high,err_bits,allow_fp16_round);
 }
 
 // 4-byte-aligned 36-byte (2 Q4_0 blocks) vector loader: lane r loads bytes 0..19
@@ -676,7 +680,7 @@ __device__ __forceinline__ void routed_weight_load_pair_aligned4(const unsigned 
     }
 }
 __device__ __forceinline__ uint16_t routed_weight_unpack_even(uint4 v0, uint32_t v4, int lane,
-        Half16& low0, Half16& high0, uint32_t& err_bits) {
+        Half16& low0, Half16& high0, uint32_t& err_bits, bool allow_fp16_round) {
     const int row=lane&15;
     const uint32_t d0=__shfl(v0.x,row,32);
     const uint32_t d1=__shfl(v0.y,row,32);
@@ -685,15 +689,15 @@ __device__ __forceinline__ uint16_t routed_weight_unpack_even(uint4 v0, uint32_t
     const uint32_t d4=__shfl(v4,row,32);
     const uint32_t words0[4]={(d0>>16)|(d1<<16),(d1>>16)|(d2<<16),
                               (d2>>16)|(d3<<16),(d3>>16)|(d4<<16)};
-    routed_weight_from_words(uint16_t(d0),words0,low0,high0,err_bits);
+    routed_weight_from_words(uint16_t(d0),words0,low0,high0,err_bits,allow_fp16_round);
     return uint16_t(d4>>16);
 }
 __device__ __forceinline__ void routed_weight_unpack_odd(uint16_t scale1, uint4 v1, int lane,
-        Half16& low1, Half16& high1, uint32_t& err_bits) {
+        Half16& low1, Half16& high1, uint32_t& err_bits, bool allow_fp16_round) {
     const int row=lane&15;
     const uint32_t words1[4]={__shfl(v1.x,row+16,32),__shfl(v1.y,row+16,32),
                               __shfl(v1.z,row+16,32),__shfl(v1.w,row+16,32)};
-    routed_weight_from_words(scale1,words1,low1,high1,err_bits);
+    routed_weight_from_words(scale1,words1,low1,high1,err_bits,allow_fp16_round);
 }
 
 __device__ __forceinline__ Half16 load_lds_half16_swz(const uint4* row_base, int tok_mod8, int u4_base) {
@@ -829,7 +833,7 @@ __global__ void split_routed_fragments_gelu(const float* __restrict__ exgu, _Flo
 template<bool Routed, bool Aligned, bool Aligned4>
 __global__ __launch_bounds__(128) void routed_fragments_gemm_hi(const unsigned char* __restrict__ w,
         const void* __restrict__ split_x, float* __restrict__ y, int rows, int cols, int experts,
-        int top, Routes route, uint32_t* extra) {
+        int top, Routes route, uint32_t* extra, bool allow_fp16_round) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
     // BN=64 (4 panels x 16 tokens) doubles Q4_0 weight reuse in 8 KB LDS (8 CTAs/CU).
     constexpr int KBlocks=Aligned4?2:1;
@@ -891,19 +895,19 @@ __global__ __launch_bounds__(128) void routed_fragments_gemm_hi(const unsigned c
             routed_weight_load_pair_aligned4(wr_p,lane,v0,v4,v1);
             if (wr_p) wr_p+=36;
             Half16 w0,w1;
-            const uint16_t scale1=routed_weight_unpack_even(v0,v4,lane,w0,w1,err_bits);
+            const uint16_t scale1=routed_weight_unpack_even(v0,v4,lane,w0,w1,err_bits,allow_fp16_round);
             routed_partial_lds_hi(acc0,&s_x[0][lds_row0],swz_shift,w0,w1);
             if (count>16) routed_partial_lds_hi(acc1,&s_x[0][lds_row0+64],swz_shift,w0,w1);
             if (count>32) routed_partial_lds_hi(acc2,&s_x[0][lds_row0+128],swz_shift,w0,w1);
             if (count>48) routed_partial_lds_hi(acc3,&s_x[0][lds_row0+192],swz_shift,w0,w1);
-            routed_weight_unpack_odd(scale1,v1,lane,w0,w1,err_bits);
+            routed_weight_unpack_odd(scale1,v1,lane,w0,w1,err_bits,allow_fp16_round);
             routed_partial_lds_hi(acc0,&s_x[1][lds_row0],swz_shift,w0,w1);
             if (count>16) routed_partial_lds_hi(acc1,&s_x[1][lds_row0+64],swz_shift,w0,w1);
             if (count>32) routed_partial_lds_hi(acc2,&s_x[1][lds_row0+128],swz_shift,w0,w1);
             if (count>48) routed_partial_lds_hi(acc3,&s_x[1][lds_row0+192],swz_shift,w0,w1);
         } else {
             Half16 w0,w1;
-            routed_weight<Aligned>(wr_p,lane,w0,w1,err_bits);
+            routed_weight<Aligned>(wr_p,lane,w0,w1,err_bits,allow_fp16_round);
             if (wr_p) wr_p+=18;
             routed_partial_lds_hi(acc0,&s_x[0][lds_row0],swz_shift,w0,w1);
             if (count>16) routed_partial_lds_hi(acc1,&s_x[0][lds_row0+64],swz_shift,w0,w1);
@@ -947,7 +951,7 @@ __global__ __launch_bounds__(128) void routed_fragments_gemm_hi(const unsigned c
 template<bool Routed, bool Aligned, bool Aligned4>
 __global__ __launch_bounds__(128) void routed_fragments_gemm_bn64(const unsigned char* __restrict__ w,
         const void* __restrict__ split_x, float* __restrict__ y, int rows, int cols, int experts,
-        int top, Routes route, uint32_t* extra) {
+        int top, Routes route, uint32_t* extra, bool allow_fp16_round) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
     constexpr int KBlocks=Aligned4?2:1;
     __shared__ uint4 s_x[KBlocks][64*8];
@@ -1018,19 +1022,19 @@ __global__ __launch_bounds__(128) void routed_fragments_gemm_bn64(const unsigned
             routed_weight_load_pair_aligned4(wr_p,lane,v0,v4,v1);
             if (wr_p) wr_p+=36;
             Half16 w0,w1;
-            const uint16_t scale1=routed_weight_unpack_even(v0,v4,lane,w0,w1,err_bits);
+            const uint16_t scale1=routed_weight_unpack_even(v0,v4,lane,w0,w1,err_bits,allow_fp16_round);
             routed_partial_lds_swz(acc0,&s_x[0][lds_row0],tok_mod8,w0,w1);
             if (count>16) routed_partial_lds_swz(acc1,&s_x[0][lds_row0+128],tok_mod8,w0,w1);
             if (count>32) routed_partial_lds_swz(acc2,&s_x[0][lds_row0+256],tok_mod8,w0,w1);
             if (count>48) routed_partial_lds_swz(acc3,&s_x[0][lds_row0+384],tok_mod8,w0,w1);
-            routed_weight_unpack_odd(scale1,v1,lane,w0,w1,err_bits);
+            routed_weight_unpack_odd(scale1,v1,lane,w0,w1,err_bits,allow_fp16_round);
             routed_partial_lds_swz(acc0,&s_x[1][lds_row0],tok_mod8,w0,w1);
             if (count>16) routed_partial_lds_swz(acc1,&s_x[1][lds_row0+128],tok_mod8,w0,w1);
             if (count>32) routed_partial_lds_swz(acc2,&s_x[1][lds_row0+256],tok_mod8,w0,w1);
             if (count>48) routed_partial_lds_swz(acc3,&s_x[1][lds_row0+384],tok_mod8,w0,w1);
         } else {
             Half16 w0,w1;
-            routed_weight<Aligned>(wr_p,lane,w0,w1,err_bits);
+            routed_weight<Aligned>(wr_p,lane,w0,w1,err_bits,allow_fp16_round);
             if (wr_p) wr_p+=18;
             routed_partial_lds_swz(acc0,&s_x[0][lds_row0],tok_mod8,w0,w1);
             if (count>16) routed_partial_lds_swz(acc1,&s_x[0][lds_row0+128],tok_mod8,w0,w1);
@@ -1119,7 +1123,7 @@ __global__ void split_routed_fragments(const float* x, _Float16* split_x, const 
 template<bool Routed, bool Aligned, bool Aligned4>
 __global__ __launch_bounds__(128) void routed_fragments_gemm(const unsigned char* __restrict__ w,
         const void* __restrict__ split_x, float* __restrict__ y, int rows, int cols, int experts,
-        int top, Routes route, uint32_t* extra) {
+        int top, Routes route, uint32_t* extra, bool allow_fp16_round) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
     constexpr int KBlocks=Aligned4?2:1;
     // Swizzled 8-uint4 layout fits in <=8 KB LDS (8 CTAs/CU = 16 waves/SIMD)
@@ -1184,15 +1188,15 @@ __global__ __launch_bounds__(128) void routed_fragments_gemm(const unsigned char
             routed_weight_load_pair_aligned4(wr_p,lane,v0,v4,v1);
             if (wr_p) wr_p+=36;
             Half16 w0,w1;
-            const uint16_t scale1=routed_weight_unpack_even(v0,v4,lane,w0,w1,err_bits);
+            const uint16_t scale1=routed_weight_unpack_even(v0,v4,lane,w0,w1,err_bits,allow_fp16_round);
             routed_partial_lds_swz(acc0,&s_x[0][lds_row0],tok_mod8,w0,w1);
             if (count>16) routed_partial_lds_swz(acc1,&s_x[0][lds_row0+128],tok_mod8,w0,w1);
-            routed_weight_unpack_odd(scale1,v1,lane,w0,w1,err_bits);
+            routed_weight_unpack_odd(scale1,v1,lane,w0,w1,err_bits,allow_fp16_round);
             routed_partial_lds_swz(acc0,&s_x[1][lds_row0],tok_mod8,w0,w1);
             if (count>16) routed_partial_lds_swz(acc1,&s_x[1][lds_row0+128],tok_mod8,w0,w1);
         } else {
             Half16 w0,w1;
-            routed_weight<Aligned>(wr_p,lane,w0,w1,err_bits);
+            routed_weight<Aligned>(wr_p,lane,w0,w1,err_bits,allow_fp16_round);
             if (wr_p) wr_p+=18;
             routed_partial_lds_swz(acc0,&s_x[0][lds_row0],tok_mod8,w0,w1);
             if (count>16) routed_partial_lds_swz(acc1,&s_x[0][lds_row0+128],tok_mod8,w0,w1);
@@ -1391,7 +1395,8 @@ size_t q4_wmma_routed_fragment_bytes(int cols,bool routed,Q4WmmaRouteShape s) {
 }
 void q4_wmma_grouped_fragments(const void* w,const float* x,float* y,int rows,int cols,bool routed,
         const int32_t* ids,void* workspace,size_t bytes,Q4WmmaRouteShape s,
-        uint32_t* status,hipStream_t stream,bool skip_lo,bool fused_gelu_input) {
+        uint32_t* status,hipStream_t stream,bool skip_lo,bool fused_gelu_input,
+        bool allow_fp16_round) {
     matrix_check(rows,cols,{});
     if (fused_gelu_input && !routed)
         throw std::invalid_argument("Q4 WMMA fused_gelu_input requires routed=true");
@@ -1435,13 +1440,13 @@ void q4_wmma_grouped_fragments(const void* w,const float* x,float* y,int rows,in
                 cols,n,s.top_k,routed,r,status);
         check(hipGetLastError());
         if (routed) {
-            if (aligned4) routed_fragments_gemm_hi<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-            else if (aligned) routed_fragments_gemm_hi<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-            else routed_fragments_gemm_hi<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+            if (aligned4) routed_fragments_gemm_hi<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+            else if (aligned) routed_fragments_gemm_hi<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+            else routed_fragments_gemm_hi<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
         } else {
-            if (aligned4) routed_fragments_gemm_hi<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-            else if (aligned) routed_fragments_gemm_hi<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-            else routed_fragments_gemm_hi<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+            if (aligned4) routed_fragments_gemm_hi<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+            else if (aligned) routed_fragments_gemm_hi<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+            else routed_fragments_gemm_hi<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
         }
         check(hipGetLastError());
         return;
@@ -1456,22 +1461,22 @@ void q4_wmma_grouped_fragments(const void* w,const float* x,float* y,int rows,in
     const bool use_bn64=(s.tokens>=512);
     if (use_bn64) {
         if (routed) {
-            if (aligned4) routed_fragments_gemm_bn64<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-            else if (aligned) routed_fragments_gemm_bn64<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-            else routed_fragments_gemm_bn64<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+            if (aligned4) routed_fragments_gemm_bn64<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+            else if (aligned) routed_fragments_gemm_bn64<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+            else routed_fragments_gemm_bn64<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
         } else {
-            if (aligned4) routed_fragments_gemm_bn64<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-            else if (aligned) routed_fragments_gemm_bn64<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-            else routed_fragments_gemm_bn64<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+            if (aligned4) routed_fragments_gemm_bn64<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+            else if (aligned) routed_fragments_gemm_bn64<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+            else routed_fragments_gemm_bn64<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
         }
     } else if (routed) {
-        if (aligned4) routed_fragments_gemm<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-        else if (aligned) routed_fragments_gemm<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-        else routed_fragments_gemm<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+        if (aligned4) routed_fragments_gemm<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+        else if (aligned) routed_fragments_gemm<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+        else routed_fragments_gemm<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
     } else {
-        if (aligned4) routed_fragments_gemm<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-        else if (aligned) routed_fragments_gemm<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
-        else routed_fragments_gemm<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status);
+        if (aligned4) routed_fragments_gemm<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+        else if (aligned) routed_fragments_gemm<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
+        else routed_fragments_gemm<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
     }
     check(hipGetLastError());
 }
