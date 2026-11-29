@@ -6,7 +6,7 @@
 
 - **純粋な自己回帰・ネイティブ構造維持**: ドラフティング不使用（`draft_enabled: false`、MTP `0` 個）、全 30 層（ローカル 1024 リング 25 層 + グローバル 5 層）、全 128 エキスパート（`top-8`）、元の `Q4_0` 重み、FP32 正規化/RoPE/ソフトマックス/累積を保持し、CPU オフロードやコンテキスト切り捨てはありません。
 - **デバイス Paged グローバル KV キャッシュ・K/V 独立量子化**: 64 トークン単位の共有 Paged グローバル KV プール（`--paged-kv`、`--kv-pool-tokens <N|auto>`）でセッション間の容量を動的共有・`reset()` 即時回収し、`--kv-k-format` / `--kv-v-format`（`f16`/`q8_0`/`q4_0`）で最大 **256K** コンテキストに対応します。
-- **OpenAI 互換 HTTP/SSE サーバー・Thinking 制御・Tool Calling**: 内蔵 `g4_server`（既定 `http://127.0.0.1:8080`）で `/v1/chat/completions`（SSE ストリーミング）、`/v1/completions`、`/v1/models`、`/health`、4 セッション連続バッチ、Thinking ON/OFF（`--thinking`、`enable_thinking`）と `reasoning_content` 分離・`--thinking-budget <N>` 強制終了、Gemma 4 Tool Calling（`tools` / `tool_calls`）、GPU repeat/presence/frequency ペナルティに対応します。
+- **OpenAI 互換 HTTP/SSE サーバー・Thinking 制御・Tool Calling**: 内蔵 `failnot-server`（既定 `http://127.0.0.1:8080`）で `/v1/chat/completions`（SSE ストリーミング）、`/v1/completions`、`/v1/models`、`/health`、4 セッション連続バッチ、Thinking ON/OFF（`--thinking`、`enable_thinking`）と `reasoning_content` 分離・`--thinking-budget <N>` 強制終了、Gemma 4 Tool Calling（`tools` / `tool_calls`）、GPU repeat/presence/frequency ペナルティに対応します。
 - **ポータブルパッケージャーとソースビルド**: 独立実行型 Linux x64 ポータブルパッケージ生成（`./tools/package_linux_portable.sh`、ROCm 未導入環境で実行可能）と標準 ROCm/HIP SDK 自動検出ビルドをサポートします。
 
 ---
@@ -19,7 +19,7 @@
 - **Linux ポータブルリリース**: `amdgpu` カーネルドライバー（`/dev/kfd`）搭載の Linux x86_64 — **ROCm インストール不要**
 - **ソースビルド**: 標準 Linux ROCm/HIP SDK（`clang++` または `hipcc`、`ld.lld`、`rocBLAS`、`hipBLASLt`）、CMake >= 3.25、Ninja、Python 3
 
-### 方法 A: ビルド済みポータブル版 ([GitHub Releases](https://github.com/ALV0118/Fail-Not/releases))
+### 方法 A: ビルド済みポータブル版 ([GitHub Releases](https://github.com/SLL410/FailNot/releases))
 ```bash
 tar -xzf gemma4-26b-a4b-linux-x64-portable.tar.gz
 cd gemma4-26b-a4b-linux-x64-portable
@@ -48,7 +48,7 @@ ctest --test-dir build --output-on-failure
 ### 主な実行オプション
 - **プリフィル**: 既定 `skip0` (無劣化 2-pass FP16 WMMA) | `G4_ULTRA_FAST=1` (`skip3`、1.5 倍高速) | `G4_FP16_PREFILL_FAST_WMMA=0` (0-bit 厳密 FP32)
 - **Thinking・ツール呼び出し**: `--thinking` / `--no-thinking` (既定 OFF、API `chat_template_kwargs.enable_thinking`)、`--thinking-budget <N>` (N トークン到達時に `<channel|>` を強制挿入)、`--system <text>`、OpenAI `tools` / `tool_calls`
-- **サンプリング**: `g4_server` は公式 Gemma 4 既定値（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）を採用、`--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy` 対応
+- **サンプリング**: `failnot-server` は公式 Gemma 4 既定値（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）を採用、`--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy` 対応
 - **KV キャッシュ**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -87,4 +87,4 @@ ctest --test-dir build --output-on-failure
 | `4 × 200K` (`B=4`, `C=200K`) | 既定, `q8_0/q8_0` | 4,626.2 | **508.5** | 22,994 / 1,566 MiB | 単一 GPU `4 × 200K` (`P=1K / G=64`) |
 | `非グリーディ` (`B=1`, `P=1K`) | 既定サンプラー vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | ステップ遅延 `0.4%` (`G=128`) |
 
-> **Windows ユーザー向け**: [`gemma4-26b-a4b-windows`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b-windows) ブランチをご覧ください。
+> **Windows ユーザー向け**: [`gemma4-26b-a4b-windows`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b-windows) ブランチをご覧ください。
