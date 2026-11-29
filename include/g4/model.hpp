@@ -1,13 +1,14 @@
 #pragma once
 #include "g4/gguf.hpp"
+#include "g4/kv_format.hpp"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace g4 {
-enum class KvFormat { f16, f32 };
 // Explicit experimental prefill; sequential remains the release default.
 enum class PrefillBackend { sequential, rocblas, wmma, ggml };
 struct SamplingOptions {
@@ -25,6 +26,10 @@ struct ModelOptions {
     std::string diagnostic_name;
     std::string dump_dir;
     KvFormat kv_format = KvFormat::f16;
+    std::optional<KvFormat> kv_k_format; // Optional independent Key KV format; defaults to kv_format.
+    std::optional<KvFormat> kv_v_format; // Optional independent Value KV format; defaults to kv_format.
+    KvFormat effective_kv_k_format() const { return kv_k_format.value_or(kv_format); }
+    KvFormat effective_kv_v_format() const { return kv_v_format.value_or(kv_format); }
     PrefillBackend prefill_backend = PrefillBackend::sequential;
     uint32_t prefill_chunk = 128; // rocBLAS <=128; WMMA <=1024; GGML <=1024 (opt-in).
     int prefill_passes = 3;

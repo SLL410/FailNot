@@ -81,6 +81,7 @@ struct Options {
     std::string execution="round_robin_unbatched";
     std::string prefill_backend="sequential";
     std::string kv_format="f16";
+    std::string kv_k_format, kv_v_format;
     std::vector<std::string> prompt_files;
     std::string prompt_dir, dump_output;
     uint32_t native_prefill_chunk=128;
@@ -116,7 +117,7 @@ void help() {
         "[--prefill-backend sequential|rocblas|wmma|ggml] [--native-prefill-chunk N (rocblas<=128, wmma<=1024, ggml<=1024)]\n"
         "[--prefill-passes 1..3 (ggml)] [--decode-graph] [--fast-attention] [--tiled-prefill-attention] [--local-attention-splits 2..128] [--global-attention-splits 2..128] [--parallel-ffn | --fused-ffn-dag]\n"
         "[--repack-global-output] [--rows-per-wave 1|2|4]\n"
-        "[--kv-format f16|f32 (f32 requires --diagnostic)]\n"
+        "[--kv-format f16|q8_0|q4_0|f32] [--kv-k-format f16|q8_0|q4_0|f32] [--kv-v-format f16|q8_0|q4_0|f32]\n"
         "[--model-sha256 EXPECTED] [--sources-hash HASH]\n";
 }
 Options parse(int argc,char** argv) {
@@ -135,6 +136,8 @@ Options parse(int argc,char** argv) {
         else if(a=="--execution") o.execution=value();
         else if(a=="--prefill-backend") o.prefill_backend=value();
         else if(a=="--kv-format") o.kv_format=value();
+        else if(a=="--kv-k-format") o.kv_k_format=value();
+        else if(a=="--kv-v-format") o.kv_v_format=value();
         else if(a=="--native-prefill-chunk"){o.native_prefill_chunk=number(value());native_chunk_given=true;}
         else if(a=="--prefill-passes")o.prefill_passes=number(value());
         else if(a=="--diagnostic") o.diagnostic=value();
@@ -177,15 +180,18 @@ Options parse(int argc,char** argv) {
     const bool single_diag=(!o.diagnostic.empty() && o.repetitions==1 && o.warmup<=1);
     if(!standard_trials && !single_diag)
         throw std::invalid_argument("five trials + one warmup required (or --repetitions 1 --warmup 0|1 with --diagnostic)");
-    if(!o.context || o.context>200000 || uint64_t(o.prompt)+o.generated+1>o.context)
-        throw std::invalid_argument("prompt + generated + prime must fit context <= 200000");
-    if(o.context!=200000 && o.diagnostic.empty()) throw std::invalid_argument("reduced context requires --diagnostic NAME");
+    if(!o.context || o.context>262144 || uint64_t(o.prompt)+o.generated+1>o.context)
+        throw std::invalid_argument("prompt + generated + prime must fit context <= 262144");
+    if(o.context!=200000 && o.diagnostic.empty()) throw std::invalid_argument("context != 200000 requires --diagnostic NAME");
     if(o.backend!="reference" && o.backend!="wave32" && o.backend!="packed4") throw std::invalid_argument("invalid backend");
     if(o.execution!="round_robin_unbatched" && o.execution!="batched_decode")
         throw std::invalid_argument("invalid execution mode");
     if((o.prefill_backend!="sequential" && o.prefill_backend!="rocblas" && o.prefill_backend!="wmma" && o.prefill_backend!="ggml") || !o.native_prefill_chunk || o.native_prefill_chunk>(o.prefill_backend=="ggml"?1024u:o.prefill_backend=="wmma"?1024u:128u))
         throw std::invalid_argument("invalid prefill backend or chunk size");
-    if(o.kv_format!="f16" && o.kv_format!="f32")throw std::invalid_argument("invalid KV format");
+    g4::KvFormat parsed_kv{};
+    if(!g4::parse_kv_format(o.kv_format,parsed_kv))throw std::invalid_argument("invalid KV format");
+    if(!o.kv_k_format.empty() && !g4::parse_kv_format(o.kv_k_format,parsed_kv))throw std::invalid_argument("invalid K KV format");
+    if(!o.kv_v_format.empty() && !g4::parse_kv_format(o.kv_v_format,parsed_kv))throw std::invalid_argument("invalid V KV format");
     if(!o.expected_sha.empty() && (o.expected_sha.size()!=64 || o.expected_sha.find_first_not_of("0123456789abcdef")!=std::string::npos))
         throw std::invalid_argument("expected SHA256 must be 64 lowercase hex digits");
     return o;
@@ -495,7 +501,9 @@ int main(int argc,char** argv) {
         mo.fused_ffn_dag=o.fused_ffn_dag;
         mo.local_attention_splits=o.local_attention_splits;
         mo.global_attention_splits=o.global_attention_splits;
-        mo.kv_format=o.kv_format=="f32"?g4::KvFormat::f32:g4::KvFormat::f16;
+        (void)g4::parse_kv_format(o.kv_format,mo.kv_format);
+        if(!o.kv_k_format.empty()){g4::KvFormat kf{};(void)g4::parse_kv_format(o.kv_k_format,kf);mo.kv_k_format=kf;}
+        if(!o.kv_v_format.empty()){g4::KvFormat vf{};(void)g4::parse_kv_format(o.kv_v_format,vf);mo.kv_v_format=vf;}
         mo.sampling.greedy=o.greedy;
         mo.sampling.temperature=o.temperature;
         mo.sampling.top_k=o.top_k;
@@ -513,7 +521,12 @@ int main(int argc,char** argv) {
         out<<",\"diagnostic\":"; g4::json_string(out,o.diagnostic);
         out<<",\"backend\":"; g4::json_string(out,o.backend);
         out<<",\"prefill_backend\":"; g4::json_string(out,o.prefill_backend);
-        out<<",\"kv_format\":"; g4::json_string(out,o.kv_format);
+        const std::string eff_kv_k=g4::kv_format_name(mo.effective_kv_k_format());
+        const std::string eff_kv_v=g4::kv_format_name(mo.effective_kv_v_format());
+        const std::string eff_kv=(eff_kv_k==eff_kv_v)?eff_kv_k:(eff_kv_k+"/"+eff_kv_v);
+        out<<",\"kv_format\":"; g4::json_string(out,eff_kv);
+        out<<",\"kv_k_format\":"; g4::json_string(out,eff_kv_k);
+        out<<",\"kv_v_format\":"; g4::json_string(out,eff_kv_v);
         out<<",\"native_prefill_chunk\":"<<o.native_prefill_chunk;
         out<<",\"prefill_passes\":"<<o.prefill_passes;
         out<<",\"decode_graph\":"<<(o.decode_graph?"true":"false");

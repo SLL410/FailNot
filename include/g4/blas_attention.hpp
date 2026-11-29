@@ -1,4 +1,5 @@
 #pragma once
+#include "g4/kv_format.hpp"
 #include "g4/prefill_kernels.hpp"
 #include <memory>
 
@@ -50,6 +51,9 @@ public:
                  const PrefillAttention& a);
     void enqueue(const float* q, const float* k, const float* v, float* out,
                  const PrefillAttention& a);
+    void enqueue_quant(const float* q, const void* k, const void* v,
+                       KvFormat k_fmt, KvFormat v_fmt, float* out,
+                       const PrefillAttention& a);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
