@@ -6,8 +6,8 @@
 
 - **纯自回归与完整原生结构**: 零草稿解码（`draft_enabled: false`，`0` 个 MTP 张量），完整 30 层（25 层局部 1024 滑动窗口环形缓存 + 5 层全局注意力）、128 路由专家（`top-8`）、原始 `Q4_0` 权重、FP32 归一化/RoPE/Softmax/累加，无 CPU 卸载或上下文截断。
 - **设备端 Paged 全局 KV 缓存与 K/V 独立量化**: 可选 64-token 共享分页全局 KV 池（`--paged-kv`、`--kv-pool-tokens <N|auto>`）在并发会话间动态共享容量并在 `reset()` 时即时回收；支持 `--kv-k-format` / `--kv-v-format`（`f16`/`q8_0`/`q4_0`），单会话最高 **256K** 上下文。
-- **零显存开销 GPU 采样器**: 默认启用 100% GPU 端 top-K / min-P / top-P / temperature 采样器（兼容 `--decode-graph`，额外显存 `0 B`），可选 `--greedy` 确定性模式。
-- **便携版发布与源码构建**: 已编译的自包含 Linux x64 便携包在 [GitHub Releases](https://github.com/ALV0118/Fail-Not/releases) 提供（无需安装 ROCm）；源码构建自动检测标准 ROCm/HIP SDK，不绑定特定 ROCm 版本或硬编码权重名。
+- **OpenAI 兼容 HTTP/SSE 服务、思考模式控制与 Tool Calling**: 内置 `g4_server`（默认 `http://127.0.0.1:8080`），支持 `/v1/chat/completions`（SSE 流式）、`/v1/completions`、`/v1/models`、`/health`、4 会话连续批处理、Thinking 开关（`--thinking`、`enable_thinking`）与 `reasoning_content` 分离及 `--thinking-budget <N>` 预算截断、Gemma 4 Tool Calling（`tools` / `tool_calls`）及 GPU repeat/presence/frequency 惩罚项。
+- **便携打包与源码构建**: 支持自包含 Linux x64 便携包打包（`./tools/package_linux_portable.sh`，无需安装 ROCm）以及自动检测标准 ROCm/HIP SDK 的源码编译。
 
 ---
 
@@ -24,15 +24,15 @@
 tar -xzf gemma4-26b-a4b-linux-x64-portable.tar.gz
 cd gemma4-26b-a4b-linux-x64-portable
 
-# 默认推理 (skip0 + 非贪婪 GPU 采样)
+# 启动 OpenAI 兼容 HTTP/SSE 服务 (默认 http://127.0.0.1:8080，4 会话 Paged KV)
+./serve_gemma4.sh /path/to/model.gguf \
+  --host 127.0.0.1 --port 8080 --sessions 4 --context 262144 \
+  --paged-kv --kv-pool-tokens 262144
+
+# 命令行单次推理 (支持 --thinking, --thinking-budget N, --system, --tools-json)
 ./run_gemma4.sh /path/to/model.gguf \
   --sessions 1 --context 16384 --chat --max-output 256 \
   --text 'Translate into Chinese: The meeting starts at nine tomorrow morning.'
-
-# 4 会话共享 Paged 全局 KV 池 (256K FP16 桌面安全，或 --kv-pool-tokens auto)
-./run_gemma4.sh /path/to/model.gguf \
-  --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144 \
-  --chat --max-output 256 --text 'Hello'
 ```
 
 ### 方式 B：源码编译
@@ -47,7 +47,8 @@ ctest --test-dir build --output-on-failure
 
 ### 核心运行参数
 - **Prefill**: 默认 `skip0`（无损双遍 FP16 WMMA） | `G4_ULTRA_FAST=1`（`skip3`，1.5× 提速） | `G4_FP16_PREFILL_FAST_WMMA=0`（0-bit 精确 FP32）
-- **采样**: 默认非贪婪（`--temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05 --seed 42`） | `--greedy`（确定性 argmax）
+- **思考与工具调用**: `--thinking` / `--no-thinking`（默认关闭，API `chat_template_kwargs.enable_thinking`）、`--thinking-budget <N>`（达到 N token 后强制关闭 `<channel|>`）、`--system <text>`、OpenAI `tools` / `tool_calls`
+- **采样**: `g4_server` 使用官方 Gemma 4 默认值（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）；支持 `--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy`
 - **KV 缓存**: `--kv-format <f16|q8_0|q4_0>`、`--kv-k-format <fmt>`、`--kv-v-format <fmt>`、`--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -69,7 +70,7 @@ ctest --test-dir build --output-on-failure
 
 ## 代表性性能（实测）
 
-基于独立 **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB 显存)** 与官方 Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`（`Q4_0`、`0` 个 MTP 张量、`--decode-graph`、`--greedy`）实测。测试套件：`ctest` **28/28 PASS**。
+基于独立 **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB 显存)** 与官方 Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`（`Q4_0`、`0` 个 MTP 张量、`--decode-graph`、`--greedy`）实测。测试套件：`ctest` **30/30 PASS**。
 
 | 场景 | 模式 / KV 配置 | Warm Prefill (tok/s) | Warm Decode (tok/s) | 显存 (占用 / 剩余) | 一致性 / 备注 |
 |---|---|---:|---:|---:|---|

@@ -545,6 +545,263 @@ void sample_top_finish(const Partial* __restrict__ scratch, int total_cand,
   }
   ids[row] = s_top[chosen].id;
 }
+
+__global__ __launch_bounds__(threads)
+void softcap_penalized_rows_kernel(float* __restrict__ x, int vocab,
+                                   const uint32_t* __restrict__ pen_lens, float cap) {
+  const int row = blockIdx.y;
+  if (pen_lens[row] == 0 || cap <= 0.f) return;
+  const int idx = blockIdx.x * threads + threadIdx.x;
+  if (idx < vocab) {
+    float v = x[size_t(row) * vocab + idx];
+    if (isfinite(v)) x[size_t(row) * vocab + idx] = cap * tanhf(v / cap);
+  }
+}
+
+__global__ __launch_bounds__(threads)
+void penalize_tokens_kernel(float* __restrict__ x, int vocab,
+                            const uint32_t* __restrict__ pen_ids,
+                            const uint32_t* __restrict__ pen_counts,
+                            const uint32_t* __restrict__ pen_lens,
+                            int max_pen_len,
+                            const float* __restrict__ rp_arr,
+                            const float* __restrict__ pp_arr,
+                            const float* __restrict__ fp_arr) {
+  const int row = blockIdx.x;
+  const uint32_t len = pen_lens[row];
+  if (len == 0) return;
+  const float rp = rp_arr[row];
+  const float pp = pp_arr[row];
+  const float fp = fp_arr[row];
+  float* row_x = x + size_t(row) * vocab;
+  const uint32_t* ids = pen_ids + size_t(row) * max_pen_len;
+  const uint32_t* cnts = pen_counts + size_t(row) * max_pen_len;
+  for (uint32_t i = threadIdx.x; i < len; i += threads) {
+    const uint32_t tid = ids[i];
+    if (tid < uint32_t(vocab)) {
+      float v = row_x[tid];
+      if (isfinite(v)) {
+        if (rp != 1.0f && rp > 0.f) v = (v > 0.f) ? (v / rp) : (v * rp);
+        v -= pp + fp * float(cnts[i]);
+        row_x[tid] = v;
+      }
+    }
+  }
+}
+
+__global__ __launch_bounds__(threads)
+void sample_top_partial_per_row(const float* __restrict__ x, int vocab, int pieces,
+                                Partial* __restrict__ scratch,
+                                const SampleConfig* __restrict__ cfgs) {
+  __shared__ Partial shared[8];
+  __shared__ int s_win_id;
+  const int row = blockIdx.y;
+  const float cap = cfgs[row].softcap;
+  const int begin = blockIdx.x * (threads * 4);
+  const int end = min(begin + threads * 4, vocab);
+  const float* __restrict__ row_x = x + size_t(row) * vocab;
+
+  float vals[4];
+  int tids[4];
+  int bad = 0;
+  float best_v = -INFINITY;
+  int best_id = -1;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = begin + threadIdx.x + j * threads;
+    if (i < end) {
+      float a = row_x[i];
+      if (!isfinite(a)) {
+        bad = 1;
+        vals[j] = -INFINITY;
+        tids[j] = -1;
+      } else {
+        if (cap > 0.f) a = cap * tanhf(a / cap);
+        vals[j] = a;
+        tids[j] = i;
+        if (better(a, i, best_v, best_id)) { best_v = a; best_id = i; }
+      }
+    } else {
+      vals[j] = -INFINITY;
+      tids[j] = -1;
+    }
+  }
+
+  Partial* __restrict__ dst = scratch + (size_t(row) * pieces + blockIdx.x) * sample_per_piece;
+  #pragma unroll
+  for (int k = 0; k < sample_per_piece; ++k) {
+    Partial p = block_max({best_v, best_id, k == 0 ? bad : 0}, shared);
+    if (!threadIdx.x) {
+      dst[k] = p;
+      s_win_id = p.id;
+    }
+    __syncthreads();
+    const int win_id = s_win_id;
+    if (win_id >= 0 && best_id == win_id) {
+      best_v = -INFINITY;
+      best_id = -1;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (tids[j] == win_id) {
+          vals[j] = -INFINITY;
+          tids[j] = -1;
+        } else if (tids[j] >= 0 && better(vals[j], tids[j], best_v, best_id)) {
+          best_v = vals[j];
+          best_id = tids[j];
+        }
+      }
+    }
+  }
+}
+
+__global__ __launch_bounds__(threads)
+void sample_top_finish_per_row(const Partial* __restrict__ scratch, int total_cand,
+                               int32_t* __restrict__ ids,
+                               const uint32_t* __restrict__ positions,
+                               uint32_t single_position,
+                               const SampleConfig* __restrict__ cfgs) {
+  __shared__ Partial shared[8];
+  __shared__ Partial s_top[128];
+  __shared__ float s_w[128];
+  __shared__ int s_win_id;
+  __shared__ int s_bad;
+  __shared__ int s_done;
+  __shared__ int s_found;
+  __shared__ float s_cutoff;
+  const int row = blockIdx.x;
+  const SampleConfig cfg = cfgs[row];
+  const float temperature = cfg.temperature;
+  const int top_k = cfg.top_k;
+  const float top_p = cfg.top_p;
+  const float min_p = cfg.min_p;
+  const uint64_t seed = cfg.seed;
+  const Partial* __restrict__ src = scratch + size_t(row) * total_cand;
+
+  float vals[4];
+  int tids[4];
+  int bad = 0;
+  float best_v = -INFINITY;
+  int best_id = -1;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = threadIdx.x + j * threads;
+    if (i < total_cand) {
+      Partial q = src[i];
+      bad |= q.bad;
+      vals[j] = q.value;
+      tids[j] = q.id;
+      if (q.id >= 0 && better(q.value, q.id, best_v, best_id)) { best_v = q.value; best_id = q.id; }
+    } else {
+      vals[j] = -INFINITY;
+      tids[j] = -1;
+    }
+  }
+
+  const int k_limit = (temperature <= 0.f || top_k <= 1) ? 1 : min(top_k, 128);
+  if (!threadIdx.x) {
+    s_bad = 0;
+    s_done = 0;
+    s_found = 0;
+    s_cutoff = -INFINITY;
+  }
+  __syncthreads();
+
+  for (int k = 0; k < k_limit; ++k) {
+    Partial win = block_max({best_v, best_id, k == 0 ? bad : 0}, shared);
+    if (!threadIdx.x) {
+      if (k == 0) {
+        s_bad = win.bad;
+        if (!win.bad && win.id >= 0 && min_p > 0.f && temperature > 0.f) {
+          s_cutoff = win.value + temperature * logf(min_p) - 1e-4f;
+        }
+      }
+      if (win.id < 0 || (k > 0 && win.value < s_cutoff)) {
+        s_done = 1;
+      } else {
+        s_top[k] = win;
+        s_found = k + 1;
+      }
+      s_win_id = win.id;
+    }
+    __syncthreads();
+    if (s_bad) {
+      if (!threadIdx.x) ids[row] = -1;
+      return;
+    }
+    if (s_done) break;
+    const int win_id = s_win_id;
+    if (best_id == win_id) {
+      best_v = -INFINITY;
+      best_id = -1;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (tids[j] == win_id) {
+          vals[j] = -INFINITY;
+          tids[j] = -1;
+        } else if (tids[j] >= 0 && better(vals[j], tids[j], best_v, best_id)) {
+          best_v = vals[j];
+          best_id = tids[j];
+        }
+      }
+    }
+  }
+
+  if (threadIdx.x != 0) return;
+  const int n_found = s_found;
+  if (n_found <= 0 || s_top[0].id < 0) { ids[row] = -1; return; }
+  if (temperature <= 0.f || k_limit == 1 || n_found == 1) {
+    ids[row] = s_top[0].id;
+    return;
+  }
+
+  const float max_v = s_top[0].value;
+  const float inv_t = 1.0f / temperature;
+  int m = 0;
+  float sum_w = 0.f;
+  for (int k = 0; k < n_found; ++k) {
+    if (s_top[k].id < 0) break;
+    const float wk = expf((s_top[k].value - max_v) * inv_t);
+    if (k > 0 && min_p > 0.f && wk < min_p) break;
+    s_w[m++] = wk;
+    sum_w += wk;
+  }
+  if (m <= 1 || !(sum_w > 0.f) || !isfinite(sum_w)) {
+    ids[row] = s_top[0].id;
+    return;
+  }
+
+  int m_p = m;
+  float sum_p = sum_w;
+  if (top_p > 0.f && top_p < 1.f) {
+    float cum = 0.f;
+    float keep_sum = 0.f;
+    m_p = 0;
+    for (int k = 0; k < m; ++k) {
+      keep_sum += s_w[k];
+      cum = keep_sum / sum_w;
+      m_p = k + 1;
+      if (cum >= top_p) break;
+    }
+    sum_p = keep_sum;
+  }
+
+  const uint32_t pos = positions ? positions[row] : single_position;
+  uint64_t z = seed ^ (uint64_t(row + 1) * 0x9e3779b97f4a7c15ull) ^
+               (uint64_t(pos + 1) * 0xbf58476d1ce4e5b9ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  z = z ^ (z >> 31);
+  const float u = float(z >> 40) * (1.0f / 16777216.0f);
+
+  float cdf = 0.f;
+  int chosen = m_p - 1;
+  const float inv_sum_p = 1.0f / sum_p;
+  for (int k = 0; k < m_p; ++k) {
+    cdf += s_w[k] * inv_sum_p;
+    if (u < cdf) { chosen = k; break; }
+  }
+  ids[row] = s_top[chosen].id;
+}
 template<int Cols>
 __global__ void norm_heads(const float* x, const float* weight, float* out,
                            int rows, float eps) {
@@ -1188,6 +1445,44 @@ void sample_batch_fast_checked(const float* x, int vocab, int32_t* ids, int batc
   sample_top_finish<<<batch, threads, 0, s>>>(
       scratch, sample_pieces * sample_per_piece, ids, positions, single_position,
       cfg.temperature, cfg.top_k, cfg.top_p, cfg.min_p, cfg.seed);
+  checked();
+}
+void sample_batch_fast_checked_per_row(const float* x, int vocab, int32_t* ids, int batch,
+                                       const uint32_t* positions, uint32_t single_position,
+                                       void* workspace, size_t bytes,
+                                       const SampleConfig* device_cfgs,
+                                       hipStream_t s) {
+  size_t needed = sample_fast_workspace_bytes(vocab, batch);
+  require(x && ids && workspace && device_cfgs && bytes >= needed &&
+          reinterpret_cast<uintptr_t>(workspace) % alignof(Partial) == 0);
+  auto* scratch = static_cast<Partial*>(workspace);
+  require(vocab <= sample_pieces * threads * 4);
+  sample_top_partial_per_row<<<dim3(sample_pieces, batch), threads, 0, s>>>(
+      x, vocab, sample_pieces, scratch, device_cfgs);
+  checked();
+  sample_top_finish_per_row<<<batch, threads, 0, s>>>(
+      scratch, sample_pieces * sample_per_piece, ids, positions, single_position, device_cfgs);
+  checked();
+}
+void apply_logit_penalties_batch(float* logits, int vocab, int batch,
+                                 const uint32_t* pen_ids, const uint32_t* pen_counts,
+                                 const uint32_t* pen_lens, int max_pen_len,
+                                 const float* repeat_penalties,
+                                 const float* presence_penalties,
+                                 const float* frequency_penalties,
+                                 float softcap, hipStream_t s) {
+  selection_shape(vocab, batch);
+  require(logits && pen_ids && pen_counts && pen_lens &&
+          repeat_penalties && presence_penalties && frequency_penalties &&
+          max_pen_len > 0 && softcap >= 0.f && std::isfinite(softcap));
+  if (softcap > 0.f) {
+    softcap_penalized_rows_kernel<<<dim3((vocab + threads - 1) / threads, batch), threads, 0, s>>>(
+        logits, vocab, pen_lens, softcap);
+    checked();
+  }
+  penalize_tokens_kernel<<<batch, threads, 0, s>>>(
+      logits, vocab, pen_ids, pen_counts, pen_lens, max_pen_len,
+      repeat_penalties, presence_penalties, frequency_penalties);
   checked();
 }
 void rms_norm_fast(const float* x, const float* weight, float* out, int rows,

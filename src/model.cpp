@@ -25,6 +25,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <bit>
 #include <fstream>
@@ -280,9 +281,27 @@ uint64_t decode_workspace_bytes(const ModelOptions& o) {
         env_flag("G4_WAVE_GLOBAL_ATTN",true)?global_wave:0,
         env_flag("G4_PERSISTENT_ATTN",false)?std::max(32,global_wave):0});
     const auto attention=o.fast_attention?size_t(o.sessions)*16*max_splits*514*4:gpu::attention_workspace_bytes(a);
-    const auto select_ws=o.sampling.greedy?gpu::argmax_fast_workspace_bytes(V,o.sessions)
-        :std::max(gpu::argmax_fast_workspace_bytes(V,o.sessions),gpu::sample_fast_workspace_bytes(V,o.sessions));
+    const auto select_ws=std::max(gpu::argmax_fast_workspace_bytes(V,o.sessions),
+        gpu::sample_fast_workspace_bytes(V,o.sessions));
     return plus(plus(activation_bytes(o.sessions),aligned(gpu::rope_tables_workspace_bytes(o.sessions))),aligned(std::max(attention,select_ws)));
+}
+void validate_sampling_options(const SamplingOptions& s) {
+    if(!std::isfinite(s.repeat_penalty) || s.repeat_penalty<=0.f)
+        throw std::invalid_argument("repeat_penalty must be finite and > 0");
+    if(!std::isfinite(s.presence_penalty) || s.presence_penalty<-2.f || s.presence_penalty>2.f)
+        throw std::invalid_argument("presence_penalty must be in [-2, 2]");
+    if(!std::isfinite(s.frequency_penalty) || s.frequency_penalty<-2.f || s.frequency_penalty>2.f)
+        throw std::invalid_argument("frequency_penalty must be in [-2, 2]");
+    if(!s.greedy){
+        if(!std::isfinite(s.temperature) || s.temperature<0.f)
+            throw std::invalid_argument("temperature must be finite and >= 0");
+        if(s.top_k<1 || s.top_k>128)
+            throw std::invalid_argument("top_k must be 1..128");
+        if(!std::isfinite(s.top_p) || s.top_p<=0.f || s.top_p>1.f)
+            throw std::invalid_argument("top_p must be in (0, 1]");
+        if(!std::isfinite(s.min_p) || s.min_p<0.f || s.min_p>1.f)
+            throw std::invalid_argument("min_p must be in [0, 1]");
+    }
 }
 void integer(const GgufReader& r,const char* key,uint64_t expected) {
     if(r.get_uint(key)!=expected) throw std::runtime_error(std::string("unsupported metadata: ")+key);
@@ -311,16 +330,7 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
     auto valid_kv=[](KvFormat f){return f==KvFormat::f16 || f==KvFormat::f32 || f==KvFormat::q8_0 || f==KvFormat::q4_0;};
     if(!valid_kv(kv_k_fmt) || !valid_kv(kv_v_fmt))
         throw std::invalid_argument("unsupported KV format");
-    if(!o.sampling.greedy){
-        if(!std::isfinite(o.sampling.temperature) || o.sampling.temperature<0.f)
-            throw std::invalid_argument("temperature must be finite and >= 0");
-        if(o.sampling.top_k<1 || o.sampling.top_k>128)
-            throw std::invalid_argument("top_k must be 1..128");
-        if(!std::isfinite(o.sampling.top_p) || o.sampling.top_p<=0.f || o.sampling.top_p>1.f)
-            throw std::invalid_argument("top_p must be in (0, 1]");
-        if(!std::isfinite(o.sampling.min_p) || o.sampling.min_p<0.f || o.sampling.min_p>1.f)
-            throw std::invalid_argument("min_p must be in [0, 1]");
-    }
+    validate_sampling_options(o.sampling);
     if((kv_k_fmt==KvFormat::f32 || kv_v_fmt==KvFormat::f32) && o.diagnostic_name.empty())
         throw std::invalid_argument("FP32 KV requires a named diagnostic");
     if(o.decode_rows_per_wave!=1 && o.decode_rows_per_wave!=2 && o.decode_rows_per_wave!=4)
@@ -610,7 +620,49 @@ struct Model::Impl {
     const float *output_norm=nullptr,*rope_factors=nullptr;
     std::vector<uint32_t> stop_ids;
     bool valid_logits=false;
+    static constexpr uint32_t kMaxPenaltyTokens=512;
+    std::vector<SamplingOptions> session_sampling;
+    std::vector<std::vector<uint32_t>> session_recent_tokens;
+    Buffer sample_state_buf;
+    gpu::SampleConfig* device_sample_cfgs=nullptr;
+    uint32_t* device_pen_ids=nullptr;
+    uint32_t* device_pen_counts=nullptr;
+    uint32_t* device_pen_lens=nullptr;
+    float* device_pen_rp=nullptr;
+    float* device_pen_pp=nullptr;
+    float* device_pen_fp=nullptr;
+    // Host staging arrays kept alive across async H2D copies in append/append_batch.
+    std::array<gpu::SampleConfig,4> host_sample_cfgs{};
+    std::array<uint32_t,4*kMaxPenaltyTokens> host_pen_ids{};
+    std::array<uint32_t,4*kMaxPenaltyTokens> host_pen_counts{};
+    std::array<uint32_t,4> host_pen_lens{};
+    std::array<float,4> host_pen_rp{};
+    std::array<float,4> host_pen_pp{};
+    std::array<float,4> host_pen_fp{};
+    bool active_dynamic_sampling=false;
     explicit Impl(const GgufReader& r,ModelOptions o):options(std::move(o)),plan(inspect_model(r,options)) {
+        session_sampling.assign(options.sessions,options.sampling);
+        session_recent_tokens.resize(options.sessions);
+        // Allocate tiny 17 KiB device staging buffer for per-row sampling + penalties.
+        const size_t s_cfgs=aligned(4*sizeof(gpu::SampleConfig));
+        const size_t s_ids=aligned(4*size_t(kMaxPenaltyTokens)*sizeof(uint32_t));
+        const size_t s_cnts=aligned(4*size_t(kMaxPenaltyTokens)*sizeof(uint32_t));
+        const size_t s_lens=aligned(4*sizeof(uint32_t));
+        const size_t s_f4=aligned(4*sizeof(float));
+        const size_t s_total=s_cfgs+s_ids+s_cnts+s_lens+3*s_f4;
+        sample_state_buf=Buffer(s_total);
+        check(hipMemset(sample_state_buf.p,0,s_total));
+        {
+            auto* base=static_cast<uint8_t*>(sample_state_buf.p);
+            size_t off=0;
+            device_sample_cfgs=reinterpret_cast<gpu::SampleConfig*>(base+off);off+=s_cfgs;
+            device_pen_ids=reinterpret_cast<uint32_t*>(base+off);off+=s_ids;
+            device_pen_counts=reinterpret_cast<uint32_t*>(base+off);off+=s_cnts;
+            device_pen_lens=reinterpret_cast<uint32_t*>(base+off);off+=s_lens;
+            device_pen_rp=reinterpret_cast<float*>(base+off);off+=s_f4;
+            device_pen_pp=reinterpret_cast<float*>(base+off);off+=s_f4;
+            device_pen_fp=reinterpret_cast<float*>(base+off);
+        }
         integer(r,"tokenizer.ggml.eos_token_id",1);
         stop_ids.push_back(1);
         auto tok=r.metadata().find("tokenizer.ggml.tokens");
@@ -1599,10 +1651,12 @@ struct Model::Impl {
                 dump(last,"raw_logits.f32",logit,V);
                 dump(last,"logits.f32",logit,V,true);
             }
-            if(!options.sampling.greedy && options.sampling.temperature>0.f && options.sampling.top_k!=1){
-                gpu::SampleConfig sc{options.sampling.temperature,options.sampling.top_k,
-                    options.sampling.top_p,options.sampling.min_p,30.f,options.sampling.seed};
-                gpu::sample_batch_fast_checked(logit,V,next,1,nullptr,last,attention_work,attention_bytes,sc,execution_stream);
+            if(active_dynamic_sampling){
+                gpu::apply_logit_penalties_batch(logit,V,1,device_pen_ids,device_pen_counts,
+                    device_pen_lens,int(kMaxPenaltyTokens),device_pen_rp,device_pen_pp,
+                    device_pen_fp,30.f,execution_stream);
+                gpu::sample_batch_fast_checked_per_row(logit,V,next,1,nullptr,last,
+                    attention_work,attention_bytes,device_sample_cfgs,execution_stream);
             }else{
                 gpu::argmax_fast_checked(logit,V,next,attention_work,attention_bytes,nullptr,30.f,execution_stream);
             }
@@ -1617,15 +1671,78 @@ struct Model::Impl {
         }
         // FP32 softcap may collapse distinct logits to a tie; select after capping
         // to preserve the model's final-logit semantics and earliest-ID tie break.
-        if(!options.sampling.greedy && options.sampling.temperature>0.f && options.sampling.top_k!=1){
-            gpu::SampleConfig sc{options.sampling.temperature,options.sampling.top_k,
-                options.sampling.top_p,options.sampling.min_p,30.f,options.sampling.seed};
+        if(active_dynamic_sampling){
+            gpu::apply_logit_penalties_batch(logit,V,int(n),device_pen_ids,device_pen_counts,
+                device_pen_lens,int(kMaxPenaltyTokens),device_pen_rp,device_pen_pp,
+                device_pen_fp,30.f,execution_stream);
             if constexpr(Batched)
-                gpu::sample_batch_fast_checked(logit,V,next,n,device_positions,pos,attention_work,attention_bytes,sc,execution_stream);
+                gpu::sample_batch_fast_checked_per_row(logit,V,next,int(n),device_positions,pos,
+                    attention_work,attention_bytes,device_sample_cfgs,execution_stream);
             else
-                gpu::sample_batch_fast_checked(logit,V,next,1,nullptr,pos,attention_work,attention_bytes,sc,execution_stream);
+                gpu::sample_batch_fast_checked_per_row(logit,V,next,1,nullptr,pos,
+                    attention_work,attention_bytes,device_sample_cfgs,execution_stream);
         }else if constexpr(Batched)gpu::argmax_batch_fast_checked(logit,V,next,n,attention_work,attention_bytes,nullptr,30.f,execution_stream);
         else gpu::argmax_fast_checked(logit,V,next,attention_work,attention_bytes,nullptr,30.f,execution_stream);
+    }
+    void record_recent_tokens(uint32_t session,std::span<const uint32_t> tokens){
+        auto& rec=session_recent_tokens[session];
+        constexpr size_t kKeepMax=2048;
+        if(tokens.size()>=kKeepMax){
+            rec.assign(tokens.end()-kKeepMax,tokens.end());
+            return;
+        }
+        rec.insert(rec.end(),tokens.begin(),tokens.end());
+        if(rec.size()>kKeepMax)rec.erase(rec.begin(),rec.end()-kKeepMax);
+    }
+    bool prepare_sampling_rows(std::span<const uint32_t> row_sessions){
+        bool any_dyn=false;
+        for(uint32_t s:row_sessions){
+            const auto& so=session_sampling[s];
+            if(!so.is_greedy() || so.has_penalties()){any_dyn=true;break;}
+        }
+        active_dynamic_sampling=any_dyn;
+        if(!any_dyn)return false;
+        const size_t nrows=row_sessions.size();
+        bool any_pen=false;
+        for(size_t row=0;row<nrows;++row){
+            const auto& so=session_sampling[row_sessions[row]];
+            const bool has_pen=so.has_penalties() && !session_recent_tokens[row_sessions[row]].empty();
+            host_sample_cfgs[row]={so.is_greedy()?0.f:so.temperature,so.top_k,so.top_p,so.min_p,
+                                   has_pen?0.f:30.f,so.seed};
+            host_pen_rp[row]=so.repeat_penalty;
+            host_pen_pp[row]=so.presence_penalty;
+            host_pen_fp[row]=so.frequency_penalty;
+            uint32_t n_unique=0;
+            if(has_pen){
+                const auto& rec=session_recent_tokens[row_sessions[row]];
+                const size_t win=so.repeat_last_n>0?std::min<size_t>(rec.size(),so.repeat_last_n):rec.size();
+                const size_t start=rec.size()-win;
+                auto* dst_ids=host_pen_ids.data()+row*kMaxPenaltyTokens;
+                auto* dst_cnt=host_pen_counts.data()+row*kMaxPenaltyTokens;
+                std::unordered_map<uint32_t,uint32_t> counts;
+                counts.reserve(std::min<size_t>(win,kMaxPenaltyTokens));
+                for(size_t i=start;i<rec.size();++i)++counts[rec[i]];
+                for(const auto& [tid,cnt]:counts){
+                    if(n_unique>=kMaxPenaltyTokens)break;
+                    dst_ids[n_unique]=tid;
+                    dst_cnt[n_unique]=cnt;
+                    ++n_unique;
+                }
+                if(n_unique>0)any_pen=true;
+            }
+            host_pen_lens[row]=n_unique;
+            if(n_unique==0)host_sample_cfgs[row].softcap=30.f;
+        }
+        check(hipMemcpyAsync(device_sample_cfgs,host_sample_cfgs.data(),nrows*sizeof(gpu::SampleConfig),hipMemcpyHostToDevice,execution_stream));
+        check(hipMemcpyAsync(device_pen_lens,host_pen_lens.data(),nrows*sizeof(uint32_t),hipMemcpyHostToDevice,execution_stream));
+        if(any_pen){
+            check(hipMemcpyAsync(device_pen_ids,host_pen_ids.data(),nrows*kMaxPenaltyTokens*sizeof(uint32_t),hipMemcpyHostToDevice,execution_stream));
+            check(hipMemcpyAsync(device_pen_counts,host_pen_counts.data(),nrows*kMaxPenaltyTokens*sizeof(uint32_t),hipMemcpyHostToDevice,execution_stream));
+            check(hipMemcpyAsync(device_pen_rp,host_pen_rp.data(),nrows*sizeof(float),hipMemcpyHostToDevice,execution_stream));
+            check(hipMemcpyAsync(device_pen_pp,host_pen_pp.data(),nrows*sizeof(float),hipMemcpyHostToDevice,execution_stream));
+            check(hipMemcpyAsync(device_pen_fp,host_pen_fp.data(),nrows*sizeof(float),hipMemcpyHostToDevice,execution_stream));
+        }
+        return true;
     }
     void run_model(uint32_t session,uint32_t token,uint32_t pos,bool compute_logits){
         const DecodeInput input{session,token};
@@ -1647,7 +1764,7 @@ struct Model::Impl {
         uint64_t signature=inputs.size();
         for(auto input:inputs){maximum=std::max(maximum,positions[input.session]+1);signature=(signature<<3)|(input.session+1);}
         while(bucket<maximum)bucket*=2;
-        const uint64_t key=(signature<<32)|(uint64_t(bucket)<<2)|uint64_t(gpu::linear_backend());
+        const uint64_t key=(signature<<33)|(uint64_t(bucket)<<3)|(uint64_t(active_dynamic_sampling?1:0)<<2)|uint64_t(gpu::linear_backend());
         auto found=decode_graphs.find(key);
         if(found==decode_graphs.end()){
             hipGraph_t graph=nullptr;
@@ -1683,7 +1800,13 @@ struct Model::Impl {
         std::vector<uint32_t> result(inputs.size());
         std::array<int32_t,4> chosen{};
         valid_logits=false;batch_rows=0;
+        std::array<uint32_t,4> row_sessions{};
+        for(size_t row=0;row<inputs.size();++row){
+            row_sessions[row]=inputs[row].session;
+            record_recent_tokens(inputs[row].session,std::span<const uint32_t>(&inputs[row].token,1));
+        }
         try {
+            (void)prepare_sampling_rows(std::span(row_sessions).first(inputs.size()));
             check(hipMemcpyAsync(batch_tokens,tokens.data(),inputs.size()*4,hipMemcpyHostToDevice,execution_stream));
             check(hipMemcpyAsync(batch_positions,starts.data(),inputs.size()*4,hipMemcpyHostToDevice,execution_stream));
             run_model_batch(inputs);
@@ -1746,7 +1869,10 @@ struct Model::Impl {
         const bool chunked=use_prefill && options.prefill_backend!=PrefillBackend::sequential;
         if(chunked){starts.resize(tokens.size());for(size_t i=0;i<tokens.size();++i)starts[i]=start+uint32_t(i);}
         valid_logits=false;batch_rows=0;
+        record_recent_tokens(session,tokens);
         try {
+            const uint32_t one_session=session;
+            (void)prepare_sampling_rows(std::span<const uint32_t>(&one_session,1));
             if(chunked){
                 if(wmma_status.p)check(hipMemsetAsync(wmma_status.p,0,4,execution_stream));
                 size_t i=0;
@@ -1804,6 +1930,8 @@ struct Model::Impl {
         const std::pair<uint32_t,uint32_t> page_req{session,start+steps};
         ensure_global_pages_batch(std::span(&page_req,1));
         Buffer outputs(size_t(steps)*4);std::vector<uint32_t> result(steps);
+        const uint32_t one_session=session;
+        (void)prepare_sampling_rows(std::span<const uint32_t>(&one_session,1));
         check(hipMemcpyAsync(batch_tokens,&token,4,hipMemcpyHostToDevice,execution_stream));
         check(hipMemcpyAsync(batch_positions,&start,4,hipMemcpyHostToDevice,execution_stream));
         valid_logits=false;batch_rows=0;
@@ -1826,6 +1954,7 @@ struct Model::Impl {
             if(decode_counters.p)check(hipMemset(decode_counters.p,0,256));
         }
         release_global_pages(session);
+        session_recent_tokens[session].clear();
         positions[session]=0;failed_sessions[session]=false;valid_logits=false;batch_rows=0;
     }
 };
@@ -1844,6 +1973,19 @@ Model::PagedKvStats Model::paged_kv_stats() const{
     if(st.enabled)for(uint32_t s=0;s<impl_->options.sessions;++s)
         st.session_pages[s]=uint32_t(impl_->session_global_pages[s].size());
     return st;
+}
+void Model::set_sampling(const SamplingOptions& s){
+    validate_sampling_options(s);
+    impl_->options.sampling=s;
+    for(auto& ss:impl_->session_sampling)ss=s;
+}
+void Model::set_session_sampling(uint32_t session,const SamplingOptions& s){
+    if(session>=impl_->session_sampling.size())throw std::out_of_range("session ID");
+    validate_sampling_options(s);
+    impl_->session_sampling[session]=s;
+}
+SamplingOptions Model::session_sampling(uint32_t session) const{
+    return impl_->session_sampling.at(session);
 }
 void Model::reset(uint32_t s){impl_->reset(s);}
 uint32_t Model::position(uint32_t s) const{return impl_->positions.at(s);}
