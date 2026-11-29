@@ -330,6 +330,221 @@ __global__ void maximum_finish(const Partial* scratch, int pieces,
     if (values) values[blockIdx.x] = p.bad ? NAN : p.value;
   }
 }
+
+constexpr int sample_pieces = 256;
+constexpr int sample_per_piece = 4;
+
+// Pass 1: 256 CTAs/row scan the full vocabulary (<= 4 elements/thread for V <= 262144),
+// validate finiteness of every logit, apply softcap, and extract exact top-4 per chunk.
+// All thread-local arrays use compile-time unrolled indices to keep 0 private scratch spills.
+__global__ __launch_bounds__(threads)
+void sample_top_partial(const float* __restrict__ x, int vocab, int pieces,
+                        Partial* __restrict__ scratch, float cap) {
+  __shared__ Partial shared[8];
+  __shared__ int s_win_id;
+  const int row = blockIdx.y;
+  const int chunk_len = (vocab + pieces - 1) / pieces;
+  const int begin = blockIdx.x * chunk_len;
+  const int end = min(begin + chunk_len, vocab);
+  const float* __restrict__ row_x = x + size_t(row) * vocab;
+
+  float vals[4];
+  int tids[4];
+  int bad = 0;
+  float best_v = -INFINITY;
+  int best_id = -1;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = begin + threadIdx.x + j * threads;
+    if (i < end) {
+      float a = row_x[i];
+      if (!isfinite(a)) {
+        bad = 1;
+        vals[j] = -INFINITY;
+        tids[j] = -1;
+      } else {
+        if (cap > 0.f) a = cap * tanhf(a / cap);
+        vals[j] = a;
+        tids[j] = i;
+        if (better(a, i, best_v, best_id)) { best_v = a; best_id = i; }
+      }
+    } else {
+      vals[j] = -INFINITY;
+      tids[j] = -1;
+    }
+  }
+
+  Partial* __restrict__ dst = scratch + (size_t(row) * pieces + blockIdx.x) * sample_per_piece;
+  #pragma unroll
+  for (int k = 0; k < sample_per_piece; ++k) {
+    Partial p = block_max({best_v, best_id, k == 0 ? bad : 0}, shared);
+    if (!threadIdx.x) {
+      dst[k] = p;
+      s_win_id = p.id;
+    }
+    __syncthreads();
+    const int win_id = s_win_id;
+    if (win_id >= 0 && best_id == win_id) {
+      best_v = -INFINITY;
+      best_id = -1;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (tids[j] == win_id) {
+          vals[j] = -INFINITY;
+          tids[j] = -1;
+        } else if (tids[j] >= 0 && better(vals[j], tids[j], best_v, best_id)) {
+          best_v = vals[j];
+          best_id = tids[j];
+        }
+      }
+    }
+  }
+}
+
+// Pass 2: 1 CTA/row merges 256*4=1024 candidates into sorted top-K (<=128) with exact
+// min-p early exit, applies temperature, min-p, top-p, and SplitMix64 RNG indexed by (seed, row, pos).
+__global__ __launch_bounds__(threads)
+void sample_top_finish(const Partial* __restrict__ scratch, int total_cand,
+                       int32_t* __restrict__ ids, const uint32_t* __restrict__ positions,
+                       uint32_t single_position, float temperature, int top_k,
+                       float top_p, float min_p, uint64_t seed) {
+  __shared__ Partial shared[8];
+  __shared__ Partial s_top[128];
+  __shared__ float s_w[128];
+  __shared__ int s_win_id;
+  __shared__ int s_bad;
+  __shared__ int s_done;
+  __shared__ int s_found;
+  __shared__ float s_cutoff;
+  const int row = blockIdx.x;
+  const Partial* __restrict__ src = scratch + size_t(row) * total_cand;
+
+  float vals[4];
+  int tids[4];
+  int bad = 0;
+  float best_v = -INFINITY;
+  int best_id = -1;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = threadIdx.x + j * threads;
+    if (i < total_cand) {
+      Partial q = src[i];
+      bad |= q.bad;
+      vals[j] = q.value;
+      tids[j] = q.id;
+      if (q.id >= 0 && better(q.value, q.id, best_v, best_id)) { best_v = q.value; best_id = q.id; }
+    } else {
+      vals[j] = -INFINITY;
+      tids[j] = -1;
+    }
+  }
+
+  const int k_limit = min(max(top_k, 1), 128);
+  if (!threadIdx.x) {
+    s_bad = 0;
+    s_done = 0;
+    s_found = 0;
+    s_cutoff = -INFINITY;
+  }
+  __syncthreads();
+
+  for (int k = 0; k < k_limit; ++k) {
+    Partial win = block_max({best_v, best_id, k == 0 ? bad : 0}, shared);
+    if (!threadIdx.x) {
+      if (k == 0) {
+        s_bad = win.bad;
+        if (!win.bad && win.id >= 0 && min_p > 0.f && temperature > 0.f) {
+          s_cutoff = win.value + temperature * logf(min_p) - 1e-4f;
+        }
+      }
+      if (win.id < 0 || (k > 0 && win.value < s_cutoff)) {
+        s_done = 1;
+      } else {
+        s_top[k] = win;
+        s_found = k + 1;
+      }
+      s_win_id = win.id;
+    }
+    __syncthreads();
+    if (s_bad) {
+      if (!threadIdx.x) ids[row] = -1;
+      return;
+    }
+    if (s_done) break;
+    const int win_id = s_win_id;
+    if (best_id == win_id) {
+      best_v = -INFINITY;
+      best_id = -1;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (tids[j] == win_id) {
+          vals[j] = -INFINITY;
+          tids[j] = -1;
+        } else if (tids[j] >= 0 && better(vals[j], tids[j], best_v, best_id)) {
+          best_v = vals[j];
+          best_id = tids[j];
+        }
+      }
+    }
+  }
+
+  if (threadIdx.x != 0) return;
+  const int n_found = s_found;
+  if (n_found <= 0 || s_top[0].id < 0) { ids[row] = -1; return; }
+  if (temperature <= 0.f || k_limit == 1 || n_found == 1) {
+    ids[row] = s_top[0].id;
+    return;
+  }
+
+  const float max_v = s_top[0].value;
+  const float inv_t = 1.0f / temperature;
+  int m = 0;
+  float sum_w = 0.f;
+  for (int k = 0; k < n_found; ++k) {
+    if (s_top[k].id < 0) break;
+    const float wk = expf((s_top[k].value - max_v) * inv_t);
+    if (k > 0 && min_p > 0.f && wk < min_p) break;
+    s_w[m++] = wk;
+    sum_w += wk;
+  }
+  if (m <= 1 || !(sum_w > 0.f) || !isfinite(sum_w)) {
+    ids[row] = s_top[0].id;
+    return;
+  }
+
+  // Top-P (nucleus) truncation on sorted descending weights.
+  int m_p = m;
+  float sum_p = sum_w;
+  if (top_p > 0.f && top_p < 1.f) {
+    float cum = 0.f;
+    float keep_sum = 0.f;
+    m_p = 0;
+    for (int k = 0; k < m; ++k) {
+      keep_sum += s_w[k];
+      cum = keep_sum / sum_w;
+      m_p = k + 1;
+      if (cum >= top_p) break;
+    }
+    sum_p = keep_sum;
+  }
+
+  const uint32_t pos = positions ? positions[row] : single_position;
+  uint64_t z = seed ^ (uint64_t(row + 1) * 0x9e3779b97f4a7c15ull) ^
+               (uint64_t(pos + 1) * 0xbf58476d1ce4e5b9ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  z = z ^ (z >> 31);
+  const float u = float(z >> 40) * (1.0f / 16777216.0f);
+
+  float cdf = 0.f;
+  int chosen = m_p - 1;
+  const float inv_sum_p = 1.0f / sum_p;
+  for (int k = 0; k < m_p; ++k) {
+    cdf += s_w[k] * inv_sum_p;
+    if (u < cdf) { chosen = k; break; }
+  }
+  ids[row] = s_top[chosen].id;
+}
 template<int Cols>
 __global__ void norm_heads(const float* x, const float* weight, float* out,
                            int rows, float eps) {
@@ -943,6 +1158,36 @@ void argmax_batch_fast_checked(const float* x, int vocab, int32_t* ids, int batc
   maximum_partial<<<dim3(pieces, batch), threads, 0, s>>>(x, vocab, pieces, scratch, cap);
   checked();
   maximum_finish<<<batch, threads, 0, s>>>(scratch, pieces, ids, values);
+  checked();
+}
+size_t sample_fast_workspace_bytes(int vocab, int batch) {
+  selection_shape(vocab, batch);
+  return size_t(sample_pieces) * size_t(sample_per_piece) * size_t(batch) * sizeof(Partial);
+}
+void sample_batch_fast_checked(const float* x, int vocab, int32_t* ids, int batch,
+                               const uint32_t* positions, uint32_t single_position,
+                               void* workspace, size_t bytes, const SampleConfig& cfg,
+                               hipStream_t s) {
+  if (cfg.temperature <= 0.f || cfg.top_k == 1) {
+    argmax_batch_fast_checked(x, vocab, ids, batch, workspace, bytes, nullptr, cfg.softcap, s);
+    return;
+  }
+  size_t needed = sample_fast_workspace_bytes(vocab, batch);
+  require(x && ids && workspace && bytes >= needed &&
+          reinterpret_cast<uintptr_t>(workspace) % alignof(Partial) == 0 &&
+          cfg.softcap >= 0.f && std::isfinite(cfg.softcap) &&
+          cfg.temperature > 0.f && std::isfinite(cfg.temperature) &&
+          cfg.top_k >= 1 && cfg.top_k <= 128 &&
+          cfg.top_p > 0.f && cfg.top_p <= 1.f && std::isfinite(cfg.top_p) &&
+          cfg.min_p >= 0.f && cfg.min_p <= 1.f && std::isfinite(cfg.min_p));
+  auto* scratch = static_cast<Partial*>(workspace);
+  require(vocab <= sample_pieces * threads * 4);
+  sample_top_partial<<<dim3(sample_pieces, batch), threads, 0, s>>>(
+      x, vocab, sample_pieces, scratch, cfg.softcap);
+  checked();
+  sample_top_finish<<<batch, threads, 0, s>>>(
+      scratch, sample_pieces * sample_per_piece, ids, positions, single_position,
+      cfg.temperature, cfg.top_k, cfg.top_p, cfg.min_p, cfg.seed);
   checked();
 }
 void rms_norm_fast(const float* x, const float* weight, float* out, int rows,

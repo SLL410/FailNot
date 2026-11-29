@@ -23,7 +23,7 @@ def main(executable, model):
     expected_cache = '7c1d50a4effdf264405ee790c3ea73c24d5605f9cd2a60489e0bd25bbe51152b'
     expected_logits = '10fbaef1c7caac0ed31235ac8153e3cc94e3a559d20e344809985a8a89352a08'
     args = [executable, '--model', model, '--sessions', '1', '--context', '64',
-            '--diagnostic', 'fp16-cache', '--kv-format', 'f16', '--tokens', '2,100']
+            '--diagnostic', 'fp16-cache', '--kv-format', 'f16', '--greedy', '--tokens', '2,100']
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         subprocess.run([*args, '--dump-dir', str(root)], check=True)

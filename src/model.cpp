@@ -278,7 +278,9 @@ uint64_t decode_workspace_bytes(const ModelOptions& o) {
         env_flag("G4_WAVE_GLOBAL_ATTN",true)?global_wave:0,
         env_flag("G4_PERSISTENT_ATTN",false)?std::max(32,global_wave):0});
     const auto attention=o.fast_attention?size_t(o.sessions)*16*max_splits*514*4:gpu::attention_workspace_bytes(a);
-    return plus(plus(activation_bytes(o.sessions),aligned(gpu::rope_tables_workspace_bytes(o.sessions))),aligned(std::max(attention,gpu::argmax_fast_workspace_bytes(V,o.sessions))));
+    const auto select_ws=o.sampling.greedy?gpu::argmax_fast_workspace_bytes(V,o.sessions)
+        :std::max(gpu::argmax_fast_workspace_bytes(V,o.sessions),gpu::sample_fast_workspace_bytes(V,o.sessions));
+    return plus(plus(activation_bytes(o.sessions),aligned(gpu::rope_tables_workspace_bytes(o.sessions))),aligned(std::max(attention,select_ws)));
 }
 void integer(const GgufReader& r,const char* key,uint64_t expected) {
     if(r.get_uint(key)!=expected) throw std::runtime_error(std::string("unsupported metadata: ")+key);
@@ -304,6 +306,16 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
         throw std::invalid_argument("context override requires a named diagnostic");
     if(o.kv_format!=KvFormat::f16 && o.kv_format!=KvFormat::f32)
         throw std::invalid_argument("unsupported KV format");
+    if(!o.sampling.greedy){
+        if(!std::isfinite(o.sampling.temperature) || o.sampling.temperature<0.f)
+            throw std::invalid_argument("temperature must be finite and >= 0");
+        if(o.sampling.top_k<1 || o.sampling.top_k>128)
+            throw std::invalid_argument("top_k must be 1..128");
+        if(!std::isfinite(o.sampling.top_p) || o.sampling.top_p<=0.f || o.sampling.top_p>1.f)
+            throw std::invalid_argument("top_p must be in (0, 1]");
+        if(!std::isfinite(o.sampling.min_p) || o.sampling.min_p<0.f || o.sampling.min_p>1.f)
+            throw std::invalid_argument("min_p must be in [0, 1]");
+    }
     if(o.kv_format==KvFormat::f32 && o.diagnostic_name.empty())
         throw std::invalid_argument("FP32 KV requires a named diagnostic");
     if(o.decode_rows_per_wave!=1 && o.decode_rows_per_wave!=2 && o.decode_rows_per_wave!=4)
@@ -1348,7 +1360,13 @@ struct Model::Impl {
                 dump(last,"raw_logits.f32",logit,V);
                 dump(last,"logits.f32",logit,V,true);
             }
-            gpu::argmax_fast_checked(logit,V,next,attention_work,attention_bytes,nullptr,30.f,execution_stream);
+            if(!options.sampling.greedy && options.sampling.temperature>0.f && options.sampling.top_k!=1){
+                gpu::SampleConfig sc{options.sampling.temperature,options.sampling.top_k,
+                    options.sampling.top_p,options.sampling.min_p,30.f,options.sampling.seed};
+                gpu::sample_batch_fast_checked(logit,V,next,1,nullptr,last,attention_work,attention_bytes,sc,execution_stream);
+            }else{
+                gpu::argmax_fast_checked(logit,V,next,attention_work,attention_bytes,nullptr,30.f,execution_stream);
+            }
             return;
         }
         if(ordered || !options.dump_dir.empty())normalize(x,output_norm,norm,n);
@@ -1360,7 +1378,14 @@ struct Model::Impl {
         }
         // FP32 softcap may collapse distinct logits to a tie; select after capping
         // to preserve the model's final-logit semantics and earliest-ID tie break.
-        if constexpr(Batched)gpu::argmax_batch_fast_checked(logit,V,next,n,attention_work,attention_bytes,nullptr,30.f,execution_stream);
+        if(!options.sampling.greedy && options.sampling.temperature>0.f && options.sampling.top_k!=1){
+            gpu::SampleConfig sc{options.sampling.temperature,options.sampling.top_k,
+                options.sampling.top_p,options.sampling.min_p,30.f,options.sampling.seed};
+            if constexpr(Batched)
+                gpu::sample_batch_fast_checked(logit,V,next,n,device_positions,pos,attention_work,attention_bytes,sc,execution_stream);
+            else
+                gpu::sample_batch_fast_checked(logit,V,next,1,nullptr,pos,attention_work,attention_bytes,sc,execution_stream);
+        }else if constexpr(Batched)gpu::argmax_batch_fast_checked(logit,V,next,n,attention_work,attention_bytes,nullptr,30.f,execution_stream);
         else gpu::argmax_fast_checked(logit,V,next,attention_work,attention_bytes,nullptr,30.f,execution_stream);
     }
     void run_model(uint32_t session,uint32_t token,uint32_t pos,bool compute_logits){
