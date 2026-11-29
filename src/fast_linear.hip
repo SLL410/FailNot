@@ -944,27 +944,65 @@ __device__ __forceinline__ void dr_route_wave_sort(float& value, int& id, int la
     }
 }
 
-template<int Vectors, int RowsPerWave = 1>
-__global__ __launch_bounds__(256)
-void down_router_top8_kernel(const unsigned char* __restrict__ down_w,
-                             const float* __restrict__ down_x, float* __restrict__ down_y,
-                             int down_rows, int down_cols, const float* __restrict__ router_w,
-                             const float* __restrict__ router_x, float* __restrict__ router_y,
-                             int32_t* __restrict__ ids, float* __restrict__ route_weights,
-                             uint32_t* __restrict__ sync_counter, int router_cols,
-                             size_t down_stride, size_t router_stride) {
-    __shared__ struct {
+template<int Vectors>
+__device__ __forceinline__ void dr_router_top8_block(
+    const float* __restrict__ router_w, const float* __restrict__ router_x,
+    float* __restrict__ router_y, int32_t* __restrict__ ids,
+    float* __restrict__ route_weights, uint32_t* __restrict__ sync_counter,
+    int row, int router_cols, size_t router_stride) {
+    __shared__ union {
         float s[256];
-        float sort_vals[32];
-        int sort_idx[32];
-        int invalid[4];
-        int is_last;
+        float ws[Vectors][8];
+        struct {
+            float sort_vals[2][32];
+            int sort_idx[2][32];
+            int invalid[2][4];
+            int is_last;
+        } top;
     } smem;
-    const int tid = threadIdx.x;
-    // Schedule the 128 F32 router CTAs + top-8 epilogue FIRST so they overlap
-    // behind the Q4 dense down wave with zero tail bubble.
-    if (blockIdx.x < 128u) {
-        const int row = int(blockIdx.x);
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const bool vec4_2816 = (router_cols == 2816) && ((router_stride & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(router_w) | reinterpret_cast<uintptr_t>(router_x)) & 15u) == 0u;
+    if (vec4_2816) {
+        constexpr int width4 = 704;
+        const float4* __restrict__ w4 = reinterpret_cast<const float4*>(router_w) + size_t(row) * width4;
+        const float4 w0 = w4[tid];
+        const float4 w1 = w4[tid + 256];
+        const float4 w2 = (tid < 192) ? w4[tid + 512] : make_float4(0.f, 0.f, 0.f, 0.f);
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+        float acc[Vectors];
+        const size_t stride4 = router_stride >> 2;
+#pragma unroll
+        for (int b = 0; b < Vectors; ++b) {
+            const float4* __restrict__ x4 = reinterpret_cast<const float4*>(router_x) + size_t(b) * stride4;
+            const float4 x0 = x4[tid], x1 = x4[tid + 256];
+            float s = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, fmaf(x0.z, w0.z, x0.w * w0.w))) +
+                      fmaf(x1.x, w1.x, fmaf(x1.y, w1.y, fmaf(x1.z, w1.z, x1.w * w1.w)));
+            if (tid < 192) {
+                const float4 x2 = x4[tid + 512];
+                s += fmaf(x2.x, w2.x, fmaf(x2.y, w2.y, fmaf(x2.z, w2.z, x2.w * w2.w)));
+            }
+#pragma unroll
+            for (int delta = 16; delta; delta >>= 1) s += __shfl_down(s, delta, 32);
+            acc[b] = s;
+        }
+        if (!lane) {
+#pragma unroll
+            for (int b = 0; b < Vectors; ++b) smem.ws[b][wave] = acc[b];
+        }
+        __syncthreads();
+        if (tid < 8) {
+#pragma unroll
+            for (int b = 0; b < Vectors; ++b) {
+                float total = smem.ws[b][tid];
+#pragma unroll
+                for (int delta = 4; delta; delta >>= 1) total += __shfl_down(total, delta, 32);
+                if (!tid) router_y[size_t(b) * 128 + row] = total;
+            }
+        }
+    } else {
         const float* rw = router_w + size_t(row) * router_cols;
         float v[Vectors]{};
         router_f32_accumulate<Vectors>(rw, router_x, 0, router_stride, router_cols, tid, v);
@@ -984,69 +1022,91 @@ void down_router_top8_kernel(const unsigned char* __restrict__ down_w,
                 if (!tid) router_y[size_t(b) * 128 + row] = total;
             }
         }
-        // Publish router_y writes from all waves to L2 before signaling completion.
-        __threadfence();
-        __syncthreads();
-        if (tid == 0) {
-            const uint32_t done = __hip_atomic_fetch_add(
-                sync_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-            smem.is_last = (done == 127u) ? 1 : 0;
-        }
-        __syncthreads();
-        if (!smem.is_last) return;
-        // Invalidate per-WGP L0 caches on all surviving waves before reading router_y.
-        (void)__hip_atomic_load(sync_counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-        volatile const float* ry_vol = router_y;
-        const int lane = tid & 31, wave = tid >> 5;
+    }
+    // Publish router_y writes from all waves to L2 before signaling completion.
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t done = __hip_atomic_fetch_add(
+            sync_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        smem.top.is_last = (done == 127u) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!smem.top.is_last) return;
+    // Invalidate per-WGP L0 caches on all surviving waves before reading router_y.
+    (void)__hip_atomic_load(sync_counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    volatile const float* ry_vol = router_y;
+    // Two 128-thread halves sort 2 batch tokens concurrently per pass!
+    const int grp = tid >> 7;
+    const int ltid = tid & 127;
+    const int lwave = ltid >> 5;
 #pragma unroll
-        for (int b = 0; b < Vectors; ++b) {
-            if (b > 0) __syncthreads();
-            if (tid < 128) {
-                float value = ry_vol[size_t(b) * 128 + tid];
-                int id = tid;
-                const int bad = __any(!isfinite(value));
-                if (!lane) smem.invalid[wave] = bad;
-                __syncthreads();
-                if (smem.invalid[0] || smem.invalid[1] || smem.invalid[2] || smem.invalid[3]) {
-                    if (tid < 8) {
-                        ids[size_t(b) * 8 + tid] = -1;
-                        route_weights[size_t(b) * 8 + tid] = NAN;
-                    }
-                } else {
-                    dr_route_wave_sort(value, id, lane);
-                    if (lane < 8) {
-                        smem.sort_vals[wave * 8 + lane] = value;
-                        smem.sort_idx[wave * 8 + lane] = id;
-                    }
-                    __syncthreads();
-                    if (wave == 0) {
-                        value = smem.sort_vals[lane];
-                        id = smem.sort_idx[lane];
-                        dr_route_wave_sort(value, id, lane);
-                        const float maximum = __shfl(value, 0, 32);
-                        const float exponential = lane < 8 ? expf(value - maximum) : 0.f;
-                        float denominator = 0.f;
-#pragma unroll
-                        for (int k = 0; k < 8; ++k) {
-                            const float term = __shfl(exponential, k, 32);
-                            if (!lane) denominator += term;
-                        }
-                        denominator = __shfl(denominator, 0, 32);
-                        if (lane < 8) {
-                            ids[size_t(b) * 8 + lane] = id;
-                            route_weights[size_t(b) * 8 + lane] = denominator ? exponential / denominator : NAN;
-                        }
-                    }
+    for (int b_base = 0; b_base < Vectors; b_base += 2) {
+        if (b_base > 0) __syncthreads();
+        const int b = b_base + grp;
+        const bool active = b < Vectors;
+        float value = active ? ry_vol[size_t(b) * 128 + ltid] : 0.f;
+        int id = ltid;
+        const int bad = active ? __any(!isfinite(value)) : 0;
+        if (active && !lane) smem.top.invalid[grp][lwave] = bad;
+        __syncthreads();
+        if (active) {
+            if (smem.top.invalid[grp][0] | smem.top.invalid[grp][1] |
+                smem.top.invalid[grp][2] | smem.top.invalid[grp][3]) {
+                if (ltid < 8) {
+                    ids[size_t(b) * 8 + ltid] = -1;
+                    route_weights[size_t(b) * 8 + ltid] = NAN;
                 }
             } else {
-                __syncthreads();
-                if (!(smem.invalid[0] || smem.invalid[1] || smem.invalid[2] || smem.invalid[3]))
-                    __syncthreads();
+                dr_route_wave_sort(value, id, lane);
+                if (lane < 8) {
+                    smem.top.sort_vals[grp][lwave * 8 + lane] = value;
+                    smem.top.sort_idx[grp][lwave * 8 + lane] = id;
+                }
             }
         }
         __syncthreads();
-        if (tid == 0)
-            __hip_atomic_store(sync_counter, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        if (active && lwave == 0 &&
+            !(smem.top.invalid[grp][0] | smem.top.invalid[grp][1] |
+              smem.top.invalid[grp][2] | smem.top.invalid[grp][3])) {
+            value = smem.top.sort_vals[grp][lane];
+            id = smem.top.sort_idx[grp][lane];
+            dr_route_wave_sort(value, id, lane);
+            const float maximum = __shfl(value, 0, 32);
+            const float exponential = lane < 8 ? expf(value - maximum) : 0.f;
+            float denominator = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float term = __shfl(exponential, k, 32);
+                if (!lane) denominator += term;
+            }
+            denominator = __shfl(denominator, 0, 32);
+            if (lane < 8) {
+                ids[size_t(b) * 8 + lane] = id;
+                route_weights[size_t(b) * 8 + lane] = denominator ? exponential / denominator : NAN;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0)
+        __hip_atomic_store(sync_counter, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+template<int Vectors, int RowsPerWave = 1>
+__global__ __launch_bounds__(256)
+void down_router_top8_kernel(const unsigned char* __restrict__ down_w,
+                             const float* __restrict__ down_x, float* __restrict__ down_y,
+                             int down_rows, int down_cols, const float* __restrict__ router_w,
+                             const float* __restrict__ router_x, float* __restrict__ router_y,
+                             int32_t* __restrict__ ids, float* __restrict__ route_weights,
+                             uint32_t* __restrict__ sync_counter, int router_cols,
+                             size_t down_stride, size_t router_stride) {
+    const int tid = threadIdx.x;
+    // Schedule the 128 F32 router CTAs + top-8 epilogue FIRST so they overlap
+    // behind the Q4 dense down wave with zero tail bubble.
+    if (blockIdx.x < 128u) {
+        dr_router_top8_block<Vectors>(router_w, router_x, router_y, ids, route_weights,
+            sync_counter, int(blockIdx.x), router_cols, router_stride);
         return;
     }
     const int lane = tid & 31, wave = tid >> 5, offset = (lane & 3) * 4;
@@ -1841,12 +1901,10 @@ void fast_q4_down_router_top8(const void* down_w, const float* down_x, float* do
         dispatch_down_router_top8<3, 1>(dw, down_x, down_y, down_rows, down_cols, router_w, router_x,
             router_y, ids, route_weights, sync_counter, router_cols, down_stride, router_stride, stream);
     } else if (batch == 2) {
-        if (down_rows >= 256)
-            dispatch_down_router_top8<2, 2>(dw, down_x, down_y, down_rows, down_cols, router_w, router_x,
-                router_y, ids, route_weights, sync_counter, router_cols, down_stride, router_stride, stream);
-        else
-            dispatch_down_router_top8<2, 1>(dw, down_x, down_y, down_rows, down_cols, router_w, router_x,
-                router_y, ids, route_weights, sync_counter, router_cols, down_stride, router_stride, stream);
+        // At B=2, down_x (2x2112x4 = 16.9 KB) fits in 32 KB L0; RowsPerWave=1
+        // doubles CTA count (352 vs 176) and enables #pragma unroll 2.
+        dispatch_down_router_top8<2, 1>(dw, down_x, down_y, down_rows, down_cols, router_w, router_x,
+            router_y, ids, route_weights, sync_counter, router_cols, down_stride, router_stride, stream);
     } else {
         dispatch_down_router_top8<1, 1>(dw, down_x, down_y, down_rows, down_cols, router_w, router_x,
             router_y, ids, route_weights, sync_counter, router_cols, down_stride, router_stride, stream);
@@ -1864,96 +1922,10 @@ void f32_router_top8_kernel(const float* __restrict__ router_w,
                             float* __restrict__ route_weights,
                             uint32_t* __restrict__ sync_counter,
                             int router_cols, size_t router_stride) {
-    __shared__ struct {
-        float s[256];
-        float sort_vals[32];
-        int sort_idx[32];
-        int invalid[4];
-        int is_last;
-    } smem;
-    const int tid = threadIdx.x;
     const int row = int(blockIdx.x);
     if (row >= 128) return;
-    const float* rw = router_w + size_t(row) * router_cols;
-    float v[Vectors]{};
-    router_f32_accumulate<Vectors>(rw, router_x, 0, router_stride, router_cols, tid, v);
-#pragma unroll
-    for (int b = 0; b < Vectors; ++b) {
-        if (b > 0) __syncthreads();
-        smem.s[tid] = v[b];
-        __syncthreads();
-        if (tid < 32) {
-            const float a = smem.s[tid] + smem.s[tid + 128];
-            const float bb = smem.s[tid + 64] + smem.s[tid + 192];
-            const float c = smem.s[tid + 32] + smem.s[tid + 160];
-            const float d = smem.s[tid + 96] + smem.s[tid + 224];
-            float total = (a + bb) + (c + d);
-            for (int delta = 16; delta; delta /= 2)
-                total += __shfl_down(total, delta, 32);
-            if (!tid) router_y[size_t(b) * 128 + row] = total;
-        }
-    }
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) {
-        const uint32_t done = __hip_atomic_fetch_add(
-            sync_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-        smem.is_last = (done == 127u) ? 1 : 0;
-    }
-    __syncthreads();
-    if (!smem.is_last) return;
-    (void)__hip_atomic_load(sync_counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-    volatile const float* ry_vol = router_y;
-    const int lane = tid & 31, wave = tid >> 5;
-#pragma unroll
-    for (int b = 0; b < Vectors; ++b) {
-        if (b > 0) __syncthreads();
-        if (tid < 128) {
-            float value = ry_vol[size_t(b) * 128 + tid];
-            int id = tid;
-            const int bad = __any(!isfinite(value));
-            if (!lane) smem.invalid[wave] = bad;
-            __syncthreads();
-            if (smem.invalid[0] || smem.invalid[1] || smem.invalid[2] || smem.invalid[3]) {
-                if (tid < 8) {
-                    ids[size_t(b) * 8 + tid] = -1;
-                    route_weights[size_t(b) * 8 + tid] = NAN;
-                }
-            } else {
-                dr_route_wave_sort(value, id, lane);
-                if (lane < 8) {
-                    smem.sort_vals[wave * 8 + lane] = value;
-                    smem.sort_idx[wave * 8 + lane] = id;
-                }
-                __syncthreads();
-                if (wave == 0) {
-                    value = smem.sort_vals[lane];
-                    id = smem.sort_idx[lane];
-                    dr_route_wave_sort(value, id, lane);
-                    const float maximum = __shfl(value, 0, 32);
-                    const float exponential = lane < 8 ? expf(value - maximum) : 0.f;
-                    float denominator = 0.f;
-#pragma unroll
-                    for (int k = 0; k < 8; ++k) {
-                        const float term = __shfl(exponential, k, 32);
-                        if (!lane) denominator += term;
-                    }
-                    denominator = __shfl(denominator, 0, 32);
-                    if (lane < 8) {
-                        ids[size_t(b) * 8 + lane] = id;
-                        route_weights[size_t(b) * 8 + lane] = denominator ? exponential / denominator : NAN;
-                    }
-                }
-            }
-        } else {
-            __syncthreads();
-            if (!(smem.invalid[0] || smem.invalid[1] || smem.invalid[2] || smem.invalid[3]))
-                __syncthreads();
-        }
-    }
-    __syncthreads();
-    if (tid == 0)
-        __hip_atomic_store(sync_counter, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    dr_router_top8_block<Vectors>(router_w, router_x, router_y, ids, route_weights,
+        sync_counter, row, router_cols, router_stride);
 }
 
 void fast_f32_router_top8(const float* router_w, const float* router_x,
