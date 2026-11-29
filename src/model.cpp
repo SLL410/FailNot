@@ -90,8 +90,37 @@ gpu::PrefillAttention prefill_attention(const ModelOptions& o,bool full,uint32_t
     a.max_splits=64;
     return a;
 }
+bool env_flag(const char* name,bool fallback) {
+    const char* v=std::getenv(name);
+    if(!v || !*v)return fallback;
+    return std::strcmp(v,"0")!=0 && std::strcmp(v,"false")!=0 && std::strcmp(v,"off")!=0;
+}
+int env_tristate(const char* name) {
+    const char* v=std::getenv(name);
+    if(!v || !*v)return -1;
+    return (std::strcmp(v,"0")!=0 && std::strcmp(v,"false")!=0 && std::strcmp(v,"off")!=0)?1:0;
+}
+int env_int(const char* name,int fallback,int lo,int hi) {
+    const char* v=std::getenv(name);
+    if(!v || !*v)return fallback;
+    const int x=std::atoi(v);
+    return x>=lo && x<=hi?x:fallback;
+}
 gpu::BlasAttentionConfig blas_attention_config(const ModelOptions& o) {
-    return {.enabled=o.tiled_prefill_attention,.max_queries=int(std::min({o.context,o.prefill_chunk,512u})),.include_local=true};
+    gpu::BlasAttentionConfig c{};
+    c.enabled=o.tiled_prefill_attention;
+    c.max_queries=int(std::min({o.context,o.prefill_chunk,512u}));
+    c.include_local=true;
+    const bool fast_wmma=o.kv_format==KvFormat::f16 &&
+        env_int("G4_FP16_PREFILL_FAST_WMMA",1,0,2)>0 &&
+        env_flag("G4_FAST_WMMA_ONLINE_ATTN",true);
+    if(fast_wmma) {
+        c.online_softmax=true;
+        if(c.max_queries>=64 && env_flag("G4_GLOBAL_ATTN_WMMA",true) && env_flag("G4_LOCAL_ATTN_WMMA",true)) {
+            c.blas_workspace_bytes=256;
+        }
+    }
+    return c;
 }
 uint64_t prefill_attention_bytes(const ModelOptions& o) {
     const auto n=std::min({o.context,o.prefill_chunk,512u});
@@ -110,22 +139,6 @@ uint64_t prefill_attention_bytes(const ModelOptions& o) {
     // split rounding. Admission and the allocated region use this same value.
     return std::max(gpu::attention_prefill_workspace_bytes(prefill_attention(o,true,o.context-n,n)),
                     gpu::attention_prefill_workspace_bytes(prefill_attention(o,false,o.context-n,n)));
-}
-bool env_flag(const char* name,bool fallback) {
-    const char* v=std::getenv(name);
-    if(!v || !*v)return fallback;
-    return std::strcmp(v,"0")!=0 && std::strcmp(v,"false")!=0 && std::strcmp(v,"off")!=0;
-}
-int env_tristate(const char* name) {
-    const char* v=std::getenv(name);
-    if(!v || !*v)return -1;
-    return (std::strcmp(v,"0")!=0 && std::strcmp(v,"false")!=0 && std::strcmp(v,"off")!=0)?1:0;
-}
-int env_int(const char* name,int fallback,int lo,int hi) {
-    const char* v=std::getenv(name);
-    if(!v || !*v)return fallback;
-    const int x=std::atoi(v);
-    return x>=lo && x<=hi?x:fallback;
 }
 struct DecodeAttnConfig {
     bool single_pass=false;
@@ -182,14 +195,78 @@ void decode_attention_f16(const float* q,const __half* k,const __half* v,const u
         gpu::fast_attention_gqa_packed(q,k,v,positions,out,workspace,bytes,a,stream);
     }else gpu::fast_attention(q,k,v,positions,out,workspace,bytes,a,stream);
 }
-uint64_t prefill_lane_bytes(const ModelOptions& o){
+struct PrefillLaneLayout {
+    // Persistent per-lane buffers (live across layer phases).
+    uint64_t x=0,norm=0,router=0,route_weights=0,ids=0,tokens=0,positions=0,rope_table=0;
+    // Phase-aliased transient arena (Attention/BLAS vs Dense FFN vs MoE are disjoint).
+    uint64_t group_t=0;
+    uint64_t q=0,k=0,v=0,att=0,phase1_work=0,attention_size=0;
+    uint64_t tmp=0,dense=0,gate=0,up=0;
+    uint64_t wmma_routes=0,wmma_routes_size=0,moe=0,exgu=0,exdown_fused=0,exdown_unfused=0,exact=0;
+    uint64_t arena_bytes=0,total_bytes=0;
+    bool uses_q4blas=false;
+};
+PrefillLaneLayout make_prefill_lane_layout(const ModelOptions& o) {
     const uint32_t rows=std::min(o.prefill_chunk,o.context);
-    auto backend_bytes=o.prefill_backend==PrefillBackend::ggml?gpu::GgmlPrefill::workspace_bytes+256:
-        o.prefill_backend==PrefillBackend::wmma?aligned(expert_workspace(rows))+256+gpu::Q4Blas::workspace_bytes:gpu::Q4Blas::workspace_bytes;
+    auto sz=[&](uint64_t elems){ return aligned(times(times(elems,rows),4)); };
+    PrefillLaneLayout L{};
+    uint64_t off=0;
+    auto take=[&](uint64_t bytes){ const uint64_t p=off; off=plus(off,bytes); return p; };
+    L.x=take(sz(H));
+    L.norm=take(sz(H));
+    L.router=take(sz(128));
+    L.route_weights=take(sz(8));
+    L.ids=take(sz(8));
+    L.tokens=take(sz(1));
+    L.positions=take(sz(1));
+    L.rope_table=take(aligned(gpu::rope_tables_workspace_bytes(rows)));
+    L.group_t=off;
+
+    // Phase 1 (QKV projection -> Attention -> AttnOut projection):
+    // k and v stay contiguous (rows*2048 floats, exact 256B multiple) for pair_project.
+    L.q=L.group_t;
+    L.k=plus(L.q,sz(8192));
+    L.v=plus(L.k,sz(2048));
+    L.att=plus(L.v,sz(2048));
+    L.phase1_work=plus(L.att,sz(8192));
+    L.attention_size=aligned(prefill_attention_bytes(o));
+    L.uses_q4blas=(o.prefill_backend==PrefillBackend::wmma || o.prefill_backend==PrefillBackend::rocblas);
+    const uint64_t blas_size=L.uses_q4blas?gpu::Q4Blas::workspace_bytes:0;
+    const uint64_t phase1_end=plus(L.phase1_work,std::max(L.attention_size,blas_size));
+
+    // Phase 2A (Post-Attn Norm -> Dense FFN -> Router):
+    // tmp, dense, gate, up fit strictly before att (router_in) and phase1_work (blas_scratch).
+    // gate and up stay contiguous (rows*2112 floats, exact 256B multiple) for pair_project.
+    L.tmp=L.group_t;
+    L.dense=plus(L.tmp,sz(H));
+    L.gate=plus(L.dense,sz(H));
+    L.up=plus(L.gate,sz(2112));
+
+    // Phase 2B (MoE Gate/Up -> GELU/Down -> Reduce -> Finish):
+    // wmma_routes and moe are sequentially disjoint; exdown_unfused reuses dead exgu.
+    L.wmma_routes_size=o.prefill_backend==PrefillBackend::wmma?aligned(expert_workspace(rows)):0;
+    L.wmma_routes=plus(L.dense,sz(H));
+    L.moe=L.wmma_routes;
+    const uint64_t moe_base=plus(L.wmma_routes,std::max(L.wmma_routes_size,sz(H)));
+    L.exgu=moe_base;
+    L.exdown_fused=plus(L.exgu,sz(8ull*1408));
+    L.exdown_unfused=moe_base;
+    L.exact=plus(L.exdown_unfused,sz(8ull*H));
+    const uint64_t phase2_end=plus(moe_base,
+        std::max(plus(sz(8ull*1408),sz(8ull*H)),plus(sz(8ull*H),sz(8ull*704))));
+
+    L.arena_bytes=std::max(phase1_end,phase2_end);
+    L.total_bytes=L.arena_bytes;
+    if(o.prefill_backend==PrefillBackend::ggml)
+        L.total_bytes=plus(L.total_bytes,gpu::GgmlPrefill::workspace_bytes+256);
+    else if(o.prefill_backend==PrefillBackend::wmma)
+        L.total_bytes=plus(L.total_bytes,256);
     if(o.prefill_backend==PrefillBackend::wmma && rows>=512)
-        backend_bytes=plus(backend_bytes,gpu::Q4Blas::pair_queue_reserve_bytes);
-    return plus(backend_bytes,
-        plus(plus(activation_bytes(rows,true),aligned(gpu::rope_tables_workspace_bytes(rows))),aligned(prefill_attention_bytes(o))));
+        L.total_bytes=plus(L.total_bytes,gpu::Q4Blas::pair_queue_reserve_bytes);
+    return L;
+}
+uint64_t prefill_lane_bytes(const ModelOptions& o){
+    return make_prefill_lane_layout(o).total_bytes;
 }
 uint64_t decode_workspace_bytes(const ModelOptions& o) {
     gpu::Attention a;a.query_heads=16;a.kv_heads=2;a.key_dim=a.value_dim=512;
@@ -323,7 +400,7 @@ struct Model::Impl {
     ModelOptions options;
     ModelInspection plan;
     Buffer weights,work,cache,prefill_work;
-    Buffer wmma_routes,wmma_status,decode_counters;
+    Buffer wmma_status,decode_counters;
     DecodeAttnConfig decode_attn_cfg{};
     bool fused_qkv_global=true,fused_qkv_local=false;
     int fused_down_top8_mode=-1; // -1: default ON for B<=2, OFF for B>2; 0/1: explicit override
@@ -368,35 +445,56 @@ struct Model::Impl {
 #endif
     struct PrefillScratch {
         float *x,*norm,*q,*k,*v,*att,*tmp,*dense,*gate,*up,*router,*route_weights;
-        float *exgu,*exact,*exdown,*moe;
-        int32_t *ids,*unused_next;
+        float *exgu,*exact,*exdown_fused,*exdown_unfused,*moe;
+        int32_t *ids;
         uint32_t *tokens,*positions;
         float* rope_table;
         void* attention=nullptr;
         size_t attention_bytes=0;
+        void* blas_scratch=nullptr;
+        void* wmma_routes=nullptr;
     } pf{},wave_pf{};
-    void allocate_prefill_scratch(PrefillScratch& scratch, Buffer& arena, uint32_t batch_capacity){
-        const auto bytes=plus(plus(activation_bytes(batch_capacity,true),aligned(gpu::rope_tables_workspace_bytes(batch_capacity))),aligned(prefill_attention_bytes(options)));
-        arena=Buffer(bytes);
-        auto start=static_cast<std::byte*>(arena.p);auto pc=start;
-        auto pa=[&](size_t n){auto p=reinterpret_cast<float*>(pc);pc+=aligned(n*batch_capacity*4);return p;};
-        scratch.x=pa(H);scratch.norm=pa(H);scratch.q=pa(8192);scratch.k=pa(2048);scratch.v=pa(2048);scratch.att=pa(8192);
-        scratch.tmp=pa(H);scratch.dense=pa(H);scratch.gate=pa(2112);scratch.up=pa(2112);scratch.router=pa(128);scratch.route_weights=pa(8);
-        scratch.exgu=pa(8*1408);scratch.exact=pa(8*704);scratch.exdown=pa(8*H);scratch.moe=pa(H);
-        scratch.ids=reinterpret_cast<int32_t*>(pa(8));scratch.unused_next=reinterpret_cast<int32_t*>(pa(1));
-        scratch.tokens=reinterpret_cast<uint32_t*>(pa(1));scratch.positions=reinterpret_cast<uint32_t*>(pa(1));
-        if(uint64_t(pc-start)!=activation_bytes(batch_capacity,true))throw std::logic_error("prefill layout does not match plan");
-        scratch.rope_table=reinterpret_cast<float*>(pc);pc+=aligned(gpu::rope_tables_workspace_bytes(batch_capacity));
-        scratch.attention=pc;scratch.attention_bytes=bytes-(pc-start);
+    void allocate_prefill_scratch(PrefillScratch& scratch, Buffer& arena){
+        const auto L=make_prefill_lane_layout(options);
+        arena=Buffer(L.arena_bytes);
+        auto start=static_cast<std::byte*>(arena.p);
+        auto pf_at=[&](uint64_t off){return reinterpret_cast<float*>(start+off);};
+        scratch.x=pf_at(L.x);scratch.norm=pf_at(L.norm);
+        scratch.router=pf_at(L.router);scratch.route_weights=pf_at(L.route_weights);
+        scratch.ids=reinterpret_cast<int32_t*>(start+L.ids);
+        scratch.tokens=reinterpret_cast<uint32_t*>(start+L.tokens);
+        scratch.positions=reinterpret_cast<uint32_t*>(start+L.positions);
+        scratch.rope_table=pf_at(L.rope_table);
+        scratch.q=pf_at(L.q);scratch.k=pf_at(L.k);scratch.v=pf_at(L.v);scratch.att=pf_at(L.att);
+        scratch.tmp=pf_at(L.tmp);scratch.dense=pf_at(L.dense);scratch.gate=pf_at(L.gate);scratch.up=pf_at(L.up);
+        scratch.wmma_routes=L.wmma_routes_size?static_cast<void*>(start+L.wmma_routes):nullptr;
+        scratch.moe=pf_at(L.moe);scratch.exgu=pf_at(L.exgu);
+        scratch.exdown_fused=pf_at(L.exdown_fused);scratch.exdown_unfused=pf_at(L.exdown_unfused);
+        scratch.exact=pf_at(L.exact);
+        scratch.attention=start+L.phase1_work;scratch.attention_bytes=L.attention_size;
+        scratch.blas_scratch=L.uses_q4blas?static_cast<void*>(start+L.phase1_work):nullptr;
     }
-    Buffer wave_work,wave_routes;
+    Buffer wave_work;
     std::unique_ptr<gpu::Q4Blas> wave_blas;
     std::unique_ptr<gpu::BlasAttention> wave_attn;
     hipStream_t wave_stream=nullptr;
     hipEvent_t kv_ready=nullptr,wave_done=nullptr;
+    bool second_lane_checked=false;
+    void init_second_lane(){
+        if(wave_stream)return;
+        check(hipStreamCreateWithFlags(&wave_stream,hipStreamNonBlocking));
+        check(hipEventCreateWithFlags(&kv_ready,hipEventDisableTiming));
+        check(hipEventCreateWithFlags(&wave_done,hipEventDisableTiming));
+        allocate_prefill_scratch(wave_pf,wave_work);
+        void* shared_lt=blas?blas->lt_handle():nullptr;
+        wave_blas=std::make_unique<gpu::Q4Blas>(4096,wave_pf.blas_scratch,gpu::Q4Blas::workspace_bytes,shared_lt,true);
+        if(fp16_prefill_fast_wmma>0) wave_blas->set_fast_mode(true,(fast_wmma_skip_lo&1)!=0);
+        auto attn_cfg=blas_attention_config(options);
+        wave_attn=std::make_unique<gpu::BlasAttention>(attn_cfg,wave_pf.attention,wave_pf.attention_bytes,wave_stream,shared_lt,true);
+    }
     void swap_lane(){
         std::swap(pf,wave_pf);std::swap(blas,wave_blas);std::swap(tiled_prefill,wave_attn);
-        std::swap(execution_stream,wave_stream);std::swap(wmma_routes,wave_routes);
+        std::swap(execution_stream,wave_stream);
     }
     struct LaneGuard{
         Impl& self;
@@ -460,7 +558,7 @@ struct Model::Impl {
             throw std::invalid_argument("tensor dump requires named single-session diagnostic");
         size_t free=0,total=0;check(hipMemGetInfo(&free,&total));require_memory(plan,free);
         const uint64_t extra=can_overlap_chunks(options)?prefill_lane_bytes(options)-256:0;
-        const bool use_second_lane=extra && extra<=free-plan.total_bytes();
+        const bool use_second_lane=env_flag("G4_SECOND_LANE_EAGER",false) && env_flag("G4_SECOND_LANE",true) && extra && extra<=free-plan.total_bytes();
         if(use_second_lane)plan.workspace_bytes=plus(plan.workspace_bytes,extra);
         // Admission precedes every device allocation, including the packed weight arena.
         weights=Buffer(plan.weight_bytes);work=Buffer(decode_workspace_bytes(options));cache=Buffer(plan.kv_bytes);
@@ -537,24 +635,23 @@ struct Model::Impl {
         attention_work=cursor;attention_bytes=decode_workspace_bytes(options)-(cursor-static_cast<std::byte*>(work.p));
         if(options.prefill_backend!=PrefillBackend::sequential){
             const uint32_t batch_capacity=std::min(options.prefill_chunk,options.context);
-            allocate_prefill_scratch(pf,prefill_work,batch_capacity);
+            allocate_prefill_scratch(pf,prefill_work);
             if(options.prefill_backend==PrefillBackend::wmma){
                 wmma_route_bytes=expert_workspace(batch_capacity);
-                wmma_routes=Buffer(aligned(wmma_route_bytes));wmma_status=Buffer(256);
+                wmma_status=Buffer(256);
             }
 #ifdef G4_HAS_GGML_PREFILL
             if(options.prefill_backend==PrefillBackend::ggml){
                 ggml_prefill=std::make_unique<gpu::GgmlPrefill>();wmma_status=Buffer(256);
             }else
 #endif
-            blas=std::make_unique<gpu::Q4Blas>(4096);
-            if(fp16_prefill_fast_wmma>0) blas->set_fast_mode(true,(fast_wmma_skip_lo&1)!=0);
+            blas=std::make_unique<gpu::Q4Blas>(4096,pf.blas_scratch,gpu::Q4Blas::workspace_bytes);
+            if(blas && fp16_prefill_fast_wmma>0) blas->set_fast_mode(true,(fast_wmma_skip_lo&1)!=0);
         }
         check(hipStreamCreateWithFlags(&execution_stream,hipStreamNonBlocking));
         auto attn_cfg=blas_attention_config(options);
-        if(fp16_prefill_fast_wmma>0 && fast_wmma_online_attn) attn_cfg.online_softmax=true;
         if(options.tiled_prefill_attention)
-            tiled_prefill=std::make_unique<gpu::BlasAttention>(attn_cfg,pf.attention,pf.attention_bytes,execution_stream);
+            tiled_prefill=std::make_unique<gpu::BlasAttention>(attn_cfg,pf.attention,pf.attention_bytes,execution_stream,blas?blas->lt_handle():nullptr);
         if(options.repack_global_output){
             const auto bytes=aligned(gpu::fast_q4_repack_bytes(H,8192));
             repacked_outputs=Buffer(5*bytes);
@@ -566,15 +663,8 @@ struct Model::Impl {
             check(hipStreamSynchronize(execution_stream));
         }
         if(use_second_lane){
-            check(hipStreamCreateWithFlags(&wave_stream,hipStreamNonBlocking));
-            check(hipEventCreateWithFlags(&kv_ready,hipEventDisableTiming));
-            check(hipEventCreateWithFlags(&wave_done,hipEventDisableTiming));
-            const auto capacity=std::min(options.prefill_chunk,options.context);
-            allocate_prefill_scratch(wave_pf,wave_work,capacity);
-            wave_blas=std::make_unique<gpu::Q4Blas>(4096);
-            if(fp16_prefill_fast_wmma>0) wave_blas->set_fast_mode(true,(fast_wmma_skip_lo&1)!=0);
-            wave_attn=std::make_unique<gpu::BlasAttention>(attn_cfg,wave_pf.attention,wave_pf.attention_bytes,wave_stream);
-            wave_routes=Buffer(aligned(wmma_route_bytes));
+            second_lane_checked=true;
+            init_second_lane();
         }
         const bool need_dense_stream=!options.fused_ffn_dag &&
             (options.parallel_ffn || parallel_dense_mode>0 || (parallel_dense_mode<0 && options.sessions>=4));
@@ -661,7 +751,6 @@ struct Model::Impl {
         float* route_weights=Prefill?pf.route_weights:this->route_weights;
         float* exgu=Prefill?pf.exgu:this->exgu;
         float* exact=Prefill?pf.exact:this->exact;
-        float* exdown=Prefill?pf.exdown:this->exdown;
         float* moe=Prefill?pf.moe:this->moe;
         int32_t* ids=Prefill?pf.ids:this->ids;
         const uint32_t* device_positions=Prefill?pf.positions:batch_positions;
@@ -1103,23 +1192,24 @@ struct Model::Impl {
             const bool moe_skip_lo=fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0;
             const bool fragments=grouped && (n>=257 || (fp16_prefill_fast_wmma>0 && n>=16));
             const bool fused_moe_gelu=fragments && !ordered && options.dump_dir.empty();
+            float* exdown=Prefill?(fused_moe_gelu?pf.exdown_fused:pf.exdown_unfused):this->exdown;
             const bool ggml_grouped=Prefill && options.prefill_backend==PrefillBackend::ggml;
             const bool fused_expert=!Prefill && gpu::linear_backend()==gpu::LinearBackend::packed4 && options.decode_rows_per_wave==1;
-            const bool wmma_ordered_experts=ordered && grouped && wmma_routes.p &&
+            const bool wmma_ordered_experts=ordered && grouped && pf.wmma_routes &&
                 wmma_route_bytes>=gpu::reference_fp16::experts_route_workspace_bytes(n);
             const bool wmma_moe_3slice=wmma_ordered_experts && moe_wmma_3slice_mode==1;
             const bool wmma_moe_2slice=wmma_ordered_experts && moe_wmma_3slice_mode==2 && n>=257;
             if(wmma_moe_3slice){
                 gpu::q4_wmma_grouped_3slice(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
-                    ids,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                    ids,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
             }else if(wmma_moe_2slice){
                 gpu::q4_wmma_grouped_fragments(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
-                    ids,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                    ids,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
             }else if(wmma_ordered_experts){
-                gpu::reference_fp16::experts_build_routes(ids,wmma_routes.p,wmma_route_bytes,n,
+                gpu::reference_fp16::experts_build_routes(ids,pf.wmma_routes,wmma_route_bytes,n,
                     static_cast<uint32_t*>(wmma_status.p),execution_stream);
                 gpu::reference_fp16::experts_grouped(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,n,false,
-                    wmma_routes.p,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                    pf.wmma_routes,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
             }
 #ifdef G4_HAS_GGML_PREFILL
             else if(ordered && ggml_grouped)
@@ -1134,12 +1224,12 @@ struct Model::Impl {
             else if(ggml_grouped)ggml_prefill->project(lw.ffn_gate_up_exps_weight,tmp,exgu,n,1408,H,ids,128,false,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #endif
             else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
-                ids,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                ids,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
                 fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0);
             else if(grouped){
-                gpu::q4_wmma_build_routes(ids,wmma_routes.p,wmma_route_bytes,{n,128,8},execution_stream);
+                gpu::q4_wmma_build_routes(ids,pf.wmma_routes,wmma_route_bytes,{n,128,8},execution_stream);
                 gpu::q4_wmma_grouped_exact_cached_routes(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
-                    wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                    pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
             }
             else if(options.decode_rows_per_wave!=1 && gpu::linear_backend()==gpu::LinearBackend::packed4)
                 gpu::fast_q4_matvec_variant(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,n*8,ids,128,H,8,
@@ -1171,13 +1261,13 @@ struct Model::Impl {
             const bool ggml_reduce_ordered=ordered && ggml_grouped && options.dump_dir.empty();
             if(wmma_moe_3slice)
                 gpu::q4_wmma_grouped_3slice(lw.ffn_down_exps_weight,exact,exdown,H,704,true,
-                    nullptr,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                    nullptr,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
             else if(wmma_moe_2slice)
                 gpu::q4_wmma_grouped_fragments(lw.ffn_down_exps_weight,exact,exdown,H,704,true,
-                    nullptr,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                    nullptr,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
             else if(wmma_ordered_experts)
                 gpu::reference_fp16::experts_grouped(lw.ffn_down_exps_weight,exact,exdown,H,704,n,true,
-                    wmma_routes.p,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                    pf.wmma_routes,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #ifdef G4_HAS_GGML_PREFILL
             else if(ggml_reduce_ordered)
                 ggml_prefill->project_down_reduced_ordered(lw.ffn_down_exps_weight,exact,exdown,n,
@@ -1197,9 +1287,9 @@ struct Model::Impl {
             else if(ggml_grouped)ggml_prefill->project(lw.ffn_down_exps_weight,exact,exdown,n,H,704,ids,128,true,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #endif
             else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_down_exps_weight,fused_moe_gelu?exgu:exact,exdown,H,704,true,
-                nullptr,wmma_routes.p,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                nullptr,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
                 moe_skip_lo,fused_moe_gelu);
-            else if(grouped)gpu::q4_wmma_grouped(lw.ffn_down_exps_weight,exact,exdown,H,704,true,wmma_routes.p,wmma_route_bytes,{n,128,8},
+            else if(grouped)gpu::q4_wmma_grouped(lw.ffn_down_exps_weight,exact,exdown,H,704,true,pf.wmma_routes,wmma_route_bytes,{n,128,8},
                     {gpu::Q4WmmaPrecision::exact_weight_half,static_cast<uint32_t*>(wmma_status.p),
                      n==512?gpu::Q4WmmaExpertTile::register64_k32:gpu::Q4WmmaExpertTile::validated32},execution_stream);
             else if constexpr(Batched)gpu::expert_batch_q4(lw.ffn_down_exps_weight,exact,ids,exdown,128,H,704,n,true,execution_stream);
@@ -1391,6 +1481,17 @@ struct Model::Impl {
             if(chunked){
                 if(wmma_status.p)check(hipMemsetAsync(wmma_status.p,0,4,execution_stream));
                 size_t i=0;
+                if(!second_lane_checked && tokens.size()>=2*options.prefill_chunk &&
+                   can_overlap_chunks(options) && env_flag("G4_SECOND_LANE",true)){
+                    second_lane_checked=true;
+                    size_t free_now=0,total_now=0;
+                    check(hipMemGetInfo(&free_now,&total_now));
+                    const uint64_t extra=prefill_lane_bytes(options)-256;
+                    if(free_now>=plus(extra,options.reserve_bytes)){
+                        init_second_lane();
+                        plan.workspace_bytes=plus(plan.workspace_bytes,extra);
+                    }
+                }
                 if(wave_stream && tokens.size()>=2*options.prefill_chunk){
                     i=prefill_pairs(session,tokens,starts,start);
                 }

@@ -504,13 +504,20 @@ struct LocalLtState {
     };
     using Key = std::tuple<int, int, int, int, int, int, int>;
     hipblasLtHandle_t handle = nullptr;
+    bool owns_handle = true;
     hipblasLtMatmulAlgo_t qk_algo{}, pv_algo{};
     bool has_qk = false, has_pv = false;
     size_t max_ws = 0;
     std::map<Key, std::unique_ptr<LtPlan>> plans;
 
-    explicit LocalLtState(size_t blas_ws_bytes) : max_ws(blas_ws_bytes) {
-        if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) { handle = nullptr; return; }
+    explicit LocalLtState(size_t blas_ws_bytes, hipblasLtHandle_t shared_handle = nullptr) : max_ws(blas_ws_bytes) {
+        if (shared_handle) {
+            handle = shared_handle;
+            owns_handle = false;
+        } else {
+            if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) { handle = nullptr; return; }
+            owns_handle = true;
+        }
         std::vector<int> qk_idx{1982}, pv_idx{1969};
         std::vector<hipblasLtMatmulHeuristicResult_t> qk_sol, pv_sol;
         if (hipblaslt_ext::getAlgosFromIndex(handle, qk_idx, qk_sol) == HIPBLAS_STATUS_SUCCESS && !qk_sol.empty()) {
@@ -524,7 +531,7 @@ struct LocalLtState {
     }
     ~LocalLtState() {
         plans.clear();
-        if (handle) (void)hipblasLtDestroy(handle);
+        if (owns_handle && handle) (void)hipblasLtDestroy(handle);
     }
 
     LtPlan* get_plan(int kind, int M, int N, int K, int lda, int ldb, int ldc,
@@ -592,8 +599,11 @@ struct LocalLtState {
 };
 
 void LocalLtDeleter::operator()(LocalLtState* p) const noexcept { delete p; }
-LocalLtPtr create_local_lt(size_t blas_workspace_bytes) {
-    return LocalLtPtr(new LocalLtState(blas_workspace_bytes));
+LocalLtPtr create_local_lt(size_t blas_workspace_bytes, void* shared_lt_handle) {
+    return LocalLtPtr(new LocalLtState(blas_workspace_bytes, static_cast<hipblasLtHandle_t>(shared_lt_handle)));
+}
+bool local_wmma_layout_enabled() {
+    return local_wmma_enabled();
 }
 void warmup_local_lt(LocalLtState* lt, void* scratch, size_t scratch_bytes,
                      void* blas_ws, size_t blas_ws_bytes, hipStream_t stream) {
@@ -634,21 +644,13 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
          detail::LocalLtState* lt, void* lt_ws, size_t lt_ws_bytes) {
     BlasLocalAttention::validate(a, c);
     const detail::BlasLocalAttentionLayout l(c);
-    require(c.enabled && handle && bytes >= l.blas);
+    require(c.enabled && bytes >= l.blas);
     const size_t qb = size_t(a.N) * H * D * sizeof(float), kb = size_t(a.capacity) * KH * D * sizeof(S);
     const Range ranges[] = {range(q, qb, alignof(float)), range(k, kb, alignof(S)), range(v, kb, alignof(S)),
         range(out, qb, alignof(float)), range(ws, bytes, 256)};
     disjoint(ranges, 5);
     hipStreamCaptureStatus capture; hip_check(hipStreamIsCapturing(stream, &capture));
     require(capture == hipStreamCaptureStatusNone);
-    hipStream_t actual_stream;
-    rocblas_pointer_mode pointer; rocblas_atomics_mode atomics; rocblas_math_mode math;
-    blas_check(rocblas_get_stream(handle, &actual_stream));
-    blas_check(rocblas_get_pointer_mode(handle, &pointer));
-    blas_check(rocblas_get_atomics_mode(handle, &atomics));
-    blas_check(rocblas_get_math_mode(handle, &math));
-    require(actual_stream == stream && pointer == rocblas_pointer_mode_host &&
-            atomics == rocblas_atomics_not_allowed && math == rocblas_default_math);
     const int rows = a.N * G, count = int(a.kv_end - first_token(a));
     const uint32_t first = first_token(a);
     const uint32_t first_slot = a.ring ? uint32_t(first % a.capacity) : first;
@@ -710,8 +712,21 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
         }
     }
 
+    require(handle != nullptr);
+    hipStream_t actual_stream;
+    rocblas_pointer_mode pointer; rocblas_atomics_mode atomics; rocblas_math_mode math;
+    blas_check(rocblas_get_stream(handle, &actual_stream));
+    blas_check(rocblas_get_pointer_mode(handle, &pointer));
+    blas_check(rocblas_get_atomics_mode(handle, &atomics));
+    blas_check(rocblas_get_math_mode(handle, &math));
+    require(actual_stream == stream && pointer == rocblas_pointer_mode_host &&
+            atomics == rocblas_atomics_not_allowed && math == rocblas_default_math);
+    BlasLocalAttentionConfig fp32_cfg = c;
+    fp32_cfg.online_softmax = false;
+    const detail::BlasLocalAttentionLayout fp32_l(fp32_cfg);
+    require(bytes >= fp32_l.blas);
     auto at = [&](size_t offset) { return reinterpret_cast<float*>(static_cast<unsigned char*>(ws) + offset); };
-    float *pq = at(l.q), *pk = at(l.k), *pv = at(l.v), *scores = at(l.scores), *acc = at(l.acc);
+    float *pq = at(fp32_l.q), *pk = at(fp32_l.k), *pv = at(fp32_l.v), *scores = at(fp32_l.scores), *acc = at(fp32_l.acc);
     if (native_qk && rows == 1024 && count == 1535) {
         if (q_vec4) pack_query<true, true><<<dim3((rows + 3) / 4, KH), 64, 0, stream>>>(q, pq, rows);
         else pack_query<true, false><<<dim3(rows, KH), B, 0, stream>>>(q, pq, rows);
@@ -786,6 +801,17 @@ detail::BlasLocalAttentionLayout::BlasLocalAttentionLayout(const BlasLocalAttent
         require(bytes <= SIZE_MAX - total);
         const size_t offset = total; total += bytes; return offset;
     };
+    if (c.online_softmax && local_wmma_enabled()) {
+        const size_t rows_pad = (size_t(c.max_queries) * G + 15) & ~size_t(15);
+        const size_t count_pad = (W + size_t(c.max_queries) - 1 + 15) & ~size_t(15);
+        q = reserve(KH * rows_pad * D * sizeof(__half));
+        k = reserve(KH * count_pad * D * sizeof(__half));
+        v = reserve(KH * count_pad * D * sizeof(__half));
+        scores = reserve(KH * rows_pad * count_pad * sizeof(float));
+        acc = reserve(KH * rows_pad * D * sizeof(float));
+        blas = reserve(c.blas_workspace_bytes);
+        return;
+    }
     const size_t rows = size_t(c.max_queries) * H, count = W + c.max_queries - 1;
     q = reserve(rows * D * sizeof(float));
     // One padded key permits the native QK tile to read complete vectors.

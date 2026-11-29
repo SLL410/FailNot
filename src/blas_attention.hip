@@ -792,6 +792,8 @@ struct BlasAttention::Impl {
     int device = -1;
     rocblas_handle handle = nullptr;
     hipblasLtHandle_t lt_handle = nullptr;
+    bool owns_lt = false;
+    bool local_pv_loaded = false;
     struct LtPlan {
         hipblasLtMatmulDesc_t op = nullptr;
         hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
@@ -814,8 +816,30 @@ struct BlasAttention::Impl {
     Impl(const BlasAttentionConfig& c, void* p, hipStream_t s) : config(c), layout(c), workspace(p), stream(s) {}
     ~Impl() {
         lt_plans.clear();
-        if (lt_handle) (void)hipblasLtDestroy(lt_handle);
+        local_lt.reset();
+        if (owns_lt && lt_handle) (void)hipblasLtDestroy(lt_handle);
         if (handle) (void)rocblas_destroy_handle(handle);
+    }
+    void ensure_rocblas() {
+        if (handle) return;
+        blas_check(rocblas_create_handle(&handle));
+        try {
+            const size_t rb_bytes = layout.compact_wmma
+                ? std::max(config.blas_workspace_bytes, size_t(8ull << 20))
+                : config.blas_workspace_bytes;
+            void* rb_ws = layout.compact_wmma
+                ? static_cast<unsigned char*>(workspace) + (layout.total - rb_bytes)
+                : static_cast<unsigned char*>(workspace) + layout.blas;
+            blas_check(rocblas_set_workspace(handle, rb_ws, rb_bytes));
+            blas_check(rocblas_set_stream(handle, stream));
+            blas_check(rocblas_set_pointer_mode(handle, rocblas_pointer_mode_host));
+            blas_check(rocblas_set_atomics_mode(handle, rocblas_atomics_not_allowed));
+            blas_check(rocblas_set_math_mode(handle, rocblas_default_math));
+        } catch (...) {
+            (void)rocblas_destroy_handle(handle);
+            handle = nullptr;
+            throw;
+        }
     }
     float* at(size_t offset) const { return reinterpret_cast<float*>(static_cast<unsigned char*>(workspace) + offset); }
     LtPlan* get_lt_plan(int kind, int M, int N, int K, int lda, int ldb, int ldc,
@@ -889,6 +913,15 @@ struct BlasAttention::Impl {
         if(config.include_local && a.window){
             BlasLocalAttentionConfig lc{config.enabled,config.max_queries,config.blas_workspace_bytes,true,true,config.online_softmax};
             void* lt_ws = static_cast<unsigned char*>(workspace) + layout.blas;
+            const bool can_local_wmma = std::is_same_v<S, __half> && config.online_softmax &&
+                                        local_lt && detail::local_wmma_layout_enabled();
+            if (!can_local_wmma) {
+                ensure_rocblas();
+                if (!local_pv_loaded && config.max_queries == 512) {
+                    local_pv.load_supported();
+                    local_pv_loaded = true;
+                }
+            }
             detail::blas_local_attention(handle,lc,
                 workspace,layout.blas,stream,q,k,v,out,a,local_pv.function(),local_pv.qk(),
                 local_lt.get(), lt_ws, config.blas_workspace_bytes);
@@ -965,6 +998,21 @@ struct BlasAttention::Impl {
                 hip_check(hipGetLastError());
                 return;
             }
+        }
+        ensure_rocblas();
+        if (layout.compact_wmma) {
+            auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+            const size_t actual_rows = size_t(a.N) * 16;
+            size_t off = 0;
+            pq = at(off); off += align256(actual_rows * D * sizeof(float));
+            acc = at(off); off += align256(actual_rows * D * sizeof(float));
+            pk = at(off); off += align256(2 * size_t(tile) * D * sizeof(float));
+            pv = at(off); off += align256(2 * size_t(tile) * D * sizeof(float));
+            scores = at(off); off += align256(actual_rows * size_t(tile) * sizeof(float));
+            stats = at(off); off += align256(actual_rows * 2 * sizeof(float));
+            const size_t rb_bytes = std::max(config.blas_workspace_bytes, size_t(8ull << 20));
+            if (off > layout.total - rb_bytes)
+                throw std::runtime_error("BlasAttention FP32 fallback exceeds compact WMMA workspace");
         }
         if (q_vec4) pack_query<true><<<dim3(rows, 2), 128, 0, stream>>>(q, pq, stats, rows);
         else pack_query<false><<<dim3(rows, 2), B, 0, stream>>>(q, pq, stats, rows);
@@ -1068,7 +1116,8 @@ struct BlasAttention::Impl {
         hip_check(hipGetLastError());
     }
 };
-BlasAttention::BlasAttention(const BlasAttentionConfig& c, void* ws, size_t bytes, hipStream_t stream) {
+BlasAttention::BlasAttention(const BlasAttentionConfig& c, void* ws, size_t bytes,
+                             hipStream_t stream, void* shared_lt_handle, bool skip_warmup) {
     const size_t need = workspace_bytes(c);
     if (!c.enabled || bytes < need) throw std::invalid_argument("BlasAttention disabled or insufficient workspace");
     (void)range(ws, need, 256);
@@ -1080,76 +1129,86 @@ BlasAttention::BlasAttention(const BlasAttentionConfig& c, void* ws, size_t byte
         throw std::invalid_argument("BlasAttention requires gfx1100 wave32");
     hipStreamCaptureStatus capture; hip_check(hipStreamIsCapturing(stream, &capture));
     if (capture != hipStreamCaptureStatusNone) throw std::invalid_argument("BlasAttention construction during capture");
-    blas_check(rocblas_create_handle(&p->handle));
-    blas_check(rocblas_set_workspace(p->handle, static_cast<unsigned char*>(ws) + p->layout.blas, c.blas_workspace_bytes));
-    blas_check(rocblas_set_stream(p->handle, stream));
-    blas_check(rocblas_set_pointer_mode(p->handle, rocblas_pointer_mode_host));
-    blas_check(rocblas_set_atomics_mode(p->handle, rocblas_atomics_not_allowed));
-    blas_check(rocblas_set_math_mode(p->handle, rocblas_default_math));
     if (c.online_softmax) {
         const char* wmma_env = std::getenv("G4_GLOBAL_ATTN_WMMA");
         const bool allow_wmma = !(wmma_env && wmma_env[0] == '0' && wmma_env[1] == '\0');
-        if (allow_wmma && hipblasLtCreate(&p->lt_handle) == HIPBLAS_STATUS_SUCCESS) {
-            p->use_wmma_attn = true;
-            std::vector<int> qk_idx{1982}, pv_idx{1969};
-            std::vector<hipblasLtMatmulHeuristicResult_t> qk_sol, pv_sol;
-            if (hipblaslt_ext::getAlgosFromIndex(p->lt_handle, qk_idx, qk_sol) == HIPBLAS_STATUS_SUCCESS && !qk_sol.empty()) {
-                p->qk_algo_ = qk_sol.front().algo;
-                p->has_qk_algo_ = true;
+        if (allow_wmma) {
+            if (shared_lt_handle) {
+                p->lt_handle = static_cast<hipblasLtHandle_t>(shared_lt_handle);
+                p->owns_lt = false;
+            } else if (hipblasLtCreate(&p->lt_handle) == HIPBLAS_STATUS_SUCCESS) {
+                p->owns_lt = true;
             }
-            if (hipblaslt_ext::getAlgosFromIndex(p->lt_handle, pv_idx, pv_sol) == HIPBLAS_STATUS_SUCCESS && !pv_sol.empty()) {
-                p->pv_algo_ = pv_sol.front().algo;
-                p->has_pv_algo_ = true;
+            if (p->lt_handle) {
+                p->use_wmma_attn = true;
+                std::vector<int> qk_idx{1982}, pv_idx{1969};
+                std::vector<hipblasLtMatmulHeuristicResult_t> qk_sol, pv_sol;
+                if (hipblaslt_ext::getAlgosFromIndex(p->lt_handle, qk_idx, qk_sol) == HIPBLAS_STATUS_SUCCESS && !qk_sol.empty()) {
+                    p->qk_algo_ = qk_sol.front().algo;
+                    p->has_qk_algo_ = true;
+                }
+                if (hipblaslt_ext::getAlgosFromIndex(p->lt_handle, pv_idx, pv_sol) == HIPBLAS_STATUS_SUCCESS && !pv_sol.empty()) {
+                    p->pv_algo_ = pv_sol.front().algo;
+                    p->has_pv_algo_ = true;
+                }
+                if (c.include_local) p->local_lt = detail::create_local_lt(c.blas_workspace_bytes, p->lt_handle);
             }
-            if (c.include_local) p->local_lt = detail::create_local_lt(c.blas_workspace_bytes);
         }
     }
+    if (!p->use_wmma_attn) {
+        p->ensure_rocblas();
+    }
     if (c.include_local && c.max_queries == 512) {
-        p->local_pv.load_supported();
+        if (!p->use_wmma_attn || !p->local_lt || !detail::local_wmma_layout_enabled()) {
+            p->local_pv.load_supported();
+            p->local_pv_loaded = true;
+        }
         // Eagerly load Tensile / hipBLASLt attention code objects on the preallocated
         // workspace during model init to eliminate the cold-start stall.
-        hip_check(hipMemsetAsync(ws, 0, p->layout.blas, stream));
-        const int rows = 512 * 8, ld = c.tile_tokens;
-        const float one = 1.f, zero = 0.f;
-        float *pq = p->at(p->layout.q), *acc = p->at(p->layout.acc);
-        float *pk = p->at(p->layout.k), *pv = p->at(p->layout.v), *scores = p->at(p->layout.scores);
-        if (p->use_wmma_attn) {
-            void* lt_ws = static_cast<unsigned char*>(ws) + p->layout.blas;
-            for (int cnt : {512, 1024, 1536, ld}) {
-                if (cnt > ld) continue;
-                auto* qk_p = p->get_lt_plan(0, cnt, rows, D, D, D, ld,
-                                            int64_t(ld) * D, int64_t(rows) * D, int64_t(ld) * rows);
-                auto* pv_p = p->get_lt_plan(1, D, rows, cnt, D, 2 * ld, D,
-                                            int64_t(ld) * D, int64_t(rows) * (2 * ld), int64_t(rows) * D);
-                if (qk_p) (void)hipblasLtMatmul(p->lt_handle, qk_p->op, &one, pk, qk_p->a, pq, qk_p->b,
-                                                &zero, scores, qk_p->c, scores, qk_p->c, &qk_p->algo,
-                                                lt_ws, c.blas_workspace_bytes, stream);
-                if (pv_p) {
-                    (void)hipblasLtMatmul(p->lt_handle, pv_p->op, &one, pv, pv_p->a, scores, pv_p->b,
-                                          &zero, acc, pv_p->c, acc, pv_p->c, &pv_p->algo,
-                                          lt_ws, c.blas_workspace_bytes, stream);
-                    (void)hipblasLtMatmul(p->lt_handle, pv_p->op, &one, pv, pv_p->a, scores, pv_p->b,
-                                          &one, acc, pv_p->c, acc, pv_p->c, &pv_p->algo,
-                                          lt_ws, c.blas_workspace_bytes, stream);
+        if (!skip_warmup) {
+            hip_check(hipMemsetAsync(ws, 0, p->layout.blas, stream));
+            const int rows = 512 * 8, ld = c.tile_tokens;
+            const float one = 1.f, zero = 0.f;
+            float *pq = p->at(p->layout.q), *acc = p->at(p->layout.acc);
+            float *pk = p->at(p->layout.k), *pv = p->at(p->layout.v), *scores = p->at(p->layout.scores);
+            if (p->use_wmma_attn) {
+                void* lt_ws = static_cast<unsigned char*>(ws) + p->layout.blas;
+                for (int cnt : {512, 1024, 1536, ld}) {
+                    if (cnt > ld) continue;
+                    auto* qk_p = p->get_lt_plan(0, cnt, rows, D, D, D, ld,
+                                                int64_t(ld) * D, int64_t(rows) * D, int64_t(ld) * rows);
+                    auto* pv_p = p->get_lt_plan(1, D, rows, cnt, D, 2 * ld, D,
+                                                int64_t(ld) * D, int64_t(rows) * (2 * ld), int64_t(rows) * D);
+                    if (qk_p) (void)hipblasLtMatmul(p->lt_handle, qk_p->op, &one, pk, qk_p->a, pq, qk_p->b,
+                                                    &zero, scores, qk_p->c, scores, qk_p->c, &qk_p->algo,
+                                                    lt_ws, c.blas_workspace_bytes, stream);
+                    if (pv_p) {
+                        (void)hipblasLtMatmul(p->lt_handle, pv_p->op, &one, pv, pv_p->a, scores, pv_p->b,
+                                              &zero, acc, pv_p->c, acc, pv_p->c, &pv_p->algo,
+                                              lt_ws, c.blas_workspace_bytes, stream);
+                        (void)hipblasLtMatmul(p->lt_handle, pv_p->op, &one, pv, pv_p->a, scores, pv_p->b,
+                                              &one, acc, pv_p->c, acc, pv_p->c, &pv_p->algo,
+                                              lt_ws, c.blas_workspace_bytes, stream);
+                    }
+                }
+                if (p->local_lt)
+                    detail::warmup_local_lt(p->local_lt.get(), ws, p->layout.blas, lt_ws, c.blas_workspace_bytes, stream);
+            } else {
+                for (int cnt : {512, ld}) {
+                    if (cnt > ld) continue;
+                    blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_transpose, rocblas_operation_none,
+                        cnt, rows, D, &one, pk, D, rocblas_stride(ld) * D, pq, D, rocblas_stride(rows) * D,
+                        &zero, scores, ld, rocblas_stride(ld) * rows, 2));
+                    blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_none, rocblas_operation_none,
+                        D, rows, cnt, &one, pv, D, rocblas_stride(ld) * D, scores, ld, rocblas_stride(ld) * rows,
+                        &zero, acc, D, rocblas_stride(rows) * D, 2));
+                    blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_none, rocblas_operation_none,
+                        D, rows, cnt, &one, pv, D, rocblas_stride(ld) * D, scores, ld, rocblas_stride(ld) * rows,
+                        &one, acc, D, rocblas_stride(rows) * D, 2));
                 }
             }
-            if (p->local_lt)
-                detail::warmup_local_lt(p->local_lt.get(), ws, p->layout.blas, lt_ws, c.blas_workspace_bytes, stream);
-        } else {
-            for (int cnt : {512, ld}) {
-                if (cnt > ld) continue;
-                blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_transpose, rocblas_operation_none,
-                    cnt, rows, D, &one, pk, D, rocblas_stride(ld) * D, pq, D, rocblas_stride(rows) * D,
-                    &zero, scores, ld, rocblas_stride(ld) * rows, 2));
-                blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_none, rocblas_operation_none,
-                    D, rows, cnt, &one, pv, D, rocblas_stride(ld) * D, scores, ld, rocblas_stride(ld) * rows,
-                    &zero, acc, D, rocblas_stride(rows) * D, 2));
-                blas_check(rocblas_sgemm_strided_batched(p->handle, rocblas_operation_none, rocblas_operation_none,
-                    D, rows, cnt, &one, pv, D, rocblas_stride(ld) * D, scores, ld, rocblas_stride(ld) * rows,
-                    &one, acc, D, rocblas_stride(rows) * D, 2));
-            }
+            hip_check(hipStreamSynchronize(stream));
         }
-        hip_check(hipStreamSynchronize(stream));
     }
     impl_ = std::move(p);
 }

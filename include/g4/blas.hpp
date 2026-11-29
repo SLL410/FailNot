@@ -16,8 +16,13 @@ public:
     static constexpr size_t workspace_bytes = tile_bytes + blas_bytes;
     // Device-side overhead for the auxiliary queue on the supported SDK/device.
     static constexpr size_t pair_queue_reserve_bytes = 2ull << 20;
-    explicit Q4Blas(size_t target_tile_rows = 256);
+    explicit Q4Blas(size_t target_tile_rows = 256,
+                    void* external_workspace = nullptr,
+                    size_t external_workspace_bytes = 0,
+                    void* shared_lt_handle = nullptr,
+                    bool skip_warmup = false);
     ~Q4Blas() noexcept;
+    void* lt_handle() const noexcept;
     Q4Blas(const Q4Blas&) = delete;
     Q4Blas& operator=(const Q4Blas&) = delete;
     Q4Blas(Q4Blas&&) = delete;
@@ -65,10 +70,13 @@ public:
     void set_fast_mode(bool single_k, bool skip_lo);
 private:
     void bind_half_stream(hipStream_t stream);
+    void ensure_rocblas();
     struct LtState;
     std::unique_ptr<LtState> lt_;
     rocblas_handle handle_ = nullptr;
     void* scratch_ = nullptr;
+    bool owns_scratch_ = true;
+    bool skip_warmup_ = false;
     size_t target_rows_;
     hipStream_t stream_ = nullptr;
     bool bound_ = false;
