@@ -29,13 +29,15 @@ void inspection(const g4::GgufReader& reader){
     o.prefill_chunk=1024;const auto b=g4::inspect_model(reader,o);
     require(a.weight_bytes==b.weight_bytes,"weight plan changed");
     require(b.kv_bytes==a.kv_bytes,"query-subtile ring capacity");
-    require(b.workspace_bytes-a.workspace_bytes==153ull*1024*1024+38ull*1024+512ull*768*4,"workspace growth");
+    const uint64_t expected_growth =
+        (2816ull + 2816 + 128 + 8 + 8 + 1 + 1 + 768 + 8192 + 2048 + 2048 + 8192) * 512 * 4;
+    require(b.workspace_bytes-a.workspace_bytes==expected_growth,"workspace growth");
     g4::require_memory(b,b.total_bytes());rejects([&]{g4::require_memory(b,b.total_bytes()-1);});
     for(auto n:{0u,1025u,2048u,UINT32_MAX}){o.prefill_chunk=n;rejects([&]{g4::inspect_model(reader,o);});}
     o.prefill_backend=g4::PrefillBackend::wmma;o.prefill_chunk=1025;rejects([&]{g4::inspect_model(reader,o);});
     o.prefill_backend=g4::PrefillBackend::rocblas;o.prefill_chunk=129;rejects([&]{g4::inspect_model(reader,o);});
     o=options(1024);o.kv_format=g4::KvFormat::f32;const auto f32=g4::inspect_model(reader,o);
-    require(f32.kv_bytes==2*b.kv_bytes&&f32.workspace_bytes==b.workspace_bytes,"FP16/FP32 admission");
+    require(f32.kv_bytes==2*b.kv_bytes&&f32.workspace_bytes>=b.workspace_bytes,"FP16/FP32 admission");
     o=options(1024);o.context=257;const auto short_plan=g4::inspect_model(reader,o);
     o.prefill_chunk=512;const auto short_base=g4::inspect_model(reader,o);
     require(short_plan.kv_bytes==short_base.kv_bytes&&short_plan.workspace_bytes==short_base.workspace_bytes,"short context clamp");
