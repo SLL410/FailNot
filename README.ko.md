@@ -6,7 +6,7 @@
 
 - **순수 자기회귀 및 원본 모델 구조 보존**: 드래프팅/투기적 디코딩 미사용(`draft_enabled: false`, MTP 텐서 `0`개), 전체 30층(로컬 1024 슬라이딩 윈도우 링 25층 + 글로벌 풀 어텐션 5층), 128개 라우팅 전문가(`top-8`), 원본 `Q4_0` 가중치, FP32 정규화/RoPE/소프트맥스/누적을 유지하며 CPU 오프로드나 컨텍스트 절단이 없습니다.
 - **디바이스 Paged 글로벌 KV 캐시 및 K/V 독립 양자화**: 선택형 64-토큰 공유 Paged 글로벌 KV 풀(`--paged-kv`, `--kv-pool-tokens <N|auto>`)로 동시 세션 간 글로벌 KV 용량을 유연하게 공유하고 `reset()` 시 즉시 회수하며, `--kv-k-format` / `--kv-v-format`(`f16`, `q8_0`, `q4_0`)으로 최대 **256K** 컨텍스트를 지원합니다.
-- **OpenAI 호환 HTTP/SSE 서버, 추론(Thinking) 제어 및 Tool Calling**: 내장 `g4_server.exe` (기본 `http://127.0.0.1:8080`)에서 `/v1/chat/completions` (SSE 스트리밍), `/v1/completions`, `/v1/models`, `/health`, 4세션 연속 배칭, Thinking ON/OFF(`--thinking`, `enable_thinking`) 및 `reasoning_content` 분리·`--thinking-budget <N>` 강제 종료, Gemma 4 Tool Calling(`tools` / `tool_calls`), GPU repeat/presence/frequency 페널티를 지원합니다.
+- **OpenAI 호환 HTTP/SSE 서버, 추론(Thinking) 제어 및 Tool Calling**: 내장 `failnot-server.exe` (기본 `http://127.0.0.1:8080`)에서 `/v1/chat/completions` (SSE 스트리밍), `/v1/completions`, `/v1/models`, `/health`, 4세션 연속 배칭, Thinking ON/OFF(`--thinking`, `enable_thinking`) 및 `reasoning_content` 분리·`--thinking-budget <N>` 강제 종료, Gemma 4 Tool Calling(`tools` / `tool_calls`), GPU repeat/presence/frequency 페널티를 지원합니다.
 - **Windows 포트 주요 특징**: Win32 메모리 매핑 GGUF 로더(15 GB 이상 지원), 내장 C++20 SHA-256, 실행 파일·HIP/rocBLAS/hipBLASLt DLL·Tensile 커널 테이블·배치 런처를 일괄 번들링하는 로컬 포터블 ZIP 패키저(`scripts/build_windows_portable.ps1`).
 
 ---
@@ -45,7 +45,7 @@ bench_gemma4.bat C:\path\to\model.gguf --greedy
 ### 주요 실행 옵션
 - **프리필**: 기본값 `skip0` (무손실 2-pass FP16 WMMA) | `set G4_ULTRA_FAST=1` (`skip3`, 1.5배 고속) | `set G4_FP16_PREFILL_FAST_WMMA=0` (0-bit 정확 FP32)
 - **추론 및 툴 콜링**: `--thinking` / `--no-thinking` (기본 OFF, API `chat_template_kwargs.enable_thinking`), `--thinking-budget <N>` (N토큰 도달 시 `<channel|>` 강제 종료 후 답변), `--system <text>`, OpenAI `tools` / `tool_calls`
-- **샘플링**: `g4_server.exe`는 공식 Gemma 4 기본값(`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`) 적용; `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--stop`, `--greedy` 지원
+- **샘플링**: `failnot-server.exe`는 공식 Gemma 4 기본값(`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`) 적용; `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--stop`, `--greedy` 지원
 - **KV 캐시**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -84,4 +84,4 @@ Windows 데스크톱(DWM/브라우저가 GPU 공유)에서는 여유 VRAM을 최
 | `4 × 200K` (`B=4`, `C=200K`) | 기본, `q8_0/q8_0` | 4,626.2 | **508.5** | 22,994 / 1,566 MiB | 싱글카드 `4 × 200K` (`P=1K / G=64`) |
 | `논그리디` (`B=1`, `P=1K`) | 기본 샘플러 vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | 스텝 오버헤드 `0.4%` (`G=128`) |
 
-> **Linux 사용자**: [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) 브랜치 및 [GitHub Releases](https://github.com/ALV0118/Fail-Not/releases)를 참고하세요.
+> **Linux 사용자**: [`gemma4-26b-a4b`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b) 브랜치 및 [GitHub Releases](https://github.com/SLL410/FailNot/releases)를 참고하세요.

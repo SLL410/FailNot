@@ -6,7 +6,7 @@
 
 - **纯自回归与完整原生结构**: 零草稿解码（`draft_enabled: false`，`0` 个 MTP 张量），完整 30 层（25 层局部 1024 滑动窗口环形缓存 + 5 层全局注意力）、128 路由专家（`top-8`）、原始 `Q4_0` 权重、FP32 归一化/RoPE/Softmax/累加，无 CPU 卸载或上下文截断。
 - **设备端 Paged 全局 KV 缓存与 K/V 独立量化**: 可选 64-token 共享分页全局 KV 池（`--paged-kv`、`--kv-pool-tokens <N|auto>`）在并发会话间动态共享容量并在 `reset()` 时即时回收；支持 `--kv-k-format` / `--kv-v-format`（`f16`/`q8_0`/`q4_0`），单会话最高 **256K** 上下文。
-- **OpenAI 兼容 HTTP/SSE 服务、思考模式控制与 Tool Calling**: 内置 `g4_server.exe`（默认 `http://127.0.0.1:8080`），支持 `/v1/chat/completions`（SSE 流式）、`/v1/completions`、`/v1/models`、`/health`、4 会话连续批处理、Thinking 开关（`--thinking`、`enable_thinking`）与 `reasoning_content` 分离及 `--thinking-budget <N>` 预算截断、Gemma 4 Tool Calling（`tools` / `tool_calls`）及 GPU repeat/presence/frequency 惩罚项。
+- **OpenAI 兼容 HTTP/SSE 服务、思考模式控制与 Tool Calling**: 内置 `failnot-server.exe`（默认 `http://127.0.0.1:8080`），支持 `/v1/chat/completions`（SSE 流式）、`/v1/completions`、`/v1/models`、`/health`、4 会话连续批处理、Thinking 开关（`--thinking`、`enable_thinking`）与 `reasoning_content` 分离及 `--thinking-budget <N>` 预算截断、Gemma 4 Tool Calling（`tools` / `tool_calls`）及 GPU repeat/presence/frequency 惩罚项。
 - **Windows 移植亮点**: Win32 内存映射 GGUF 加载器（支持 >15 GB 文件）、内置 C++20 SHA-256、一站式打包可执行文件/HIP·rocBLAS·hipBLASLt DLL/Tensile 内核表/批处理启动器的本地 ZIP 脚本（`scripts/build_windows_portable.ps1`）。
 
 ---
@@ -45,7 +45,7 @@ bench_gemma4.bat C:\path\to\model.gguf --greedy
 ### 核心运行参数
 - **Prefill**: 默认 `skip0`（无损双遍 FP16 WMMA） | `set G4_ULTRA_FAST=1`（`skip3`，1.5× 提速） | `set G4_FP16_PREFILL_FAST_WMMA=0`（0-bit 精确 FP32）
 - **思考与工具调用**: `--thinking` / `--no-thinking`（默认关闭，API `chat_template_kwargs.enable_thinking`）、`--thinking-budget <N>`（达到 N token 后强制关闭 `<channel|>`）、`--system <text>`、OpenAI `tools` / `tool_calls`
-- **采样**: `g4_server.exe` 使用官方 Gemma 4 默认值（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）；支持 `--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy`
+- **采样**: `failnot-server.exe` 使用官方 Gemma 4 默认值（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）；支持 `--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy`
 - **KV 缓存**: `--kv-format <f16|q8_0|q4_0>`、`--kv-k-format <fmt>`、`--kv-v-format <fmt>`、`--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -84,4 +84,4 @@ bench_gemma4.bat C:\path\to\model.gguf --greedy
 | `4 × 200K` (`B=4`, `C=200K`) | 默认, `q8_0/q8_0` | 4,626.2 | **508.5** | 22,994 / 1,566 MiB | 单卡 `4 × 200K` (`P=1K / G=64`) |
 | `非贪婪采样` (`B=1`, `P=1K`) | 默认采样器 vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | 单步开销 `0.4%` (`G=128`) |
 
-> **Linux 用户**: 请参见 [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) 分支与 [GitHub Releases](https://github.com/ALV0118/Fail-Not/releases)。
+> **Linux 用户**: 请参见 [`gemma4-26b-a4b`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b) 分支与 [GitHub Releases](https://github.com/SLL410/FailNot/releases)。

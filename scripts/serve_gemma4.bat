@@ -9,7 +9,7 @@ if exist "%ROOT%hipblaslt\library\gfx1100" (
 )
 
 if "%~1"=="" (
-    echo Usage: serve_gemma4.bat ^<path\to\model.gguf^> [extra g4_server args...]
+    echo Usage: serve_gemma4.bat ^<path\to\model.gguf^> [extra failnot-server args...]
     echo.
     echo Default: OpenAI-compatible HTTP/SSE server on http://127.0.0.1:8080
     echo   --host 0.0.0.0 --port 8080
@@ -22,4 +22,4 @@ if "%~1"=="" (
 set "MODEL=%~1"
 shift
 
-"%ROOT%g4_server.exe" --model "%MODEL%" %*
+"%ROOT%failnot-server.exe" --model "%MODEL%" %*

@@ -1055,7 +1055,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
 
 void print_help() {
     std::cout
-        << "Usage: g4_server --model PATH [options]\n"
+        << "Usage: failnot-server --model PATH [options]\n"
         << "  --host ADDR                  Bind address (default: 127.0.0.1)\n"
         << "  --port PORT                  Listen port (default: 8080)\n"
         << "  --model-name NAME            Model ID reported by /v1/models (default: filename)\n"
@@ -1199,7 +1199,7 @@ int main(int argc, char** argv) {
         const auto plan = model.inspection();
         const auto kv_stats = model.paged_kv_stats();
 
-        std::cerr << "g4_server loaded model=" << cfg.model_name
+        std::cerr << "failnot-server loaded model=" << cfg.model_name
                   << " sessions=" << cfg.model_opts.sessions
                   << " context=" << cfg.model_opts.context
                   << " kv=" << g4::kv_format_name(cfg.model_opts.effective_kv_k_format())
@@ -1245,7 +1245,7 @@ int main(int argc, char** argv) {
         }
 
         EngineScheduler scheduler(model, tokenizer, cfg);
-        std::cerr << "g4_server listening on http://" << cfg.host << ":" << cfg.port
+        std::cerr << "failnot-server listening on http://" << cfg.host << ":" << cfg.port
                   << " (OpenAI API: /v1/chat/completions, /v1/completions, /v1/models, /health)\n"
                   << std::flush;
 
@@ -1279,7 +1279,7 @@ int main(int argc, char** argv) {
 #endif
         return 0;
     } catch (const std::exception& e) {
-        std::cerr << "g4_server: " << e.what() << "\n";
+        std::cerr << "failnot-server: " << e.what() << "\n";
         return 1;
     }
 }

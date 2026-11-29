@@ -6,7 +6,7 @@
 
 - **純粋な自己回帰・ネイティブ構造維持**: ドラフティング不使用（`draft_enabled: false`、MTP `0` 個）、全 30 層（ローカル 1024 リング 25 層 + グローバル 5 層）、全 128 エキスパート（`top-8`）、元の `Q4_0` 重み、FP32 正規化/RoPE/ソフトマックス/累積を保持し、CPU オフロードやコンテキスト切り捨てはありません。
 - **デバイス Paged グローバル KV キャッシュ・K/V 独立量子化**: 64 トークン単位の共有 Paged グローバル KV プール（`--paged-kv`、`--kv-pool-tokens <N|auto>`）でセッション間の容量を動的共有・`reset()` 即時回収し、`--kv-k-format` / `--kv-v-format`（`f16`/`q8_0`/`q4_0`）で最大 **256K** コンテキストに対応します。
-- **OpenAI 互換 HTTP/SSE サーバー・Thinking 制御・Tool Calling**: 内蔵 `g4_server.exe`（既定 `http://127.0.0.1:8080`）で `/v1/chat/completions`（SSE ストリーミング）、`/v1/completions`、`/v1/models`、`/health`、4 セッション連続バッチ、Thinking ON/OFF（`--thinking`、`enable_thinking`）と `reasoning_content` 分離・`--thinking-budget <N>` 強制終了、Gemma 4 Tool Calling（`tools` / `tool_calls`）、GPU repeat/presence/frequency ペナルティに対応します。
+- **OpenAI 互換 HTTP/SSE サーバー・Thinking 制御・Tool Calling**: 内蔵 `failnot-server.exe`（既定 `http://127.0.0.1:8080`）で `/v1/chat/completions`（SSE ストリーミング）、`/v1/completions`、`/v1/models`、`/health`、4 セッション連続バッチ、Thinking ON/OFF（`--thinking`、`enable_thinking`）と `reasoning_content` 分離・`--thinking-budget <N>` 強制終了、Gemma 4 Tool Calling（`tools` / `tool_calls`）、GPU repeat/presence/frequency ペナルティに対応します。
 - **Windows ポートの特徴**: Win32 メモリマップ GGUF ローダー（15 GB 超対応）、内蔵 C++20 SHA-256、実行ファイル・HIP/rocBLAS/hipBLASLt DLL・Tensile テーブル・バッチランチャーを同梱するローカル ZIP パッケージャー（`scripts/build_windows_portable.ps1`）。
 
 ---
@@ -45,7 +45,7 @@ bench_gemma4.bat C:\path\to\model.gguf --greedy
 ### 主な実行オプション
 - **プリフィル**: 既定 `skip0` (無劣化 2-pass FP16 WMMA) | `set G4_ULTRA_FAST=1` (`skip3`、1.5 倍高速) | `set G4_FP16_PREFILL_FAST_WMMA=0` (0-bit 厳密 FP32)
 - **Thinking・ツール呼び出し**: `--thinking` / `--no-thinking` (既定 OFF、API `chat_template_kwargs.enable_thinking`)、`--thinking-budget <N>` (N トークン到達時に `<channel|>` を強制挿入)、`--system <text>`、OpenAI `tools` / `tool_calls`
-- **サンプリング**: `g4_server.exe` は公式 Gemma 4 既定値（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）を採用、`--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy` 対応
+- **サンプリング**: `failnot-server.exe` は公式 Gemma 4 既定値（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）を採用、`--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy` 対応
 - **KV キャッシュ**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
 
 ---
@@ -84,4 +84,4 @@ Windows デスクトップ（DWM・ブラウザが同一 GPU を共有）では�
 | `4 × 200K` (`B=4`, `C=200K`) | 既定, `q8_0/q8_0` | 4,626.2 | **508.5** | 22,994 / 1,566 MiB | 単一 GPU `4 × 200K` (`P=1K / G=64`) |
 | `非グリーディ` (`B=1`, `P=1K`) | 既定サンプラー vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | ステップ遅延 `0.4%` (`G=128`) |
 
-> **Linux ユーザー向け**: [`gemma4-26b-a4b`](https://github.com/ALV0118/Fail-Not/tree/gemma4-26b-a4b) ブランチおよび [GitHub Releases](https://github.com/ALV0118/Fail-Not/releases) をご覧ください。
+> **Linux ユーザー向け**: [`gemma4-26b-a4b`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b) ブランチおよび [GitHub Releases](https://github.com/SLL410/FailNot/releases) をご覧ください。
