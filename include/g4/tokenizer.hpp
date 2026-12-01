@@ -35,6 +35,9 @@ public:
     std::string token_piece(TokenId id, bool skip_special = true) const;
     // Only the template renderer should insert these IDs, never raw user text.
     TokenId special_token(std::string_view spelling) const;
+    // Opt-in lookup for Gemma 4 image boundary/soft special tokens (<|image>, <|image|>, <image|>).
+    // Audio/video and all other media spellings remain rejected.
+    TokenId image_special_token(std::string_view spelling) const;
     bool is_special(TokenId id) const;
     bool is_end_of_generation(TokenId id) const;
     std::size_t vocab_size() const;

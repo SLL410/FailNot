@@ -247,6 +247,13 @@ TokenId Tokenizer::special_token(std::string_view s) const {
         fail("unsupported media special token");
     return it->second;
 }
+TokenId Tokenizer::image_special_token(std::string_view s) const {
+    if(s!="<|image>" && s!="<|image|>" && s!="<image|>")
+        fail("unsupported image special token spelling");
+    auto it=impl_->ids.find(std::string(s));
+    if(it==impl_->ids.end() || !is_special(it->second)) fail("missing image special token in vocabulary");
+    return it->second;
+}
 bool Tokenizer::is_special(TokenId id) const {impl_->check(id);return impl_->types[id]==3 || impl_->types[id]==4;}
 bool Tokenizer::is_end_of_generation(TokenId id) const {
     impl_->check(id);return id==impl_->eos || impl_->tokens[id]=="<turn|>" ||

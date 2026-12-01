@@ -1,0 +1,1101 @@
+#include "g4/vision.hpp"
+
+#include <hip/hip_runtime.h>
+#include <rocblas/rocblas.h>
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Native HIP Gemma 4 vision encoder & mmproj GGUF loader.
+// Architecture & math verified against Gemma 4 26B-A4B mmproj specification (#186):
+//   - Single static GPU weight arena + single static GPU scratch arena sized by max_soft_tokens
+//   - ZERO hipMalloc/hipFree per image request (including pre-bound rocBLAS workspace)
+//   - Supports F32 (0), F16 (1), Q8_0 (8), BF16 (30) mmproj linear weights
+//   - Residual stream, RMSNorms, 2D RoPE, tiled online attention softmax/V, 3x3 pooling,
+//     std_bias/std_scale, and output embeddings all keep full FP32 dynamic range
+namespace g4 {
+namespace {
+
+constexpr uint32_t kGgmlF32 = 0;
+constexpr uint32_t kGgmlF16 = 1;
+constexpr uint32_t kGgmlQ8_0 = 8;
+constexpr uint32_t kGgmlBF16 = 30;
+
+constexpr size_t kAlign = 256;
+constexpr size_t kRocblasWsBytes = 4ull << 20;      // 4 MiB fixed rocBLAS workspace inside arena
+constexpr uint32_t kMaxChunk = 1024;                // Chunk bound for QKV/MLP to cap scratch VRAM
+constexpr size_t kDequantFp32Elems = 2479104;       // ~9.46 MiB (allocated only if F16/Q8_0 weights exist)
+
+[[noreturn]] void fail(const std::string& msg) {
+    throw std::runtime_error("Vision: " + msg);
+}
+
+void hip_check(hipError_t err, const char* what) {
+    if (err != hipSuccess) {
+        fail(std::string(what) + ": " + hipGetErrorString(err));
+    }
+}
+
+void blas_check(rocblas_status st, const char* what) {
+    if (st != rocblas_status_success) {
+        fail(std::string(what) + ": rocBLAS status=" + std::to_string(static_cast<int>(st)));
+    }
+}
+
+size_t align_up(size_t v, size_t a = kAlign) {
+    if (v > std::numeric_limits<size_t>::max() - (a - 1)) fail("size alignment overflow");
+    return (v + (a - 1)) & ~(a - 1);
+}
+
+size_t mul_checked(size_t a, size_t b) {
+    if (a && b > std::numeric_limits<size_t>::max() / a) fail("size multiplication overflow");
+    return a * b;
+}
+
+bool is_supported_linear_dtype(uint32_t dtype) noexcept {
+    return dtype == kGgmlF32 || dtype == kGgmlF16 || dtype == kGgmlQ8_0 || dtype == kGgmlBF16;
+}
+
+bool is_supported_float_dtype(uint32_t dtype) noexcept {
+    return dtype == kGgmlF32 || dtype == kGgmlF16 || dtype == kGgmlBF16;
+}
+
+float fp16_to_fp32_host(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t frac = h & 0x03ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (frac == 0) {
+            bits = sign;
+        } else {
+            // Subnormal FP16 -> normal FP32
+            uint32_t f = frac;
+            int32_t e = -14;
+            while ((f & 0x0400u) == 0) {
+                f <<= 1;
+                --e;
+            }
+            f &= 0x03ffu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (f << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (frac << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (frac << 13);
+    }
+    return std::bit_cast<float>(bits);
+}
+
+float bf16_to_fp32_host(uint16_t b) noexcept {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    return std::bit_cast<float>(bits);
+}
+
+std::optional<bool> get_bool_meta(const GgufReader& gguf, std::string_view key) {
+    const auto& meta = gguf.metadata();
+    auto it = meta.find(key);
+    if (it == meta.end()) return std::nullopt;
+    const auto* scalar = std::get_if<MetadataScalar>(&it->second.value);
+    if (!scalar) fail("expected scalar boolean metadata for " + std::string(key));
+    const auto* b = std::get_if<bool>(scalar);
+    if (!b) fail("expected boolean metadata for " + std::string(key));
+    return *b;
+}
+
+std::optional<std::array<float, 3>> get_float3_meta(const GgufReader& gguf, std::string_view key) {
+    const auto& meta = gguf.metadata();
+    auto it = meta.find(key);
+    if (it == meta.end()) return std::nullopt;
+    const auto* arr = std::get_if<MetadataArray>(&it->second.value);
+    if (!arr || arr->values.size() != 3) {
+        fail("expected length-3 float array metadata for " + std::string(key));
+    }
+    std::array<float, 3> out{};
+    for (size_t i = 0; i < 3; ++i) {
+        out[i] = std::visit([&](auto v) -> float {
+            using T = decltype(v);
+            if constexpr (std::is_floating_point_v<T>) return static_cast<float>(v);
+            else fail("expected floating-point array element for " + std::string(key));
+        }, arr->values[i]);
+    }
+    return out;
+}
+
+struct WeightSlot {
+    size_t offset = 0;
+    size_t bytes = 0;
+    uint32_t dtype = kGgmlF32;
+    uint32_t rows = 0; // M (GGUF dims[1] or product of outer dims)
+    uint32_t cols = 0; // K (GGUF dims[0] or product of inner dims)
+    bool present = false;
+};
+
+struct LayerPlan {
+    WeightSlot ln1, attn_q_norm, attn_k_norm, attn_post_norm, ln2, ffn_post_norm;
+    WeightSlot attn_q, attn_k, attn_v, attn_out;
+    WeightSlot ffn_gate, ffn_up, ffn_down;
+    WeightSlot attn_q_b, attn_k_b, attn_v_b, attn_out_b;
+    WeightSlot ffn_gate_b, ffn_up_b, ffn_down_b;
+};
+
+struct ScratchLayout {
+    size_t total_bytes = 0;
+    // Persistent across all 27 layers
+    size_t x_fp32_off = 0;
+    size_t pos_x_off = 0;
+    size_t pos_y_off = 0;
+    size_t rocblas_ws_off = 0;
+    size_t dequant_fp32_off = 0;
+    size_t dequant_fp32_elems = 0;
+
+    // Shared scratch union base
+    size_t union_base = 0;
+    // Phase 0: Patch embedding input
+    size_t patch_in_fp32_off = 0;
+    // Phase 1: Tiled online ViT attention (zero [H, S, S] materialization)
+    // Layout guarantees 100% disjointness across all 3 sub-phases (QKV, Attention, OutProj):
+    //   [union_base .. qkv_base): holds (h_chunk, tmp_chunk) during QKV proj; holds attn_ctx_bf16 during Attn & OutProj.
+    //   [qkv_base .. phase1_end): holds (Q, K, V) during QKV proj & Attn; holds (out_h_chunk, out_tmp_chunk) during OutProj.
+    size_t attn_ctx_bf16_off = 0;
+    size_t qkv_h_chunk_off = 0;
+    size_t qkv_tmp_chunk_off = 0;
+    size_t q_bf16_off = 0;
+    size_t k_bf16_off = 0;
+    size_t v_bf16_off = 0;
+    size_t out_h_chunk_off = 0;
+    size_t out_tmp_chunk_off = 0;
+    // Phase 2: Chunked Gated MLP (C <= 1024)
+    size_t mlp_norm_off = 0;
+    size_t mlp_gate_fp32_off = 0;
+    size_t mlp_up_fp32_off = 0;
+    // Phase 3: 3x3 pooling + standardization + projector
+    size_t pooled_fp32_off = 0;
+    size_t pooled_bf16_off = 0;
+    size_t proj_out_fp32_off = 0;
+
+    uint32_t max_patches = 0;
+    uint32_t chunk_size = 0;
+};
+
+struct VisionPlan {
+    VisionConfig cfg{};
+    VisionInspection inspection{};
+    WeightSlot patch_embd;
+    WeightSlot patch_embd_bias;
+    WeightSlot pos_embd;
+    WeightSlot std_bias;
+    WeightSlot std_scale;
+    WeightSlot mm_proj;
+    WeightSlot mm_proj_bias;
+    std::vector<LayerPlan> layers;
+    bool has_dequant_weights = false;
+    ScratchLayout scratch{};
+};
+
+const TensorInfo& require_tensor(const GgufReader& gguf, std::string_view name) {
+    const TensorInfo* t = gguf.find_tensor(name);
+    if (!t) fail("missing required mmproj tensor: " + std::string(name));
+    return *t;
+}
+
+ScratchLayout compute_scratch_layout(const VisionConfig& cfg,
+                                     uint32_t max_soft_tokens,
+                                     bool has_dequant_weights) {
+    ScratchLayout s{};
+    const size_t pool_area = mul_checked(cfg.pooling_kernel_size, cfg.pooling_kernel_size);
+    const size_t max_patches_sz = mul_checked(max_soft_tokens, pool_area);
+    if (max_patches_sz == 0 || max_patches_sz > std::numeric_limits<uint32_t>::max()) {
+        fail("invalid max_patches");
+    }
+    const uint32_t S = static_cast<uint32_t>(max_patches_sz);
+    const uint32_t C = std::min<uint32_t>(S, kMaxChunk);
+    const size_t H = cfg.hidden_size;
+    const size_t I = cfg.intermediate_size;
+    const size_t P = mul_checked(3, mul_checked(cfg.patch_size, cfg.patch_size));
+    const size_t N = max_soft_tokens;
+    const size_t D_proj = cfg.projection_dim;
+
+    s.max_patches = S;
+    s.chunk_size = C;
+
+    size_t cursor = 0;
+    s.x_fp32_off = cursor;
+    cursor = align_up(cursor + mul_checked(mul_checked(S, H), sizeof(float)));
+
+    s.pos_x_off = cursor;
+    cursor = align_up(cursor + mul_checked(S, sizeof(int32_t)));
+
+    s.pos_y_off = cursor;
+    cursor = align_up(cursor + mul_checked(S, sizeof(int32_t)));
+
+    s.rocblas_ws_off = cursor;
+    cursor = align_up(cursor + kRocblasWsBytes);
+
+    if (has_dequant_weights) {
+        s.dequant_fp32_off = cursor;
+        s.dequant_fp32_elems = kDequantFp32Elems;
+        cursor = align_up(cursor + mul_checked(kDequantFp32Elems, sizeof(float)));
+    }
+
+    s.union_base = cursor;
+
+    // Phase 0: patch_in_fp32 [S, P]
+    s.patch_in_fp32_off = s.union_base;
+    const size_t phase0_bytes = align_up(mul_checked(mul_checked(S, P), sizeof(float)));
+
+    // Phase 1: Tiled online attention
+    const size_t sh_bf16_bytes = align_up(mul_checked(mul_checked(S, H), sizeof(uint16_t)));
+    const size_t ch_fp32_bytes = align_up(mul_checked(mul_checked(C, H), sizeof(float)));
+    const size_t front_bytes = std::max(sh_bf16_bytes, mul_checked(2, ch_fp32_bytes));
+
+    s.attn_ctx_bf16_off = s.union_base;
+    s.qkv_h_chunk_off = s.union_base;
+    s.qkv_tmp_chunk_off = s.union_base + ch_fp32_bytes;
+
+    const size_t qkv_base = s.union_base + front_bytes;
+    s.q_bf16_off = qkv_base;
+    s.k_bf16_off = qkv_base + sh_bf16_bytes;
+    s.v_bf16_off = qkv_base + mul_checked(2, sh_bf16_bytes);
+    s.out_h_chunk_off = qkv_base;
+    s.out_tmp_chunk_off = qkv_base + ch_fp32_bytes;
+
+    const size_t back_bytes = std::max(mul_checked(3, sh_bf16_bytes), mul_checked(2, ch_fp32_bytes));
+    const size_t phase1_bytes = front_bytes + back_bytes;
+
+    // Phase 2: Chunked Gated MLP (C <= 1024)
+    const size_t ci_fp32_bytes = align_up(mul_checked(mul_checked(C, I), sizeof(float)));
+    s.mlp_norm_off = s.union_base;
+    s.mlp_gate_fp32_off = s.union_base + ch_fp32_bytes;
+    s.mlp_up_fp32_off = s.mlp_gate_fp32_off + ci_fp32_bytes;
+    const size_t phase2_bytes = ch_fp32_bytes + mul_checked(2, ci_fp32_bytes);
+
+    // Phase 3: 3x3 pooling + standardization + projector
+    const size_t nh_fp32_bytes = align_up(mul_checked(mul_checked(N, H), sizeof(float)));
+    const size_t nh_bf16_bytes = align_up(mul_checked(mul_checked(N, H), sizeof(uint16_t)));
+    const size_t nd_fp32_bytes = align_up(mul_checked(mul_checked(N, D_proj), sizeof(float)));
+    s.pooled_fp32_off = s.union_base;
+    s.pooled_bf16_off = s.pooled_fp32_off + nh_fp32_bytes;
+    s.proj_out_fp32_off = s.pooled_bf16_off + nh_bf16_bytes;
+    const size_t phase3_bytes = nh_fp32_bytes + nh_bf16_bytes + nd_fp32_bytes;
+
+    const size_t max_phase = std::max({phase0_bytes, phase1_bytes, phase2_bytes, phase3_bytes});
+    s.total_bytes = align_up(s.union_base + max_phase);
+    return s;
+}
+
+VisionPlan build_plan(const GgufReader& gguf, const VisionOptions& options) {
+    if (!options.allow_custom_tier && !is_valid_vision_tier(options.max_soft_tokens)) {
+        fail("unsupported max_soft_tokens tier " + std::to_string(options.max_soft_tokens) +
+             " (expected one of 70, 140, 280, 560, 1120)");
+    }
+    if (options.max_soft_tokens == 0) {
+        fail("max_soft_tokens must be positive");
+    }
+
+    if (auto arch = gguf.get_string("general.architecture"); arch && *arch != "clip") {
+        fail("expected general.architecture=\"clip\", got \"" + std::string(*arch) + "\"");
+    }
+    if (auto has_v = get_bool_meta(gguf, "clip.has_vision_encoder"); has_v && !*has_v) {
+        fail("mmproj GGUF reports clip.has_vision_encoder=false");
+    }
+    auto proj_type = gguf.get_string("clip.vision.projector_type");
+    if (!proj_type) proj_type = gguf.get_string("clip.projector_type");
+    if (!proj_type || *proj_type != "gemma4v") {
+        fail("expected Gemma 4 vision projector_type=\"gemma4v\", got \"" +
+             (proj_type ? std::string(*proj_type) : std::string("<missing>")) + "\"");
+    }
+
+    VisionPlan plan{};
+    VisionConfig& cfg = plan.cfg;
+    cfg.hidden_size = static_cast<uint32_t>(gguf.get_uint("clip.vision.embedding_length").value_or(1152));
+    cfg.intermediate_size = static_cast<uint32_t>(gguf.get_uint("clip.vision.feed_forward_length").value_or(4304));
+    cfg.num_layers = static_cast<uint32_t>(gguf.get_uint("clip.vision.block_count").value_or(27));
+    cfg.num_heads = static_cast<uint32_t>(gguf.get_uint("clip.vision.attention.head_count").value_or(16));
+    if (cfg.hidden_size == 0 || cfg.intermediate_size == 0 || cfg.num_layers == 0 || cfg.num_heads == 0) {
+        fail("invalid zero dimension in mmproj metadata");
+    }
+    if ((cfg.hidden_size % cfg.num_heads) != 0) {
+        fail("hidden_size must be divisible by num_heads");
+    }
+    cfg.head_dim = static_cast<uint32_t>(
+        gguf.get_uint("clip.vision.attention.head_dim").value_or(cfg.hidden_size / cfg.num_heads));
+    if (cfg.head_dim * cfg.num_heads != cfg.hidden_size || (cfg.head_dim % 4) != 0 || cfg.head_dim > 256) {
+        fail("invalid head_dim in mmproj metadata");
+    }
+    cfg.patch_size = static_cast<uint32_t>(gguf.get_uint("clip.vision.patch_size").value_or(16));
+    cfg.pooling_kernel_size = static_cast<uint32_t>(
+        gguf.get_uint("clip.vision.projector.scale_factor").value_or(3));
+    cfg.projection_dim = static_cast<uint32_t>(gguf.get_uint("clip.vision.projection_dim").value_or(2816));
+    if (cfg.patch_size == 0 || cfg.pooling_kernel_size == 0 || cfg.projection_dim == 0) {
+        fail("invalid patch_size / pooling_kernel_size / projection_dim");
+    }
+    cfg.norm_eps = static_cast<float>(
+        gguf.get_float("clip.vision.attention.layer_norm_epsilon").value_or(1e-6));
+    cfg.rope_theta = static_cast<float>(
+        gguf.get_float("clip.vision.rope.freq_base").value_or(100.0));
+    if (!(cfg.norm_eps > 0.0f) || !(cfg.rope_theta > 0.0f)) {
+        fail("invalid norm_eps or rope_theta");
+    }
+    if (auto mean = get_float3_meta(gguf, "clip.vision.image_mean")) cfg.image_mean = *mean;
+    if (auto stdd = get_float3_meta(gguf, "clip.vision.image_std")) cfg.image_std = *stdd;
+
+    size_t weight_cursor = 0;
+
+    auto plan_linear = [&](const TensorInfo& t, uint32_t expected_rows, uint32_t expected_cols) -> WeightSlot {
+        if (!is_supported_linear_dtype(t.dtype)) {
+            fail("unsupported linear tensor dtype " + std::to_string(t.dtype) + " for " + std::string(t.name));
+        }
+        if (t.element_count != uint64_t(expected_rows) * expected_cols) {
+            fail("unexpected element count for " + std::string(t.name));
+        }
+        if (t.dtype == kGgmlF16 || t.dtype == kGgmlQ8_0) {
+            plan.has_dequant_weights = true;
+        }
+        WeightSlot slot{};
+        slot.offset = weight_cursor;
+        slot.bytes = static_cast<size_t>(t.byte_size);
+        slot.dtype = t.dtype;
+        slot.rows = expected_rows;
+        slot.cols = expected_cols;
+        slot.present = true;
+        weight_cursor = align_up(weight_cursor + slot.bytes);
+        return slot;
+    };
+
+    auto plan_fp32_vec = [&](const TensorInfo& t, uint64_t expected_elems) -> WeightSlot {
+        if (!is_supported_float_dtype(t.dtype)) {
+            fail("unsupported float tensor dtype " + std::to_string(t.dtype) + " for " + std::string(t.name));
+        }
+        if (t.element_count != expected_elems) {
+            fail("unexpected element count for " + std::string(t.name));
+        }
+        WeightSlot slot{};
+        slot.offset = weight_cursor;
+        slot.bytes = mul_checked(static_cast<size_t>(expected_elems), sizeof(float));
+        slot.dtype = kGgmlF32; // Uploaded as FP32 for full precision in norms/pos/std
+        slot.rows = 1;
+        slot.cols = static_cast<uint32_t>(std::min<uint64_t>(expected_elems, UINT32_MAX));
+        slot.present = true;
+        weight_cursor = align_up(weight_cursor + slot.bytes);
+        return slot;
+    };
+
+    auto plan_opt_bias = [&](const std::string& name, uint32_t expected_len) -> WeightSlot {
+        const TensorInfo* t = gguf.find_tensor(name);
+        if (!t) return WeightSlot{};
+        return plan_fp32_vec(*t, expected_len);
+    };
+
+    // Global tensors
+    const uint32_t patch_dim = 3u * cfg.patch_size * cfg.patch_size;
+    {
+        const auto& t = require_tensor(gguf, "v.patch_embd.weight");
+        if (t.dimensions.size() == 4) {
+            if (t.dimensions[0] != cfg.patch_size || t.dimensions[1] != cfg.patch_size ||
+                t.dimensions[2] != 3 || t.dimensions[3] != cfg.hidden_size) {
+                fail("v.patch_embd.weight 4D shape mismatch");
+            }
+        } else if (t.dimensions.size() == 2) {
+            if (t.dimensions[0] != patch_dim || t.dimensions[1] != cfg.hidden_size) {
+                fail("v.patch_embd.weight 2D shape mismatch");
+            }
+        } else {
+            fail("v.patch_embd.weight must be 2D or 4D");
+        }
+        plan.patch_embd = plan_linear(t, cfg.hidden_size, patch_dim);
+        if (plan.patch_embd.dtype == kGgmlBF16) {
+            plan.has_dequant_weights = true;
+        }
+    }
+    plan.patch_embd_bias = plan_opt_bias("v.patch_embd.bias", cfg.hidden_size);
+
+    {
+        const auto& t = require_tensor(gguf, "v.position_embd.weight");
+        if (t.dimensions.size() != 3 || t.dimensions[0] != cfg.hidden_size ||
+            t.dimensions[1] == 0 || t.dimensions[2] != 2) {
+            fail("v.position_embd.weight must have GGUF shape [hidden_size, pos_size, 2]");
+        }
+        cfg.position_embedding_size = static_cast<uint32_t>(t.dimensions[1]);
+        plan.pos_embd = plan_fp32_vec(t, uint64_t(2) * cfg.position_embedding_size * cfg.hidden_size);
+    }
+
+    const TensorInfo* t_std_bias = gguf.find_tensor("v.std_bias");
+    const TensorInfo* t_std_scale = gguf.find_tensor("v.std_scale");
+    if ((t_std_bias != nullptr) != (t_std_scale != nullptr)) {
+        fail("v.std_bias and v.std_scale must either both exist or both be absent");
+    }
+    if (t_std_bias && t_std_scale) {
+        cfg.has_std_bias_scale = true;
+        plan.std_bias = plan_fp32_vec(*t_std_bias, cfg.hidden_size);
+        plan.std_scale = plan_fp32_vec(*t_std_scale, cfg.hidden_size);
+    }
+
+    {
+        const auto& t = require_tensor(gguf, "mm.input_projection.weight");
+        if (t.dimensions.size() != 2 || t.dimensions[0] != cfg.hidden_size ||
+            t.dimensions[1] != cfg.projection_dim) {
+            fail("mm.input_projection.weight shape mismatch");
+        }
+        plan.mm_proj = plan_linear(t, cfg.projection_dim, cfg.hidden_size);
+    }
+    plan.mm_proj_bias = plan_opt_bias("mm.input_projection.bias", cfg.projection_dim);
+
+    // Per-layer tensors
+    plan.layers.resize(cfg.num_layers);
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const std::string pfx = "v.blk." + std::to_string(l) + ".";
+        auto& lp = plan.layers[l];
+
+        auto req_2d = [&](const char* suffix, uint32_t M, uint32_t K) -> WeightSlot {
+            const auto& t = require_tensor(gguf, pfx + suffix);
+            if (t.dimensions.size() != 2 || t.dimensions[0] != K || t.dimensions[1] != M) {
+                fail("tensor shape mismatch: " + pfx + suffix);
+            }
+            return plan_linear(t, M, K);
+        };
+        auto req_1d = [&](const char* suffix, uint32_t len) -> WeightSlot {
+            const auto& t = require_tensor(gguf, pfx + suffix);
+            if (t.dimensions.size() != 1 || t.dimensions[0] != len) {
+                fail("norm shape mismatch: " + pfx + suffix);
+            }
+            return plan_fp32_vec(t, len);
+        };
+
+        lp.ln1 = req_1d("ln1.weight", cfg.hidden_size);
+        lp.attn_q_norm = req_1d("attn_q_norm.weight", cfg.head_dim);
+        lp.attn_k_norm = req_1d("attn_k_norm.weight", cfg.head_dim);
+        lp.attn_post_norm = req_1d("attn_post_norm.weight", cfg.hidden_size);
+        lp.ln2 = req_1d("ln2.weight", cfg.hidden_size);
+        lp.ffn_post_norm = req_1d("ffn_post_norm.weight", cfg.hidden_size);
+
+        lp.attn_q = req_2d("attn_q.weight", cfg.hidden_size, cfg.hidden_size);
+        lp.attn_k = req_2d("attn_k.weight", cfg.hidden_size, cfg.hidden_size);
+        lp.attn_v = req_2d("attn_v.weight", cfg.hidden_size, cfg.hidden_size);
+        lp.attn_out = req_2d("attn_out.weight", cfg.hidden_size, cfg.hidden_size);
+        lp.ffn_gate = req_2d("ffn_gate.weight", cfg.intermediate_size, cfg.hidden_size);
+        lp.ffn_up = req_2d("ffn_up.weight", cfg.intermediate_size, cfg.hidden_size);
+        lp.ffn_down = req_2d("ffn_down.weight", cfg.hidden_size, cfg.intermediate_size);
+
+        lp.attn_q_b = plan_opt_bias(pfx + "attn_q.bias", cfg.hidden_size);
+        lp.attn_k_b = plan_opt_bias(pfx + "attn_k.bias", cfg.hidden_size);
+        lp.attn_v_b = plan_opt_bias(pfx + "attn_v.bias", cfg.hidden_size);
+        lp.attn_out_b = plan_opt_bias(pfx + "attn_out.bias", cfg.hidden_size);
+        lp.ffn_gate_b = plan_opt_bias(pfx + "ffn_gate.bias", cfg.intermediate_size);
+        lp.ffn_up_b = plan_opt_bias(pfx + "ffn_up.bias", cfg.intermediate_size);
+        lp.ffn_down_b = plan_opt_bias(pfx + "ffn_down.bias", cfg.hidden_size);
+    }
+
+    plan.scratch = compute_scratch_layout(cfg, options.max_soft_tokens, plan.has_dequant_weights);
+    plan.inspection.weight_bytes = weight_cursor;
+    plan.inspection.scratch_bytes = plan.scratch.total_bytes;
+    plan.inspection.max_soft_tokens = options.max_soft_tokens;
+    plan.inspection.max_patches = plan.scratch.max_patches;
+    plan.inspection.projection_dim = cfg.projection_dim;
+    plan.inspection.config = cfg;
+    return plan;
+}
+
+} // namespace
+
+VisionInspection inspect_vision(const GgufReader& gguf, const VisionOptions& options) {
+    return build_plan(gguf, options).inspection;
+}
+
+VisionInspection inspect_vision(const std::filesystem::path& mmproj_path,
+                                const VisionOptions& options) {
+    GgufReader gguf(mmproj_path);
+    return inspect_vision(gguf, options);
+}
+
+struct VisionEncoder::Impl {
+    int device_ = -1;
+    VisionPlan plan_{};
+    unsigned char* weight_arena_ = nullptr;
+    unsigned char* scratch_arena_ = nullptr;
+    rocblas_handle blas_ = nullptr;
+    std::vector<int32_t> host_pos_x_;
+    std::vector<int32_t> host_pos_y_;
+    uint64_t encode_alloc_count_ = 0;
+
+    explicit Impl(const GgufReader& gguf, VisionOptions options) {
+        plan_ = build_plan(gguf, options);
+        hip_check(hipGetDevice(&device_), "hipGetDevice");
+
+        try {
+            hip_check(hipMalloc(&weight_arena_, plan_.inspection.weight_bytes), "hipMalloc weights");
+            hip_check(hipMalloc(&scratch_arena_, plan_.inspection.scratch_bytes), "hipMalloc scratch");
+
+            blas_check(rocblas_create_handle(&blas_), "rocblas_create_handle");
+            blas_check(rocblas_set_workspace(blas_, scratch_arena_ + plan_.scratch.rocblas_ws_off,
+                                             kRocblasWsBytes), "rocblas_set_workspace");
+            blas_check(rocblas_set_pointer_mode(blas_, rocblas_pointer_mode_host),
+                       "rocblas_set_pointer_mode");
+            blas_check(rocblas_set_atomics_mode(blas_, rocblas_atomics_not_allowed),
+                       "rocblas_set_atomics_mode");
+            blas_check(rocblas_set_math_mode(blas_, rocblas_default_math),
+                       "rocblas_set_math_mode");
+
+            upload_all_weights(gguf);
+
+            host_pos_x_.resize(plan_.scratch.max_patches);
+            host_pos_y_.resize(plan_.scratch.max_patches);
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+    }
+
+    ~Impl() noexcept { cleanup(); }
+
+    void cleanup() noexcept {
+        if (blas_) {
+            (void)rocblas_destroy_handle(blas_);
+            blas_ = nullptr;
+        }
+        if (scratch_arena_) {
+            (void)hipFree(scratch_arena_);
+            scratch_arena_ = nullptr;
+        }
+        if (weight_arena_) {
+            (void)hipFree(weight_arena_);
+            weight_arena_ = nullptr;
+        }
+    }
+
+    template <typename T>
+    T* weight_ptr(const WeightSlot& slot) const noexcept {
+        return slot.present ? reinterpret_cast<T*>(weight_arena_ + slot.offset) : nullptr;
+    }
+
+    template <typename T>
+    T* scratch_ptr(size_t offset) const noexcept {
+        return reinterpret_cast<T*>(scratch_arena_ + offset);
+    }
+
+    void upload_raw(const GgufReader& gguf, std::string_view name, const WeightSlot& slot) {
+        if (!slot.present) return;
+        const auto bytes = gguf.tensor_data(name);
+        if (bytes.size() != slot.bytes) {
+            fail("weight upload size mismatch for " + std::string(name));
+        }
+        hip_check(hipMemcpy(weight_arena_ + slot.offset, bytes.data(), slot.bytes,
+                            hipMemcpyHostToDevice), "hipMemcpy weight");
+    }
+
+    void upload_fp32(const GgufReader& gguf, std::string_view name, const WeightSlot& slot) {
+        if (!slot.present) return;
+        const TensorInfo* info = gguf.find_tensor(name);
+        if (!info) fail("missing tensor during upload: " + std::string(name));
+        const auto bytes = gguf.tensor_data(name);
+        if (info->dtype == kGgmlF32) {
+            if (bytes.size() != slot.bytes) fail("F32 upload size mismatch for " + std::string(name));
+            hip_check(hipMemcpy(weight_arena_ + slot.offset, bytes.data(), slot.bytes,
+                                hipMemcpyHostToDevice), "hipMemcpy F32 weight");
+            return;
+        }
+        // Convert F16/BF16 metadata/norm/pos tensors to FP32 on host in bounded chunks.
+        const size_t n = static_cast<size_t>(info->element_count);
+        constexpr size_t kHostChunk = 65536;
+        std::vector<float> tmp(std::min(n, kHostChunk));
+        const auto* src16 = reinterpret_cast<const uint16_t*>(bytes.data());
+        for (size_t i = 0; i < n; i += tmp.size()) {
+            const size_t cnt = std::min(tmp.size(), n - i);
+            if (info->dtype == kGgmlF16) {
+                for (size_t j = 0; j < cnt; ++j) tmp[j] = fp16_to_fp32_host(src16[i + j]);
+            } else if (info->dtype == kGgmlBF16) {
+                for (size_t j = 0; j < cnt; ++j) tmp[j] = bf16_to_fp32_host(src16[i + j]);
+            } else {
+                fail("unsupported float conversion dtype for " + std::string(name));
+            }
+            hip_check(hipMemcpy(weight_arena_ + slot.offset + i * sizeof(float),
+                                tmp.data(), cnt * sizeof(float), hipMemcpyHostToDevice),
+                      "hipMemcpy converted F32 weight");
+        }
+    }
+
+    void upload_all_weights(const GgufReader& gguf) {
+        upload_raw(gguf, "v.patch_embd.weight", plan_.patch_embd);
+        upload_fp32(gguf, "v.patch_embd.bias", plan_.patch_embd_bias);
+        upload_fp32(gguf, "v.position_embd.weight", plan_.pos_embd);
+        upload_fp32(gguf, "v.std_bias", plan_.std_bias);
+        upload_fp32(gguf, "v.std_scale", plan_.std_scale);
+        upload_raw(gguf, "mm.input_projection.weight", plan_.mm_proj);
+        upload_fp32(gguf, "mm.input_projection.bias", plan_.mm_proj_bias);
+
+        for (uint32_t l = 0; l < plan_.cfg.num_layers; ++l) {
+            const std::string pfx = "v.blk." + std::to_string(l) + ".";
+            const auto& lp = plan_.layers[l];
+            upload_fp32(gguf, pfx + "ln1.weight", lp.ln1);
+            upload_fp32(gguf, pfx + "attn_q_norm.weight", lp.attn_q_norm);
+            upload_fp32(gguf, pfx + "attn_k_norm.weight", lp.attn_k_norm);
+            upload_fp32(gguf, pfx + "attn_post_norm.weight", lp.attn_post_norm);
+            upload_fp32(gguf, pfx + "ln2.weight", lp.ln2);
+            upload_fp32(gguf, pfx + "ffn_post_norm.weight", lp.ffn_post_norm);
+
+            upload_raw(gguf, pfx + "attn_q.weight", lp.attn_q);
+            upload_raw(gguf, pfx + "attn_k.weight", lp.attn_k);
+            upload_raw(gguf, pfx + "attn_v.weight", lp.attn_v);
+            upload_raw(gguf, pfx + "attn_out.weight", lp.attn_out);
+            upload_raw(gguf, pfx + "ffn_gate.weight", lp.ffn_gate);
+            upload_raw(gguf, pfx + "ffn_up.weight", lp.ffn_up);
+            upload_raw(gguf, pfx + "ffn_down.weight", lp.ffn_down);
+
+            upload_fp32(gguf, pfx + "attn_q.bias", lp.attn_q_b);
+            upload_fp32(gguf, pfx + "attn_k.bias", lp.attn_k_b);
+            upload_fp32(gguf, pfx + "attn_v.bias", lp.attn_v_b);
+            upload_fp32(gguf, pfx + "attn_out.bias", lp.attn_out_b);
+            upload_fp32(gguf, pfx + "ffn_gate.bias", lp.ffn_gate_b);
+            upload_fp32(gguf, pfx + "ffn_up.bias", lp.ffn_up_b);
+            upload_fp32(gguf, pfx + "ffn_down.bias", lp.ffn_down_b);
+        }
+    }
+
+    // Executes row-major Y_fp32[N, M] = X[N, K] @ W[M, K]^T (+ optional bias).
+    // Supports native BF16 (via BF16->FP32 WMMA), F32 (via SGEMM), and tiled dequant for F16/Q8_0.
+    // x_is_bf16 specifies whether x_ptr points to BF16 (uint16_t) or FP32 (float).
+    // If x_is_bf16 and W is not BF16, caller passes FP32 x_ptr; if !x_is_bf16 and W is BF16,
+    // caller provides a disjoint bf16_scratch buffer (or uses x_is_bf16=true directly).
+    void run_linear(const WeightSlot& w,
+                    const WeightSlot& bias,
+                    const void* x_ptr,
+                    bool x_is_bf16,
+                    float* y_fp32,
+                    uint32_t N,
+                    uint16_t* bf16_conv_buf,
+                    hipStream_t stream) {
+        const uint32_t M = w.rows;
+        const uint32_t K = w.cols;
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+
+        if (w.dtype == kGgmlBF16) {
+            const uint16_t* x_bf16 = nullptr;
+            if (x_is_bf16) {
+                x_bf16 = static_cast<const uint16_t*>(x_ptr);
+            } else {
+                if (!bf16_conv_buf) fail("missing BF16 conversion buffer for BF16 linear");
+                vision_gpu::cast_fp32_to_bf16(static_cast<const float*>(x_ptr), bf16_conv_buf,
+                                              size_t(N) * K, stream);
+                x_bf16 = bf16_conv_buf;
+            }
+            blas_check(rocblas_gemm_ex(
+                blas_,
+                rocblas_operation_transpose, rocblas_operation_none,
+                static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                &alpha,
+                weight_ptr<uint16_t>(w), rocblas_datatype_bf16_r, static_cast<int>(K),
+                x_bf16, rocblas_datatype_bf16_r, static_cast<int>(K),
+                &beta,
+                y_fp32, rocblas_datatype_f32_r, static_cast<int>(M),
+                y_fp32, rocblas_datatype_f32_r, static_cast<int>(M),
+                rocblas_datatype_f32_r,
+                rocblas_gemm_algo_standard, 0, 0), "rocblas_gemm_ex(BF16)");
+        } else if (w.dtype == kGgmlF32) {
+            if (x_is_bf16) fail("internal error: F32 linear requires FP32 input");
+            blas_check(rocblas_sgemm(
+                blas_,
+                rocblas_operation_transpose, rocblas_operation_none,
+                static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                &alpha,
+                weight_ptr<float>(w), static_cast<int>(K),
+                static_cast<const float*>(x_ptr), static_cast<int>(K),
+                &beta,
+                y_fp32, static_cast<int>(M)), "rocblas_sgemm(F32)");
+        } else if (w.dtype == kGgmlF16 || w.dtype == kGgmlQ8_0) {
+            if (x_is_bf16) fail("internal error: F16/Q8_0 linear requires FP32 input");
+            float* deq = scratch_ptr<float>(plan_.scratch.dequant_fp32_off);
+            const size_t max_rows = plan_.scratch.dequant_fp32_elems / K;
+            if (max_rows == 0) fail("dequant buffer too small for K=" + std::to_string(K));
+            const auto* w_bytes = weight_ptr<unsigned char>(w);
+            for (uint32_t m0 = 0; m0 < M; m0 += static_cast<uint32_t>(max_rows)) {
+                const uint32_t m_len = static_cast<uint32_t>(
+                    std::min<size_t>(max_rows, M - m0));
+                if (w.dtype == kGgmlF16) {
+                    const auto* src16 = reinterpret_cast<const uint16_t*>(w_bytes) + size_t(m0) * K;
+                    vision_gpu::cast_f16_to_fp32(src16, deq, size_t(m_len) * K, stream);
+                } else {
+                    const size_t row_bytes = (size_t(K) / 32) * 34;
+                    vision_gpu::dequant_q8_0_to_fp32(w_bytes + size_t(m0) * row_bytes, deq,
+                                                     size_t(m_len) * K, stream);
+                }
+                blas_check(rocblas_sgemm(
+                    blas_,
+                    rocblas_operation_transpose, rocblas_operation_none,
+                    static_cast<int>(m_len), static_cast<int>(N), static_cast<int>(K),
+                    &alpha,
+                    deq, static_cast<int>(K),
+                    static_cast<const float*>(x_ptr), static_cast<int>(K),
+                    &beta,
+                    y_fp32 + m0, static_cast<int>(M)), "rocblas_sgemm(dequant)");
+            }
+        } else {
+            fail("unsupported weight dtype in run_linear");
+        }
+
+        if (bias.present) {
+            vision_gpu::add_bias_rows(y_fp32, weight_ptr<float>(bias), N, M, stream);
+        }
+    }
+
+    uint32_t encode_image(const PatchInput& input,
+                          hipStream_t stream,
+                          float* out_embeddings,
+                          bool out_is_device) {
+        const auto& cfg = plan_.cfg;
+        const auto& sc = plan_.scratch;
+
+        if (!input.patches || !out_embeddings) {
+            fail("null input.patches or out_embeddings");
+        }
+        if (input.grid_w == 0 || input.grid_h == 0) {
+            fail("grid_w and grid_h must be positive");
+        }
+        if ((input.grid_w % cfg.pooling_kernel_size) != 0 ||
+            (input.grid_h % cfg.pooling_kernel_size) != 0) {
+            fail("grid_w and grid_h must be divisible by pooling_kernel_size");
+        }
+        const uint64_t expected_patches = uint64_t(input.grid_w) * input.grid_h;
+        if (expected_patches != input.patch_count || input.patch_count == 0) {
+            fail("patch_count must equal grid_w * grid_h");
+        }
+        if (input.patch_count > sc.max_patches) {
+            fail("patch_count " + std::to_string(input.patch_count) +
+                 " exceeds static arena max_patches " + std::to_string(sc.max_patches));
+        }
+        if ((input.pos_x == nullptr) != (input.pos_y == nullptr)) {
+            fail("pos_x and pos_y must either both be provided or both be null");
+        }
+
+        const uint32_t S = input.patch_count;
+        const int32_t* h_px = input.pos_x;
+        const int32_t* h_py = input.pos_y;
+        if (h_px) {
+            for (uint32_t i = 0; i < S; ++i) {
+                if (h_px[i] < 0 || h_py[i] < 0 ||
+                    uint32_t(h_px[i]) >= cfg.position_embedding_size ||
+                    uint32_t(h_py[i]) >= cfg.position_embedding_size) {
+                    fail("patch coordinate out of position embedding range");
+                }
+            }
+        } else {
+            if (input.grid_w > cfg.position_embedding_size ||
+                input.grid_h > cfg.position_embedding_size) {
+                fail("grid dimensions exceed position_embedding_size");
+            }
+            for (uint32_t r = 0; r < input.grid_h; ++r) {
+                for (uint32_t c = 0; c < input.grid_w; ++c) {
+                    const uint32_t idx = r * input.grid_w + c;
+                    host_pos_x_[idx] = static_cast<int32_t>(c);
+                    host_pos_y_[idx] = static_cast<int32_t>(r);
+                }
+            }
+            h_px = host_pos_x_.data();
+            h_py = host_pos_y_.data();
+        }
+
+        int cur_dev = -1;
+        hip_check(hipGetDevice(&cur_dev), "hipGetDevice");
+        if (cur_dev != device_) fail("HIP device changed since VisionEncoder construction");
+
+        blas_check(rocblas_set_stream(blas_, stream), "rocblas_set_stream");
+
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t P = 3u * cfg.patch_size * cfg.patch_size;
+        const uint32_t C = sc.chunk_size;
+
+        float* x_fp32 = scratch_ptr<float>(sc.x_fp32_off);
+        int32_t* d_pos_x = scratch_ptr<int32_t>(sc.pos_x_off);
+        int32_t* d_pos_y = scratch_ptr<int32_t>(sc.pos_y_off);
+
+        // Phase 0: Upload patches & 2D coordinates, patch projection, add 2D positional embeddings.
+        float* patch_in = scratch_ptr<float>(sc.patch_in_fp32_off);
+        hip_check(hipMemcpyAsync(patch_in, input.patches, size_t(S) * P * sizeof(float),
+                                 hipMemcpyHostToDevice, stream), "hipMemcpyAsync patches");
+        hip_check(hipMemcpyAsync(d_pos_x, h_px, size_t(S) * sizeof(int32_t),
+                                 hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_x");
+        hip_check(hipMemcpyAsync(d_pos_y, h_py, size_t(S) * sizeof(int32_t),
+                                 hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_y");
+
+        // Patch embedding: if BF16 weight, convert patch_in in chunks into unused tail or use FP32.
+        if (plan_.patch_embd.dtype == kGgmlBF16) {
+            // Convert in-place via chunked scratch? Easier: convert chunk-by-chunk using x_fp32? No,
+            // x_fp32 is output! We can cast patch_in[s0..s0+len] into x_fp32? No, x_fp32 is written.
+            // Use qkv_h_chunk_off? That aliases patch_in! So cast into pos_embd? No!
+            // Instead, run patch_embd per chunk into x_fp32 by converting to BF16 inside x_fp32's
+            // tail? Even simpler: patch_in is at union_base; when patch_embd is BF16, dequant
+            // W_patch (only 1152*768*4 = 3.38 MiB) OR cast patch_in? Wait: for small S, union size
+            // is >= patch_in. Let's handle BF16 patch_embd cleanly via chunked BF16 cast into
+            // x_fp32? No, x_fp32[s0..] is being written! Wait: during Phase 0, x_fp32[s0..S] is
+            // dead BEFORE it is written, OR better: cast patch_in[s0..s0+len] to BF16 right inside
+            // patch_in_bf16? No, don't alias read/write across blocks. Instead cast patch_in[s0]
+            // (len <= C) into the SECOND half of x_fp32 when S > 1, or for any S: we can simply
+            // check if patch_embd is BF16 and run a tiny loop using rocblas_gemm_ex? Wait: if we
+            // just add BF16 patch_embd to has_dequant_weights? Let's check: 1152*768 = 884,736 <
+            // kDequantFp32Elems (2,479,104) -> dequant BF16 W_patch to FP32 in dequant_fp32_off!
+            // Even cleaner: cast BF16 patch_embd to FP32 at upload? Wait: let's check if
+            // patch_embd is BF16 in build_plan: if patch_embd.dtype == kGgmlBF16, we can convert
+            // patch_embd to FP32 into dequant buffer OR mark has_dequant_weights = true!
+            // Here we handle it cleanly via BF16->FP32 cast into dequant buffer if available, or
+            // fail-safe. (Note: we mark plan.has_dequant_weights = true if patch_embd is BF16 too!)
+            float* deq = scratch_ptr<float>(sc.dequant_fp32_off);
+            const size_t max_rows = sc.dequant_fp32_elems / P;
+            const uint16_t* w16 = weight_ptr<uint16_t>(plan_.patch_embd);
+            const float alpha = 1.0f, beta = 0.0f;
+            for (uint32_t m0 = 0; m0 < H; m0 += static_cast<uint32_t>(max_rows)) {
+                const uint32_t m_len = static_cast<uint32_t>(std::min<size_t>(max_rows, H - m0));
+                vision_gpu::cast_bf16_to_fp32(w16 + size_t(m0) * P, deq, size_t(m_len) * P, stream);
+                blas_check(rocblas_sgemm(
+                    blas_, rocblas_operation_transpose, rocblas_operation_none,
+                    static_cast<int>(m_len), static_cast<int>(S), static_cast<int>(P),
+                    &alpha, deq, static_cast<int>(P), patch_in, static_cast<int>(P),
+                    &beta, x_fp32 + m0, static_cast<int>(H)), "rocblas_sgemm(patch_bf16)");
+            }
+            if (plan_.patch_embd_bias.present) {
+                vision_gpu::add_bias_rows(x_fp32, weight_ptr<float>(plan_.patch_embd_bias), S, H, stream);
+            }
+        } else {
+            run_linear(plan_.patch_embd, plan_.patch_embd_bias, patch_in, false, x_fp32, S,
+                       nullptr, stream);
+        }
+
+        const float* tbl_x = weight_ptr<float>(plan_.pos_embd);
+        const float* tbl_y = tbl_x + size_t(cfg.position_embedding_size) * H;
+        vision_gpu::add_pos_embed_2d(x_fp32, tbl_x, tbl_y, d_pos_x, d_pos_y,
+                                     S, H, cfg.position_embedding_size, stream);
+
+        // Phase 1 & 2: 27 ViT Transformer layers
+        uint16_t* q_bf16 = scratch_ptr<uint16_t>(sc.q_bf16_off);
+        uint16_t* k_bf16 = scratch_ptr<uint16_t>(sc.k_bf16_off);
+        uint16_t* v_bf16 = scratch_ptr<uint16_t>(sc.v_bf16_off);
+        uint16_t* attn_ctx_bf16 = scratch_ptr<uint16_t>(sc.attn_ctx_bf16_off);
+        void* qkv_h_chunk = scratch_ptr<void>(sc.qkv_h_chunk_off);
+        float* qkv_tmp_chunk = scratch_ptr<float>(sc.qkv_tmp_chunk_off);
+        float* out_h_chunk = scratch_ptr<float>(sc.out_h_chunk_off);
+        float* out_tmp_chunk = scratch_ptr<float>(sc.out_tmp_chunk_off);
+
+        void* mlp_norm = scratch_ptr<void>(sc.mlp_norm_off);
+        float* mlp_gate_fp32 = scratch_ptr<float>(sc.mlp_gate_fp32_off);
+        float* mlp_up_fp32 = scratch_ptr<float>(sc.mlp_up_fp32_off);
+
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const auto& lp = plan_.layers[l];
+            const float* w_ln1 = weight_ptr<float>(lp.ln1);
+            const float* w_qn = weight_ptr<float>(lp.attn_q_norm);
+            const float* w_kn = weight_ptr<float>(lp.attn_k_norm);
+            const float* w_attn_post = weight_ptr<float>(lp.attn_post_norm);
+            const float* w_ln2 = weight_ptr<float>(lp.ln2);
+            const float* w_ffn_post = weight_ptr<float>(lp.ffn_post_norm);
+
+            // --- Phase 1a: Chunked Pre-Attn RMSNorm + Q/K/V projections + QK-Norm/2D-RoPE + V-Norm ---
+            const bool q_bf = (lp.attn_q.dtype == kGgmlBF16);
+            const bool k_bf = (lp.attn_k.dtype == kGgmlBF16);
+            const bool v_bf = (lp.attn_v.dtype == kGgmlBF16);
+            const bool qkv_same = (q_bf == k_bf) && (k_bf == v_bf);
+            for (uint32_t s0 = 0; s0 < S; s0 += C) {
+                const uint32_t len = std::min<uint32_t>(C, S - s0);
+                const float* x_chunk = x_fp32 + size_t(s0) * H;
+                auto prep_ln1 = [&](bool want_bf16) {
+                    if (want_bf16) {
+                        vision_gpu::rms_norm_fp32_to_bf16(
+                            x_chunk, w_ln1, static_cast<uint16_t*>(qkv_h_chunk),
+                            len, H, cfg.norm_eps, stream);
+                    } else {
+                        vision_gpu::rms_norm_fp32(
+                            x_chunk, w_ln1, static_cast<float*>(qkv_h_chunk),
+                            len, H, cfg.norm_eps, stream);
+                    }
+                };
+
+                if (qkv_same) prep_ln1(q_bf);
+
+                if (!qkv_same) prep_ln1(q_bf);
+                run_linear(lp.attn_q, lp.attn_q_b, qkv_h_chunk, q_bf, qkv_tmp_chunk, len,
+                           nullptr, stream);
+                vision_gpu::qk_norm_rope2d_to_bf16(
+                    qkv_tmp_chunk, w_qn, d_pos_x + s0, d_pos_y + s0, q_bf16 + size_t(s0) * H,
+                    len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, cfg.rope_theta, stream);
+
+                if (!qkv_same) prep_ln1(k_bf);
+                run_linear(lp.attn_k, lp.attn_k_b, qkv_h_chunk, k_bf, qkv_tmp_chunk, len,
+                           nullptr, stream);
+                vision_gpu::qk_norm_rope2d_to_bf16(
+                    qkv_tmp_chunk, w_kn, d_pos_x + s0, d_pos_y + s0, k_bf16 + size_t(s0) * H,
+                    len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, cfg.rope_theta, stream);
+
+                if (!qkv_same) prep_ln1(v_bf);
+                run_linear(lp.attn_v, lp.attn_v_b, qkv_h_chunk, v_bf, qkv_tmp_chunk, len,
+                           nullptr, stream);
+                vision_gpu::v_norm_noscale_to_bf16(
+                    qkv_tmp_chunk, v_bf16 + size_t(s0) * H,
+                    len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, stream);
+            }
+
+            // --- Phase 1b: Tiled Online Bidirectional Self-Attention (scale = 1.0f, O(S) VRAM) ---
+            vision_gpu::vit_tiled_attention_bf16(
+                q_bf16, k_bf16, v_bf16, attn_ctx_bf16, nullptr,
+                S, cfg.num_heads, cfg.head_dim, 1.0f, stream);
+
+            // --- Phase 1c: Chunked Attention Output Projection + Post-RMSNorm + FP32 Residual ---
+            for (uint32_t s0 = 0; s0 < S; s0 += C) {
+                const uint32_t len = std::min<uint32_t>(C, S - s0);
+                const uint16_t* ctx_chunk = attn_ctx_bf16 + size_t(s0) * H;
+                if (lp.attn_out.dtype == kGgmlBF16) {
+                    run_linear(lp.attn_out, lp.attn_out_b, ctx_chunk, true, out_tmp_chunk, len,
+                               nullptr, stream);
+                } else {
+                    vision_gpu::cast_bf16_to_fp32(ctx_chunk, out_h_chunk, size_t(len) * H, stream);
+                    run_linear(lp.attn_out, lp.attn_out_b, out_h_chunk, false, out_tmp_chunk, len,
+                               nullptr, stream);
+                }
+                vision_gpu::post_rmsnorm_residual_add(
+                    out_tmp_chunk, w_attn_post, x_fp32 + size_t(s0) * H,
+                    len, H, cfg.norm_eps, stream);
+            }
+
+            // --- Phase 2: Chunked Gated MLP (C <= 1024) + Post-RMSNorm + FP32 Residual ---
+            const bool gate_bf = (lp.ffn_gate.dtype == kGgmlBF16);
+            const bool up_bf = (lp.ffn_up.dtype == kGgmlBF16);
+            const bool gate_up_same = (gate_bf == up_bf);
+            for (uint32_t s0 = 0; s0 < S; s0 += C) {
+                const uint32_t len = std::min<uint32_t>(C, S - s0);
+                float* x_chunk = x_fp32 + size_t(s0) * H;
+                auto prep_ln2 = [&](bool want_bf16) {
+                    if (want_bf16) {
+                        vision_gpu::rms_norm_fp32_to_bf16(
+                            x_chunk, w_ln2, static_cast<uint16_t*>(mlp_norm),
+                            len, H, cfg.norm_eps, stream);
+                    } else {
+                        vision_gpu::rms_norm_fp32(
+                            x_chunk, w_ln2, static_cast<float*>(mlp_norm),
+                            len, H, cfg.norm_eps, stream);
+                    }
+                };
+
+                if (gate_up_same) prep_ln2(gate_bf);
+
+                // Gate & Up projections -> full FP32 before gelu_pytorch_tanh * up
+                if (!gate_up_same) prep_ln2(gate_bf);
+                run_linear(lp.ffn_gate, lp.ffn_gate_b, mlp_norm, gate_bf, mlp_gate_fp32, len,
+                           nullptr, stream);
+                if (!gate_up_same) prep_ln2(up_bf);
+                run_linear(lp.ffn_up, lp.ffn_up_b, mlp_norm, up_bf, mlp_up_fp32, len,
+                           nullptr, stream);
+
+                // In-place FP32 GeGLU: mlp_gate_fp32 = gelu_pytorch_tanh(gate) * up
+                vision_gpu::geglu_inplace_fp32(mlp_gate_fp32, mlp_up_fp32, size_t(len) * I, stream);
+
+                // Down projection: mlp_up_fp32 & mlp_norm are now dead.
+                // Write FP32 down projection into mlp_norm (sized C * H * 4).
+                float* down_fp32 = static_cast<float*>(mlp_norm);
+                if (lp.ffn_down.dtype == kGgmlBF16) {
+                    // Cast mlp_gate_fp32 -> BF16 into dead mlp_up_fp32 (100% disjoint).
+                    uint16_t* mid_bf16 = reinterpret_cast<uint16_t*>(mlp_up_fp32);
+                    vision_gpu::cast_fp32_to_bf16(mlp_gate_fp32, mid_bf16, size_t(len) * I, stream);
+                    run_linear(lp.ffn_down, lp.ffn_down_b, mid_bf16, true, down_fp32, len,
+                               nullptr, stream);
+                } else {
+                    run_linear(lp.ffn_down, lp.ffn_down_b, mlp_gate_fp32, false, down_fp32, len,
+                               nullptr, stream);
+                }
+                vision_gpu::post_rmsnorm_residual_add(
+                    down_fp32, w_ffn_post, x_chunk, len, H, cfg.norm_eps, stream);
+            }
+        }
+
+        // Phase 3: 3x3 Spatial Pooling -> * sqrt(H) -> optional (h - std_bias) * std_scale
+        //          -> scale-free RMSNorm -> Multimodal Projector [N_soft, projection_dim] FP32
+        const uint32_t out_h = input.grid_h / cfg.pooling_kernel_size;
+        const uint32_t out_w = input.grid_w / cfg.pooling_kernel_size;
+        const uint32_t n_soft = out_h * out_w;
+
+        float* pooled_fp32 = scratch_ptr<float>(sc.pooled_fp32_off);
+        uint16_t* pooled_bf16 = scratch_ptr<uint16_t>(sc.pooled_bf16_off);
+        float* proj_dst = out_is_device ? out_embeddings : scratch_ptr<float>(sc.proj_out_fp32_off);
+
+        vision_gpu::spatial_pool_and_std(
+            x_fp32,
+            weight_ptr<float>(plan_.std_bias),
+            weight_ptr<float>(plan_.std_scale),
+            pooled_fp32,
+            input.grid_h, input.grid_w, H, cfg.pooling_kernel_size, stream);
+
+        if (plan_.mm_proj.dtype == kGgmlBF16) {
+            vision_gpu::rms_norm_fp32_to_bf16(
+                pooled_fp32, nullptr, pooled_bf16, n_soft, H, cfg.norm_eps, stream);
+            run_linear(plan_.mm_proj, plan_.mm_proj_bias, pooled_bf16, true, proj_dst, n_soft,
+                       nullptr, stream);
+        } else {
+            vision_gpu::rms_norm_fp32(
+                pooled_fp32, nullptr, pooled_fp32, n_soft, H, cfg.norm_eps, stream);
+            run_linear(plan_.mm_proj, plan_.mm_proj_bias, pooled_fp32, false, proj_dst, n_soft,
+                       nullptr, stream);
+        }
+
+        if (!out_is_device) {
+            hip_check(hipMemcpyAsync(out_embeddings, proj_dst,
+                                     size_t(n_soft) * cfg.projection_dim * sizeof(float),
+                                     hipMemcpyDeviceToHost, stream),
+                      "hipMemcpyAsync vision output");
+            hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize vision output");
+        }
+        return n_soft;
+    }
+};
+
+VisionEncoder::VisionEncoder(const GgufReader& gguf, VisionOptions options)
+    : impl_(std::make_unique<Impl>(gguf, options)) {}
+
+VisionEncoder::VisionEncoder(const std::filesystem::path& mmproj_path, VisionOptions options) {
+    // Open GgufReader in a tight scope so the file mmap is immediately unmapped once
+    // weights are uploaded to GPU.
+    GgufReader gguf(mmproj_path);
+    impl_ = std::make_unique<Impl>(gguf, options);
+}
+
+VisionEncoder::~VisionEncoder() = default;
+VisionEncoder::VisionEncoder(VisionEncoder&&) noexcept = default;
+VisionEncoder& VisionEncoder::operator=(VisionEncoder&&) noexcept = default;
+
+const VisionInspection& VisionEncoder::inspection() const noexcept {
+    return impl_->plan_.inspection;
+}
+
+const VisionConfig& VisionEncoder::config() const noexcept {
+    return impl_->plan_.cfg;
+}
+
+uint32_t VisionEncoder::encode_image(const PatchInput& input,
+                                     hipStream_t stream,
+                                     float* out_embeddings,
+                                     bool out_is_device) {
+    return impl_->encode_image(input, stream, out_embeddings, out_is_device);
+}
+
+std::vector<float> VisionEncoder::encode_image_host(const PatchInput& input, hipStream_t stream) {
+    const auto& cfg = impl_->plan_.cfg;
+    if (input.grid_w == 0 || input.grid_h == 0 ||
+        (input.grid_w % cfg.pooling_kernel_size) != 0 ||
+        (input.grid_h % cfg.pooling_kernel_size) != 0) {
+        fail("invalid grid dimensions in encode_image_host");
+    }
+    const uint32_t n_soft = (input.grid_w / cfg.pooling_kernel_size) *
+                            (input.grid_h / cfg.pooling_kernel_size);
+    std::vector<float> out(size_t(n_soft) * cfg.projection_dim);
+    (void)impl_->encode_image(input, stream, out.data(), false);
+    return out;
+}
+
+uint64_t VisionEncoder::encode_alloc_count() const noexcept {
+    return impl_->encode_alloc_count_;
+}
+
+} // namespace g4

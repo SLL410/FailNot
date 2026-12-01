@@ -1,0 +1,109 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace g4 {
+
+// 128-bit cryptographic content digest (SHA-256 truncated to 128 bits) used to
+// isolate identical-resolution images in the server prefix cache.
+struct ImageHash {
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+
+    bool operator==(const ImageHash&) const noexcept = default;
+    bool operator!=(const ImageHash&) const noexcept = default;
+    bool is_zero() const noexcept { return hi == 0 && lo == 0; }
+    std::string to_hex() const;
+};
+
+struct ImageLimits {
+    uint32_t max_images_per_request = 16;                // Supports up to 16 images per request (covers 10+ image workflows)
+    size_t max_encoded_bytes = 20ull * 1024ull * 1024ull; // 20 MiB per encoded image
+    uint32_t max_dimension = 16384;                      // Max width or height in pixels
+    uint64_t max_pixels = 64000000ull;                   // 64 MP cap checked before pixel decode
+};
+
+struct ImageInfo {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t channels = 0;
+    ImageHash content_hash{};
+};
+
+struct ImageGeometry {
+    uint32_t orig_width = 0;
+    uint32_t orig_height = 0;
+    uint32_t resized_width = 0;  // Divisible by patch_size * pooling_kernel (48)
+    uint32_t resized_height = 0; // Divisible by patch_size * pooling_kernel (48)
+    uint32_t grid_w = 0;         // resized_width / patch_size (divisible by pooling_kernel)
+    uint32_t grid_h = 0;         // resized_height / patch_size (divisible by pooling_kernel)
+    uint32_t patch_count = 0;    // grid_w * grid_h == soft_token_count * pooling_kernel^2
+    uint32_t soft_token_count = 0; // (grid_w / pooling_kernel) * (grid_h / pooling_kernel)
+};
+
+struct ImagePreprocessOptions {
+    uint32_t max_soft_tokens = 280; // Official Gemma 4 tiers: 70, 140, 280, 560, 1120
+    uint32_t patch_size = 16;
+    uint32_t pooling_kernel = 3;
+    float rescale_factor = 1.0f / 255.0f;
+    std::array<float, 3> mean = {0.0f, 0.0f, 0.0f};
+    std::array<float, 3> std_dev = {1.0f, 1.0f, 1.0f};
+    bool bicubic = true; // Gemma 4 uses bicubic antialias-compatible resizing
+};
+
+// Patchified image ready for VisionEncoder::encode_image().
+// Raw decoded uint8 pixel buffers are freed before this struct is returned.
+struct PreprocessedImage {
+    ImageGeometry geometry{};
+    ImageHash content_hash{};
+    uint32_t patch_size = 16;
+    // Patch data laid out as [patch_count, 3, patch_size, patch_size] (CHW per patch:
+    // R plane [0..255], G plane [256..511], B plane [512..767] for P=16), normalized to [-1, 1]
+    // to match GGUF v.patch_embd.weight [16, 16, 3, 1152] directly as X_patch[S, 768] @ W_patch^T.
+    std::vector<float> patches;
+    // 2D integer patch coordinates (x in [0, grid_w), y in [0, grid_h)) for 2D axial RoPE & pos embed.
+    std::vector<int32_t> pos_x;
+    std::vector<int32_t> pos_y;
+};
+
+// Returns true iff n is one of the supported Gemma 4 vision token budgets: 70, 140, 280, 560, 1120.
+bool is_valid_vision_max_tokens(uint32_t n) noexcept;
+
+// Computes a deterministic 128-bit content hash (first 128 bits of SHA-256).
+ImageHash compute_image_hash(std::span<const uint8_t> bytes) noexcept;
+
+// Decodes a base64 data URL ("data:image/png;base64,...", jpeg, jpg, bmp) into raw encoded bytes.
+// Rejects remote HTTP/HTTPS URLs, non-image MIME types, invalid base64, and oversized payloads.
+std::vector<uint8_t> decode_data_url_image(std::string_view url, const ImageLimits& limits = {});
+
+// Reads a local image file into raw encoded bytes with strict size cap (used by CLI --image).
+std::vector<uint8_t> load_image_file_bytes(const std::string& path, const ImageLimits& limits = {});
+
+// Probes PNG/JPEG/BMP header dimensions without decoding pixels, enforces caps, and computes hash.
+ImageInfo probe_image_bytes(std::span<const uint8_t> encoded_bytes, const ImageLimits& limits = {});
+
+// Computes Gemma 4 aspect-ratio-preserving resized dimensions divisible by (patch_size * pooling_kernel).
+ImageGeometry compute_gemma4_image_geometry(uint32_t width, uint32_t height,
+                                            uint32_t max_soft_tokens = 280,
+                                            uint32_t patch_size = 16,
+                                            uint32_t pooling_kernel = 3);
+
+// Full preprocessing pipeline: header validation -> PNG/JPEG/BMP decode -> Gemma 4 resize ->
+// immediate raw pixel buffer release -> normalization & patchify.
+PreprocessedImage preprocess_gemma4_image(std::span<const uint8_t> encoded_bytes,
+                                          const ImagePreprocessOptions& opts = {},
+                                          const ImageLimits& limits = {});
+
+// Convenience helper for synthetic RGB uint8 buffers (e.g., unit tests without PNG/JPEG encoding).
+PreprocessedImage preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
+                                        uint32_t width, uint32_t height,
+                                        const ImagePreprocessOptions& opts = {},
+                                        const ImageLimits& limits = {});
+
+} // namespace g4

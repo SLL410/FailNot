@@ -215,11 +215,15 @@ template<bool Max> __device__ __forceinline__ float ordered_reduce(float value, 
 
 // Fast 2-barrier register-cached softmax for count < W (first chunks).
 __global__ __launch_bounds__(B)
-void softmax(float* __restrict__ scores, int rows, int count, uint32_t first, uint32_t start) {
+void softmax(float* __restrict__ scores, int rows, int count, uint32_t first, uint32_t start,
+             uint32_t bidir_begin, uint32_t bidir_end) {
     const int r = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
     float* __restrict__ s = scores + (size_t(kh) * rows + r) * count;
-    const uint64_t end = uint64_t(start) + uint64_t(r >> 1) + 1;
-    const uint64_t begin = end > W ? end - W : 0;
+    const uint64_t q_pos = uint64_t(start) + uint64_t(r >> 1);
+    const uint64_t begin = q_pos + 1 > W ? q_pos + 1 - W : 0;
+    const uint64_t end = (bidir_begin < bidir_end && q_pos >= bidir_begin && q_pos < bidir_end)
+                             ? max(q_pos + 1, uint64_t(bidir_end))
+                             : (q_pos + 1);
     __shared__ float tmp[B], max_value, denom;
     float reg[4], mx = -INFINITY;
     #pragma unroll
@@ -292,11 +296,18 @@ void softmax_register_native(float* __restrict__ scores) {
 }
 
 __global__ __launch_bounds__(B)
-void softmax_register(float* __restrict__ scores, int rows, int count, uint32_t first, uint32_t start) {
+void softmax_register(float* __restrict__ scores, int rows, int count, uint32_t first, uint32_t start,
+                      uint32_t bidir_begin, uint32_t bidir_end) {
     constexpr int tiles = 6;
     const int r = blockIdx.x, t = threadIdx.x;
     float* __restrict__ row = scores + (size_t(blockIdx.y) * rows + r) * count;
-    const int hi = int(start - first) + (r >> 1) + 1, lo = max(0, hi - W);
+    const uint64_t q_pos = uint64_t(start) + uint64_t(r >> 1);
+    const int causal_hi = int(start - first) + (r >> 1) + 1;
+    const int lo = max(0, causal_hi - W);
+    int hi = causal_hi;
+    if (bidir_begin < bidir_end && q_pos >= bidir_begin && q_pos < bidir_end) {
+        hi = max(hi, min(count, int(uint64_t(bidir_end) - uint64_t(first))));
+    }
     __shared__ float wtmp[9];
     float reg[tiles], mx = -INFINITY;
     #pragma unroll
@@ -499,8 +510,9 @@ void softmax_local_half_sat1536(float* __restrict__ scores) {
 }
 
 __global__ __launch_bounds__(B)
-void softmax_local_half(float* __restrict__ scores, int rows, int rows_pad, int count_pad,
-                        uint32_t first, uint32_t start) {
+void softmax_local_half(float* __restrict__ scores, int rows, int rows_pad, int count, int count_pad,
+                        uint32_t first, uint32_t start,
+                        uint32_t bidir_begin, uint32_t bidir_end) {
     constexpr int tiles = 6;
     const int r = blockIdx.x, t = threadIdx.x;
     float* __restrict__ row = scores + (size_t(blockIdx.y) * rows_pad + r) * count_pad;
@@ -512,7 +524,13 @@ void softmax_local_half(float* __restrict__ scores, int rows, int rows_pad, int 
             if (t + B * i < count_pad) out_h[t + B * i] = z;
         return;
     }
-    const int hi = int(start - first) + (r >> 1) + 1, lo = max(0, hi - W);
+    const uint64_t q_pos = uint64_t(start) + uint64_t(r >> 1);
+    const int causal_hi = int(start - first) + (r >> 1) + 1;
+    const int lo = max(0, causal_hi - W);
+    int hi = causal_hi;
+    if (bidir_begin < bidir_end && q_pos >= bidir_begin && q_pos < bidir_end) {
+        hi = max(hi, min(count, int(uint64_t(bidir_end) - uint64_t(first))));
+    }
     __shared__ float wtmp[9];
     float reg[tiles], mx = -INFINITY;
     #pragma unroll
@@ -924,6 +942,7 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
     const bool out_vec4 = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     const float one = 1, zero = 0;
 
+    const bool has_bidir = a.bidir_begin < a.bidir_end;
     // FP16 WMMA Local Attention via hipBLASLt (online_softmax fast path only):
     // uses direct __half KV gather (no FP32 expansion/transpose), in-place FP16 P
     // softmax (zero extra workspace), and per-handle discovered canonical QK/PV algos.
@@ -962,10 +981,10 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
                                         &zero, sc_f, qk_plan->c, sc_f, qk_plan->c, &qk_plan->algo,
                                         lt_ws, lt_ws_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
                         throw std::runtime_error("BlasLocalAttention hipBLASLt QK failed");
-                    if (rows == 1024 && count == 1535)
+                    if (!has_bidir && rows == 1024 && count == 1535)
                         softmax_local_half_sat1536<<<dim3(rows, KH), B, 0, stream>>>(sc_f);
                     else
-                        softmax_local_half<<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, rows, rows_pad, count_pad, first, a.start_position);
+                        softmax_local_half<<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, rows, rows_pad, count, count_pad, first, a.start_position, a.bidir_begin, a.bidir_end);
                     hip_check(hipGetLastError());
                     if (hipblasLtMatmul(lt->handle, pv_plan->op, &one, pv_h, pv_plan->a, sc_f, pv_plan->b,
                                         &zero, ac_f, pv_plan->c, ac_f, pv_plan->c, &pv_plan->algo,
@@ -1033,14 +1052,14 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
             count, rows, D, &one, pk, D, rocblas_stride(count) * D, pq, D, rocblas_stride(rows) * D,
             &zero, scores, count, rocblas_stride(count) * rows, KH));
     }
-    if (native_pv && rows == 1024 && count == 1535)
+    if (!has_bidir && native_pv && rows == 1024 && count == 1535)
         softmax_register_native<<<dim3(rows, KH), B, 0, stream>>>(scores);
     else if (count >= W)
-        softmax_register<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position);
-    else softmax<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position);
+        softmax_register<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, a.bidir_begin, a.bidir_end);
+    else softmax<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, a.bidir_begin, a.bidir_end);
     hip_check(hipGetLastError());
     // V[D,count] * P[count,N*2]; all operands and accumulators stay FP32.
-    if (native_pv && rows == 1024 && count == 1535) {
+    if (!has_bidir && native_pv && rows == 1024 && count == 1535) {
         // A saturated row r sees logical keys [r/2, r/2 + 1024). The
         // native workgroup skips only zero panels shared by 128 query rows.
         int inner = 1088;
@@ -1094,10 +1113,15 @@ size_t BlasLocalAttention::workspace_bytes(const BlasLocalAttentionConfig& c) {
 }
 void BlasLocalAttention::validate(const PrefillAttention& a, const BlasLocalAttentionConfig& c) {
     (void)workspace_bytes(c);
+    const bool has_bidir = a.bidir_begin < a.bidir_end;
+    const uint32_t first = first_token(a);
     require(a.query_heads == H && a.kv_heads == KH && a.key_dim == D && a.value_dim == D &&
         a.N >= 1 && a.N <= c.max_queries && a.window == W &&
-        uint64_t(a.start_position) + a.N <= UINT32_MAX && uint64_t(a.start_position) + a.N == a.kv_end &&
-        a.kv_begin <= first_token(a) && uint64_t(a.kv_end) - a.kv_begin <= a.capacity &&
+        uint64_t(a.start_position) + a.N <= UINT32_MAX &&
+        (has_bidir ? (uint64_t(a.start_position) + a.N <= a.kv_end && a.bidir_end <= a.kv_end &&
+                      uint64_t(a.kv_end) - first <= uint64_t(W) + uint64_t(c.max_queries) - 1)
+                   : (uint64_t(a.start_position) + a.N == a.kv_end)) &&
+        a.kv_begin <= first && uint64_t(a.kv_end) - a.kv_begin <= a.capacity &&
         (a.ring || a.capacity >= a.kv_end) && a.max_splits >= 1 && a.max_splits <= 64 &&
         size_t(a.capacity) <= SIZE_MAX / (KH * D * sizeof(float)));
 }
@@ -1147,6 +1171,7 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
     const float one = 1, zero = 0;
     const auto* kb_ptr = static_cast<const unsigned char*>(k);
     const auto* vb_ptr = static_cast<const unsigned char*>(v);
+    const bool has_bidir = a.bidir_begin < a.bidir_end;
 
     if (c.online_softmax && local_wmma_enabled() && lt && lt->handle) {
         const int rows_pad = (rows + 15) & ~15;
@@ -1182,10 +1207,10 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
                                     &zero, sc_f, qk_plan->c, sc_f, qk_plan->c, &qk_plan->algo,
                                     lt_ws, lt_ws_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
                     throw std::runtime_error("BlasLocalAttention hipBLASLt quant QK failed");
-                if (rows == 1024 && count == 1535)
+                if (!has_bidir && rows == 1024 && count == 1535)
                     softmax_local_half_sat1536<<<dim3(rows, KH), B, 0, stream>>>(sc_f);
                 else
-                    softmax_local_half<<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, rows, rows_pad, count_pad, first, a.start_position);
+                    softmax_local_half<<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, rows, rows_pad, count, count_pad, first, a.start_position, a.bidir_begin, a.bidir_end);
                 hip_check(hipGetLastError());
                 if (hipblasLtMatmul(lt->handle, pv_plan->op, &one, pv_h, pv_plan->a, sc_f, pv_plan->b,
                                     &zero, ac_f, pv_plan->c, ac_f, pv_plan->c, &pv_plan->algo,
@@ -1214,8 +1239,8 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
     blas_check(rocblas_sgemm_strided_batched(handle, rocblas_operation_transpose, rocblas_operation_none,
         count, rows, D, &one, pk, D, rocblas_stride(count) * D, pq, D, rocblas_stride(rows) * D,
         &zero, scores, count, rocblas_stride(count) * rows, KH));
-    if (count >= W) softmax_register<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position);
-    else softmax<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position);
+    if (count >= W) softmax_register<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, a.bidir_begin, a.bidir_end);
+    else softmax<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, a.bidir_begin, a.bidir_end);
     hip_check(hipGetLastError());
     blas_check(rocblas_sgemm_strided_batched(handle, rocblas_operation_none, rocblas_operation_none,
         D, rows, count, &one, pv, D, rocblas_stride(count) * D, scores, count, rocblas_stride(count) * rows,

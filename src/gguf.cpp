@@ -121,6 +121,8 @@ TypeLayout ggml_type_layout(std::uint32_t t) {
     case 0: return {"F32", 1, 4};
     case 1: return {"F16", 1, 2};
     case 2: return {"Q4_0", 32, 18};
+    case 8: return {"Q8_0", 32, 34};
+    case 30: return {"BF16", 1, 2};
     default: fail("unsupported GGML tensor layout " + std::to_string(t));
     }
 }

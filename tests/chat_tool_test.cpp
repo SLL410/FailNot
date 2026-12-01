@@ -1,11 +1,13 @@
 #include "g4/chat.hpp"
 #include "g4/gguf.hpp"
+#include "g4/image.hpp"
 #include "g4/json.hpp"
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/tokenizer.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -75,6 +77,302 @@ void test_tool_call_dsl_and_strip() {
     std::cout << "[PASS] tool call DSL + strip_thinking + media rejection\n";
 }
 
+std::vector<uint8_t> make_solid_bmp24(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b) {
+    const uint32_t row_stride = (w * 3 + 3u) & ~3u;
+    const uint32_t img_bytes = row_stride * h;
+    const uint32_t file_size = 54u + img_bytes;
+    std::vector<uint8_t> out(file_size, 0);
+    auto put16 = [&](size_t off, uint16_t v) {
+        out[off] = static_cast<uint8_t>(v & 0xffu);
+        out[off + 1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    };
+    auto put32 = [&](size_t off, uint32_t v) {
+        out[off] = static_cast<uint8_t>(v & 0xffu);
+        out[off + 1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+        out[off + 2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+        out[off + 3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+    };
+    out[0] = 'B'; out[1] = 'M';
+    put32(2, file_size);
+    put32(10, 54);
+    put32(14, 40);
+    put32(18, w);
+    put32(22, h);
+    put16(26, 1);
+    put16(28, 24);
+    put32(34, img_bytes);
+    for (uint32_t y = 0; y < h; ++y) {
+        uint8_t* row = out.data() + 54 + size_t(y) * row_stride;
+        for (uint32_t x = 0; x < w; ++x) {
+            row[3 * x + 0] = b;
+            row[3 * x + 1] = g;
+            row[3 * x + 2] = r;
+        }
+    }
+    return out;
+}
+
+std::string encode_base64_str(const std::vector<uint8_t>& data) {
+    static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < data.size(); i += 3) {
+        const uint32_t b0 = data[i];
+        const uint32_t b1 = (i + 1 < data.size()) ? data[i + 1] : 0;
+        const uint32_t b2 = (i + 2 < data.size()) ? data[i + 2] : 0;
+        const uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kTbl[(v >> 18) & 63]);
+        out.push_back(kTbl[(v >> 12) & 63]);
+        out.push_back(i + 1 < data.size() ? kTbl[(v >> 6) & 63] : '=');
+        out.push_back(i + 2 < data.size() ? kTbl[v & 63] : '=');
+    }
+    return out;
+}
+
+void test_multimodal_image_chat_and_prefix_cache() {
+    // 1. Gemma 4 geometry across all 5 official tiers + extreme aspect ratios.
+    for (uint32_t tier : {70u, 140u, 280u, 560u, 1120u}) {
+        require(g4::is_valid_vision_max_tokens(tier), "valid vision tier");
+        for (auto [w, h] : std::vector<std::pair<uint32_t, uint32_t>>{
+                 {48, 48}, {640, 480}, {1920, 1080}, {1080, 1920}, {2000, 20}, {20, 2000}}) {
+            const auto g = g4::compute_gemma4_image_geometry(w, h, tier);
+            require(g.resized_width % 48 == 0 && g.resized_height % 48 == 0, "divisible by 48");
+            require(g.soft_token_count >= 1 && g.soft_token_count <= tier, "soft_token_count within tier");
+            require(g.patch_count == g.soft_token_count * 9, "patch_count == 9 * soft_token_count");
+            require(g.grid_w * g.grid_h == g.patch_count, "grid_w * grid_h == patch_count");
+        }
+    }
+    require(!g4::is_valid_vision_max_tokens(100), "reject invalid vision tier");
+
+    // 2. BMP decode + data URL + 128-bit hash + CHW [-1, 1] patchify + caps.
+    const auto bmp_a = make_solid_bmp24(96, 96, 255, 0, 128);
+    const auto bmp_b = make_solid_bmp24(96, 96, 254, 0, 128); // Same resolution, different pixel!
+    const std::string url_a = "data:image/bmp;base64," + encode_base64_str(bmp_a);
+    const std::string url_b = "data:image/bmp;base64," + encode_base64_str(bmp_b);
+
+    const auto dec_a = g4::decode_data_url_image(url_a);
+    require(dec_a == bmp_a, "data URL base64 roundtrip");
+    const auto info_a = g4::probe_image_bytes(dec_a);
+    const auto info_b = g4::probe_image_bytes(bmp_b);
+    require(info_a.width == 96 && info_a.height == 96, "probed BMP dimensions");
+    require(!info_a.content_hash.is_zero(), "non-zero image content hash");
+    require(info_a.content_hash != info_b.content_hash, "same-resolution different images have distinct 128-bit hashes");
+    require(info_a.content_hash == g4::compute_image_hash(bmp_a), "deterministic content hash");
+
+    // Check CHW [3, 16, 16] patch layout & [-1, 1] normalization.
+    g4::ImagePreprocessOptions popts;
+    popts.max_soft_tokens = 280;
+    const auto prep_a = g4::preprocess_gemma4_image(dec_a, popts);
+    require(prep_a.patches.size() == size_t(prep_a.geometry.patch_count) * 768, "patch float count");
+    require(prep_a.pos_x.size() == prep_a.geometry.patch_count && prep_a.pos_y.size() == prep_a.geometry.patch_count,
+            "patch 2D positions size");
+    const float exp_r = 1.0f;
+    const float exp_g = -1.0f;
+    const float exp_b = 2.0f * (128.0f / 255.0f) - 1.0f;
+    require(std::fabs(prep_a.patches[0] - exp_r) < 1e-4f, "CHW R plane normalized to +1");
+    require(std::fabs(prep_a.patches[256] - exp_g) < 1e-4f, "CHW G plane normalized to -1");
+    require(std::fabs(prep_a.patches[512] - exp_b) < 1e-4f, "CHW B plane normalized to [-1,1]");
+
+    // Valid 1x1 RGB PNG (255, 0, 128) decode + data:image/png;base64,... + corrupt payload rejection.
+    const std::vector<uint8_t> png_1x1 = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xd0, 0x00,
+        0x00, 0x03, 0x81, 0x01, 0x80, 0xa2, 0xad, 0x96, 0x81, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82
+    };
+    const std::string png_url = "data:image/png;base64," + encode_base64_str(png_1x1);
+    const auto png_dec = g4::decode_data_url_image(png_url);
+    require(png_dec == png_1x1, "PNG data URL roundtrip");
+    const auto png_prep = g4::preprocess_gemma4_image(png_dec, popts);
+    require(png_prep.geometry.orig_width == 1 && png_prep.geometry.orig_height == 1, "PNG 1x1 dims");
+    require(std::fabs(png_prep.patches[0] - exp_r) < 1e-4f &&
+            std::fabs(png_prep.patches[256] - exp_g) < 1e-4f &&
+            std::fabs(png_prep.patches[512] - exp_b) < 1e-4f,
+            "PNG CHW pixel normalization");
+    bool rejected_corrupt = false;
+    try {
+        const std::vector<uint8_t> junk = {0x00, 0x01, 0x02, 0x03, 0x04};
+        (void)g4::probe_image_bytes(junk);
+    } catch (const std::invalid_argument&) { rejected_corrupt = true; }
+    require(rejected_corrupt, "reject corrupt image header");
+
+    // Exact Pillow 10.2.0 Image.Resampling.BICUBIC reference parity (0-LSB uint8 match)
+    // for BOTH upsampling (96x96 -> 384x384) and downsampling (768x768 -> 384x384) at tier=70.
+    {
+        struct GoldenPx { uint32_t x, y; uint8_t r, g, b; };
+        auto check_pillow_bicubic = [&](uint32_t w, uint32_t h, const std::vector<GoldenPx>& pts, const char* label) {
+            std::vector<uint8_t> rgb(size_t(w) * h * 3);
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const size_t idx = (size_t(y) * w + x) * 3;
+                    rgb[idx + 0] = static_cast<uint8_t>(((x * 37u + y * 53u) ^ ((x / 3u) * 255u)) & 255u);
+                    rgb[idx + 1] = static_cast<uint8_t>((x * 19u + y * 97u) & 255u);
+                    rgb[idx + 2] = static_cast<uint8_t>(((x + y) & 1u) ? 255u : 0u);
+                }
+            }
+            g4::ImagePreprocessOptions o;
+            o.max_soft_tokens = 70;
+            const auto prep = g4::preprocess_gemma4_rgb(rgb, w, h, o);
+            require(prep.geometry.resized_width == 384 && prep.geometry.resized_height == 384, label);
+            const uint32_t grid_w = prep.geometry.grid_w;
+            for (const auto& gp : pts) {
+                const uint32_t gx = gp.x / 16, gy = gp.y / 16;
+                const uint32_t px = gp.x % 16, py = gp.y % 16;
+                const size_t base = (size_t(gy) * grid_w + gx) * 768 + size_t(py) * 16 + px;
+                const float er = 2.0f * (gp.r / 255.0f) - 1.0f;
+                const float eg = 2.0f * (gp.g / 255.0f) - 1.0f;
+                const float eb = 2.0f * (gp.b / 255.0f) - 1.0f;
+                require(std::fabs(prep.patches[base + 0] - er) < 1e-6f &&
+                        std::fabs(prep.patches[base + 256] - eg) < 1e-6f &&
+                        std::fabs(prep.patches[base + 512] - eb) < 1e-6f, label);
+            }
+        };
+        check_pillow_bicubic(96, 96, {
+            {0, 0, 0, 0, 0}, {1, 0, 0, 0, 0}, {15, 15, 235, 134, 110},
+            {16, 17, 181, 201, 85}, {191, 192, 61, 152, 145}, {383, 383, 124, 0, 0}
+        }, "Pillow BICUBIC 96->384 upsample exact parity");
+        check_pillow_bicubic(768, 768, {
+            {0, 0, 52, 76, 125}, {1, 0, 99, 111, 128}, {15, 15, 78, 128, 128},
+            {16, 17, 108, 125, 128}, {191, 192, 88, 146, 128}, {383, 383, 110, 88, 125}
+        }, "Pillow BICUBIC 768->384 downsample exact parity");
+    }
+
+    // Security caps: remote URL rejected, pixel cap rejected before decode.
+    bool rejected_http = false;
+    try { (void)g4::decode_data_url_image("https://example.com/test.png"); }
+    catch (const std::invalid_argument&) { rejected_http = true; }
+    require(rejected_http, "reject remote HTTP/HTTPS URL");
+
+    bool rejected_cap = false;
+    try {
+        g4::ImageLimits tiny;
+        tiny.max_pixels = 100;
+        (void)g4::probe_image_bytes(bmp_a, tiny);
+    } catch (const std::invalid_argument&) { rejected_cap = true; }
+    require(rejected_cap, "reject image exceeding max_pixels cap");
+
+    // 3. Opt-in parse_openai_messages: default still rejects; allow_images=true parses & enforces caps.
+    const std::string req_json_str =
+        R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":")" + url_a +
+        R"("}},{"type":"text","text":"Describe this image."}]}])";
+    const auto req_json = g4::parse_json(req_json_str);
+    bool default_rejected = false;
+    try { (void)g4::parse_openai_messages(req_json); }
+    catch (const std::invalid_argument&) { default_rejected = true; }
+    require(default_rejected, "parse_openai_messages default allow_images=false still rejects images");
+
+    const auto mm_msgs = g4::parse_openai_messages(req_json, /*allow_images=*/true, /*vision_max_tokens=*/280);
+    require(mm_msgs.size() == 1 && mm_msgs[0].images.size() == 1 && mm_msgs[0].parts.size() == 2,
+            "opt-in multimodal message parsed");
+    require(mm_msgs[0].parts[0].is_image && !mm_msgs[0].parts[1].is_image, "part ordering preserved");
+    require(mm_msgs[0].images[0].info.content_hash == info_a.content_hash, "parsed image hash matches");
+
+    // Audio/video remain rejected even when allow_images=true.
+    bool rejected_audio = false;
+    try {
+        auto audio_json = g4::parse_json(R"([{"role":"user","content":[{"type":"input_audio","data":"AA=="}]}])");
+        (void)g4::parse_openai_messages(audio_json, /*allow_images=*/true, 280);
+    } catch (const std::invalid_argument&) { rejected_audio = true; }
+    require(rejected_audio, "audio remains rejected when allow_images=true");
+
+    // Max images per request cap enforced (explicit cap = 1 rejects 2 images).
+    bool rejected_count = false;
+    try {
+        const std::string two_imgs =
+            R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":")" + url_a +
+            R"("}},{"type":"image_url","image_url":{"url":")" + url_b + R"("}}]}])";
+        g4::ImageLimits lim;
+        lim.max_images_per_request = 1;
+        (void)g4::parse_openai_messages(g4::parse_json(two_imgs), /*allow_images=*/true, 280, lim);
+    } catch (const std::invalid_argument&) { rejected_count = true; }
+    require(rejected_count, "max_images_per_request enforced");
+
+    // Default cap supports 10-image requests cleanly (no rejection at 9th/10th image).
+    {
+        std::string ten_json = R"([{"role":"user","content":[)";
+        for (int idx = 0; idx < 10; ++idx) {
+            if (idx > 0) ten_json += ",";
+            const auto bmp_i = make_solid_bmp24(48, 48, static_cast<uint8_t>(idx * 20), 10, 200);
+            ten_json += R"({"type":"image_url","image_url":{"url":"data:image/bmp;base64,)" +
+                        encode_base64_str(bmp_i) + R"("}})";
+        }
+        ten_json += R"(,{"type":"text","text":"Compare all 10 images."}]}])";
+        const auto ten_msgs = g4::parse_openai_messages(g4::parse_json(ten_json), /*allow_images=*/true, 280);
+        require(ten_msgs.size() == 1 && ten_msgs[0].images.size() == 10 && ten_msgs[0].parts.size() == 11,
+                "10-image request parsed cleanly under default ImageLimits");
+        for (size_t i = 0; i < 10; ++i) {
+            require(!ten_msgs[0].images[i].info.content_hash.is_zero(), "each of 10 images hashed");
+            if (i > 0) {
+                require(ten_msgs[0].images[i].info.content_hash != ten_msgs[0].images[i - 1].info.content_hash,
+                        "distinct images among 10 have distinct hashes");
+            }
+        }
+    }
+
+    // 4. Prefix-cache image-hash isolation & atomic boundary safety.
+    std::vector<uint32_t> prompt_t1(320, 42);
+    prompt_t1[10] = 255999;
+    for (uint32_t k = 11; k < 291; ++k) prompt_t1[k] = 258880;
+    prompt_t1[291] = 258882;
+    std::vector<uint32_t> prompt_t2 = prompt_t1;
+    prompt_t2.insert(prompt_t2.end(), 20, 99);
+
+    const std::vector<g4::CachedImageSpan> img_span_a{{10, 292, info_a.content_hash, 11, 291}};
+    const std::vector<g4::CachedImageSpan> img_span_b{{10, 292, info_b.content_hash, 11, 291}};
+
+    // Turn 2 with SAME image A: hits all 320 tokens past EOI (skips BOTH ViT & prefill).
+    const uint32_t hit_same = g4::safe_multimodal_prefix_match(prompt_t1, img_span_a, prompt_t2, img_span_a, 339);
+    require(hit_same == 320, "same image in Turn 2 hits full prefix past image span");
+
+    // Different same-resolution image B with identical token IDs: NEVER collides -> clamped to BOI (10).
+    const uint32_t hit_diff = g4::safe_multimodal_prefix_match(prompt_t1, img_span_a, prompt_t2, img_span_b, 339);
+    require(hit_diff == 10, "different same-resolution image clamped before BOI (no cache collision)");
+
+    // Truncation inside image span [10, 292): clamped back to 10 (NEVER cuts inside image span).
+    const uint32_t hit_mid = g4::safe_multimodal_prefix_match(prompt_t1, img_span_a, prompt_t2, img_span_a, 150);
+    require(hit_mid == 10, "prefix match never truncates inside an image span");
+
+    // Chunk-aligned partial prefix matching (preserves exact cold Model::prefill_multimodal chunk shapes):
+    // 4a. Turn 2 follow-up after short trailing text (< prefill_chunk): aligns strictly to soft_end (291),
+    //     NOT mid-trailing-text (320), so EOI + Turn 1 text + Turn 2 text run in one cold-identical chunk
+    //     while Image A ([11, 291)) skips BOTH pixel decode/ViT and image prefill!
+    const uint32_t chunk_hit_t2 = g4::safe_multimodal_chunk_aligned_prefix(
+        prompt_t1, /*cached_prompt_size=*/305, img_span_a, prompt_t2, img_span_a, /*prefill_chunk=*/1024, false);
+    require(chunk_hit_t2 == 291, "chunk-aligned Turn 2 hit lands strictly at image soft_end (291)");
+
+    // 4b. Different same-resolution image B: stops at soft_start (11) (text+BOI segment [0,11) identical,
+    //     image B runs fresh ViT + prefill, ZERO false cache hit!).
+    const uint32_t chunk_hit_diff = g4::safe_multimodal_chunk_aligned_prefix(
+        prompt_t1, /*cached_prompt_size=*/305, img_span_a, prompt_t2, img_span_b, /*prefill_chunk=*/1024, false);
+    require(chunk_hit_diff == 11, "chunk-aligned different image stops at soft_start (11)");
+
+    // 4c. Long trailing text after image (> prefill_chunk=256): reuses soft_end + full nonfinal blocks!
+    std::vector<uint32_t> long_t1(900, 42);
+    long_t1[10] = 255999;
+    for (uint32_t k = 11; k < 291; ++k) long_t1[k] = 258880;
+    long_t1[291] = 258882;
+    std::vector<uint32_t> long_t2 = long_t1;
+    long_t2.insert(long_t2.end(), 50, 77);
+    const uint32_t chunk_hit_long = g4::safe_multimodal_chunk_aligned_prefix(
+        long_t1, /*cached_prompt_size=*/900, img_span_a, long_t2, img_span_a, /*prefill_chunk=*/256, false);
+    require(chunk_hit_long == 291 + 512, "chunk-aligned long trailing text reuses soft_end + 2*256 blocks");
+
+    // 4d. Multi-image: Image 1 matches, Image 2 differs -> keeps Image 1 + inter-image text, stops at Image 2 soft_start.
+    std::vector<uint32_t> two_toks(640, 42);
+    const std::vector<g4::CachedImageSpan> two_cached{
+        {10, 292, info_a.content_hash, 11, 291}, {300, 582, info_a.content_hash, 301, 581}};
+    const std::vector<g4::CachedImageSpan> two_new{
+        {10, 292, info_a.content_hash, 11, 291}, {300, 582, info_b.content_hash, 301, 581}};
+    const uint32_t hit_two = g4::safe_multimodal_prefix_match(two_toks, two_cached, two_toks, two_new, 639);
+    require(hit_two == 300, "multi-image keeps matching first image and stops before differing second image");
+    const uint32_t chunk_hit_two = g4::safe_multimodal_chunk_aligned_prefix(
+        two_toks, 640, two_cached, two_toks, two_new, 1024, false);
+    require(chunk_hit_two == 301, "chunk-aligned multi-image keeps Image 1 + inter-image segment, stops at Image 2 soft_start");
+
+    std::cout << "[PASS] multimodal image decode/preprocess + hash + opt-in chat + prefix-cache safety\n";
+}
+
 void test_model_chat_thinking_budget_and_tools(const std::string& model_path) {
     g4::GgufReader reader(model_path);
     g4::Tokenizer tok(reader);
@@ -139,6 +437,40 @@ void test_model_chat_thinking_budget_and_tools(const std::string& model_path) {
                 "tool call emitted");
         require(rendered.find("<|tool_response>response:get_weather{condition:<|\"|>sunny<|\"|>,temp_c:18}<tool_response|>") != std::string::npos,
                 "tool response emitted");
+    }
+
+    // 3b. Verify opt-in multimodal image special tokens & chat encoding (while special_token() still rejects).
+    {
+        bool special_rejected = false;
+        try { (void)tok.special_token("<|image|>"); }
+        catch (const std::runtime_error&) { special_rejected = true; }
+        require(special_rejected, "Tokenizer::special_token still rejects <|image|>");
+        require(tok.image_special_token("<|image>") == 255999, "BOI token ID 255999");
+        require(tok.image_special_token("<|image|>") == 258880, "soft image token ID 258880");
+        require(tok.image_special_token("<image|>") == 258882, "EOI token ID 258882");
+
+        const auto bmp = make_solid_bmp24(96, 96, 12, 34, 56);
+        const std::string url = "data:image/bmp;base64," + encode_base64_str(bmp);
+        const auto req = g4::parse_json(
+            R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":")" + url +
+            R"("}},{"type":"text","text":"What color?"}]}])");
+        auto mm_msgs = g4::parse_openai_messages(req, /*allow_images=*/true, /*vision_max_tokens=*/70);
+        bool text_only_encode_rejected = false;
+        try { (void)g4::encode_gemma4_chat(tok, mm_msgs); }
+        catch (const std::invalid_argument&) { text_only_encode_rejected = true; }
+        require(text_only_encode_rejected, "encode_gemma4_chat rejects image messages");
+
+        const auto enc = g4::encode_gemma4_chat_multimodal(tok, mm_msgs);
+        require(enc.image_spans.size() == 1, "one encoded image span");
+        const auto& sp = enc.image_spans[0];
+        require(sp.soft_token_count == mm_msgs[0].images[0].geometry.soft_token_count, "soft token count matches geometry");
+        require(enc.tokens[sp.boi_token_offset] == 255999, "BOI emitted at span start");
+        require(enc.tokens[sp.soft_token_offset] == 258880 &&
+                enc.tokens[sp.soft_token_offset + sp.soft_token_count - 1] == 258880,
+                "soft image tokens emitted");
+        require(enc.tokens[sp.eoi_token_offset] == 258882, "EOI emitted after soft tokens");
+        require(sp.atomic_end() == sp.boi_token_offset + sp.soft_token_count + 2, "atomic span is N_soft + 2");
+        std::cout << "[PASS] checkpoint multimodal chat token emission (N_soft=" << sp.soft_token_count << ")\n";
     }
 
     // 4. Live GPU tests: Thinking ON, Thinking Budget force-close, Tool Calling, and GPU Penalties.
@@ -305,6 +637,7 @@ int main(int argc, char** argv) {
     try {
         test_json();
         test_tool_call_dsl_and_strip();
+        test_multimodal_image_chat_and_prefix_cache();
         if (argc > 1) {
             test_model_chat_thinking_budget_and_tools(argv[1]);
         }

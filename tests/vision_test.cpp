@@ -1,0 +1,938 @@
+#include "g4/vision.hpp"
+
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+void require(bool cond, const std::string& msg) {
+    if (!cond) throw std::runtime_error("vision_test failed: " + msg);
+}
+
+void hip_ok(hipError_t err, const char* what) {
+    if (err != hipSuccess) {
+        throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(err));
+    }
+}
+
+uint16_t float_to_bf16_rn_host(float f) {
+    uint32_t u = std::bit_cast<uint32_t>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    uint32_t bias = 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>((u + bias) >> 16);
+}
+
+float bf16_to_float_host(uint16_t b) {
+    return std::bit_cast<float>(static_cast<uint32_t>(b) << 16);
+}
+
+uint16_t float_to_fp16_host(float f) {
+    uint32_t x = std::bit_cast<uint32_t>(f);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = x & 0x007fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        uint32_t shift = static_cast<uint32_t>(14 - exp);
+        return static_cast<uint16_t>(sign | (mant >> shift));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+float fp16_to_float_host(uint16_t h) {
+    uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t frac = h & 0x03ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (frac == 0) bits = sign;
+        else {
+            uint32_t f = frac;
+            int32_t e = -14;
+            while ((f & 0x0400u) == 0) { f <<= 1; --e; }
+            f &= 0x03ffu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (f << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (frac << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (frac << 13);
+    }
+    return std::bit_cast<float>(bits);
+}
+
+// Deterministic pseudo-random generator for reproducible tests.
+float det_val(uint64_t seed, float scale = 1.0f) {
+    uint64_t z = seed * 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= (z >> 31);
+    float u = static_cast<float>(z >> 40) * (1.0f / 16777216.0f); // [0, 1)
+    return (u * 2.0f - 1.0f) * scale;
+}
+
+template <typename T>
+struct DevBuf {
+    T* ptr = nullptr;
+    size_t count = 0;
+    explicit DevBuf(size_t n) : count(n) {
+        hip_ok(hipMalloc(&ptr, n * sizeof(T)), "hipMalloc DevBuf");
+    }
+    ~DevBuf() { if (ptr) (void)hipFree(ptr); }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    void upload(const std::vector<T>& v) {
+        require(v.size() == count, "DevBuf upload size mismatch");
+        hip_ok(hipMemcpy(ptr, v.data(), count * sizeof(T), hipMemcpyHostToDevice), "upload");
+    }
+    std::vector<T> download() const {
+        std::vector<T> out(count);
+        hip_ok(hipMemcpy(out.data(), ptr, count * sizeof(T), hipMemcpyDeviceToHost), "download");
+        return out;
+    }
+};
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    require(a.size() == b.size(), "max_abs_diff size mismatch");
+    float m = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        require(std::isfinite(a[i]) && std::isfinite(b[i]), "non-finite value in comparison");
+        m = std::max(m, std::fabs(a[i] - b[i]));
+    }
+    return m;
+}
+
+// --- CPU reference ops ---
+void cpu_rmsnorm(const float* x, const float* w, float* out, uint32_t rows, uint32_t cols, float eps) {
+    for (uint32_t r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (uint32_t c = 0; c < cols; ++c) {
+            double v = x[size_t(r) * cols + c];
+            ss += v * v;
+        }
+        float inv = static_cast<float>(1.0 / std::sqrt(ss / double(cols) + double(eps)));
+        for (uint32_t c = 0; c < cols; ++c) {
+            out[size_t(r) * cols + c] = x[size_t(r) * cols + c] * inv * (w ? w[c] : 1.0f);
+        }
+    }
+}
+
+void cpu_qk_norm_rope2d_bf16(const float* src, const float* norm_w,
+                             const int32_t* pos_x, const int32_t* pos_y,
+                             uint16_t* dst, uint32_t S, uint32_t H_heads, uint32_t D,
+                             float eps, float theta) {
+    const uint32_t half_d = D / 2;
+    const uint32_t quarter_d = D / 4;
+    std::vector<float> tmp(D);
+    for (uint32_t s = 0; s < S; ++s) {
+        for (uint32_t h = 0; h < H_heads; ++h) {
+            const float* row = src + (size_t(s) * H_heads + h) * D;
+            uint16_t* out = dst + (size_t(s) * H_heads + h) * D;
+            cpu_rmsnorm(row, norm_w, tmp.data(), 1, D, eps);
+            for (uint32_t j = 0; j < quarter_d; ++j) {
+                float inv_freq = static_cast<float>(
+                    std::pow(double(theta), -2.0 * double(j) / double(half_d)));
+                float ax = float(pos_x[s]) * inv_freq;
+                float cx = std::cos(ax), sx = std::sin(ax);
+                float a = tmp[j], b = tmp[j + quarter_d];
+                out[j] = float_to_bf16_rn_host(a * cx - b * sx);
+                out[j + quarter_d] = float_to_bf16_rn_host(b * cx + a * sx);
+
+                float ay = float(pos_y[s]) * inv_freq;
+                float cy = std::cos(ay), sy = std::sin(ay);
+                float a2 = tmp[half_d + j], b2 = tmp[half_d + j + quarter_d];
+                out[half_d + j] = float_to_bf16_rn_host(a2 * cy - b2 * sy);
+                out[half_d + j + quarter_d] = float_to_bf16_rn_host(b2 * cy + a2 * sy);
+            }
+        }
+    }
+}
+
+void cpu_vit_attention_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v,
+                            float* out_fp32, uint32_t S, uint32_t H_heads, uint32_t D, float scale) {
+    const size_t stride = size_t(H_heads) * D;
+    std::vector<double> scores(S);
+    for (uint32_t h = 0; h < H_heads; ++h) {
+        for (uint32_t qi = 0; qi < S; ++qi) {
+            double max_s = -std::numeric_limits<double>::infinity();
+            for (uint32_t ki = 0; ki < S; ++ki) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    dot += double(bf16_to_float_host(q[qi * stride + h * D + d])) *
+                           double(bf16_to_float_host(k[ki * stride + h * D + d]));
+                }
+                dot *= double(scale);
+                scores[ki] = dot;
+                max_s = std::max(max_s, dot);
+            }
+            double sum_p = 0.0;
+            for (uint32_t ki = 0; ki < S; ++ki) {
+                scores[ki] = std::exp(scores[ki] - max_s);
+                sum_p += scores[ki];
+            }
+            for (uint32_t d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (uint32_t ki = 0; ki < S; ++ki) {
+                    acc += scores[ki] * double(bf16_to_float_host(v[ki * stride + h * D + d]));
+                }
+                out_fp32[qi * stride + h * D + d] = static_cast<float>(acc / sum_p);
+            }
+        }
+    }
+}
+
+// --- Test 1: Individual HIP Kernel Parity Tests ---
+void test_kernels_parity() {
+    using namespace g4::vision_gpu;
+    std::cout << "[test] HIP vision kernel CPU-vs-GPU parity...\n";
+
+    // 1a. 2D positional embedding
+    {
+        const uint32_t S = 45, H = 1152, pos_size = 32;
+        std::vector<float> x(S * H), tbl_x(pos_size * H), tbl_y(pos_size * H);
+        std::vector<int32_t> px(S), py(S);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = det_val(i + 1, 2.0f);
+        for (size_t i = 0; i < tbl_x.size(); ++i) tbl_x[i] = det_val(i + 10000, 0.5f);
+        for (size_t i = 0; i < tbl_y.size(); ++i) tbl_y[i] = det_val(i + 20000, 0.5f);
+        for (uint32_t i = 0; i < S; ++i) { px[i] = int32_t(i % 9); py[i] = int32_t(i / 9); }
+
+        std::vector<float> ref = x;
+        for (uint32_t i = 0; i < S; ++i)
+            for (uint32_t d = 0; d < H; ++d)
+                ref[i * H + d] += tbl_x[size_t(px[i]) * H + d] + tbl_y[size_t(py[i]) * H + d];
+
+        DevBuf<float> dx(x.size()), dtx(tbl_x.size()), dty(tbl_y.size());
+        DevBuf<int32_t> dpx(S), dpy(S);
+        dx.upload(x); dtx.upload(tbl_x); dty.upload(tbl_y); dpx.upload(px); dpy.upload(py);
+        add_pos_embed_2d(dx.ptr, dtx.ptr, dty.ptr, dpx.ptr, dpy.ptr, S, H, pos_size, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync pos_embed");
+        float diff = max_abs_diff(dx.download(), ref);
+        require(diff < 1e-6f, "add_pos_embed_2d diff=" + std::to_string(diff));
+    }
+
+    // 1b. RMSNorm FP32 (weighted & scale-free) + BF16 + Post-RMSNorm residual add
+    {
+        const uint32_t rows = 37, cols = 1152;
+        const float eps = 1e-6f;
+        std::vector<float> x(rows * cols), w(cols), res(rows * cols);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = det_val(i + 300, 50.0f);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = 1.0f + det_val(i + 9000, 0.25f);
+        for (size_t i = 0; i < res.size(); ++i) res[i] = det_val(i + 50000, 30000.0f);
+
+        std::vector<float> ref_w(rows * cols), ref_ns(rows * cols), ref_res = res;
+        cpu_rmsnorm(x.data(), w.data(), ref_w.data(), rows, cols, eps);
+        cpu_rmsnorm(x.data(), nullptr, ref_ns.data(), rows, cols, eps);
+        for (size_t i = 0; i < ref_res.size(); ++i) ref_res[i] += ref_w[i];
+
+        DevBuf<float> dx(x.size()), dw(w.size()), dout(x.size()), dres(res.size());
+        DevBuf<uint16_t> dbf(x.size());
+        dx.upload(x); dw.upload(w); dres.upload(res);
+
+        rms_norm_fp32(dx.ptr, dw.ptr, dout.ptr, rows, cols, eps, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync rms_norm_w");
+        require(max_abs_diff(dout.download(), ref_w) < 1e-5f, "rms_norm weighted mismatch");
+
+        rms_norm_fp32(dx.ptr, nullptr, dout.ptr, rows, cols, eps, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync rms_norm_ns");
+        require(max_abs_diff(dout.download(), ref_ns) < 1e-5f, "rms_norm noscale mismatch");
+
+        rms_norm_fp32_to_bf16(dx.ptr, dw.ptr, dbf.ptr, rows, cols, eps, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync rms_norm_bf16");
+        auto got_bf = dbf.download();
+        for (size_t i = 0; i < got_bf.size(); ++i) {
+            float g = bf16_to_float_host(got_bf[i]);
+            float r = bf16_to_float_host(float_to_bf16_rn_host(ref_w[i]));
+            require(std::fabs(g - r) <= 1e-2f * std::max(1.0f, std::fabs(r)), "rms_norm_bf16 mismatch");
+        }
+
+        post_rmsnorm_residual_add(dx.ptr, dw.ptr, dres.ptr, rows, cols, eps, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync post_rmsnorm_res");
+        require(max_abs_diff(dres.download(), ref_res) < 5e-3f, "post_rmsnorm_residual_add mismatch");
+    }
+
+    // 1c. QK-Norm + 2D Axial NeoX RoPE (head_dim=72 & head_dim=32) + V-Norm noscale
+    for (uint32_t D : {72u, 32u}) {
+        const uint32_t S = 35, H_heads = 16;
+        const float eps = 1e-6f, theta = 100.0f;
+        std::vector<float> src(S * H_heads * D), nw(D);
+        std::vector<int32_t> px(S), py(S);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = det_val(i + 777 + D, 3.0f);
+        for (uint32_t d = 0; d < D; ++d) nw[d] = 1.0f + det_val(d + 99, 0.3f);
+        for (uint32_t s = 0; s < S; ++s) { px[s] = int32_t(s % 7); py[s] = int32_t(s / 7); }
+
+        std::vector<uint16_t> ref_qk(src.size());
+        cpu_qk_norm_rope2d_bf16(src.data(), nw.data(), px.data(), py.data(),
+                                ref_qk.data(), S, H_heads, D, eps, theta);
+
+        DevBuf<float> dsrc(src.size()), dnw(D);
+        DevBuf<int32_t> dpx(S), dpy(S);
+        DevBuf<uint16_t> ddst(src.size());
+        dsrc.upload(src); dnw.upload(nw); dpx.upload(px); dpy.upload(py);
+
+        qk_norm_rope2d_to_bf16(dsrc.ptr, dnw.ptr, dpx.ptr, dpy.ptr, ddst.ptr,
+                               S, H_heads, D, eps, theta, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync qk_rope");
+        auto got_qk = ddst.download();
+        float max_d = 0.0f;
+        for (size_t i = 0; i < got_qk.size(); ++i) {
+            max_d = std::max(max_d, std::fabs(bf16_to_float_host(got_qk[i]) -
+                                              bf16_to_float_host(ref_qk[i])));
+        }
+        require(max_d < 2e-2f, "qk_norm_rope2d D=" + std::to_string(D) + " max_d=" + std::to_string(max_d));
+
+        // V-Norm noscale
+        std::vector<float> ref_v(src.size());
+        cpu_rmsnorm(src.data(), nullptr, ref_v.data(), S * H_heads, D, eps);
+        v_norm_noscale_to_bf16(dsrc.ptr, ddst.ptr, S, H_heads, D, eps, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync v_norm");
+        auto got_v = ddst.download();
+        float max_vd = 0.0f;
+        for (size_t i = 0; i < got_v.size(); ++i) {
+            max_vd = std::max(max_vd, std::fabs(bf16_to_float_host(got_v[i]) - ref_v[i]));
+        }
+        require(max_vd < 2e-2f, "v_norm_noscale max_vd=" + std::to_string(max_vd));
+    }
+
+    // 1d. Tiled Online Bidirectional ViT Self-Attention (D=72 specialized + D=32 generic)
+    for (auto [S, H_heads, D] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>{
+             {1u, 16u, 72u}, {17u, 16u, 72u}, {65u, 16u, 72u}, {137u, 16u, 72u}, {45u, 4u, 32u}}) {
+        const size_t n = size_t(S) * H_heads * D;
+        std::vector<uint16_t> q(n), k(n), v(n);
+        for (size_t i = 0; i < n; ++i) {
+            q[i] = float_to_bf16_rn_host(det_val(i + 1001, 1.5f));
+            k[i] = float_to_bf16_rn_host(det_val(i + 2002, 1.5f));
+            v[i] = float_to_bf16_rn_host(det_val(i + 3003, 1.0f));
+        }
+        std::vector<float> ref(n);
+        cpu_vit_attention_bf16(q.data(), k.data(), v.data(), ref.data(), S, H_heads, D, 1.0f);
+
+        DevBuf<uint16_t> dq(n), dk(n), dv(n), do_bf(n);
+        DevBuf<float> do_fp(n);
+        dq.upload(q); dk.upload(k); dv.upload(v);
+        vit_tiled_attention_bf16(dq.ptr, dk.ptr, dv.ptr, do_bf.ptr, do_fp.ptr,
+                                 S, H_heads, D, 1.0f, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync vit_attn");
+        float diff = max_abs_diff(do_fp.download(), ref);
+        require(diff < 2e-5f, "vit_tiled_attention S=" + std::to_string(S) +
+                " D=" + std::to_string(D) + " diff=" + std::to_string(diff));
+    }
+
+    // 1e. GeGLU (gelu_pytorch_tanh)
+    {
+        const size_t n = 4304 * 7;
+        std::vector<float> g(n), u(n), ref(n);
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        for (size_t i = 0; i < n; ++i) {
+            g[i] = det_val(i + 44, 4.0f);
+            u[i] = det_val(i + 88, 2.0f);
+            float inner = kSqrt2OverPi * (g[i] + 0.044715f * g[i] * g[i] * g[i]);
+            ref[i] = 0.5f * g[i] * (1.0f + std::tanh(inner)) * u[i];
+        }
+        DevBuf<float> dg(n), du(n);
+        dg.upload(g); du.upload(u);
+        geglu_inplace_fp32(dg.ptr, du.ptr, n, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync geglu");
+        require(max_abs_diff(dg.download(), ref) < 1e-5f, "geglu_inplace_fp32 mismatch");
+    }
+
+    // 1f. 3x3 Spatial Pooling + sqrt(H) + (h - std_bias) * std_scale (testing >65504 range!)
+    {
+        const uint32_t gh = 9, gw = 12, H = 1152, pk = 3;
+        const uint32_t n_soft = (gh / pk) * (gw / pk);
+        std::vector<float> x(size_t(gh) * gw * H), sb(H), ss(H), ref(size_t(n_soft) * H);
+        // Push values so pooled * sqrt(1152) exceeds FP16 max (65504)
+        for (size_t i = 0; i < x.size(); ++i) x[i] = det_val(i + 123, 2500.0f);
+        for (uint32_t d = 0; d < H; ++d) {
+            sb[d] = det_val(d + 500, 50000.0f);
+            ss[d] = 0.0001f + std::fabs(det_val(d + 900, 0.02f));
+        }
+        const float scale = std::sqrt(float(H)) / float(pk * pk);
+        for (uint32_t r = 0; r < gh / pk; ++r) {
+            for (uint32_t c = 0; c < gw / pk; ++c) {
+                for (uint32_t d = 0; d < H; ++d) {
+                    float sum = 0.0f;
+                    for (uint32_t dr = 0; dr < pk; ++dr)
+                        for (uint32_t dc = 0; dc < pk; ++dc)
+                            sum += x[(size_t(r * pk + dr) * gw + (c * pk + dc)) * H + d];
+                    float v = (sum * scale - sb[d]) * ss[d];
+                    ref[(size_t(r) * (gw / pk) + c) * H + d] = v;
+                }
+            }
+        }
+        DevBuf<float> dx(x.size()), dsb(H), dss(H), dout(ref.size());
+        dx.upload(x); dsb.upload(sb); dss.upload(ss);
+        spatial_pool_and_std(dx.ptr, dsb.ptr, dss.ptr, dout.ptr, gh, gw, H, pk, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync pool_std");
+        require(max_abs_diff(dout.download(), ref) < 1e-3f, "spatial_pool_and_std mismatch");
+    }
+
+    // 1g. Q8_0 dequant + F16/BF16 casts
+    {
+        const size_t blocks = 17, n = blocks * 32;
+        std::vector<unsigned char> q8(blocks * 34);
+        std::vector<float> ref_q8(n);
+        for (size_t b = 0; b < blocks; ++b) {
+            uint16_t d16 = float_to_fp16_host(0.05f + 0.01f * float(b));
+            q8[b * 34 + 0] = static_cast<unsigned char>(d16 & 0xffu);
+            q8[b * 34 + 1] = static_cast<unsigned char>((d16 >> 8) & 0xffu);
+            float sc = fp16_to_float_host(d16);
+            for (size_t j = 0; j < 32; ++j) {
+                int8_t qv = static_cast<int8_t>((int(b * 7 + j * 13) % 255) - 127);
+                q8[b * 34 + 2 + j] = static_cast<unsigned char>(qv);
+                ref_q8[b * 32 + j] = sc * float(qv);
+            }
+        }
+        DevBuf<unsigned char> dq8(q8.size());
+        DevBuf<float> dout(n);
+        dq8.upload(q8);
+        dequant_q8_0_to_fp32(dq8.ptr, dout.ptr, n, nullptr);
+        hip_ok(hipDeviceSynchronize(), "sync q8_0");
+        require(max_abs_diff(dout.download(), ref_q8) < 1e-6f, "dequant_q8_0 mismatch");
+    }
+
+    std::cout << "[pass] HIP vision kernel parity tests passed.\n";
+}
+
+// --- Synthetic GGUF v3 builder for end-to-end VisionEncoder testing ---
+using Bytes = std::vector<unsigned char>;
+void put_u(Bytes& b, uint64_t v, unsigned width) {
+    for (unsigned i = 0; i < width; ++i) b.push_back(static_cast<unsigned char>(v >> (8 * i)));
+}
+void put_str(Bytes& b, std::string_view s) {
+    put_u(b, s.size(), 8);
+    b.insert(b.end(), s.begin(), s.end());
+}
+
+struct SynthTensor {
+    std::string name;
+    std::vector<uint64_t> dims;
+    uint32_t dtype;
+    Bytes raw;
+};
+
+struct SynthVisionModel {
+    uint32_t H = 144; // 2 heads x 72 head_dim (exercises specialized D=72 tiled attention!)
+    uint32_t I = 288; // divisible by 32 for Q8_0 tests
+    uint32_t L = 2;
+    uint32_t n_heads = 2;
+    uint32_t head_dim = 72;
+    uint32_t patch_size = 4;
+    uint32_t pool_k = 3;
+    uint32_t proj_dim = 160;
+    uint32_t pos_size = 64;
+    float eps = 1e-6f;
+    float rope_theta = 100.0f;
+    bool use_std_bias_scale = true;
+
+    std::vector<float> patch_w;   // [H, 3*P*P]
+    std::vector<float> pos_embd;  // [2, pos_size, H]
+    std::vector<float> std_bias;  // [H]
+    std::vector<float> std_scale; // [H]
+    std::vector<float> proj_w;    // [proj_dim, H]
+
+    struct Layer {
+        std::vector<float> ln1, q_norm, k_norm, attn_post, ln2, ffn_post;
+        std::vector<float> wq, wk, wv, wo, wgate, wup, wdown;
+    };
+    std::vector<Layer> layers;
+};
+
+Bytes encode_tensor_data(const std::vector<float>& vals, uint32_t dtype, std::vector<float>& quantized_ref) {
+    Bytes out;
+    quantized_ref.resize(vals.size());
+    if (dtype == 0) { // F32
+        out.resize(vals.size() * 4);
+        std::memcpy(out.data(), vals.data(), out.size());
+        quantized_ref = vals;
+    } else if (dtype == 1) { // F16
+        out.resize(vals.size() * 2);
+        for (size_t i = 0; i < vals.size(); ++i) {
+            uint16_t h = float_to_fp16_host(vals[i]);
+            out[2 * i] = static_cast<unsigned char>(h & 0xffu);
+            out[2 * i + 1] = static_cast<unsigned char>(h >> 8);
+            quantized_ref[i] = fp16_to_float_host(h);
+        }
+    } else if (dtype == 30) { // BF16
+        out.resize(vals.size() * 2);
+        for (size_t i = 0; i < vals.size(); ++i) {
+            uint16_t b = float_to_bf16_rn_host(vals[i]);
+            out[2 * i] = static_cast<unsigned char>(b & 0xffu);
+            out[2 * i + 1] = static_cast<unsigned char>(b >> 8);
+            quantized_ref[i] = bf16_to_float_host(b);
+        }
+    } else if (dtype == 8) { // Q8_0
+        require((vals.size() % 32) == 0, "Q8_0 requires multiple of 32");
+        const size_t nblk = vals.size() / 32;
+        out.resize(nblk * 34);
+        for (size_t blk = 0; blk < nblk; ++blk) {
+            float amax = 0.0f;
+            for (size_t j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(vals[blk * 32 + j]));
+            float scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            uint16_t d16 = float_to_fp16_host(scale);
+            float d_eff = fp16_to_float_host(d16);
+            out[blk * 34 + 0] = static_cast<unsigned char>(d16 & 0xffu);
+            out[blk * 34 + 1] = static_cast<unsigned char>(d16 >> 8);
+            for (size_t j = 0; j < 32; ++j) {
+                int q = (d_eff > 0.0f) ? static_cast<int>(std::lround(vals[blk * 32 + j] / d_eff)) : 0;
+                q = std::clamp(q, -127, 127);
+                out[blk * 34 + 2 + j] = static_cast<unsigned char>(static_cast<int8_t>(q));
+                quantized_ref[blk * 32 + j] = d_eff * float(q);
+            }
+        }
+    } else {
+        throw std::runtime_error("unsupported test dtype");
+    }
+    return out;
+}
+
+// Configurable num_heads so Q8_0 can use H=288 (divisible by 32).
+SynthVisionModel make_synth_model_cfg(uint32_t linear_dtype, uint32_t n_heads,
+                                      const std::filesystem::path& out_path) {
+    SynthVisionModel m{};
+    m.n_heads = n_heads;
+    m.H = n_heads * m.head_dim;
+    m.I = m.H * 2;
+    const uint32_t P = 3 * m.patch_size * m.patch_size;
+    uint64_t seed = 100 + linear_dtype * 10000 + n_heads * 999;
+    auto fill_vec = [&](size_t n, float sc, float offset = 0.0f) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = offset + det_val(++seed, sc);
+        return v;
+    };
+
+    std::vector<SynthTensor> tensors;
+    auto add_fp32 = [&](const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& v) {
+        std::vector<float> dummy;
+        tensors.push_back({name, std::move(dims), 0u, encode_tensor_data(v, 0u, dummy)});
+    };
+    auto add_lin = [&](const std::string& name, std::vector<uint64_t> dims, uint32_t dtype,
+                       const std::vector<float>& src, std::vector<float>& qref) {
+        tensors.push_back({name, std::move(dims), dtype, encode_tensor_data(src, dtype, qref)});
+    };
+
+    const uint32_t patch_dtype = (linear_dtype == 8 && (P % 32) != 0) ? 0u : linear_dtype;
+    add_lin("v.patch_embd.weight", {m.patch_size, m.patch_size, 3, m.H}, patch_dtype,
+            fill_vec(size_t(m.H) * P, 0.2f), m.patch_w);
+
+    m.pos_embd = fill_vec(size_t(2) * m.pos_size * m.H, 0.1f);
+    add_fp32("v.position_embd.weight", {m.H, m.pos_size, 2}, m.pos_embd);
+
+    m.std_bias = fill_vec(m.H, 50.0f);
+    m.std_scale = fill_vec(m.H, 0.01f, 0.02f);
+    add_fp32("v.std_bias", {m.H}, m.std_bias);
+    add_fp32("v.std_scale", {m.H}, m.std_scale);
+
+    add_lin("mm.input_projection.weight", {m.H, m.proj_dim}, linear_dtype,
+            fill_vec(size_t(m.proj_dim) * m.H, 0.1f), m.proj_w);
+
+    m.layers.resize(m.L);
+    for (uint32_t l = 0; l < m.L; ++l) {
+        std::string pfx = "v.blk." + std::to_string(l) + ".";
+        auto& ly = m.layers[l];
+        ly.ln1 = fill_vec(m.H, 0.15f, 1.0f);
+        ly.q_norm = fill_vec(m.head_dim, 0.15f, 1.0f);
+        ly.k_norm = fill_vec(m.head_dim, 0.15f, 1.0f);
+        ly.attn_post = fill_vec(m.H, 0.15f, 1.0f);
+        ly.ln2 = fill_vec(m.H, 0.15f, 1.0f);
+        ly.ffn_post = fill_vec(m.H, 0.15f, 1.0f);
+        add_fp32(pfx + "ln1.weight", {m.H}, ly.ln1);
+        add_fp32(pfx + "attn_q_norm.weight", {m.head_dim}, ly.q_norm);
+        add_fp32(pfx + "attn_k_norm.weight", {m.head_dim}, ly.k_norm);
+        add_fp32(pfx + "attn_post_norm.weight", {m.H}, ly.attn_post);
+        add_fp32(pfx + "ln2.weight", {m.H}, ly.ln2);
+        add_fp32(pfx + "ffn_post_norm.weight", {m.H}, ly.ffn_post);
+
+        add_lin(pfx + "attn_q.weight", {m.H, m.H}, linear_dtype, fill_vec(size_t(m.H) * m.H, 0.1f), ly.wq);
+        add_lin(pfx + "attn_k.weight", {m.H, m.H}, linear_dtype, fill_vec(size_t(m.H) * m.H, 0.1f), ly.wk);
+        add_lin(pfx + "attn_v.weight", {m.H, m.H}, linear_dtype, fill_vec(size_t(m.H) * m.H, 0.1f), ly.wv);
+        add_lin(pfx + "attn_out.weight", {m.H, m.H}, linear_dtype, fill_vec(size_t(m.H) * m.H, 0.1f), ly.wo);
+        add_lin(pfx + "ffn_gate.weight", {m.H, m.I}, linear_dtype, fill_vec(size_t(m.I) * m.H, 0.1f), ly.wgate);
+        add_lin(pfx + "ffn_up.weight", {m.H, m.I}, linear_dtype, fill_vec(size_t(m.I) * m.H, 0.1f), ly.wup);
+        add_lin(pfx + "ffn_down.weight", {m.I, m.H}, linear_dtype, fill_vec(size_t(m.H) * m.I, 0.1f), ly.wdown);
+    }
+
+    Bytes b;
+    put_u(b, 0x46554747u, 4);
+    put_u(b, 3u, 4);
+    put_u(b, tensors.size(), 8);
+    put_u(b, 13u, 8);
+
+    auto kv_str = [&](std::string_view k, std::string_view v) { put_str(b, k); put_u(b, 8, 4); put_str(b, v); };
+    auto kv_u32 = [&](std::string_view k, uint32_t v) { put_str(b, k); put_u(b, 4, 4); put_u(b, v, 4); };
+    auto kv_f32 = [&](std::string_view k, float v) { put_str(b, k); put_u(b, 6, 4); put_u(b, std::bit_cast<uint32_t>(v), 4); };
+    auto kv_bool = [&](std::string_view k, bool v) { put_str(b, k); put_u(b, 7, 4); put_u(b, v ? 1u : 0u, 1); };
+
+    kv_str("general.architecture", "clip");
+    kv_bool("clip.has_vision_encoder", true);
+    kv_str("clip.vision.projector_type", "gemma4v");
+    kv_u32("clip.vision.embedding_length", m.H);
+    kv_u32("clip.vision.feed_forward_length", m.I);
+    kv_u32("clip.vision.block_count", m.L);
+    kv_u32("clip.vision.attention.head_count", m.n_heads);
+    kv_u32("clip.vision.attention.head_dim", m.head_dim);
+    kv_u32("clip.vision.patch_size", m.patch_size);
+    kv_u32("clip.vision.projector.scale_factor", m.pool_k);
+    kv_u32("clip.vision.projection_dim", m.proj_dim);
+    kv_f32("clip.vision.attention.layer_norm_epsilon", m.eps);
+    kv_f32("clip.vision.rope.freq_base", m.rope_theta);
+
+    const uint64_t align = 32;
+    uint64_t data_off = 0;
+    std::vector<uint64_t> offsets;
+    for (const auto& t : tensors) {
+        data_off = (data_off + align - 1) & ~(align - 1);
+        offsets.push_back(data_off);
+        put_str(b, t.name);
+        put_u(b, t.dims.size(), 4);
+        for (uint64_t d : t.dims) put_u(b, d, 8);
+        put_u(b, t.dtype, 4);
+        put_u(b, data_off, 8);
+        data_off += t.raw.size();
+    }
+    while (b.size() % align) b.push_back(0);
+    const size_t data_start = b.size();
+    b.resize(data_start + data_off, 0);
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        std::memcpy(b.data() + data_start + offsets[i], tensors[i].raw.data(), tensors[i].raw.size());
+    }
+
+    std::ofstream f(out_path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    require(bool(f), "failed to write synthetic GGUF");
+    return m;
+}
+
+void cpu_matmul(const float* x, const float* w, float* y, uint32_t N, uint32_t M, uint32_t K) {
+    for (uint32_t n = 0; n < N; ++n) {
+        for (uint32_t m = 0; m < M; ++m) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; ++k) {
+                acc += double(x[size_t(n) * K + k]) * double(w[size_t(m) * K + k]);
+            }
+            y[size_t(n) * M + m] = static_cast<float>(acc);
+        }
+    }
+}
+
+std::vector<float> cpu_run_vision(const SynthVisionModel& m,
+                                  const std::vector<float>& patches,
+                                  uint32_t gw, uint32_t gh,
+                                  bool match_bf16_attn_ctx,
+                                  bool match_bf16_linear_inputs) {
+    const uint32_t S = gw * gh;
+    const uint32_t H = m.H, I = m.I, P = 3 * m.patch_size * m.patch_size;
+    std::vector<int32_t> px(S), py(S);
+    for (uint32_t r = 0; r < gh; ++r)
+        for (uint32_t c = 0; c < gw; ++c) {
+            px[r * gw + c] = int32_t(c);
+            py[r * gw + c] = int32_t(r);
+        }
+
+    auto round_bf16_inplace = [](std::vector<float>& v) {
+        for (float& x : v) x = bf16_to_float_host(float_to_bf16_rn_host(x));
+    };
+
+    std::vector<float> x(size_t(S) * H);
+    cpu_matmul(patches.data(), m.patch_w.data(), x.data(), S, H, P);
+    const float* tbl_x = m.pos_embd.data();
+    const float* tbl_y = m.pos_embd.data() + size_t(m.pos_size) * H;
+    for (uint32_t i = 0; i < S; ++i)
+        for (uint32_t d = 0; d < H; ++d)
+            x[i * H + d] += tbl_x[size_t(px[i]) * H + d] + tbl_y[size_t(py[i]) * H + d];
+
+    std::vector<float> h_buf(size_t(S) * H), q_f(size_t(S) * H), k_f(size_t(S) * H), v_f(size_t(S) * H);
+    std::vector<uint16_t> q_bf(size_t(S) * H), k_bf(size_t(S) * H), v_bf(size_t(S) * H);
+    std::vector<float> attn_f(size_t(S) * H), o_f(size_t(S) * H);
+    std::vector<float> gate(size_t(S) * I), up(size_t(S) * I), down(size_t(S) * H);
+
+    for (uint32_t l = 0; l < m.L; ++l) {
+        const auto& ly = m.layers[l];
+        cpu_rmsnorm(x.data(), ly.ln1.data(), h_buf.data(), S, H, m.eps);
+        if (match_bf16_linear_inputs) round_bf16_inplace(h_buf);
+        cpu_matmul(h_buf.data(), ly.wq.data(), q_f.data(), S, H, H);
+        cpu_matmul(h_buf.data(), ly.wk.data(), k_f.data(), S, H, H);
+        cpu_matmul(h_buf.data(), ly.wv.data(), v_f.data(), S, H, H);
+
+        cpu_qk_norm_rope2d_bf16(q_f.data(), ly.q_norm.data(), px.data(), py.data(),
+                                q_bf.data(), S, m.n_heads, m.head_dim, m.eps, m.rope_theta);
+        cpu_qk_norm_rope2d_bf16(k_f.data(), ly.k_norm.data(), px.data(), py.data(),
+                                k_bf.data(), S, m.n_heads, m.head_dim, m.eps, m.rope_theta);
+        cpu_rmsnorm(v_f.data(), nullptr, v_f.data(), S * m.n_heads, m.head_dim, m.eps);
+        for (size_t i = 0; i < v_f.size(); ++i) v_bf[i] = float_to_bf16_rn_host(v_f[i]);
+
+        cpu_vit_attention_bf16(q_bf.data(), k_bf.data(), v_bf.data(), attn_f.data(),
+                               S, m.n_heads, m.head_dim, 1.0f);
+        if (match_bf16_attn_ctx) round_bf16_inplace(attn_f);
+        cpu_matmul(attn_f.data(), ly.wo.data(), o_f.data(), S, H, H);
+        cpu_rmsnorm(o_f.data(), ly.attn_post.data(), o_f.data(), S, H, m.eps);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += o_f[i];
+
+        cpu_rmsnorm(x.data(), ly.ln2.data(), h_buf.data(), S, H, m.eps);
+        if (match_bf16_linear_inputs) round_bf16_inplace(h_buf);
+        cpu_matmul(h_buf.data(), ly.wgate.data(), gate.data(), S, I, H);
+        cpu_matmul(h_buf.data(), ly.wup.data(), up.data(), S, I, H);
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        for (size_t i = 0; i < gate.size(); ++i) {
+            float u = gate[i];
+            float g = 0.5f * u * (1.0f + std::tanh(kSqrt2OverPi * (u + 0.044715f * u * u * u)));
+            gate[i] = g * up[i];
+        }
+        if (match_bf16_linear_inputs) round_bf16_inplace(gate);
+        cpu_matmul(gate.data(), ly.wdown.data(), down.data(), S, H, I);
+        cpu_rmsnorm(down.data(), ly.ffn_post.data(), down.data(), S, H, m.eps);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += down[i];
+    }
+
+    const uint32_t oh = gh / m.pool_k, ow = gw / m.pool_k, n_soft = oh * ow;
+    std::vector<float> pooled(size_t(n_soft) * H);
+    const float pscale = std::sqrt(float(H)) / float(m.pool_k * m.pool_k);
+    for (uint32_t r = 0; r < oh; ++r) {
+        for (uint32_t c = 0; c < ow; ++c) {
+            for (uint32_t d = 0; d < H; ++d) {
+                float sum = 0.0f;
+                for (uint32_t dr = 0; dr < m.pool_k; ++dr)
+                    for (uint32_t dc = 0; dc < m.pool_k; ++dc)
+                        sum += x[(size_t(r * m.pool_k + dr) * gw + (c * m.pool_k + dc)) * H + d];
+                float v = sum * pscale;
+                if (m.use_std_bias_scale) v = (v - m.std_bias[d]) * m.std_scale[d];
+                pooled[(size_t(r) * ow + c) * H + d] = v;
+            }
+        }
+    }
+    cpu_rmsnorm(pooled.data(), nullptr, pooled.data(), n_soft, H, m.eps);
+    if (match_bf16_linear_inputs) round_bf16_inplace(pooled);
+    std::vector<float> out(size_t(n_soft) * m.proj_dim);
+    cpu_matmul(pooled.data(), m.proj_w.data(), out.data(), n_soft, m.proj_dim, H);
+    return out;
+}
+
+double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+    require(a.size() == b.size(), "cosine_similarity size mismatch");
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        dot += double(a[i]) * double(b[i]);
+        na += double(a[i]) * double(a[i]);
+        nb += double(b[i]) * double(b[i]);
+    }
+    return dot / (std::sqrt(na * nb) + 1e-30);
+}
+
+bool proc_maps_contains(const std::string& needle) {
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        if (line.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// --- Test 2: Full Synthetic VisionEncoder End-to-End across F32, F16, BF16, Q8_0 + mmap release + zero-alloc ---
+void test_synthetic_end_to_end() {
+    std::cout << "[test] End-to-end synthetic VisionEncoder across F32/F16/BF16/Q8_0...\n";
+    struct Case { uint32_t dtype; const char* name; uint32_t n_heads; float exact_abs_tol; };
+    const std::vector<Case> cases = {
+        {0u,  "F32",  2u, 2e-3f},
+        {1u,  "F16",  2u, 2e-3f},
+        {30u, "BF16", 2u, 6e-3f},
+        {8u,  "Q8_0", 4u, 5e-3f},
+    };
+
+    for (const auto& tc : cases) {
+        char tmpl[] = "/tmp/g4-vision-synth-XXXXXX";
+        int fd = ::mkstemp(tmpl);
+        require(fd >= 0, "mkstemp failed");
+        ::close(fd);
+        std::filesystem::path path(tmpl);
+
+        auto model_ref = make_synth_model_cfg(tc.dtype, tc.n_heads, path);
+        const uint32_t gw = 6, gh = 6, S = gw * gh, P = 3 * model_ref.patch_size * model_ref.patch_size;
+        std::vector<float> patches(size_t(S) * P);
+        for (size_t i = 0; i < patches.size(); ++i) patches[i] = det_val(i + 555, 1.0f);
+
+        auto ref_exact = cpu_run_vision(model_ref, patches, gw, gh, true, tc.dtype == 30u);
+        auto ref_fp32 = cpu_run_vision(model_ref, patches, gw, gh, false, false);
+
+        g4::VisionOptions opts{};
+        opts.max_soft_tokens = 70;
+        auto insp = g4::inspect_vision(path, opts);
+        require(insp.weight_bytes > 0 && insp.scratch_bytes > 0, "inspection bytes must be > 0");
+        require(insp.max_patches == 70 * 9, "max_patches mismatch");
+
+        // Construct from path -> GgufReader mmap MUST be released immediately!
+        g4::VisionEncoder enc(path, opts);
+        require(!proc_maps_contains(path.filename().string()),
+                "mmproj GGUF mmap was not released after VisionEncoder construction!");
+        // Remove file on disk right now to prove encoder holds zero file/mmap references.
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+
+        g4::PatchInput pin{};
+        pin.patches = patches.data();
+        pin.grid_w = gw;
+        pin.grid_h = gh;
+        pin.patch_count = S;
+
+        // Warmup encode + check host parity
+        auto got_host = enc.encode_image_host(pin, nullptr);
+        require(got_host.size() == ref_exact.size(), "output size mismatch");
+        float absd_exact = max_abs_diff(got_host, ref_exact);
+        double cos_fp32 = cosine_similarity(got_host, ref_fp32);
+        std::cout << "  [" << tc.name << "] exact_max_abs=" << absd_exact
+                  << " vs_fp32_cos=" << std::fixed << std::setprecision(6) << cos_fp32 << "\n";
+        require(absd_exact < tc.exact_abs_tol,
+                std::string(tc.name) + " precision-matched max_abs too high: " + std::to_string(absd_exact));
+        require(cos_fp32 > 0.9995,
+                std::string(tc.name) + " cosine similarity vs FP32 too low: " + std::to_string(cos_fp32));
+
+        // Verify out_is_device == true gives identical output
+        DevBuf<float> d_out(ref_exact.size());
+        uint32_t n_soft = enc.encode_image(pin, nullptr, d_out.ptr, true);
+        hip_ok(hipDeviceSynchronize(), "sync dev encode");
+        require(n_soft == (gw / 3) * (gh / 3), "n_soft return mismatch");
+        require(max_abs_diff(d_out.download(), got_host) == 0.0f, "device vs host output differed");
+
+        // Zero per-request hipMalloc/hipFree check across 5 consecutive encodes
+        size_t free_before = 0, total_mem = 0, free_after = 0;
+        hip_ok(hipMemGetInfo(&free_before, &total_mem), "hipMemGetInfo before");
+        for (int iter = 0; iter < 5; ++iter) {
+            auto rep = enc.encode_image_host(pin, nullptr);
+            require(max_abs_diff(rep, got_host) == 0.0f, "non-deterministic repeat encode");
+        }
+        hip_ok(hipMemGetInfo(&free_after, &total_mem), "hipMemGetInfo after");
+        require(enc.encode_alloc_count() == 0, "encode_alloc_count must remain 0");
+        require(free_after == free_before,
+                "free VRAM changed during repeated encode_image (" +
+                std::to_string(free_before) + " -> " + std::to_string(free_after) + ")");
+    }
+
+    // Also test multi-chunk path (S = 1080 > kMaxChunk=1024)
+    {
+        char tmpl[] = "/tmp/g4-vision-chunk-XXXXXX";
+        int fd = ::mkstemp(tmpl);
+        require(fd >= 0, "mkstemp chunk failed");
+        ::close(fd);
+        std::filesystem::path path(tmpl);
+
+        auto model_ref = make_synth_model_cfg(30u, 2u, path); // BF16
+        g4::VisionOptions opts{};
+        opts.max_soft_tokens = 140; // max_patches = 1260 > 1024
+        g4::VisionEncoder enc(path, opts);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+
+        const uint32_t gw = 36, gh = 30, S = gw * gh; // 1080 patches -> 120 soft tokens
+        const uint32_t P = 3 * model_ref.patch_size * model_ref.patch_size;
+        std::vector<float> patches(size_t(S) * P);
+        for (size_t i = 0; i < patches.size(); ++i) patches[i] = det_val(i + 919, 0.8f);
+        g4::PatchInput pin{patches.data(), nullptr, nullptr, gw, gh, S};
+        auto out = enc.encode_image_host(pin, nullptr);
+        require(out.size() == 120 * model_ref.proj_dim, "chunked output size mismatch");
+        for (float v : out) require(std::isfinite(v), "non-finite output in chunked S=1080 path");
+        std::cout << "  [BF16 chunked S=1080] PASS (all " << out.size() << " outputs finite)\n";
+    }
+
+    std::cout << "[pass] Synthetic end-to-end tests passed.\n";
+}
+
+// --- Test 3: Real mmproj GGUF test (optional argv[1]) ---
+void test_real_mmproj(const std::filesystem::path& mmproj_path) {
+    std::cout << "[test] Real mmproj GGUF test: " << mmproj_path << "\n";
+
+    // Inspect all 5 official Gemma 4 tiers and verify O(S) scratch bounds (never O(S^2)!)
+    const uint32_t tiers[] = {70, 140, 280, 560, 1120};
+    for (uint32_t tier : tiers) {
+        auto insp = g4::inspect_vision(mmproj_path, g4::VisionOptions{tier, false});
+        const double w_mib = double(insp.weight_bytes) / (1024.0 * 1024.0);
+        const double s_mib = double(insp.scratch_bytes) / (1024.0 * 1024.0);
+        const double t_mib = double(insp.total_bytes()) / (1024.0 * 1024.0);
+        std::cout << "  tier=" << std::setw(4) << tier
+                  << " (S=" << std::setw(5) << insp.max_patches << ")"
+                  << " weights=" << std::fixed << std::setprecision(2) << w_mib << " MiB"
+                  << " scratch=" << s_mib << " MiB"
+                  << " total=" << t_mib << " MiB\n";
+        require(insp.projection_dim == 2816, "expected projection_dim=2816");
+        require(insp.config.hidden_size == 1152 && insp.config.num_layers == 27 &&
+                insp.config.num_heads == 16 && insp.config.head_dim == 72,
+                "unexpected Gemma 4 vision config");
+        // Strictly bounded O(S) scratchpad: even at 1120 tier (S=10,080), < 160 MiB (vs >6.5 GiB O(S^2))
+        require(insp.scratch_bytes < (160ull << 20),
+                "scratch arena exceeded 160 MiB O(S) bound at tier " + std::to_string(tier));
+    }
+
+    // Load at default 280 tier, verify immediate mmap release
+    g4::VisionEncoder enc(mmproj_path, g4::VisionOptions{280, false});
+    require(!proc_maps_contains(mmproj_path.filename().string()),
+            "real mmproj GGUF mmap was not released after VisionEncoder construction!");
+
+    // Encode deterministic synthetic image (48x48 patches? 48*48=2304 <= 2520 -> 256 soft tokens)
+    const uint32_t gw = 48, gh = 48, S = gw * gh;
+    const uint32_t P = 3 * 16 * 16;
+    std::vector<float> patches(size_t(S) * P);
+    for (size_t i = 0; i < patches.size(); ++i) {
+        patches[i] = det_val(i + 42, 1.0f);
+    }
+    g4::PatchInput pin{patches.data(), nullptr, nullptr, gw, gh, S};
+
+    // Warmup
+    auto emb0 = enc.encode_image_host(pin, nullptr);
+    require(emb0.size() == 256ull * 2816ull, "real mmproj output size mismatch");
+    float min_v = std::numeric_limits<float>::infinity();
+    float max_v = -std::numeric_limits<float>::infinity();
+    double l2_sum = 0.0;
+    for (float v : emb0) {
+        require(std::isfinite(v), "real mmproj produced non-finite embedding");
+        min_v = std::min(min_v, v);
+        max_v = std::max(max_v, v);
+        l2_sum += double(v) * double(v);
+    }
+    const double rms = std::sqrt(l2_sum / double(emb0.size()));
+    std::cout << "  real mmproj encode (S=2304 -> N_soft=256): min=" << min_v
+              << " max=" << max_v << " rms=" << rms << "\n";
+    require(max_v > min_v && rms > 1e-4, "real mmproj output appears degenerate/constant");
+
+    // Zero-alloc & determinism check across 3 consecutive encodes
+    size_t free_before = 0, total_mem = 0, free_after = 0;
+    hip_ok(hipMemGetInfo(&free_before, &total_mem), "hipMemGetInfo before real");
+    for (int i = 0; i < 3; ++i) {
+        auto emb = enc.encode_image_host(pin, nullptr);
+        require(max_abs_diff(emb, emb0) == 0.0f, "real mmproj non-deterministic repeat");
+    }
+    hip_ok(hipMemGetInfo(&free_after, &total_mem), "hipMemGetInfo after real");
+    require(enc.encode_alloc_count() == 0, "encode_alloc_count must be 0");
+    require(free_after == free_before, "VRAM delta detected during real mmproj encode");
+
+    std::cout << "[pass] Real mmproj GGUF test passed (0 B VRAM delta, mmap released).\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        test_kernels_parity();
+        test_synthetic_end_to_end();
+        if (argc > 1 && argv[1] && argv[1][0] != '\0') {
+            test_real_mmproj(argv[1]);
+        }
+        std::cout << "ALL VISION TESTS PASSED\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: " << e.what() << "\n";
+        return 1;
+    }
+}

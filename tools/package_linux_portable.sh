@@ -159,6 +159,9 @@ Sampling modes (default: non-greedy --temp 0.3 --top-k 64 --top-p 0.95 --min-p 0
 KV cache quantization & paged global KV pool (default: --kv-format f16, max context 262144):
   --kv-k-format <f16|q8_0|q4_0> --kv-v-format <f16|q8_0|q4_0>
   --paged-kv --kv-pool-tokens <N|auto>
+
+Opt-in multimodal vision (omitted = strictly text-only, +0 B VRAM):
+  --mmproj <path/to/mmproj.gguf> --image <path> [--vision-max-tokens <70|140|280|560|1120>]
 USAGE
   exit 1
 fi
@@ -220,6 +223,8 @@ Usage: ./serve_gemma4.sh <path/to/model.gguf> [extra failnot-server args...]
 Default: OpenAI-compatible HTTP/SSE server on http://127.0.0.1:8080
   --host 0.0.0.0 --port 8080
   --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144
+  --prefix-cache | --no-prefix-cache | --shared-prefix-cache
+  --mmproj <path/to/mmproj.gguf> [--vision-max-tokens <70|140|280|560|1120>]
   --thinking | --no-thinking | --thinking-budget <N>
   --temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0
 USAGE
@@ -237,6 +242,7 @@ for doc in README.md README.ko.md README.ja.md README.zh-CN.md; do
   [[ -f "$doc" ]] && cp -f "$doc" "$STAGE_DIR/$doc"
 done
 [[ -f src/blas_local_pv/LICENSE ]] && cp -f src/blas_local_pv/LICENSE "$STAGE_DIR/LICENSE.blas_local_pv.txt"
+[[ -f third_party/stb/LICENSE ]] && cp -f third_party/stb/LICENSE "$STAGE_DIR/LICENSE.stb.txt"
 
 echo "Creating compressed archive $ARCHIVE_PATH..."
 rm -f "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256"

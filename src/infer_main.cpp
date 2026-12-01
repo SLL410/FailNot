@@ -1,16 +1,21 @@
 #include "g4/chat.hpp"
+#include "g4/image.hpp"
 #include "g4/json.hpp"
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/tokenizer.hpp"
+#include "g4/vision.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -47,7 +52,10 @@ std::string json_string(const std::string& s) { return g4::escape_json_string(s)
 
 int main(int argc, char** argv) {
     try {
-        std::string path, text, system_text, tools_json_path, dump_prefix;
+        std::string path, mmproj_path, text, system_text, tools_json_path, dump_prefix;
+        std::vector<std::string> image_paths;
+        uint32_t vision_max_tokens = 280;
+        g4::ImageLimits image_limits{};
         bool text_given = false, chat = false, kv_pool_auto = false;
         bool enable_thinking = false;
         uint32_t thinking_budget = 0; // 0 = unlimited when thinking is enabled.
@@ -71,7 +79,13 @@ int main(int argc, char** argv) {
                 return std::string(argv[i]);
             };
             if (a == "--model") path = value();
-            else if (a == "--context") options.context = number(value());
+            else if (a == "--mmproj") mmproj_path = value();
+            else if (a == "--image") { image_paths.push_back(value()); chat = true; }
+            else if (a == "--vision-max-tokens") {
+                vision_max_tokens = number(value());
+                if (!g4::is_valid_vision_max_tokens(vision_max_tokens))
+                    throw std::invalid_argument("--vision-max-tokens must be one of 70, 140, 280, 560, 1120");
+            } else if (a == "--context") options.context = number(value());
             else if (a == "--sessions") options.sessions = number(value());
             else if (a == "--diagnostic") options.diagnostic_name = value();
             else if (a == "--text") { text = value(); text_given = true; }
@@ -151,7 +165,8 @@ int main(int argc, char** argv) {
                 std::string v;
                 while (in >> v) tokens.push_back(number(v));
             } else if (a == "--help") {
-                std::cout << "--model PATH [--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"
+                std::cout << "--model PATH [--mmproj PATH] [--image PATH ...] [--vision-max-tokens 70|140|280|560|1120]\n"
+                          << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"
                           << "[--thinking | --no-thinking] [--thinking-budget N] [--tools-json PATH] [--stop STR]\n"
                           << "[--temp 0.3] [--top-k 64] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--presence-penalty 0.0] [--frequency-penalty 0.0] [--repeat-last-n 64] [--seed 42] [--greedy]\n"
                           << "[--context N --diagnostic NAME] [--sessions 1..4] [--dump-dir DIR | --dump-prefix PATH]\n"
@@ -163,8 +178,26 @@ int main(int argc, char** argv) {
         }
         if (options.prefill_backend == g4::PrefillBackend::ggml && !prefill_chunk_given) options.prefill_chunk = 512;
         if (path.empty()) throw std::invalid_argument("--model is required");
+        if (!image_paths.empty() && mmproj_path.empty()) {
+            throw std::invalid_argument("--image requires --mmproj PATH");
+        }
+        if (image_paths.size() > image_limits.max_images_per_request) {
+            throw std::invalid_argument("too many --image inputs (max " +
+                                        std::to_string(image_limits.max_images_per_request) + ")");
+        }
+        if (!image_paths.empty() && !tokens.empty()) {
+            throw std::invalid_argument("--image cannot be combined with raw --tokens");
+        }
+        if (!image_paths.empty() && !text_given) {
+            text_given = true;
+        }
+        if (!mmproj_path.empty()) {
+            options.vision_max_tokens = vision_max_tokens;
+        }
         if (!dump_prefix.empty()) {
             if (!options.dump_dir.empty()) throw std::invalid_argument("choose --dump-dir or --dump-prefix");
+            if (!image_paths.empty())
+                throw std::invalid_argument("--dump-prefix is text-only and does not support --image; use --dump-dir for multimodal diagnostics");
             if (options.prefill_backend != g4::PrefillBackend::sequential)
                 throw std::invalid_argument("--dump-prefix uses per-token decode; requires --prefill-backend sequential");
             if (options.diagnostic_name.empty()) throw std::invalid_argument("--dump-prefix requires --diagnostic");
@@ -176,30 +209,135 @@ int main(int argc, char** argv) {
         const std::string prefill_backend = options.prefill_backend == g4::PrefillBackend::ggml ? "ggml" :
                                             options.prefill_backend == g4::PrefillBackend::wmma ? "wmma" :
                                             options.prefill_backend == g4::PrefillBackend::rocblas ? "rocblas" : "sequential";
+        std::unique_ptr<g4::VisionEncoder> vision;
+        std::optional<g4::VisionInspection> vision_plan;
+        g4::VisionOptions vision_options;
+        vision_options.max_soft_tokens = vision_max_tokens;
+        if (!mmproj_path.empty()) {
+            vision_plan = g4::inspect_vision(std::filesystem::path(mmproj_path), vision_options);
+        }
         auto reader = std::make_unique<g4::GgufReader>(path);
-        if (kv_pool_auto) {
+        if (vision_plan) {
+            if (const auto emb_len = reader->get_uint("gemma4.embedding_length");
+                emb_len && *emb_len != vision_plan->projection_dim) {
+                throw std::invalid_argument(
+                    "mmproj projection_dim (" + std::to_string(vision_plan->projection_dim) +
+                    ") does not match model embedding_length (" + std::to_string(*emb_len) + ")");
+            }
+        }
+        const uint64_t vision_bytes = vision_plan ? vision_plan->total_bytes() : 0;
+        const auto device_free_bytes = [] {
             size_t free_bytes = 0, total_bytes = 0;
             const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
             if (err != hipSuccess) throw std::runtime_error(std::string("hipMemGetInfo failed: ") + hipGetErrorString(err));
-            options.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(*reader, options, free_bytes);
+            return static_cast<uint64_t>(free_bytes);
+        };
+        const auto size_kv_pool = [&](bool estimate_vision_memory) {
+            if (!kv_pool_auto) return;
+            const uint64_t free_bytes = device_free_bytes();
+            const uint64_t avail_for_llm = estimate_vision_memory
+                ? free_bytes - std::min(free_bytes, vision_bytes) : free_bytes;
+            options.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(*reader, options, avail_for_llm);
+        };
+        const auto report_inspection = [&](bool estimated_vision_memory) {
+            const auto plan = g4::inspect_model(*reader, options);
+            const uint64_t llm_required = plan.total_bytes();
+            const uint64_t combined_required =
+                (vision_bytes > std::numeric_limits<uint64_t>::max() - llm_required)
+                    ? std::numeric_limits<uint64_t>::max()
+                    : (llm_required + vision_bytes);
+            std::cout << "{\"kind\":\"inspection\",\"weight_bytes\":" << plan.weight_bytes
+                      << ",\"kv_bytes\":" << plan.kv_bytes << ",\"workspace_bytes\":" << plan.workspace_bytes
+                      << ",\"second_lane_bytes\":" << plan.second_lane_bytes
+                      << ",\"required_bytes\":" << combined_required;
+            if (vision_plan) {
+                std::cout << ",\"vision_weight_bytes\":" << vision_plan->weight_bytes
+                          << ",\"vision_scratch_bytes\":" << vision_plan->scratch_bytes
+                          << ",\"vision_bytes\":" << vision_bytes
+                          << ",\"vision_max_tokens\":" << vision_max_tokens;
+            }
+            if (estimated_vision_memory) std::cout << ",\"kv_pool_auto_estimated\":true";
+            std::cout << ",\"context\":" << options.context
+                      << ",\"sessions\":" << options.sessions << ",\"kv_format\":" << json_string(kv_format)
+                      << ",\"kv_k_format\":" << json_string(kv_k_fmt) << ",\"kv_v_format\":" << json_string(kv_v_fmt)
+                      << ",\"paged_kv\":" << (options.effective_paged_kv() ? "true" : "false")
+                      << ",\"global_kv_pages\":" << plan.global_kv_pages
+                      << ",\"diagnostic\":" << json_string(options.diagnostic_name) << "}\n";
+        };
+        if (inspect) {
+            const bool estimated_vision_memory = kv_pool_auto && vision_plan.has_value();
+            size_kv_pool(estimated_vision_memory);
+            report_inspection(estimated_vision_memory);
+            return 0;
         }
-        auto plan = g4::inspect_model(*reader, options);
-        std::cout << "{\"kind\":\"inspection\",\"weight_bytes\":" << plan.weight_bytes
-                  << ",\"kv_bytes\":" << plan.kv_bytes << ",\"workspace_bytes\":" << plan.workspace_bytes
-                  << ",\"required_bytes\":" << plan.total_bytes() << ",\"context\":" << options.context
-                  << ",\"sessions\":" << options.sessions << ",\"kv_format\":" << json_string(kv_format)
-                  << ",\"kv_k_format\":" << json_string(kv_k_fmt) << ",\"kv_v_format\":" << json_string(kv_v_fmt)
-                  << ",\"paged_kv\":" << (options.effective_paged_kv() ? "true" : "false")
-                  << ",\"global_kv_pages\":" << plan.global_kv_pages
-                  << ",\"diagnostic\":" << json_string(options.diagnostic_name) << "}\n";
-        if (inspect) return 0;
         if (chat && !text_given) throw std::invalid_argument("--chat requires --text");
         if (text_given && !tokens.empty()) throw std::invalid_argument("choose --tokens or --text");
+        if (vision_plan) {
+            if (!kv_pool_auto) {
+                auto combined = g4::inspect_model(*reader, options);
+                combined.workspace_bytes += vision_bytes;
+                g4::require_memory(combined, device_free_bytes());
+            }
+            vision = std::make_unique<g4::VisionEncoder>(std::filesystem::path(mmproj_path), vision_options);
+        }
         std::unique_ptr<g4::Tokenizer> tokenizer;
+        std::vector<std::vector<float>> vision_embeddings_storage;
+        std::vector<g4::ImageEmbeddingSpan> vision_embedding_spans;
         if (text_given) {
             tokenizer = std::make_unique<g4::Tokenizer>(*reader);
             std::vector<g4::TokenId> encoded;
-            if (chat) {
+            if (!image_paths.empty()) {
+                std::vector<g4::ChatMessage> msgs;
+                if (!system_text.empty()) msgs.push_back({"system", system_text, "", {}, "", ""});
+                g4::ChatMessage user_msg;
+                user_msg.role = "user";
+                user_msg.content = text;
+                for (const auto& img_path : image_paths) {
+                    auto bytes = g4::load_image_file_bytes(img_path, image_limits);
+                    g4::ChatImagePart part;
+                    part.info = g4::probe_image_bytes(bytes, image_limits);
+                    part.geometry = g4::compute_gemma4_image_geometry(
+                        part.info.width, part.info.height, vision_max_tokens,
+                        vision->config().patch_size, vision->config().pooling_kernel_size);
+                    part.encoded_bytes = std::move(bytes);
+                    user_msg.images.push_back(std::move(part));
+                }
+                msgs.push_back(std::move(user_msg));
+                g4::ChatTemplateOptions copts;
+                copts.enable_thinking = enable_thinking;
+                if (!tools_json_path.empty()) {
+                    copts.tools = g4::parse_openai_tools(g4::parse_json(read_text_file(tools_json_path)));
+                }
+                auto mm_enc = g4::encode_gemma4_chat_multimodal(*tokenizer, msgs, copts);
+                encoded = std::move(mm_enc.tokens);
+                g4::ImagePreprocessOptions popts;
+                popts.max_soft_tokens = vision_max_tokens;
+                popts.patch_size = vision->config().patch_size;
+                popts.pooling_kernel = vision->config().pooling_kernel_size;
+                popts.mean = vision->config().image_mean;
+                popts.std_dev = vision->config().image_std;
+                vision_embeddings_storage.reserve(mm_enc.image_spans.size());
+                vision_embedding_spans.reserve(mm_enc.image_spans.size());
+                for (const auto& sp : mm_enc.image_spans) {
+                    auto& raw = msgs[sp.message_index].images[sp.image_index].encoded_bytes;
+                    g4::PreprocessedImage prep = g4::preprocess_gemma4_image(raw, popts, image_limits);
+                    std::vector<uint8_t>().swap(raw);
+                    g4::PatchInput pin;
+                    pin.patches = prep.patches.data();
+                    pin.pos_x = prep.pos_x.data();
+                    pin.pos_y = prep.pos_y.data();
+                    pin.grid_w = prep.geometry.grid_w;
+                    pin.grid_h = prep.geometry.grid_h;
+                    pin.patch_count = prep.geometry.patch_count;
+                    vision_embeddings_storage.push_back(vision->encode_image_host(pin));
+                    g4::ImageEmbeddingSpan espan;
+                    espan.token_offset = sp.soft_token_offset;
+                    espan.token_count = sp.soft_token_count;
+                    espan.embedding_dim = vision->inspection().projection_dim;
+                    espan.host_embeddings = vision_embeddings_storage.back().data();
+                    vision_embedding_spans.push_back(espan);
+                }
+            } else if (chat) {
                 if (!enable_thinking && system_text.empty() && tools_json_path.empty()) {
                     encoded = tokenizer->encode_chat_user(text);
                 } else {
@@ -222,11 +360,19 @@ int main(int argc, char** argv) {
             }
         }
         g4::validate_request(options.context, tokens, (!options.dump_dir.empty() || !dump_prefix.empty()) ? 0 : output);
+        // Include vision initialization and image encoding in the measured device memory use.
+        size_kv_pool(false);
+        report_inspection(false);
         g4::gpu::set_linear_backend(backend);
         g4::Model model(*reader, options);
         // Release the GGUF file mapping immediately after Tokenizer and Model
         // construction so mapped pages do not remain pinned in host RAM.
         reader.reset();
+        if (vision && vision->inspection().projection_dim != model.hidden_dim()) {
+            throw std::invalid_argument(
+                "mmproj projection_dim (" + std::to_string(vision->inspection().projection_dim) +
+                ") does not match model hidden_dim (" + std::to_string(model.hidden_dim()) + ")");
+        }
         std::cout << "{\"kind\":\"backend_dispatch\",\"backend\":" << json_string(g4::gpu::linear_backend_name())
                   << ",\"kv_format\":" << json_string(kv_format)
                   << ",\"prefill_backend\":" << json_string(prefill_backend)
@@ -245,13 +391,17 @@ int main(int argc, char** argv) {
                   << ",\"diagnostic\":" << json_string(options.diagnostic_name) << "}\n";
         if (!options.dump_dir.empty()) {
             model.reset(0);
-            if (options.prefill_backend != g4::PrefillBackend::sequential) model.prefill(0, tokens);
+            const bool multimodal = !vision_embedding_spans.empty();
+            const bool fp16_cache = options.effective_kv_k_format() == g4::KvFormat::f16 &&
+                                    options.effective_kv_v_format() == g4::KvFormat::f16;
+            if (multimodal) model.prefill_multimodal(0, tokens, vision_embedding_spans);
+            else if (options.prefill_backend != g4::PrefillBackend::sequential) model.prefill(0, tokens);
             else for (auto token : tokens) model.step(0, token);
             std::cout << "{\"kind\":\"diagnostic_layer_dump\",\"steps\":" << tokens.size()
                       << ",\"format\":\"little_endian_f32\",\"cache_readback_format\":"
-                      << (options.kv_format == g4::KvFormat::f16 ? "\"little_endian_f16\"" : "null")
+                      << (fp16_cache ? "\"little_endian_f16\"" : "null")
                       << ",\"logits\":\"after_softcap\",\"intermediate_logits_computed\":"
-                      << (options.prefill_backend == g4::PrefillBackend::sequential ? "true" : "false")
+                      << (!multimodal && options.prefill_backend == g4::PrefillBackend::sequential ? "true" : "false")
                       << ",\"reference_gate\":\"NOT_RUN\"}\n";
             return 0;
         }
@@ -273,47 +423,54 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        const bool use_custom_loop = tokenizer && ((enable_thinking && thinking_budget > 0) || !stop_strings.empty());
+        const bool use_custom_loop =
+            !vision_embedding_spans.empty() ||
+            (tokenizer && ((enable_thinking && thinking_budget > 0) || !stop_strings.empty()));
         std::vector<g4::GenerationResult> results;
         if (!use_custom_loop) {
             std::vector<g4::GenerationRequest> requests;
             for (uint32_t s = 0; s < options.sessions; ++s) requests.push_back({s, tokens, output});
             results = model.generate_batch(requests);
         } else {
-            // Single/multi-session decode loop supporting thinking-budget force-close and stop strings.
-            const g4::TokenId id_close_channel = tokenizer->special_token("<channel|>");
+            // Run each session to completion before advancing to the next.
+            const g4::TokenId id_close_channel = tokenizer ? tokenizer->special_token("<channel|>") : -1;
             results.resize(options.sessions);
             for (uint32_t s = 0; s < options.sessions; ++s) model.reset(s);
             for (uint32_t s = 0; s < options.sessions; ++s) {
                 auto t0 = std::chrono::steady_clock::now();
-                uint32_t next_tok = model.prefill(s, tokens);
+                uint32_t next_tok = !vision_embedding_spans.empty()
+                    ? model.prefill_multimodal(s, tokens, vision_embedding_spans)
+                    : model.prefill(s, tokens);
                 auto t1 = std::chrono::steady_clock::now();
                 results[s].prefill_seconds = std::chrono::duration<double>(t1 - t0).count();
                 if (output == 0) continue;
-                g4::Gemma4OutputParser parser(*tokenizer, false);
+                std::unique_ptr<g4::Gemma4OutputParser> parser =
+                    tokenizer ? std::make_unique<g4::Gemma4OutputParser>(*tokenizer, false) : nullptr;
                 bool budget_closed = false;
                 auto d0 = std::chrono::steady_clock::now();
-                for (uint32_t step = 0; step < output; ++step) {
+                while (results[s].tokens.size() < output) {
                     if (model.is_stop(next_tok)) { results[s].stopped_eos = true; break; }
                     results[s].tokens.push_back(next_tok);
-                    parser.push(g4::TokenId(next_tok));
+                    if (parser) parser->push(g4::TokenId(next_tok));
                     bool hit_stop = false;
-                    for (const auto& st : stop_strings) {
-                        if (!st.empty() && parser.full_content().find(st) != std::string::npos) {
-                            hit_stop = true;
-                            break;
+                    if (parser) {
+                        for (const auto& st : stop_strings) {
+                            if (!st.empty() && parser->full_content().find(st) != std::string::npos) {
+                                hit_stop = true;
+                                break;
+                            }
                         }
                     }
-                    if (hit_stop || step + 1 >= output) break;
-                    if (enable_thinking && thinking_budget > 0 && !budget_closed &&
-                        parser.in_thinking() && parser.thinking_tokens() >= thinking_budget) {
+                    if (hit_stop || results[s].tokens.size() >= output) break;
+                    if (parser && enable_thinking && thinking_budget > 0 && !budget_closed &&
+                        parser->in_thinking() && parser->thinking_tokens() >= thinking_budget) {
                         budget_closed = true;
                         // Commit the last generated token, then force-close the thinking channel.
                         if (model.position(s) + 2 >= options.context) break;
                         (void)model.step(s, next_tok);
                         next_tok = model.step(s, uint32_t(id_close_channel));
                         results[s].tokens.push_back(uint32_t(id_close_channel));
-                        parser.push(id_close_channel);
+                        parser->push(id_close_channel);
                         continue;
                     }
                     next_tok = model.step(s, next_tok);
@@ -321,12 +478,16 @@ int main(int argc, char** argv) {
                 auto d1 = std::chrono::steady_clock::now();
                 results[s].decode_seconds = std::chrono::duration<double>(d1 - d0).count();
             }
+            vision_embeddings_storage.clear();
+            vision_embeddings_storage.shrink_to_fit();
         }
 
+        const char* execution = options.sessions == 1 ? "single_session"
+            : use_custom_loop ? "sequential_sessions" : "batched_decode";
         for (uint32_t s = 0; s < options.sessions; ++s) {
             const auto& r = results[s];
             std::cout << "{\"kind\":\"prototype_generation\",\"session\":" << s
-                      << ",\"execution\":" << json_string(options.sessions > 1 ? "batched_decode" : "single_session")
+                      << ",\"execution\":" << json_string(execution)
                       << ",\"prefill\":" << json_string(prefill_backend == "ggml" ? "layerwise_ggml_mmq_chunked" :
                                                         prefill_backend == "wmma" ? "layerwise_hipblaslt_wmma_chunked" :
                                                         prefill_backend == "rocblas" ? "layerwise_rocblas_chunked" :

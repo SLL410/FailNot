@@ -1,10 +1,12 @@
 #pragma once
 
+#include "g4/image.hpp"
 #include "g4/json.hpp"
 #include "g4/tokenizer.hpp"
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,13 +26,27 @@ struct ToolDefinition {
     JsonValue response;   // Optional response schema object (or null).
 };
 
+struct ChatImagePart {
+    std::vector<uint8_t> encoded_bytes; // Raw PNG/JPEG/BMP bytes; cleared immediately after ViT or cache hit.
+    ImageInfo info{};                   // Probed width/height/channels + 128-bit content hash.
+    ImageGeometry geometry{};           // Resized dims + exact soft_token_count.
+};
+
+struct ChatContentPart {
+    bool is_image = false;
+    std::string text;       // Used when !is_image.
+    size_t image_index = 0; // Index into ChatMessage::images when is_image.
+};
+
 struct ChatMessage {
     std::string role;              // "system" | "developer" | "user" | "assistant" | "tool"
-    std::string content;           // Text content (media inputs are rejected by text-only contract).
+    std::string content;           // Text content (used when parts is empty).
     std::string reasoning_content; // Optional prior reasoning (OpenAI reasoning / reasoning_content).
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;      // For role == "tool".
     std::string name;              // Optional function name for role == "tool".
+    std::vector<ChatImagePart> images{};  // Opt-in image attachments (empty in text-only mode).
+    std::vector<ChatContentPart> parts{}; // Ordered interleaved text/image parts when images are present.
 };
 
 struct ChatTemplateOptions {
@@ -40,17 +56,82 @@ struct ChatTemplateOptions {
     std::vector<ToolDefinition> tools;
 };
 
-// Encodes multi-turn messages using the official Gemma 4 turn/channel/tool chat template.
-// Rejects non-text media modalities and malformed roles.
+struct ChatImageSpan {
+    uint32_t boi_token_offset = 0;  // Position of <|image> (255999)
+    uint32_t soft_token_offset = 0; // First <|image|> (258880) soft token position
+    uint32_t soft_token_count = 0;  // Number of soft tokens (70..1120)
+    uint32_t eoi_token_offset = 0;  // Position of <image|> (258882)
+    ImageHash content_hash{};       // 128-bit content hash of the source image
+    size_t message_index = 0;       // Index into ChatMessage vector
+    size_t image_index = 0;         // Index into messages[message_index].images
+
+    uint32_t atomic_start() const noexcept { return boi_token_offset; }
+    uint32_t atomic_end() const noexcept { return eoi_token_offset + 1; }
+    uint32_t soft_end() const noexcept { return soft_token_offset + soft_token_count; }
+};
+
+struct CachedImageSpan {
+    uint32_t atomic_start = 0; // Inclusive start of atomic image span (BOI token)
+    uint32_t atomic_end = 0;   // Exclusive end of atomic image span (EOI token + 1)
+    ImageHash content_hash{};
+    uint32_t soft_start = 0;   // Start of soft image tokens [soft_start, soft_end) in Model::prefill_multimodal
+    uint32_t soft_end = 0;     // End of soft image tokens (0 => falls back to atomic_start/atomic_end)
+
+    uint32_t chunk_start() const noexcept { return soft_end > soft_start ? soft_start : atomic_start; }
+    uint32_t chunk_end() const noexcept { return soft_end > soft_start ? soft_end : atomic_end; }
+    bool operator==(const CachedImageSpan&) const noexcept = default;
+};
+
+struct EncodedChatPrompt {
+    std::vector<TokenId> tokens;
+    std::vector<ChatImageSpan> image_spans;
+};
+
+// Encodes multi-turn text-only messages using the official Gemma 4 turn/channel/tool chat template.
+// Rejects messages containing images (call encode_gemma4_chat_multimodal instead) and malformed roles.
 std::vector<TokenId> encode_gemma4_chat(const Tokenizer& tokenizer,
                                         const std::vector<ChatMessage>& messages,
                                         const ChatTemplateOptions& opts = {});
 
+// Encodes multi-turn messages with opt-in Gemma 4 image boundary & soft token spans:
+// [<|image> (255999)] + [<|image|> (258880)] * N_soft + [<image|> (258882)].
+EncodedChatPrompt encode_gemma4_chat_multimodal(const Tokenizer& tokenizer,
+                                                const std::vector<ChatMessage>& messages,
+                                                const ChatTemplateOptions& opts = {});
+
+// Computes the longest safe reusable prefix length between cached and incoming prompts.
+// Enforces 128-bit image content hash equality on all overlapping image spans and guarantees
+// the returned prefix length NEVER falls strictly inside any image span [atomic_start, atomic_end).
+uint32_t safe_multimodal_prefix_match(std::span<const uint32_t> cached_tokens,
+                                      std::span<const CachedImageSpan> cached_images,
+                                      std::span<const uint32_t> new_tokens,
+                                      std::span<const CachedImageSpan> new_images,
+                                      uint32_t max_reusable) noexcept;
+
+// Computes the longest partial reusable prefix length (< new_tokens.size()) between a cached
+// prompt and an incoming prompt that preserves IDENTICAL cold Model::prefill_multimodal()
+// chunk shapes (exact image soft_end boundaries and full nonfinal prefill chunk blocks inside
+// inter-image/trailing text segments) while enforcing 128-bit image content hashes.
+uint32_t safe_multimodal_chunk_aligned_prefix(std::span<const uint32_t> cached_tokens,
+                                              uint32_t cached_prompt_size,
+                                              std::span<const CachedImageSpan> cached_images,
+                                              std::span<const uint32_t> new_tokens,
+                                              std::span<const CachedImageSpan> new_images,
+                                              uint32_t prefill_chunk,
+                                              bool has_second_lane) noexcept;
+
 // Parses OpenAI-style JSON "tools" array into ToolDefinition vector.
 std::vector<ToolDefinition> parse_openai_tools(const JsonValue& tools_json);
 
-// Parses OpenAI-style JSON "messages" array into ChatMessage vector (rejecting image/audio/video parts).
-std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json);
+// Parses OpenAI-style JSON "messages" array into ChatMessage vector.
+// When allow_images == false (default), rejects all image/audio/video parts (text-only contract).
+// When allow_images == true, parses image_url data URLs (and local paths only if allow_local_paths == true),
+// enforces image count/size/dimension/pixel caps, computes 128-bit content hashes, and still rejects audio/video.
+std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json,
+                                               bool allow_images = false,
+                                               uint32_t vision_max_tokens = 280,
+                                               const ImageLimits& image_limits = {},
+                                               bool allow_local_paths = false);
 
 // Parses a single Gemma 4 tool call body (e.g. call:fn{k:<|"|>v<|"|>,n:42}) into ToolCall.
 // Returns std::nullopt if malformed.

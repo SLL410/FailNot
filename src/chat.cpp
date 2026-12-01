@@ -480,6 +480,17 @@ std::string strip_gemma4_thinking(std::string_view text) {
 std::vector<TokenId> encode_gemma4_chat(const Tokenizer& tokenizer,
                                         const std::vector<ChatMessage>& messages,
                                         const ChatTemplateOptions& opts) {
+    for (const auto& msg : messages) {
+        if (!msg.images.empty()) {
+            throw std::invalid_argument("unsupported media input; use encode_gemma4_chat_multimodal for image messages");
+        }
+    }
+    return encode_gemma4_chat_multimodal(tokenizer, messages, opts).tokens;
+}
+
+EncodedChatPrompt encode_gemma4_chat_multimodal(const Tokenizer& tokenizer,
+                                                const std::vector<ChatMessage>& messages,
+                                                const ChatTemplateOptions& opts) {
     const std::string_view tmpl = tokenizer.chat_template();
     const bool has_gemma4 =
         tmpl.find("<|turn>") != std::string_view::npos &&
@@ -490,8 +501,46 @@ std::vector<TokenId> encode_gemma4_chat(const Tokenizer& tokenizer,
         throw std::runtime_error("Chat: embedded chat template is not a Gemma 4 turn/channel template");
     }
 
+    bool any_images = false;
+    for (const auto& msg : messages) {
+        if (!msg.images.empty()) {
+            any_images = true;
+            break;
+        }
+    }
+    TokenId id_boi = -1, id_soft_image = -1, id_eoi = -1;
+    if (any_images) {
+        id_boi = tokenizer.image_special_token("<|image>");
+        id_soft_image = tokenizer.image_special_token("<|image|>");
+        id_eoi = tokenizer.image_special_token("<image|>");
+    }
+
     TokenBuilder b(tokenizer);
     b.out.push_back(tokenizer.bos_id());
+    std::vector<ChatImageSpan> image_spans;
+
+    auto emit_image = [&](size_t msg_idx, size_t img_idx) {
+        if (img_idx >= messages[msg_idx].images.size()) {
+            throw std::invalid_argument("Chat: image_index out of range");
+        }
+        const auto& img = messages[msg_idx].images[img_idx];
+        const uint32_t n_soft = img.geometry.soft_token_count;
+        if (n_soft == 0) {
+            throw std::invalid_argument("Chat: image soft_token_count must be > 0");
+        }
+        ChatImageSpan span;
+        span.boi_token_offset = static_cast<uint32_t>(b.out.size());
+        b.out.push_back(id_boi);
+        span.soft_token_offset = static_cast<uint32_t>(b.out.size());
+        span.soft_token_count = n_soft;
+        b.out.insert(b.out.end(), n_soft, id_soft_image);
+        span.eoi_token_offset = static_cast<uint32_t>(b.out.size());
+        b.out.push_back(id_eoi);
+        span.content_hash = img.info.content_hash;
+        span.message_index = msg_idx;
+        span.image_index = img_idx;
+        image_spans.push_back(span);
+    };
 
     std::string prev_message_type;
     std::string prev_non_tool_role;
@@ -510,6 +559,9 @@ std::vector<TokenId> encode_gemma4_chat(const Tokenizer& tokenizer,
             prev_message_type = "think";
         }
         if (first_is_system) {
+            if (!messages[0].images.empty()) {
+                throw std::invalid_argument("Chat: images are only supported in user messages");
+            }
             b.literal(unicode_trim(messages[0].content));
             msg_start = 1;
         }
@@ -574,10 +626,44 @@ std::vector<TokenId> encode_gemma4_chat(const Tokenizer& tokenizer,
             }
         }
 
-        const std::string rendered_content =
-            (role == "model") ? strip_gemma4_thinking(msg.content) : std::string(unicode_trim(msg.content));
-        b.literal(rendered_content);
-        const bool has_content = !unicode_trim(rendered_content).empty();
+        bool has_content = false;
+        if (!msg.images.empty()) {
+            if (msg.role != "user") {
+                throw std::invalid_argument("Chat: images are only supported in user messages");
+            }
+            if (!msg.parts.empty()) {
+                for (const auto& part : msg.parts) {
+                    if (part.is_image) {
+                        emit_image(i, part.image_index);
+                        has_content = true;
+                        prev_message_type = "image";
+                    } else {
+                        const std::string trimmed(unicode_trim(part.text));
+                        if (!trimmed.empty()) {
+                            b.literal(trimmed);
+                            has_content = true;
+                        }
+                    }
+                }
+            } else {
+                // CLI convenience: images attached without explicit parts precede text.
+                for (size_t img_idx = 0; img_idx < msg.images.size(); ++img_idx) {
+                    emit_image(i, img_idx);
+                    has_content = true;
+                    prev_message_type = "image";
+                }
+                const std::string trimmed(unicode_trim(msg.content));
+                if (!trimmed.empty()) {
+                    b.literal(trimmed);
+                    has_content = true;
+                }
+            }
+        } else {
+            const std::string rendered_content =
+                (role == "model") ? strip_gemma4_thinking(msg.content) : std::string(unicode_trim(msg.content));
+            b.literal(rendered_content);
+            has_content = !unicode_trim(rendered_content).empty();
+        }
 
         // Forward-scan next non-tool role.
         std::string next_nt_role;
@@ -619,7 +705,138 @@ std::vector<TokenId> encode_gemma4_chat(const Tokenizer& tokenizer,
         }
     }
 
-    return b.out;
+    return EncodedChatPrompt{std::move(b.out), std::move(image_spans)};
+}
+
+uint32_t safe_multimodal_prefix_match(std::span<const uint32_t> cached_tokens,
+                                      std::span<const CachedImageSpan> cached_images,
+                                      std::span<const uint32_t> new_tokens,
+                                      std::span<const CachedImageSpan> new_images,
+                                      uint32_t max_reusable) noexcept {
+    const size_t lim = std::min<size_t>(std::min(cached_tokens.size(), new_tokens.size()), max_reusable);
+    size_t i = 0;
+    while (i < lim && cached_tokens[i] == new_tokens[i]) ++i;
+    uint32_t hit = static_cast<uint32_t>(i);
+    if (hit == 0 || (cached_images.empty() && new_images.empty())) return hit;
+
+    size_t ci = 0;
+    size_t ni = 0;
+    while (ci < cached_images.size() || ni < new_images.size()) {
+        const bool has_c = (ci < cached_images.size() && cached_images[ci].atomic_start < hit);
+        const bool has_n = (ni < new_images.size() && new_images[ni].atomic_start < hit);
+        if (!has_c && !has_n) break;
+        if (has_c && !has_n) {
+            hit = std::min(hit, cached_images[ci].atomic_start);
+            break;
+        }
+        if (!has_c && has_n) {
+            hit = std::min(hit, new_images[ni].atomic_start);
+            break;
+        }
+        const auto& c = cached_images[ci];
+        const auto& n = new_images[ni];
+        if (c.atomic_start != n.atomic_start) {
+            hit = std::min(hit, std::min(c.atomic_start, n.atomic_start));
+            break;
+        }
+        if (c.atomic_end != n.atomic_end || c.content_hash != n.content_hash) {
+            // Different image content (including different same-resolution images): never collide.
+            hit = std::min(hit, c.atomic_start);
+            break;
+        }
+        if (hit < c.atomic_end) {
+            // Never truncate inside an atomic image span [BOI, EOI+1).
+            hit = c.atomic_start;
+            break;
+        }
+        ++ci;
+        ++ni;
+    }
+    return hit;
+}
+
+uint32_t safe_multimodal_chunk_aligned_prefix(std::span<const uint32_t> cached_tokens,
+                                              uint32_t cached_prompt_size,
+                                              std::span<const CachedImageSpan> cached_images,
+                                              std::span<const uint32_t> new_tokens,
+                                              std::span<const CachedImageSpan> new_images,
+                                              uint32_t prefill_chunk,
+                                              bool has_second_lane) noexcept {
+    const uint32_t new_prompt_size = static_cast<uint32_t>(new_tokens.size());
+    if (cached_prompt_size == 0 || new_prompt_size <= 1) return 0;
+    const uint32_t lim = std::min<uint32_t>({static_cast<uint32_t>(cached_tokens.size()),
+                                             cached_prompt_size, new_prompt_size});
+    uint32_t common = 0;
+    while (common < lim && cached_tokens[common] == new_tokens[common]) ++common;
+    if (common == 0) return 0;
+
+    const uint32_t chunk = std::max<uint32_t>(1u, prefill_chunk);
+    auto advance_text_segment = [&](uint32_t seg_begin, uint32_t c_seg_end, uint32_t n_seg_end,
+                                    bool both_end_at_image) -> uint32_t {
+        if (c_seg_end < seg_begin || n_seg_end < seg_begin) return seg_begin;
+        const uint32_t c_len = c_seg_end - seg_begin;
+        const uint32_t n_len = n_seg_end - seg_begin;
+        const uint32_t match_end = std::min({common, c_seg_end, n_seg_end});
+        if (match_end <= seg_begin) return seg_begin;
+
+        // If both prompts flush this exact text segment right before an image span
+        // (is_final_seg == false in both) and all tokens in [seg_begin, c_seg_end) match,
+        // the entire text segment executed with identical chunk shapes in both runs.
+        if (both_end_at_image && c_seg_end == n_seg_end && match_end == c_seg_end &&
+            c_seg_end < new_prompt_size) {
+            return c_seg_end;
+        }
+
+        // Otherwise reuse only full nonfinal prefill chunks inside this text segment,
+        // matching Model::append_multimodal run_text_segment() + prefill_pairs().
+        uint32_t block = chunk;
+        if (chunk > 1 && has_second_lane && std::max(c_len, n_len) >= 2u * chunk) {
+            block = 2u * chunk;
+        }
+        const uint32_t nonfinal_lim = std::min({match_end,
+                                                c_seg_end > 0 ? c_seg_end - 1 : 0u,
+                                                n_seg_end > 0 ? n_seg_end - 1 : 0u,
+                                                new_prompt_size - 1});
+        if (nonfinal_lim <= seg_begin) return seg_begin;
+        const uint32_t full_blocks = (nonfinal_lim - seg_begin) / block;
+        return seg_begin + full_blocks * block;
+    };
+
+    uint32_t cursor = 0;
+    uint32_t best = 0;
+    size_t ci = 0;
+    size_t ni = 0;
+    while (true) {
+        const bool has_c = ci < cached_images.size();
+        const bool has_n = ni < new_images.size();
+        const uint32_t c_seg_end = has_c ? cached_images[ci].chunk_start() : cached_prompt_size;
+        const uint32_t n_seg_end = has_n ? new_images[ni].chunk_start() : new_prompt_size;
+        const bool both_end_at_image = has_c && has_n && (c_seg_end == n_seg_end);
+
+        const uint32_t seg_hit = advance_text_segment(cursor, c_seg_end, n_seg_end, both_end_at_image);
+        best = seg_hit;
+
+        if (!both_end_at_image || seg_hit != c_seg_end) break;
+
+        const auto& c_img = cached_images[ci];
+        const auto& n_img = new_images[ni];
+        if (c_img.chunk_start() != n_img.chunk_start() ||
+            c_img.chunk_end() != n_img.chunk_end() ||
+            c_img.content_hash != n_img.content_hash) {
+            // Different image (including different same-resolution image): stop before soft tokens.
+            break;
+        }
+        const uint32_t img_end = c_img.chunk_end();
+        if (img_end > common || img_end >= cached_prompt_size || img_end >= new_prompt_size) {
+            break;
+        }
+        // Matching nonfinal image span: img_end (soft_end) is an exact cold chunk boundary.
+        best = img_end;
+        cursor = img_end;
+        ++ci;
+        ++ni;
+    }
+    return best;
 }
 
 std::vector<ToolDefinition> parse_openai_tools(const JsonValue& tools_json) {
@@ -640,10 +857,18 @@ std::vector<ToolDefinition> parse_openai_tools(const JsonValue& tools_json) {
     return out;
 }
 
-std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json) {
+std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json,
+                                               bool allow_images,
+                                               uint32_t vision_max_tokens,
+                                               const ImageLimits& image_limits,
+                                               bool allow_local_paths) {
     if (!messages_json.is_array() || messages_json.as_array().empty()) {
         throw std::invalid_argument("messages must be a non-empty JSON array");
     }
+    if (allow_images && !is_valid_vision_max_tokens(vision_max_tokens)) {
+        throw std::invalid_argument("vision_max_tokens must be one of 70, 140, 280, 560, 1120");
+    }
+    uint32_t total_images = 0;
     std::vector<ChatMessage> out;
     for (const auto& item : messages_json.as_array()) {
         if (!item.is_object()) throw std::invalid_argument("each message must be a JSON object");
@@ -657,16 +882,67 @@ std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json) {
             if (c->is_string()) {
                 m.content = c->as_string();
             } else if (c->is_array()) {
+                std::vector<ChatContentPart> raw_parts;
                 for (const auto& part : c->as_array()) {
                     if (!part.is_object()) continue;
                     const std::string ptype = part.string_or("type");
                     if (ptype == "text") {
+                        const std::string txt = part.string_or("text");
                         if (!m.content.empty()) m.content.push_back('\n');
-                        m.content += part.string_or("text");
-                    } else if (ptype == "image" || ptype == "image_url" ||
-                               ptype == "audio" || ptype == "input_audio" || ptype == "video") {
-                        throw std::invalid_argument("unsupported media input; text only");
+                        m.content += txt;
+                        raw_parts.push_back(ChatContentPart{false, txt, 0});
+                    } else if (ptype == "image" || ptype == "image_url") {
+                        if (!allow_images) {
+                            throw std::invalid_argument("unsupported media input; text only");
+                        }
+                        if (m.role != "user") {
+                            throw std::invalid_argument("image inputs are only supported in user messages");
+                        }
+                        if (total_images >= image_limits.max_images_per_request) {
+                            throw std::invalid_argument("image count exceeds maximum allowed per request");
+                        }
+                        std::string url;
+                        if (ptype == "image_url") {
+                            const JsonValue* iu = part.find("image_url");
+                            if (iu && iu->is_object()) url = iu->string_or("url");
+                            else if (iu && iu->is_string()) url = iu->as_string();
+                        } else {
+                            url = part.string_or("url");
+                            if (url.empty()) url = part.string_or("path");
+                            if (url.empty()) {
+                                if (const JsonValue* iu = part.find("image_url"); iu && iu->is_object()) {
+                                    url = iu->string_or("url");
+                                }
+                            }
+                        }
+                        if (url.empty()) {
+                            throw std::invalid_argument("image_url content part missing url");
+                        }
+                        std::vector<uint8_t> bytes;
+                        if (url.rfind("data:", 0) == 0 || url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+                            bytes = decode_data_url_image(url, image_limits);
+                        } else if (allow_local_paths) {
+                            bytes = load_image_file_bytes(url, image_limits);
+                        } else {
+                            throw std::invalid_argument("image_url must be a base64 data:image/... URL");
+                        }
+                        ChatImagePart img_part;
+                        img_part.info = probe_image_bytes(bytes, image_limits);
+                        img_part.geometry = compute_gemma4_image_geometry(
+                            img_part.info.width, img_part.info.height, vision_max_tokens);
+                        img_part.encoded_bytes = std::move(bytes);
+                        const size_t img_idx = m.images.size();
+                        m.images.push_back(std::move(img_part));
+                        raw_parts.push_back(ChatContentPart{true, {}, img_idx});
+                        ++total_images;
+                    } else if (ptype == "audio" || ptype == "input_audio" || ptype == "video") {
+                        throw std::invalid_argument(allow_images
+                            ? "unsupported media input; audio/video are not supported"
+                            : "unsupported media input; text only");
                     }
+                }
+                if (!m.images.empty()) {
+                    m.parts = std::move(raw_parts);
                 }
             } else if (!c->is_null()) {
                 throw std::invalid_argument("message content must be string, array, or null");

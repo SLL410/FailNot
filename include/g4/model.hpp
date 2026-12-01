@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace g4 {
@@ -56,12 +57,19 @@ struct ModelOptions {
     int decode_rows_per_wave = 1;
     int local_attention_splits = 16;
     int global_attention_splits = 32;
+    // Maximum soft tokens per image (e.g. 70/140/280/560/1120). Zero disables
+    // image spans. Preallocates shared staging when the cap exceeds the direct
+    // prefill limit, without expanding the per-session local KV rings.
+    uint32_t vision_max_tokens = 0;
     SamplingOptions sampling{};
 };
 struct ModelInspection {
     // Explicit device buffers only: configured BLAS workspace is included;
     // driver/rocBLAS handle internals are unmeasured and consume reserve headroom.
+    // second_lane_bytes reports optional prefill workspace that can use memory
+    // remaining after KV sizing. It contributes to total_bytes() once allocated.
     uint64_t weight_bytes = 0, kv_bytes = 0, workspace_bytes = 0, reserve_bytes = 0;
+    uint64_t second_lane_bytes = 0;
     uint64_t total_bytes() const;
     uint32_t context = 0, sessions = 0;
     uint32_t global_kv_pages = 0; // Nonzero when paged_kv is enabled (64 tokens/page).
@@ -76,6 +84,18 @@ void require_memory(const ModelInspection&, uint64_t available_bytes);
 void validate_request(uint32_t context, std::span<const uint32_t> prompt, uint32_t max_output);
 struct DecodeInput {
     uint32_t session, token;
+};
+// Projected vision soft-token embeddings for one contiguous image span inside
+// tokens passed to Model::prefill_multimodal(). Positions [token_offset,
+// token_offset + token_count) bypass Q4 embed_tokens lookup and sqrt(2816)
+// scaling, and enable Gemma 4 local-layer bidirectional intra-image attention.
+// Boundary tokens (<|image>, <image|>) remain regular causal text tokens.
+struct ImageEmbeddingSpan {
+    uint32_t token_offset = 0;                // Start index in `tokens` span.
+    uint32_t token_count = 0;                 // Number of soft image tokens (> 0).
+    uint32_t embedding_dim = 0;               // Width of each embedding row; must equal Model::hidden_dim() (2816).
+    const float* host_embeddings = nullptr;   // Host FP32 [token_count, embedding_dim] row-major (set exactly one of host/device).
+    const float* device_embeddings = nullptr; // Optional device FP32 [token_count, embedding_dim] row-major.
 };
 struct GenerationRequest {
     uint32_t session;
@@ -110,6 +130,25 @@ public:
     void set_session_sampling(uint32_t session, const SamplingOptions& sampling);
     SamplingOptions session_sampling(uint32_t session) const;
     void reset(uint32_t session);
+    // Capacity of each per-session local sliding-window ring buffer (tokens).
+    uint32_t local_cache_capacity() const;
+    // Model hidden dimension (embedding width, 2816 for Gemma 4 26B-A4B).
+    uint32_t hidden_dim() const noexcept;
+    // Returns true iff `position` does not fall strictly inside any [start, end)
+    // image span. Used by can_truncate() and prefix-cache callers.
+    static bool is_valid_image_boundary(
+        uint32_t position,
+        std::span<const std::pair<uint32_t, uint32_t>> image_spans) noexcept;
+    // Returns true iff truncating session back to new_position preserves every
+    // local sliding-window KV entry required to continue cleanly from new_position
+    // and does not split any committed image span.
+    bool can_truncate(uint32_t session, uint32_t new_position) const;
+    // Rewinds a healthy session to new_position (<= position(session)), releasing
+    // excess paged global KV pages beyond kv_pages_for_tokens(new_position).
+    // Passing retained_prefix_tail (the tokens ending at new_position) keeps penalty
+    // history exact when truncating below the rolling recent-token buffer.
+    void truncate(uint32_t session, uint32_t new_position,
+                  std::span<const uint32_t> retained_prefix_tail = {});
     // Number of successfully consumed tokens, excluding an unconsumed successor.
     uint32_t position(uint32_t session) const;
     bool is_stop(uint32_t token) const noexcept;
@@ -133,7 +172,24 @@ public:
     // Debug layer dumps still read back per layer; intermediate logits are absent.
     // Validation failures leave the session intact. Execution failures do not
     // advance position and require reset before reusing possibly overwritten KV.
-    uint32_t prefill(uint32_t session, std::span<const uint32_t> tokens);
+    // A nonempty raw_logits buffer must have one entry per vocabulary token.
+    // It receives the final logits before softcap and sampling penalties.
+    uint32_t prefill(uint32_t session, std::span<const uint32_t> tokens,
+                     std::span<float> raw_logits = {});
+    // Appends a nonempty prompt containing zero or more projected image spans.
+    // Each image must fit within vision_max_tokens.
+    // When image_spans is empty, delegates directly to prefill() (zero overhead,
+    // bit-identical to text-only). Image spans are never split across prefill
+    // chunks; spans > prefill_chunk (e.g. 1120 soft tokens) execute atomically
+    // layer-by-layer without local ring overwrite. Committed image spans are
+    // tracked for can_truncate() boundary safety.
+    uint32_t prefill_multimodal(uint32_t session,
+                                std::span<const uint32_t> tokens,
+                                std::span<const ImageEmbeddingSpan> image_spans,
+                                std::span<float> raw_logits = {});
+    // Samples saved prefill logits at the current session position without appending KV.
+    // Invalidates the last forward pass diagnostics.
+    uint32_t sample_prefill_logits(uint32_t session, std::span<const float> raw_logits);
     // Resets the session; the final returned output token has not yet entered KV.
     // Reset and prefill each requested session, then decode active rows together.
     std::vector<GenerationResult> generate_batch(std::span<const GenerationRequest> requests);

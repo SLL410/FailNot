@@ -1,8 +1,10 @@
 #include "g4/chat.hpp"
+#include "g4/image.hpp"
 #include "g4/json.hpp"
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/tokenizer.hpp"
+#include "g4/vision.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -32,6 +34,7 @@ inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) ::close(s); 
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -91,6 +94,27 @@ std::string to_lower_ascii(std::string_view s) {
     return out;
 }
 
+// 128-bit non-reversible digest so raw Authorization headers are never retained in SlotCache.
+std::string hash_identity_hex(std::string_view s) {
+    uint64_t h1 = 14695981039346656037ull;
+    uint64_t h2 = 1099511628211ull ^ 0x9e3779b97f4a7c15ull;
+    for (unsigned char c : s) {
+        h1 ^= c;
+        h1 *= 1099511628211ull;
+        h2 ^= static_cast<uint64_t>(c) + 0x9e3779b97f4a7c15ull + (h2 << 6) + (h2 >> 2);
+        h2 *= 14695981039346656037ull;
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(32, '0');
+    for (int i = 0; i < 16; ++i) {
+        out[15 - i] = kHex[h1 & 0xf];
+        h1 >>= 4;
+        out[31 - i] = kHex[h2 & 0xf];
+        h2 >>= 4;
+    }
+    return out;
+}
+
 bool send_all(SocketHandle fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -116,9 +140,9 @@ struct HttpRequest {
     std::string body;
 };
 
-bool read_http_request(SocketHandle fd, HttpRequest& req) {
+bool read_http_request(SocketHandle fd, HttpRequest& req, size_t max_body_bytes = 32 * 1024 * 1024) {
     constexpr size_t kMaxHeaderBytes = 64 * 1024;
-    constexpr size_t kMaxBodyBytes = 32 * 1024 * 1024;
+    const size_t kMaxBodyBytes = max_body_bytes;
     std::string raw;
     char buf[4096];
     size_t header_end = std::string::npos;
@@ -314,18 +338,34 @@ struct StreamEvent {
     std::string finish_reason; // "stop" | "length" | "tool_calls" | "error"
     std::string error_message;
     uint32_t prompt_tokens = 0;
+    uint32_t cached_tokens = 0;
     uint32_t completion_tokens = 0;
     uint32_t reasoning_tokens = 0;
 };
 
+struct CacheScope {
+    std::string authorization_digest;
+    std::string user;
+    std::string prompt_cache_key;
+    bool operator==(const CacheScope&) const = default;
+};
+
+struct PendingImage {
+    g4::ChatImageSpan span{};
+    std::vector<uint8_t> encoded_bytes;
+};
+
 struct InferenceJob {
     std::string id;
+    std::optional<CacheScope> cache_scope;
     bool is_chat = true;
     bool enable_thinking = false;
     bool started_in_thinking = false;
     uint32_t thinking_budget = 0; // 0 = unlimited when thinking enabled.
     uint32_t max_tokens = 4096;
     std::vector<uint32_t> prompt_tokens;
+    std::vector<g4::CachedImageSpan> cached_image_spans;
+    std::vector<PendingImage> pending_images;
     g4::SamplingOptions sampling{};
     std::vector<std::string> stop_strings;
 
@@ -346,6 +386,9 @@ struct InferenceJob {
 struct ServerConfig {
     std::string model_path;
     std::string model_name;
+    std::string mmproj_path;
+    uint32_t vision_max_tokens = 280;
+    g4::ImageLimits image_limits{};
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
     g4::ModelOptions model_opts{};
@@ -354,13 +397,33 @@ struct ServerConfig {
     bool default_thinking = false;
     uint32_t default_thinking_budget = 0;
     uint32_t default_max_tokens = 32768;
+    bool prefix_cache = true;
+    bool shared_prefix_cache = false;
 };
+
+std::optional<CacheScope> request_cache_scope(const ServerConfig& cfg, const HttpRequest& req,
+                                              const g4::JsonValue& body) {
+    if (!cfg.prefix_cache) return std::nullopt;
+    std::string_view authorization;
+    if (const auto it = req.headers.find("authorization"); it != req.headers.end()) {
+        authorization = it->second;
+        while (!authorization.empty() && (authorization.back() == ' ' || authorization.back() == '\t'))
+            authorization.remove_suffix(1);
+    }
+    // A loopback listener can serve multiple clients through a local proxy.
+    if (authorization.empty() && !cfg.shared_prefix_cache) return std::nullopt;
+    return CacheScope{authorization.empty() ? std::string{} : hash_identity_hex(authorization),
+                      body.string_or("user"), body.string_or("prompt_cache_key")};
+}
 
 class EngineScheduler {
 public:
-    EngineScheduler(g4::Model& model, const g4::Tokenizer& tok, const ServerConfig& cfg)
-        : model_(model), tok_(tok), cfg_(cfg), id_close_channel_(tok.special_token("<channel|>")) {
+    EngineScheduler(g4::Model& model, const g4::Tokenizer& tok, const ServerConfig& cfg,
+                    g4::VisionEncoder* vision = nullptr)
+        : model_(model), tok_(tok), cfg_(cfg), vision_(vision),
+          id_close_channel_(tok.special_token("<channel|>")) {
         slots_.resize(cfg.model_opts.sessions);
+        slot_caches_.resize(cfg.model_opts.sessions);
         worker_ = std::thread([this]() { run_loop(); });
     }
 
@@ -388,6 +451,12 @@ public:
     struct HealthSnapshot {
         size_t active = 0;
         size_t queued = 0;
+        size_t cached_slots = 0;
+        uint32_t reclaimable_pages = 0;
+        uint64_t cached_tokens_resident = 0;
+        uint64_t cache_hits = 0;
+        uint64_t cache_misses = 0;
+        uint64_t cached_tokens_total = 0;
         g4::Model::PagedKvStats kv{};
     };
 
@@ -399,6 +468,12 @@ public:
         }
         std::lock_guard<std::mutex> lk(stat_mu_);
         h.active = active_count_;
+        h.cached_slots = cached_slots_;
+        h.reclaimable_pages = reclaimable_pages_;
+        h.cached_tokens_resident = cached_tokens_resident_;
+        h.cache_hits = cache_hits_;
+        h.cache_misses = cache_misses_;
+        h.cached_tokens_total = cached_tokens_total_;
         h.kv = last_kv_stats_;
         return h;
     }
@@ -410,18 +485,31 @@ private:
         std::unique_ptr<StopBuffer> stop_buf;
         uint32_t next_token = 0;
         uint32_t generated = 0;
+        uint32_t cached_tokens = 0;
         bool force_close_pending = false;
         bool budget_closed = false;
         bool saw_tool_call = false;
         bool needs_first_emit = false;
     };
 
+    struct SlotCache {
+        std::optional<CacheScope> scope;
+        std::vector<uint32_t> tokens; // Exact tokens currently committed in model_ slot [0..position)
+        std::vector<g4::CachedImageSpan> image_spans; // Per-image atomic ranges + 128-bit content hashes
+        uint32_t prompt_size = 0;
+        std::vector<float> prompt_logits;
+        uint64_t last_used_seq = 0;
+    };
+
     g4::Model& model_;
     const g4::Tokenizer& tok_;
     const ServerConfig& cfg_;
+    g4::VisionEncoder* vision_ = nullptr; // Shared single VisionEncoder, serialized on worker_ thread.
     g4::TokenId id_close_channel_ = -1;
 
     std::vector<ActiveSlot> slots_;
+    std::vector<SlotCache> slot_caches_;
+    uint64_t lru_clock_ = 0;
     std::mutex q_mu_;
     std::condition_variable q_cv_;
     std::deque<std::shared_ptr<InferenceJob>> queue_;
@@ -429,15 +517,125 @@ private:
 
     std::mutex stat_mu_;
     size_t active_count_ = 0;
+    size_t cached_slots_ = 0;
+    uint32_t reclaimable_pages_ = 0;
+    uint64_t cached_tokens_resident_ = 0;
+    uint64_t cache_hits_ = 0;
+    uint64_t cache_misses_ = 0;
+    uint64_t cached_tokens_total_ = 0;
     g4::Model::PagedKvStats last_kv_stats_{};
     std::thread worker_;
 
+    static uint32_t common_prefix_len(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+        const size_t lim = std::min(a.size(), b.size());
+        size_t i = 0;
+        while (i < lim && a[i] == b[i]) ++i;
+        return static_cast<uint32_t>(i);
+    }
+
+    uint32_t reusable_prefix(uint32_t slot, const InferenceJob& job) const {
+        const auto& cache = slot_caches_[slot];
+        if (!job.cache_scope || cache.scope != job.cache_scope || cache.prompt_logits.empty() ||
+            cache.tokens.size() != model_.position(slot)) return 0;
+
+        const uint32_t prompt_size = static_cast<uint32_t>(job.prompt_tokens.size());
+        if (cache.image_spans.empty() && job.cached_image_spans.empty()) {
+            const uint32_t common = common_prefix_len(cache.tokens, job.prompt_tokens);
+            if (common == prompt_size && cache.prompt_size == prompt_size &&
+                model_.can_truncate(slot, prompt_size)) return prompt_size;
+
+            // Prefill kernels can change with chunk shape. Only reuse full chunks
+            // that were nonfinal in both executions, and keep overlapped pairs intact.
+            const auto& opts = cfg_.model_opts;
+            uint32_t block = opts.prefill_backend == g4::PrefillBackend::sequential ? 1 : opts.prefill_chunk;
+            if (model_.inspection().second_lane_bytes && std::max(cache.prompt_size, prompt_size) >= 2 * block)
+                block *= 2;
+            const uint32_t prefix = std::min({common, cache.prompt_size - 1, prompt_size - 1}) / block * block;
+            return prefix && model_.can_truncate(slot, prefix) ? prefix : 0;
+        }
+
+        // Multimodal prefix matching: enforce 128-bit image content hash equality so two
+        // different same-resolution images never collide, never truncate inside an image span,
+        // and align partial hits strictly to cold Model::prefill_multimodal() chunk boundaries
+        // so warm partial hits produce bit-identical logits/tokens to cold prefill.
+        const uint32_t safe_exact = g4::safe_multimodal_prefix_match(
+            cache.tokens, cache.image_spans, job.prompt_tokens, job.cached_image_spans, prompt_size);
+        if (safe_exact == prompt_size && cache.prompt_size == prompt_size &&
+            model_.can_truncate(slot, prompt_size)) return prompt_size;
+
+        const auto& opts = cfg_.model_opts;
+        const uint32_t chunk = opts.prefill_backend == g4::PrefillBackend::sequential ? 1 : opts.prefill_chunk;
+        const bool has_second_lane = model_.inspection().second_lane_bytes > 0;
+        const uint32_t prefix = g4::safe_multimodal_chunk_aligned_prefix(
+            cache.tokens, cache.prompt_size, cache.image_spans,
+            job.prompt_tokens, job.cached_image_spans, chunk, has_second_lane);
+        return prefix && model_.can_truncate(slot, prefix) ? prefix : 0;
+    }
+
+    bool evict_slot(uint32_t idx) {
+        bool ok = true;
+        try {
+            model_.reset(idx);
+        } catch (...) {
+            ok = false;
+        }
+        slot_caches_[idx] = SlotCache{};
+        return ok;
+    }
+
+    bool evict_one_idle_slot(int exclude_slot = -1) {
+        const auto kv_before = model_.paged_kv_stats();
+        std::vector<bool> tried(slots_.size(), false);
+        while (true) {
+            int victim = -1;
+            uint64_t oldest_lru = UINT64_MAX;
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (tried[i] || static_cast<int>(i) == exclude_slot || slots_[i].job) continue;
+                const bool holds_data = kv_before.enabled
+                    ? (i < kv_before.session_pages.size() && kv_before.session_pages[i] > 0)
+                    : !slot_caches_[i].tokens.empty();
+                if (!holds_data) continue;
+                if (victim < 0 || slot_caches_[i].last_used_seq < oldest_lru) {
+                    victim = static_cast<int>(i);
+                    oldest_lru = slot_caches_[i].last_used_seq;
+                }
+            }
+            if (victim < 0) return false;
+            tried[victim] = true;
+            const bool ok = evict_slot(static_cast<uint32_t>(victim));
+            update_stats();
+            if (!ok) continue;
+            if (kv_before.enabled) {
+                const auto kv_after = model_.paged_kv_stats();
+                if (kv_after.free_pages > kv_before.free_pages) return true;
+                continue;
+            }
+            return true;
+        }
+    }
+
     void update_stats() {
         size_t act = 0;
-        for (const auto& s : slots_) if (s.job) ++act;
+        size_t cached_sl = 0;
+        uint32_t reclaim_pages = 0;
+        uint64_t cached_tok_res = 0;
         auto kv = model_.paged_kv_stats();
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].job) {
+                ++act;
+            } else if (!slot_caches_[i].tokens.empty()) {
+                ++cached_sl;
+                cached_tok_res += slot_caches_[i].tokens.size();
+                if (kv.enabled && i < kv.session_pages.size()) {
+                    reclaim_pages += kv.session_pages[i];
+                }
+            }
+        }
         std::lock_guard<std::mutex> lk(stat_mu_);
         active_count_ = act;
+        cached_slots_ = cached_sl;
+        reclaimable_pages_ = reclaim_pages;
+        cached_tokens_resident_ = cached_tok_res;
         last_kv_stats_ = std::move(kv);
     }
 
@@ -466,12 +664,15 @@ private:
         ev.finish_reason = (reason == "stop" && sl.saw_tool_call) ? "tool_calls" : reason;
         ev.error_message = err_msg;
         ev.prompt_tokens = static_cast<uint32_t>(sl.job->prompt_tokens.size());
+        ev.cached_tokens = sl.cached_tokens;
         ev.completion_tokens = sl.generated;
         sl.job->push_event(std::move(ev));
 
-        try {
-            model_.reset(idx);
-        } catch (...) {
+        if (reason == "error" || slot_caches_[idx].prompt_logits.empty() ||
+            slot_caches_[idx].tokens.size() != model_.position(idx)) {
+            (void)evict_slot(idx);
+        } else {
+            slot_caches_[idx].last_used_seq = ++lru_clock_;
         }
         sl = ActiveSlot{};
         update_stats();
@@ -533,25 +734,73 @@ private:
 
     void try_admit_queued() {
         while (true) {
-            int free_slot = -1;
-            for (size_t i = 0; i < slots_.size(); ++i) {
-                if (!slots_[i].job) { free_slot = static_cast<int>(i); break; }
+            bool has_idle_slot = false;
+            for (const auto& s : slots_) {
+                if (!s.job) { has_idle_slot = true; break; }
             }
-            if (free_slot < 0) return;
+            if (!has_idle_slot) return;
 
             std::shared_ptr<InferenceJob> job;
+            int best_slot = -1;
+            uint32_t best_hit = 0;
+            uint32_t need_pages = 0;
             {
                 std::lock_guard<std::mutex> lk(q_mu_);
-                while (!queue_.empty() && queue_.front()->cancelled.load()) queue_.pop_front();
+                while (!queue_.empty() && queue_.front()->cancelled.load()) {
+                    std::vector<PendingImage>().swap(queue_.front()->pending_images);
+                    queue_.pop_front();
+                }
                 if (queue_.empty()) return;
-                // Check paged KV availability before dequeuing so a large prompt waits for free pages.
+
+                const auto& front_tokens = queue_.front()->prompt_tokens;
+                if (front_tokens.empty() || front_tokens.size() >= cfg_.model_opts.context) {
+                    job = std::move(queue_.front());
+                    queue_.pop_front();
+                    std::vector<PendingImage>().swap(job->pending_images);
+                    StreamEvent ev;
+                    ev.done = true;
+                    ev.finish_reason = "error";
+                    ev.error_message = "prompt length out of context range";
+                    job->push_event(std::move(ev));
+                    continue;
+                }
+
+                // Choose the idle slot with the longest valid prefix cache match within
+                // the same tenant cache namespace; on a miss, prefer an empty slot first,
+                // then the oldest LRU cached slot.
+                bool best_is_empty = false;
+                uint64_t best_lru = UINT64_MAX;
+                for (size_t i = 0; i < slots_.size(); ++i) {
+                    if (slots_[i].job) continue;
+                    const uint32_t hit = reusable_prefix(static_cast<uint32_t>(i), *queue_.front());
+                    const bool is_empty = slot_caches_[i].tokens.empty();
+                    const uint64_t lru = slot_caches_[i].last_used_seq;
+                    bool better = false;
+                    if (best_slot < 0) {
+                        better = true;
+                    } else if (hit != best_hit) {
+                        better = (hit > best_hit);
+                    } else if (hit == 0 && is_empty != best_is_empty) {
+                        better = is_empty;
+                    } else {
+                        better = (lru < best_lru);
+                    }
+                    if (better) {
+                        best_slot = static_cast<int>(i);
+                        best_hit = hit;
+                        best_is_empty = is_empty;
+                        best_lru = lru;
+                    }
+                }
+
+                // Check paged KV availability including reclaimable idle-slot pages.
                 const auto kv = model_.paged_kv_stats();
                 if (kv.enabled) {
-                    const uint32_t need_pages = g4::kv_pages_for_tokens(
-                        static_cast<uint32_t>(queue_.front()->prompt_tokens.size()) + 1);
+                    need_pages = g4::kv_pages_for_tokens(static_cast<uint32_t>(front_tokens.size()) + 1);
                     if (need_pages > kv.total_pages) {
                         job = std::move(queue_.front());
                         queue_.pop_front();
+                        std::vector<PendingImage>().swap(job->pending_images);
                         StreamEvent ev;
                         ev.done = true;
                         ev.finish_reason = "error";
@@ -559,7 +808,12 @@ private:
                         job->push_event(std::move(ev));
                         continue;
                     }
-                    if (need_pages > kv.free_pages) {
+                    uint32_t reclaimable = kv.session_pages[best_slot];
+                    for (size_t i = 0; i < slots_.size(); ++i) {
+                        if (static_cast<int>(i) == best_slot || slots_[i].job) continue;
+                        reclaimable += kv.session_pages[i];
+                    }
+                    if (need_pages > kv.free_pages + reclaimable) {
                         bool any_active = false;
                         for (const auto& s : slots_) if (s.job) { any_active = true; break; }
                         if (any_active) return; // Wait for an active request to finish and release pages.
@@ -569,26 +823,111 @@ private:
                 queue_.pop_front();
             }
 
-            const uint32_t sidx = static_cast<uint32_t>(free_slot);
-            if (job->prompt_tokens.empty() || job->prompt_tokens.size() >= cfg_.model_opts.context) {
-                StreamEvent ev;
-                ev.done = true;
-                ev.finish_reason = "error";
-                ev.error_message = "prompt length out of context range";
-                job->push_event(std::move(ev));
-                continue;
-            }
-
+            const uint32_t sidx = static_cast<uint32_t>(best_slot);
             try {
-                model_.reset(sidx);
+                if (cfg_.model_opts.effective_paged_kv()) {
+                    while (true) {
+                        const auto kv = model_.paged_kv_stats();
+                        if (kv.free_pages + kv.session_pages[sidx] >= need_pages) break;
+                        if (!evict_one_idle_slot(static_cast<int>(sidx))) break;
+                    }
+                }
+
+                if (best_hit > 0) {
+                    const auto kept = std::span<const uint32_t>(job->prompt_tokens).first(best_hit);
+                    model_.truncate(sidx, best_hit, kept);
+                    slot_caches_[sidx].tokens.resize(best_hit);
+                    auto& kept_imgs = slot_caches_[sidx].image_spans;
+                    kept_imgs.erase(
+                        std::remove_if(kept_imgs.begin(), kept_imgs.end(),
+                                       [best_hit](const g4::CachedImageSpan& sp) { return sp.chunk_end() > best_hit; }),
+                        kept_imgs.end());
+                    std::lock_guard<std::mutex> lk(stat_mu_);
+                    ++cache_hits_;
+                    cached_tokens_total_ += best_hit;
+                } else {
+                    model_.reset(sidx);
+                    slot_caches_[sidx].image_spans.clear();
+                    std::lock_guard<std::mutex> lk(stat_mu_);
+                    ++cache_misses_;
+                }
+
+                // Encode ONLY images not already covered by the prefix cache hit (soft_end > best_hit).
+                // Images covered by best_hit skip BOTH pixel decoding and ViT execution.
+                // All raw encoded bytes and intermediate CPU pixel/patch buffers are freed immediately.
+                std::vector<std::vector<float>> encoded_embeddings;
+                std::vector<g4::ImageEmbeddingSpan> suffix_image_spans;
+                if (!job->pending_images.empty()) {
+                    if (!vision_) throw std::runtime_error("vision encoder not loaded");
+                    g4::ImagePreprocessOptions popts;
+                    popts.max_soft_tokens = cfg_.vision_max_tokens;
+                    popts.patch_size = vision_->config().patch_size;
+                    popts.pooling_kernel = vision_->config().pooling_kernel_size;
+                    popts.mean = vision_->config().image_mean;
+                    popts.std_dev = vision_->config().image_std;
+                    encoded_embeddings.reserve(job->pending_images.size());
+                    suffix_image_spans.reserve(job->pending_images.size());
+                    for (auto& pimg : job->pending_images) {
+                        if (pimg.span.soft_end() <= best_hit) {
+                            // Cache hit covers this entire image soft-token span: skip decode + ViT.
+                            std::vector<uint8_t>().swap(pimg.encoded_bytes);
+                            continue;
+                        }
+                        g4::PreprocessedImage prep = g4::preprocess_gemma4_image(
+                            pimg.encoded_bytes, popts, cfg_.image_limits);
+                        std::vector<uint8_t>().swap(pimg.encoded_bytes);
+                        if (prep.geometry.soft_token_count != pimg.span.soft_token_count) {
+                            throw std::runtime_error("vision preprocess soft token count mismatch");
+                        }
+                        g4::PatchInput pin;
+                        pin.patches = prep.patches.data();
+                        pin.pos_x = prep.pos_x.data();
+                        pin.pos_y = prep.pos_y.data();
+                        pin.grid_w = prep.geometry.grid_w;
+                        pin.grid_h = prep.geometry.grid_h;
+                        pin.patch_count = prep.geometry.patch_count;
+                        encoded_embeddings.push_back(vision_->encode_image_host(pin));
+                        g4::ImageEmbeddingSpan espan;
+                        espan.token_offset = pimg.span.soft_token_offset - best_hit;
+                        espan.token_count = pimg.span.soft_token_count;
+                        espan.embedding_dim = vision_->inspection().projection_dim;
+                        espan.host_embeddings = encoded_embeddings.back().data();
+                        suffix_image_spans.push_back(espan);
+                    }
+                    std::vector<PendingImage>().swap(job->pending_images);
+                }
+
                 model_.set_session_sampling(sidx, job->sampling);
-                const uint32_t first_tok = model_.prefill(sidx, job->prompt_tokens);
+                const auto suffix = std::span<const uint32_t>(job->prompt_tokens).subspan(best_hit);
+                auto& cache = slot_caches_[sidx];
+                const bool single_token_prompt = job->prompt_tokens.size() == 1;
+                cache.prompt_logits.resize(job->cache_scope && !single_token_prompt ? tok_.vocab_size() : 0);
+                uint32_t first_tok;
+                if (single_token_prompt) {
+                    first_tok = model_.step(sidx, suffix.front());
+                } else if (suffix.empty()) {
+                    first_tok = model_.sample_prefill_logits(sidx, cache.prompt_logits);
+                } else if (!suffix_image_spans.empty()) {
+                    first_tok = model_.prefill_multimodal(sidx, suffix, suffix_image_spans, cache.prompt_logits);
+                } else {
+                    first_tok = model_.prefill(sidx, suffix, cache.prompt_logits);
+                }
+                // Release temporary host vision embeddings immediately after prefill.
+                encoded_embeddings.clear();
+                encoded_embeddings.shrink_to_fit();
+
+                cache.scope = job->cache_scope;
+                cache.tokens = job->prompt_tokens;
+                cache.image_spans = job->cached_image_spans;
+                cache.prompt_size = static_cast<uint32_t>(job->prompt_tokens.size());
+                cache.last_used_seq = ++lru_clock_;
 
                 auto& sl = slots_[sidx];
                 sl.job = job;
                 sl.parser = std::make_unique<g4::Gemma4OutputParser>(tok_, job->started_in_thinking);
                 sl.stop_buf = std::make_unique<StopBuffer>(job->stop_strings);
                 sl.generated = 0;
+                sl.cached_tokens = best_hit;
                 sl.force_close_pending = false;
                 sl.budget_closed = false;
                 sl.saw_tool_call = false;
@@ -600,7 +939,8 @@ private:
                     (void)consume_generated_token(sidx, first_tok);
                 }
             } catch (const std::exception& e) {
-                try { model_.reset(sidx); } catch (...) {}
+                std::vector<PendingImage>().swap(job->pending_images);
+                evict_slot(sidx);
                 slots_[sidx] = ActiveSlot{};
                 StreamEvent ev;
                 ev.done = true;
@@ -621,6 +961,7 @@ private:
             std::vector<g4::DecodeInput> batch;
             std::vector<uint32_t> batch_slots;
             std::vector<bool> is_force_commit;
+            uint32_t reserved_pages_in_batch = 0;
             for (uint32_t i = 0; i < slots_.size(); ++i) {
                 auto& sl = slots_[i];
                 if (!sl.job) continue;
@@ -636,9 +977,16 @@ private:
                     const auto kv = model_.paged_kv_stats();
                     const uint32_t cur_pages = kv.session_pages[i];
                     const uint32_t need_pages = g4::kv_pages_for_tokens(model_.position(i) + 1);
-                    if (need_pages > cur_pages && kv.free_pages == 0) {
-                        finish_slot(i, "length");
-                        continue;
+                    const uint32_t extra = (need_pages > cur_pages) ? (need_pages - cur_pages) : 0;
+                    if (extra > 0) {
+                        while (model_.paged_kv_stats().free_pages < reserved_pages_in_batch + extra) {
+                            if (!evict_one_idle_slot()) break;
+                        }
+                        if (model_.paged_kv_stats().free_pages < reserved_pages_in_batch + extra) {
+                            finish_slot(i, "length");
+                            continue;
+                        }
+                        reserved_pages_in_batch += extra;
                     }
                 }
                 batch.push_back({i, sl.next_token});
@@ -656,6 +1004,9 @@ private:
             try {
                 const auto nexts = model_.step_batch(batch);
                 for (size_t b = 0; b < batch.size(); ++b) {
+                    slot_caches_[batch_slots[b]].tokens.push_back(batch[b].token);
+                }
+                for (size_t b = 0; b < batch.size(); ++b) {
                     const uint32_t sidx = batch_slots[b];
                     if (is_force_commit[b]) {
                         // We just committed the last thinking token; now inject <channel|> into KV
@@ -671,7 +1022,23 @@ private:
                         if (model_.position(sidx) + 1 >= cfg_.model_opts.context) {
                             finish_slot(sidx, "length");
                         } else {
+                            if (cfg_.model_opts.effective_paged_kv()) {
+                                const auto kv = model_.paged_kv_stats();
+                                const uint32_t cur_pages = kv.session_pages[sidx];
+                                const uint32_t need_pages = g4::kv_pages_for_tokens(model_.position(sidx) + 1);
+                                const uint32_t extra = (need_pages > cur_pages) ? (need_pages - cur_pages) : 0;
+                                if (extra > 0) {
+                                    while (model_.paged_kv_stats().free_pages < extra) {
+                                        if (!evict_one_idle_slot()) break;
+                                    }
+                                    if (model_.paged_kv_stats().free_pages < extra) {
+                                        finish_slot(sidx, "length");
+                                        continue;
+                                    }
+                                }
+                            }
                             const uint32_t after_close = model_.step(sidx, static_cast<uint32_t>(id_close_channel_));
+                            slot_caches_[sidx].tokens.push_back(static_cast<uint32_t>(id_close_channel_));
                             (void)consume_generated_token(sidx, after_close);
                         }
                     } else {
@@ -712,7 +1079,8 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
     } guard{fd};
 
     HttpRequest req;
-    if (!read_http_request(fd, req)) return;
+    const size_t max_body = cfg.mmproj_path.empty() ? (32ull << 20) : (128ull << 20);
+    if (!read_http_request(fd, req, max_body)) return;
 
     if (req.method == "OPTIONS") {
         const std::string resp =
@@ -733,9 +1101,26 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         o["model"] = cfg.model_name;
         o["sessions"] = static_cast<int64_t>(cfg.model_opts.sessions);
         o["context"] = static_cast<int64_t>(cfg.model_opts.context);
+        const bool expose_cache_telemetry = cfg.shared_prefix_cache;
+        const std::string pc_mode = !cfg.prefix_cache ? "off"
+            : (cfg.shared_prefix_cache ? "shared" : "auth_isolated");
         o["paged_kv"] = h.kv.enabled;
         o["global_kv_pages"] = static_cast<int64_t>(h.kv.total_pages);
         o["free_pages"] = static_cast<int64_t>(h.kv.free_pages);
+        o["reclaimable_pages"] = static_cast<int64_t>(h.reclaimable_pages);
+        o["vision"] = !cfg.mmproj_path.empty();
+        if (!cfg.mmproj_path.empty()) {
+            o["vision_max_tokens"] = static_cast<int64_t>(cfg.vision_max_tokens);
+        }
+        o["prefix_cache"] = cfg.prefix_cache;
+        o["prefix_cache_mode"] = pc_mode;
+        if (expose_cache_telemetry) {
+            o["cached_slots"] = static_cast<int64_t>(h.cached_slots);
+            o["cached_tokens_resident"] = static_cast<int64_t>(h.cached_tokens_resident);
+            o["cache_hits"] = static_cast<int64_t>(h.cache_hits);
+            o["cache_misses"] = static_cast<int64_t>(h.cache_misses);
+            o["cached_tokens_total"] = static_cast<int64_t>(h.cached_tokens_total);
+        }
         o["active_requests"] = static_cast<int64_t>(h.active);
         o["queued_requests"] = static_cast<int64_t>(h.queued);
         send_json_response(fd, 200, "OK", g4::dump_json(g4::JsonValue(std::move(o))));
@@ -767,8 +1152,11 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
     g4::JsonValue body;
     try {
         body = g4::parse_json(req.body);
+        // Release raw HTTP request body immediately so base64 image payloads are not duplicated in RAM.
+        std::string().swap(req.body);
         if (!body.is_object()) throw std::invalid_argument("request body must be a JSON object");
     } catch (const std::exception& e) {
+        std::string().swap(req.body);
         send_error_json(fd, 400, "Bad Request", e.what());
         return;
     }
@@ -782,6 +1170,8 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
     job->max_tokens = cfg.default_max_tokens;
     job->enable_thinking = cfg.default_thinking;
     job->thinking_budget = cfg.default_thinking_budget;
+
+    job->cache_scope = request_cache_scope(cfg, req, body);
 
     const bool stream = body.find("stream") ? body.find("stream")->as_bool(false) : false;
 
@@ -854,14 +1244,32 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         if (is_chat) {
             const auto* msgs_val = body.find("messages");
             if (!msgs_val) throw std::invalid_argument("missing required field: messages");
-            auto messages = g4::parse_openai_messages(*msgs_val);
+            const bool allow_images = !cfg.mmproj_path.empty();
+            auto messages = g4::parse_openai_messages(
+                *msgs_val, allow_images, cfg.vision_max_tokens, cfg.image_limits, /*allow_local_paths=*/false);
             g4::ChatTemplateOptions copts;
             copts.enable_thinking = job->enable_thinking;
             copts.preserve_thinking = preserve_thinking;
             if (const auto* tools_val = body.find("tools"); tools_val && tools_val->is_array()) {
                 copts.tools = g4::parse_openai_tools(*tools_val);
             }
-            encoded = g4::encode_gemma4_chat(tok, messages, copts);
+            if (allow_images) {
+                auto mm_enc = g4::encode_gemma4_chat_multimodal(tok, messages, copts);
+                encoded = std::move(mm_enc.tokens);
+                job->cached_image_spans.reserve(mm_enc.image_spans.size());
+                job->pending_images.reserve(mm_enc.image_spans.size());
+                for (const auto& sp : mm_enc.image_spans) {
+                    job->cached_image_spans.push_back(g4::CachedImageSpan{
+                        sp.atomic_start(), sp.atomic_end(), sp.content_hash,
+                        sp.soft_token_offset, sp.soft_end()});
+                    PendingImage pi;
+                    pi.span = sp;
+                    pi.encoded_bytes = std::move(messages[sp.message_index].images[sp.image_index].encoded_bytes);
+                    job->pending_images.push_back(std::move(pi));
+                }
+            } else {
+                encoded = g4::encode_gemma4_chat(tok, messages, copts);
+            }
             // If prompt ends right after <|channel>thought\n (tool_response continuation with thinking),
             // parser starts directly in Thinking state.
             if (job->enable_thinking && !messages.empty() && messages.back().role == "tool") {
@@ -877,9 +1285,16 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         job->prompt_tokens.reserve(encoded.size());
         for (auto id : encoded) job->prompt_tokens.push_back(static_cast<uint32_t>(id));
     } catch (const std::exception& e) {
+        body = g4::JsonValue{};
+        req.headers.clear();
         send_error_json(fd, 400, "Bad Request", e.what());
         return;
     }
+
+    // Release parsed JSON tree and headers (including any base64 image strings) BEFORE
+    // blocking on generation so image payloads are never retained in host RAM during decode.
+    body = g4::JsonValue{};
+    req.headers.clear();
 
     const int64_t created = unix_timestamp();
     sched.enqueue(job);
@@ -942,6 +1357,9 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     usage["prompt_tokens"] = static_cast<int64_t>(ev.prompt_tokens);
                     usage["completion_tokens"] = static_cast<int64_t>(ev.completion_tokens);
                     usage["total_tokens"] = static_cast<int64_t>(ev.prompt_tokens + ev.completion_tokens);
+                    g4::JsonValue::Object prompt_details;
+                    prompt_details["cached_tokens"] = static_cast<int64_t>(ev.cached_tokens);
+                    usage["prompt_tokens_details"] = std::move(prompt_details);
                     g4::JsonValue::Object chunk;
                     chunk["id"] = job->id;
                     chunk["object"] = "chat.completion.chunk";
@@ -1010,6 +1428,9 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
     usage["prompt_tokens"] = static_cast<int64_t>(final_ev.prompt_tokens);
     usage["completion_tokens"] = static_cast<int64_t>(final_ev.completion_tokens);
     usage["total_tokens"] = static_cast<int64_t>(final_ev.prompt_tokens + final_ev.completion_tokens);
+    g4::JsonValue::Object prompt_details;
+    prompt_details["cached_tokens"] = static_cast<int64_t>(final_ev.cached_tokens);
+    usage["prompt_tokens_details"] = std::move(prompt_details);
 
     if (is_chat) {
         g4::JsonValue::Object msg;
@@ -1074,8 +1495,12 @@ void print_help() {
         << "  --min-p F                    Default min-p (default: 0.0)\n"
         << "  --repeat-penalty F           Default repeat penalty (default: 1.0)\n"
         << "  --max-tokens N               Default max_tokens if omitted by client (default: 32768)\n"
+        << "  --prefix-cache | --no-prefix-cache  Reuse warm idle-slot KV prefixes across requests (default: on)\n"
+        << "  --shared-prefix-cache        Allow anonymous prefix sharing (trusted clients only)\n"
         << "  --no-decode-graph            Disable HIP decode graph capture\n"
-        << "  --prefill-chunk N            WMMA prefill chunk size (default: 1024)\n";
+        << "  --prefill-chunk N            WMMA prefill chunk size (default: 1024)\n"
+        << "  --mmproj PATH                Opt-in Gemma 4 vision projector GGUF (omitted = text-only, +0 B VRAM)\n"
+        << "  --vision-max-tokens N        Vision soft token budget: 70|140|280|560|1120 (default: 280)\n";
 }
 
 } // namespace
@@ -1111,7 +1536,13 @@ int main(int argc, char** argv) {
             };
             if (a == "--help" || a == "-h") { print_help(); return 0; }
             else if (a == "--model" || a == "-m") cfg.model_path = value();
-            else if (a == "--model-name") cfg.model_name = value();
+            else if (a == "--mmproj") cfg.mmproj_path = value();
+            else if (a == "--vision-max-tokens") {
+                cfg.vision_max_tokens = parse_u32(value());
+                if (!g4::is_valid_vision_max_tokens(cfg.vision_max_tokens)) {
+                    throw std::invalid_argument("--vision-max-tokens must be one of 70, 140, 280, 560, 1120");
+                }
+            } else if (a == "--model-name") cfg.model_name = value();
             else if (a == "--host") cfg.host = value();
             else if (a == "--port") {
                 const uint32_t p = parse_u32(value());
@@ -1160,6 +1591,9 @@ int main(int argc, char** argv) {
             else if (a == "--repeat-last-n") cfg.model_opts.sampling.repeat_last_n = parse_u32(value());
             else if (a == "--seed") cfg.model_opts.sampling.seed = parse_u64(value());
             else if (a == "--max-tokens") cfg.default_max_tokens = parse_u32(value());
+            else if (a == "--prefix-cache") cfg.prefix_cache = true;
+            else if (a == "--no-prefix-cache") cfg.prefix_cache = false;
+            else if (a == "--shared-prefix-cache") { cfg.prefix_cache = true; cfg.shared_prefix_cache = true; }
             else if (a == "--prefill-chunk") cfg.model_opts.prefill_chunk = parse_u32(value());
             else if (a == "--no-decode-graph") cfg.model_opts.decode_graph = false;
             else if (a == "--decode-graph") cfg.model_opts.decode_graph = true;
@@ -1186,6 +1620,25 @@ int main(int argc, char** argv) {
         if (cfg.model_name.empty()) cfg.model_name = basename_of(cfg.model_path);
 
         auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);
+
+        // Opt-in vision encoder: validate projector width BEFORE GPU upload, and load BEFORE
+        // auto paged-KV sizing so hipMemGetInfo reflects exact remaining VRAM after vision
+        // weights + static scratch arena (and unmap mmproj immediately).
+        std::unique_ptr<g4::VisionEncoder> vision;
+        if (!cfg.mmproj_path.empty()) {
+            cfg.model_opts.vision_max_tokens = cfg.vision_max_tokens;
+            g4::VisionOptions vopts;
+            vopts.max_soft_tokens = cfg.vision_max_tokens;
+            const auto vplan = g4::inspect_vision(std::filesystem::path(cfg.mmproj_path), vopts);
+            if (const auto emb_len = reader->get_uint("gemma4.embedding_length");
+                emb_len && *emb_len != vplan.projection_dim) {
+                throw std::invalid_argument(
+                    "mmproj projection_dim (" + std::to_string(vplan.projection_dim) +
+                    ") does not match model embedding_length (" + std::to_string(*emb_len) + ")");
+            }
+            vision = std::make_unique<g4::VisionEncoder>(std::filesystem::path(cfg.mmproj_path), vopts);
+        }
+
         if (cfg.kv_pool_auto) {
             size_t free_bytes = 0, total_bytes = 0;
             const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
@@ -1199,6 +1652,11 @@ int main(int argc, char** argv) {
         // Release the GGUF file mapping immediately after Tokenizer and Model
         // construction so mapped pages do not remain pinned in host RAM.
         reader.reset();
+        if (vision && vision->inspection().projection_dim != model.hidden_dim()) {
+            throw std::invalid_argument(
+                "mmproj projection_dim (" + std::to_string(vision->inspection().projection_dim) +
+                ") does not match model hidden_dim (" + std::to_string(model.hidden_dim()) + ")");
+        }
         const auto plan = model.inspection();
         const auto kv_stats = model.paged_kv_stats();
 
@@ -1210,8 +1668,19 @@ int main(int argc, char** argv) {
                   << " paged_kv=" << (kv_stats.enabled ? "true" : "false")
                   << " pages=" << kv_stats.total_pages
                   << " required_mib=" << (plan.total_bytes() >> 20)
+                  << " second_lane_mib=" << (plan.second_lane_bytes >> 20)
+                  << " prefix_cache=" << (cfg.prefix_cache ? "on" : "off")
                   << " thinking=" << (cfg.default_thinking ? "on" : "off")
-                  << " thinking_budget=" << cfg.default_thinking_budget << "\n";
+                  << " thinking_budget=" << cfg.default_thinking_budget;
+        if (vision) {
+            const auto& vplan = vision->inspection();
+            std::cerr << " vision=on vision_max_tokens=" << cfg.vision_max_tokens
+                      << " vision_weight_mib=" << (vplan.weight_bytes >> 20)
+                      << " vision_scratch_mib=" << (vplan.scratch_bytes >> 20);
+        } else {
+            std::cerr << " vision=off";
+        }
+        std::cerr << "\n";
 
 #ifdef _WIN32
         WSADATA wsa{};
@@ -1247,7 +1716,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("listen() failed");
         }
 
-        EngineScheduler scheduler(model, tokenizer, cfg);
+        EngineScheduler scheduler(model, tokenizer, cfg, vision.get());
         std::cerr << "failnot-server listening on http://" << cfg.host << ":" << cfg.port
                   << " (OpenAI API: /v1/chat/completions, /v1/completions, /v1/models, /health)\n"
                   << std::flush;

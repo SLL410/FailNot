@@ -1,0 +1,604 @@
+#include "g4/image.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+
+// Vendored stb_image.h v2.32 (dual MIT / Public Domain, third_party/stb/PROVENANCE.md).
+// Restricted strictly to in-memory PNG, JPEG, and BMP decoding with no stdio I/O.
+#define STBI_NO_STDIO
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_BMP
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wtype-limits"
+#endif
+#include "stb_image.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+namespace g4 {
+namespace {
+
+// Standard FIPS 180-4 SHA-256 (self-contained, zero external dependencies).
+class Sha256 {
+public:
+    void update(const uint8_t* data, size_t len) noexcept {
+        total_bytes_ += len;
+        size_t i = 0;
+        if (buf_len_ > 0) {
+            const size_t take = std::min(len, 64 - buf_len_);
+            std::memcpy(buf_ + buf_len_, data, take);
+            buf_len_ += take;
+            i += take;
+            if (buf_len_ == 64) {
+                compress(buf_);
+                buf_len_ = 0;
+            }
+        }
+        while (i + 64 <= len) {
+            compress(data + i);
+            i += 64;
+        }
+        if (i < len) {
+            buf_len_ = len - i;
+            std::memcpy(buf_, data + i, buf_len_);
+        }
+    }
+
+    std::array<uint8_t, 32> finalize() noexcept {
+        const uint64_t total_bits = total_bytes_ * 8ull;
+        buf_[buf_len_++] = 0x80;
+        if (buf_len_ > 56) {
+            std::memset(buf_ + buf_len_, 0, 64 - buf_len_);
+            compress(buf_);
+            buf_len_ = 0;
+        }
+        std::memset(buf_ + buf_len_, 0, 56 - buf_len_);
+        for (int i = 0; i < 8; ++i) {
+            buf_[56 + i] = static_cast<uint8_t>((total_bits >> (56 - 8 * i)) & 0xffu);
+        }
+        compress(buf_);
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[4 * i + 0] = static_cast<uint8_t>((h_[i] >> 24) & 0xffu);
+            out[4 * i + 1] = static_cast<uint8_t>((h_[i] >> 16) & 0xffu);
+            out[4 * i + 2] = static_cast<uint8_t>((h_[i] >> 8) & 0xffu);
+            out[4 * i + 3] = static_cast<uint8_t>(h_[i] & 0xffu);
+        }
+        return out;
+    }
+
+private:
+    static inline uint32_t rotr(uint32_t x, uint32_t n) noexcept {
+        return (x >> n) | (x << (32u - n));
+    }
+
+    void compress(const uint8_t block[64]) noexcept {
+        static constexpr uint32_t k[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (uint32_t(block[4 * i + 0]) << 24) |
+                   (uint32_t(block[4 * i + 1]) << 16) |
+                   (uint32_t(block[4 * i + 2]) << 8) |
+                   uint32_t(block[4 * i + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
+        uint32_t e = h_[4], f = h_[5], g = h_[6], h = h_[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + S1 + ch + k[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
+        h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
+    }
+
+    uint32_t h_[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t buf_[64]{};
+    size_t buf_len_ = 0;
+    uint64_t total_bytes_ = 0;
+};
+
+std::string to_lower_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+int base64_value(unsigned char c) noexcept {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+std::vector<uint8_t> decode_base64(std::string_view b64, size_t max_decoded_bytes) {
+    std::vector<uint8_t> out;
+    // Upper bound on decoded size before whitespace stripping.
+    const size_t est = (b64.size() / 4) * 3 + 3;
+    out.reserve(std::min(est, max_decoded_bytes));
+
+    uint32_t buf = 0;
+    int bits = 0;
+    bool seen_pad = false;
+    for (unsigned char c : b64) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') {
+            seen_pad = true;
+            continue;
+        }
+        if (seen_pad) throw std::invalid_argument("image: invalid base64 data after padding");
+        const int v = base64_value(c);
+        if (v < 0) throw std::invalid_argument("image: invalid base64 character in data URL");
+        buf = (buf << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out.size() >= max_decoded_bytes) {
+                throw std::invalid_argument("image: decoded image exceeds size limit");
+            }
+            out.push_back(static_cast<uint8_t>((buf >> bits) & 0xffu));
+        }
+    }
+    if (out.empty()) throw std::invalid_argument("image: empty base64 payload");
+    return out;
+}
+
+// Catmull-Rom / Keys bicubic kernel (a = -0.5, matches Pillow Image.Resampling.BICUBIC).
+inline double bicubic_weight(double x) noexcept {
+    x = std::fabs(x);
+    constexpr double a = -0.5;
+    if (x < 1.0) {
+        return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    }
+    if (x < 2.0) {
+        return (((x - 5.0) * x + 8.0) * x - 4.0) * a;
+    }
+    return 0.0;
+}
+
+inline double bilinear_weight(double x) noexcept {
+    x = std::fabs(x);
+    return x < 1.0 ? (1.0 - x) : 0.0;
+}
+
+inline uint8_t clip_u8(int32_t v) noexcept {
+    if (v <= 0) return 0;
+    if (v >= 255) return 255;
+    return static_cast<uint8_t>(v);
+}
+
+// Separable antialiased resampler matching Pillow Image.resize (BICUBIC / BILINEAR)
+// to 0-LSB uint8 parity: double-precision filter weights quantized to 22-bit fixed-point
+// with rounded uint8 clamping between horizontal and vertical passes.
+std::vector<uint8_t> resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t src_h,
+                                   uint32_t dst_w, uint32_t dst_h, bool bicubic) {
+    if (src_w == dst_w && src_h == dst_h) {
+        return std::vector<uint8_t>(src, src + size_t(dst_w) * dst_h * 3);
+    }
+
+    constexpr int kPrecisionBits = 22; // 32 - 8 (uint8 pixel) - 2 (headroom)
+    constexpr int32_t kHalfBit = 1 << (kPrecisionBits - 1);
+    constexpr double kFixedScale = static_cast<double>(1 << kPrecisionBits);
+
+    auto build_taps = [](uint32_t in_n, uint32_t out_n, bool use_bicubic,
+                         std::vector<int>& bounds, std::vector<int32_t>& weights) {
+        const double scale = static_cast<double>(in_n) / static_cast<double>(out_n);
+        const double filter_scale = std::max(1.0, scale);
+        const double support = (use_bicubic ? 2.0 : 1.0) * filter_scale;
+        const int max_taps = static_cast<int>(std::ceil(support)) * 2 + 1;
+        bounds.resize(size_t(out_n) * 2);
+        weights.assign(size_t(out_n) * max_taps, 0);
+        std::vector<double> row_d(static_cast<size_t>(max_taps), 0.0);
+
+        const double inv_fs = 1.0 / filter_scale;
+        for (uint32_t o = 0; o < out_n; ++o) {
+            const double center = (static_cast<double>(o) + 0.5) * scale;
+            int x0 = static_cast<int>(center - support + 0.5);
+            if (x0 < 0) x0 = 0;
+            int x1 = static_cast<int>(center + support + 0.5);
+            if (x1 > static_cast<int>(in_n)) x1 = static_cast<int>(in_n);
+            int count = x1 - x0;
+            if (count > max_taps) count = max_taps;
+            if (count < 0) count = 0;
+            bounds[2 * o + 0] = x0;
+            bounds[2 * o + 1] = count;
+
+            double sum = 0.0;
+            for (int k = 0; k < count; ++k) {
+                const double d = ((static_cast<double>(x0 + k) + 0.5) - center) * inv_fs;
+                const double w = use_bicubic ? bicubic_weight(d) : bilinear_weight(d);
+                row_d[k] = w;
+                sum += w;
+            }
+            int32_t* wrow = &weights[size_t(o) * max_taps];
+            if (sum != 0.0) {
+                const double inv_sum = 1.0 / sum;
+                for (int k = 0; k < count; ++k) {
+                    const double norm_w = row_d[k] * inv_sum;
+                    wrow[k] = norm_w >= 0.0
+                        ? static_cast<int32_t>(std::floor(0.5 + norm_w * kFixedScale))
+                        : static_cast<int32_t>(std::ceil(-0.5 + norm_w * kFixedScale));
+                }
+            } else if (count > 0) {
+                wrow[0] = 1 << kPrecisionBits;
+            }
+        }
+        return max_taps;
+    };
+
+    // Pass 1: horizontal resize [src_h, src_w, 3] -> [src_h, dst_w, 3] (uint8)
+    std::vector<int> h_bounds;
+    std::vector<int32_t> h_weights;
+    const int h_max_taps = build_taps(src_w, dst_w, bicubic, h_bounds, h_weights);
+
+    std::vector<uint8_t> tmp(size_t(src_h) * dst_w * 3);
+    for (uint32_t y = 0; y < src_h; ++y) {
+        const uint8_t* srow = src + size_t(y) * src_w * 3;
+        uint8_t* drow = tmp.data() + size_t(y) * dst_w * 3;
+        for (uint32_t x = 0; x < dst_w; ++x) {
+            const int x0 = h_bounds[2 * x + 0];
+            const int cnt = h_bounds[2 * x + 1];
+            const int32_t* wrow = &h_weights[size_t(x) * h_max_taps];
+            int32_t r = kHalfBit, g = kHalfBit, b = kHalfBit;
+            for (int k = 0; k < cnt; ++k) {
+                const int32_t w = wrow[k];
+                const uint8_t* p = srow + size_t(x0 + k) * 3;
+                r += static_cast<int32_t>(p[0]) * w;
+                g += static_cast<int32_t>(p[1]) * w;
+                b += static_cast<int32_t>(p[2]) * w;
+            }
+            drow[3 * x + 0] = clip_u8(r >> kPrecisionBits);
+            drow[3 * x + 1] = clip_u8(g >> kPrecisionBits);
+            drow[3 * x + 2] = clip_u8(b >> kPrecisionBits);
+        }
+    }
+
+    // Pass 2: vertical resize [src_h, dst_w, 3] -> [dst_h, dst_w, 3] (uint8)
+    std::vector<int> v_bounds;
+    std::vector<int32_t> v_weights;
+    const int v_max_taps = build_taps(src_h, dst_h, bicubic, v_bounds, v_weights);
+
+    std::vector<uint8_t> out(size_t(dst_h) * dst_w * 3);
+    std::vector<int32_t> acc(size_t(dst_w) * 3);
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        const int y0 = v_bounds[2 * y + 0];
+        const int cnt = v_bounds[2 * y + 1];
+        const int32_t* wrow = &v_weights[size_t(y) * v_max_taps];
+        std::fill(acc.begin(), acc.end(), kHalfBit);
+        for (int k = 0; k < cnt; ++k) {
+            const int32_t w = wrow[k];
+            const uint8_t* srow = tmp.data() + size_t(y0 + k) * dst_w * 3;
+            for (size_t i = 0; i < acc.size(); ++i) {
+                acc[i] += static_cast<int32_t>(srow[i]) * w;
+            }
+        }
+        uint8_t* drow = out.data() + size_t(y) * dst_w * 3;
+        for (size_t i = 0; i < acc.size(); ++i) {
+            drow[i] = clip_u8(acc[i] >> kPrecisionBits);
+        }
+    }
+    return out;
+}
+
+PreprocessedImage patchify_resized_u8(const std::vector<uint8_t>& resized,
+                                      const ImageGeometry& geom,
+                                      const ImageHash& hash,
+                                      const ImagePreprocessOptions& opts) {
+    const uint32_t P = opts.patch_size;
+    const uint32_t plane_elems = P * P;
+    const uint32_t patch_dim = 3 * plane_elems;
+    PreprocessedImage out;
+    out.geometry = geom;
+    out.content_hash = hash;
+    out.patch_size = P;
+    out.patches.resize(size_t(geom.patch_count) * patch_dim);
+    out.pos_x.resize(geom.patch_count);
+    out.pos_y.resize(geom.patch_count);
+
+    const float inv_std[3] = {
+        1.0f / opts.std_dev[0],
+        1.0f / opts.std_dev[1],
+        1.0f / opts.std_dev[2]
+    };
+
+    size_t patch_idx = 0;
+    for (uint32_t gy = 0; gy < geom.grid_h; ++gy) {
+        for (uint32_t gx = 0; gx < geom.grid_w; ++gx) {
+            out.pos_x[patch_idx] = static_cast<int32_t>(gx);
+            out.pos_y[patch_idx] = static_cast<int32_t>(gy);
+            float* dst_r = out.patches.data() + patch_idx * patch_dim;
+            float* dst_g = dst_r + plane_elems;
+            float* dst_b = dst_g + plane_elems;
+            for (uint32_t py = 0; py < P; ++py) {
+                const uint32_t img_y = gy * P + py;
+                const uint8_t* src_row = resized.data() + (size_t(img_y) * geom.resized_width + gx * P) * 3;
+                const size_t row_off = size_t(py) * P;
+                for (uint32_t px = 0; px < P; ++px) {
+                    const float r0 = (static_cast<float>(src_row[3 * px + 0]) * opts.rescale_factor - opts.mean[0]) * inv_std[0];
+                    const float g0 = (static_cast<float>(src_row[3 * px + 1]) * opts.rescale_factor - opts.mean[1]) * inv_std[1];
+                    const float b0 = (static_cast<float>(src_row[3 * px + 2]) * opts.rescale_factor - opts.mean[2]) * inv_std[2];
+                    // Gemma 4 patch pixel range: 2.0 * v - 1.0 maps [0, 1] -> [-1, 1].
+                    dst_r[row_off + px] = 2.0f * r0 - 1.0f;
+                    dst_g[row_off + px] = 2.0f * g0 - 1.0f;
+                    dst_b[row_off + px] = 2.0f * b0 - 1.0f;
+                }
+            }
+            ++patch_idx;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::string ImageHash::to_hex() const {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(32, '0');
+    uint64_t a = hi, b = lo;
+    for (int i = 0; i < 16; ++i) {
+        out[15 - i] = kHex[a & 0xfu];
+        a >>= 4;
+        out[31 - i] = kHex[b & 0xfu];
+        b >>= 4;
+    }
+    return out;
+}
+
+bool is_valid_vision_max_tokens(uint32_t n) noexcept {
+    return n == 70 || n == 140 || n == 280 || n == 560 || n == 1120;
+}
+
+ImageHash compute_image_hash(std::span<const uint8_t> bytes) noexcept {
+    Sha256 h;
+    if (!bytes.empty()) h.update(bytes.data(), bytes.size());
+    const auto digest = h.finalize();
+    ImageHash res;
+    for (int i = 0; i < 8; ++i) {
+        res.hi = (res.hi << 8) | digest[i];
+        res.lo = (res.lo << 8) | digest[8 + i];
+    }
+    return res;
+}
+
+std::vector<uint8_t> decode_data_url_image(std::string_view url, const ImageLimits& limits) {
+    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+        throw std::invalid_argument("image: remote HTTP/HTTPS image URLs are not supported; pass a base64 data:image/... URL");
+    }
+    constexpr std::string_view kPrefix = "data:";
+    if (url.rfind(kPrefix, 0) != 0) {
+        throw std::invalid_argument("image: expected data:image/...;base64,... URL");
+    }
+    const size_t comma = url.find(',');
+    if (comma == std::string_view::npos) {
+        throw std::invalid_argument("image: malformed data URL (missing comma)");
+    }
+    const std::string header = to_lower_ascii(url.substr(kPrefix.size(), comma - kPrefix.size()));
+    const size_t semi = header.find(';');
+    if (semi == std::string::npos) {
+        throw std::invalid_argument("image: data URL must specify ;base64 encoding");
+    }
+    const std::string mime = header.substr(0, semi);
+    const std::string params = header.substr(semi + 1);
+    if (params.find("base64") == std::string::npos) {
+        throw std::invalid_argument("image: data URL must use base64 encoding");
+    }
+    if (mime != "image/png" && mime != "image/jpeg" && mime != "image/jpg" &&
+        mime != "image/bmp" && mime != "image/x-ms-bmp") {
+        throw std::invalid_argument("image: unsupported MIME type (only PNG, JPEG, BMP are supported): " + mime);
+    }
+    const std::string_view payload = url.substr(comma + 1);
+    // Quick upper-bound check before allocating.
+    if (payload.size() > (limits.max_encoded_bytes / 3 + 4) * 4 + 65536) {
+        throw std::invalid_argument("image: base64 payload exceeds encoded image size limit");
+    }
+    return decode_base64(payload, limits.max_encoded_bytes);
+}
+
+std::vector<uint8_t> load_image_file_bytes(const std::string& path, const ImageLimits& limits) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) throw std::runtime_error("image: cannot open file: " + path);
+    const std::streamoff sz = in.tellg();
+    if (sz <= 0) throw std::runtime_error("image: empty or unreadable file: " + path);
+    if (static_cast<uint64_t>(sz) > limits.max_encoded_bytes) {
+        throw std::invalid_argument("image: file exceeds encoded image size limit: " + path);
+    }
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) {
+        throw std::runtime_error("image: failed reading file: " + path);
+    }
+    return buf;
+}
+
+ImageInfo probe_image_bytes(std::span<const uint8_t> encoded_bytes, const ImageLimits& limits) {
+    if (encoded_bytes.empty()) {
+        throw std::invalid_argument("image: empty image buffer");
+    }
+    if (encoded_bytes.size() > limits.max_encoded_bytes ||
+        encoded_bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("image: encoded image exceeds size limit");
+    }
+    int w = 0, h = 0, comp = 0;
+    if (!stbi_info_from_memory(encoded_bytes.data(), static_cast<int>(encoded_bytes.size()), &w, &h, &comp)) {
+        const char* reason = stbi_failure_reason();
+        throw std::invalid_argument(std::string("image: unsupported or corrupt PNG/JPEG/BMP header: ") +
+                                    (reason ? reason : "unknown error"));
+    }
+    if (w <= 0 || h <= 0) {
+        throw std::invalid_argument("image: invalid zero/negative image dimensions");
+    }
+    if (static_cast<uint32_t>(w) > limits.max_dimension || static_cast<uint32_t>(h) > limits.max_dimension) {
+        throw std::invalid_argument("image: image dimension exceeds safety cap");
+    }
+    if (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > limits.max_pixels) {
+        throw std::invalid_argument("image: image pixel count exceeds safety cap");
+    }
+    ImageInfo info;
+    info.width = static_cast<uint32_t>(w);
+    info.height = static_cast<uint32_t>(h);
+    info.channels = static_cast<uint32_t>(comp);
+    info.content_hash = compute_image_hash(encoded_bytes);
+    return info;
+}
+
+ImageGeometry compute_gemma4_image_geometry(uint32_t width, uint32_t height,
+                                            uint32_t max_soft_tokens,
+                                            uint32_t patch_size,
+                                            uint32_t pooling_kernel) {
+    if (width == 0 || height == 0) {
+        throw std::invalid_argument("image: width and height must be positive");
+    }
+    if (!is_valid_vision_max_tokens(max_soft_tokens)) {
+        throw std::invalid_argument("image: vision_max_tokens must be one of 70, 140, 280, 560, 1120");
+    }
+    if (patch_size == 0 || pooling_kernel == 0) {
+        throw std::invalid_argument("image: invalid patch_size or pooling_kernel");
+    }
+
+    // Exact HuggingFace Gemma 4 get_aspect_ratio_preserving_size(H, W):
+    // Both target height and width must be divisible by side_mult = patch_size * pooling_kernel (48).
+    // Maximum raw patches = max_soft_tokens * pooling_kernel^2 (e.g. 280 * 9 = 2520).
+    const uint32_t side_mult = patch_size * pooling_kernel;
+    const uint64_t max_patches = uint64_t(max_soft_tokens) * pooling_kernel * pooling_kernel;
+    const double target_px = static_cast<double>(max_patches) * double(patch_size) * double(patch_size);
+    const double orig_px = static_cast<double>(width) * static_cast<double>(height);
+    const double factor = std::sqrt(target_px / orig_px);
+
+    const double ideal_h = static_cast<double>(height) * factor;
+    const double ideal_w = static_cast<double>(width) * factor;
+
+    uint32_t target_h = static_cast<uint32_t>(std::floor(ideal_h / side_mult)) * side_mult;
+    uint32_t target_w = static_cast<uint32_t>(std::floor(ideal_w / side_mult)) * side_mult;
+
+    // Exact HF extreme-aspect-ratio rule:
+    if (target_h == 0 && target_w == 0) {
+        throw std::invalid_argument("image: aspect ratio cannot be resized to a valid Gemma 4 grid");
+    }
+    const uint32_t max_side = max_soft_tokens * side_mult;
+    if (target_h == 0) {
+        target_h = side_mult;
+        const uint32_t ratio = std::max<uint32_t>(1u, width / height);
+        target_w = std::min<uint32_t>(ratio * side_mult, max_side);
+    } else if (target_w == 0) {
+        target_w = side_mult;
+        const uint32_t ratio = std::max<uint32_t>(1u, height / width);
+        target_h = std::min<uint32_t>(ratio * side_mult, max_side);
+    }
+
+    // Defensive cap: ensure soft_token_count <= max_soft_tokens.
+    uint32_t units_h = target_h / side_mult;
+    uint32_t units_w = target_w / side_mult;
+    while (uint64_t(units_h) * uint64_t(units_w) > max_soft_tokens) {
+        if (units_h >= units_w && units_h > 1) --units_h;
+        else if (units_w > 1) --units_w;
+        else break;
+    }
+    target_h = units_h * side_mult;
+    target_w = units_w * side_mult;
+
+    ImageGeometry geom;
+    geom.orig_width = width;
+    geom.orig_height = height;
+    geom.resized_width = target_w;
+    geom.resized_height = target_h;
+    geom.grid_w = target_w / patch_size;
+    geom.grid_h = target_h / patch_size;
+    geom.patch_count = geom.grid_w * geom.grid_h;
+    geom.soft_token_count = units_w * units_h;
+    return geom;
+}
+
+PreprocessedImage preprocess_gemma4_image(std::span<const uint8_t> encoded_bytes,
+                                          const ImagePreprocessOptions& opts,
+                                          const ImageLimits& limits) {
+    // Enforce header caps & compute content hash BEFORE allocating any pixel buffer.
+    const ImageInfo info = probe_image_bytes(encoded_bytes, limits);
+    const ImageGeometry geom = compute_gemma4_image_geometry(
+        info.width, info.height, opts.max_soft_tokens, opts.patch_size, opts.pooling_kernel);
+
+    struct StbiDeleter {
+        void operator()(stbi_uc* p) const noexcept {
+            if (p) stbi_image_free(p);
+        }
+    };
+    int w = 0, h = 0, comp = 0;
+    std::unique_ptr<stbi_uc, StbiDeleter> pixels(
+        stbi_load_from_memory(encoded_bytes.data(), static_cast<int>(encoded_bytes.size()), &w, &h, &comp, 3));
+    if (!pixels || w <= 0 || h <= 0) {
+        const char* reason = stbi_failure_reason();
+        throw std::invalid_argument(std::string("image: failed to decode PNG/JPEG/BMP: ") +
+                                    (reason ? reason : "unknown error"));
+    }
+
+    // Resize to Gemma 4 target dimensions, then immediately free the raw decoded RGB pixel buffer!
+    std::vector<uint8_t> resized = resize_rgb_u8(
+        pixels.get(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+        geom.resized_width, geom.resized_height, opts.bicubic);
+    pixels.reset(); // Release CPU pixel buffer immediately.
+
+    PreprocessedImage out = patchify_resized_u8(resized, geom, info.content_hash, opts);
+    return out;
+}
+
+PreprocessedImage preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
+                                        uint32_t width, uint32_t height,
+                                        const ImagePreprocessOptions& opts,
+                                        const ImageLimits& limits) {
+    if (width == 0 || height == 0 || width > limits.max_dimension || height > limits.max_dimension ||
+        uint64_t(width) * uint64_t(height) > limits.max_pixels) {
+        throw std::invalid_argument("image: synthetic RGB dimensions out of bounds");
+    }
+    const size_t expected = size_t(width) * height * 3;
+    if (rgb_pixels.size() != expected) {
+        throw std::invalid_argument("image: RGB buffer size mismatch");
+    }
+    const ImageHash hash = compute_image_hash(rgb_pixels);
+    const ImageGeometry geom = compute_gemma4_image_geometry(
+        width, height, opts.max_soft_tokens, opts.patch_size, opts.pooling_kernel);
+    std::vector<uint8_t> resized = resize_rgb_u8(
+        rgb_pixels.data(), width, height, geom.resized_width, geom.resized_height, opts.bicubic);
+    return patchify_resized_u8(resized, geom, hash, opts);
+}
+
+} // namespace g4

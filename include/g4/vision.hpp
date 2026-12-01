@@ -1,0 +1,220 @@
+#pragma once
+
+#include "g4/gguf.hpp"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <hip/hip_runtime.h>
+#include <memory>
+#include <vector>
+
+namespace g4 {
+
+// Returns true iff max_soft_tokens is one of the official Gemma 4 vision token budgets:
+// 70, 140, 280, 560, or 1120.
+inline constexpr bool is_valid_vision_tier(uint32_t max_soft_tokens) noexcept {
+    return max_soft_tokens == 70 || max_soft_tokens == 140 || max_soft_tokens == 280 ||
+           max_soft_tokens == 560 || max_soft_tokens == 1120;
+}
+
+struct VisionOptions {
+    uint32_t max_soft_tokens = 280; // Supported tiers: 70, 140, 280, 560, 1120.
+    // Internal test hook: allows non-standard max_soft_tokens when testing small synthetic models.
+    bool allow_custom_tier = false;
+};
+
+struct VisionConfig {
+    uint32_t hidden_size = 1152;
+    uint32_t intermediate_size = 4304;
+    uint32_t num_layers = 27;
+    uint32_t num_heads = 16;
+    uint32_t head_dim = 72;
+    uint32_t patch_size = 16;
+    uint32_t pooling_kernel_size = 3;
+    uint32_t projection_dim = 2816;
+    uint32_t position_embedding_size = 10240;
+    float norm_eps = 1e-6f;
+    float rope_theta = 100.0f;
+    std::array<float, 3> image_mean = {0.0f, 0.0f, 0.0f};
+    std::array<float, 3> image_std = {1.0f, 1.0f, 1.0f};
+    bool has_std_bias_scale = false;
+};
+
+struct VisionInspection {
+    uint64_t weight_bytes = 0;  // Single static GPU weight arena (all mmproj tensors).
+    uint64_t scratch_bytes = 0; // Single static GPU scratch arena sized for max_soft_tokens.
+    uint64_t total_bytes() const noexcept { return weight_bytes + scratch_bytes; }
+    uint32_t max_soft_tokens = 0;
+    uint32_t max_patches = 0;
+    uint32_t projection_dim = 0;
+    VisionConfig config{};
+};
+
+// Patchified image input for VisionEncoder::encode_image().
+// Host pointers must remain valid until encode_image() returns (or stream synchronizes
+// when out_is_device == true).
+struct PatchInput {
+    // Host FP32 [patch_count, 3 * patch_size * patch_size] in CHW-per-patch order
+    // (R plane 0..255, G plane 256..511, B plane 512..767 for patch_size=16),
+    // normalized to [-1, 1] matching GGUF v.patch_embd.weight [16, 16, 3, 1152].
+    const float* patches = nullptr;
+    // Optional integer 2D coordinates [patch_count] in [0, position_embedding_size).
+    // If null, computed as row-major pos_x[i] = i % grid_w, pos_y[i] = i / grid_w.
+    const int32_t* pos_x = nullptr;
+    const int32_t* pos_y = nullptr;
+    uint32_t grid_w = 0;      // Patch columns (must be positive and divisible by pooling_kernel_size).
+    uint32_t grid_h = 0;      // Patch rows (must be positive and divisible by pooling_kernel_size).
+    uint32_t patch_count = 0; // Must equal grid_w * grid_h and <= max_patches.
+};
+
+// Inspects a Gemma 4 mmproj GGUF without allocating any GPU memory.
+VisionInspection inspect_vision(const GgufReader& gguf, const VisionOptions& options = {});
+VisionInspection inspect_vision(const std::filesystem::path& mmproj_path,
+                                const VisionOptions& options = {});
+
+// Native HIP Gemma 4 vision encoder (27-layer ViT + 3x3 spatial pooling + projector).
+// Allocates all weights and a single static scratch arena at construction; ZERO hipMalloc/hipFree
+// occur during encode_image(). Construction uploads all required tensors to GPU and retains
+// zero pointers into GgufReader (the path constructor opens GgufReader locally and immediately
+// unmaps it before returning).
+// Callers must serialize encode_image() calls on a shared VisionEncoder instance.
+class VisionEncoder {
+public:
+    explicit VisionEncoder(const GgufReader& gguf, VisionOptions options = {});
+    explicit VisionEncoder(const std::filesystem::path& mmproj_path, VisionOptions options = {});
+    ~VisionEncoder();
+    VisionEncoder(VisionEncoder&&) noexcept;
+    VisionEncoder& operator=(VisionEncoder&&) noexcept;
+    VisionEncoder(const VisionEncoder&) = delete;
+    VisionEncoder& operator=(const VisionEncoder&) = delete;
+
+    const VisionInspection& inspection() const noexcept;
+    const VisionConfig& config() const noexcept;
+
+    // Encodes one patchified image into [N_soft, projection_dim] FP32 embeddings, where
+    // N_soft = (grid_w / pooling_kernel_size) * (grid_h / pooling_kernel_size).
+    // If out_is_device == false, writes to host buffer out_embeddings and synchronizes stream.
+    // If out_is_device == true, writes asynchronously to device buffer out_embeddings on stream.
+    // Returns N_soft.
+    uint32_t encode_image(const PatchInput& input,
+                          hipStream_t stream,
+                          float* out_embeddings,
+                          bool out_is_device = false);
+
+    // Convenience overload returning host FP32 embeddings [N_soft * projection_dim].
+    std::vector<float> encode_image_host(const PatchInput& input, hipStream_t stream = nullptr);
+
+    // Diagnostic counter of device allocations performed inside encode_image() (always 0).
+    uint64_t encode_alloc_count() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Low-level native HIP vision kernels (gfx1100 wave32, zero dynamic allocation).
+// Exposed for VisionEncoder orchestration and direct CPU-vs-GPU numerical parity testing.
+namespace vision_gpu {
+
+void add_pos_embed_2d(float* x,
+                      const float* tbl_x,
+                      const float* tbl_y,
+                      const int32_t* pos_x,
+                      const int32_t* pos_y,
+                      uint32_t num_patches,
+                      uint32_t hidden_size,
+                      uint32_t pos_size,
+                      hipStream_t stream);
+
+void add_bias_rows(float* x,
+                   const float* bias,
+                   uint32_t rows,
+                   uint32_t cols,
+                   hipStream_t stream);
+
+// Direct-weight RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (weight ? weight : 1).
+void rms_norm_fp32(const float* x,
+                   const float* weight,
+                   float* out,
+                   uint32_t rows,
+                   uint32_t cols,
+                   float eps,
+                   hipStream_t stream);
+
+void rms_norm_fp32_to_bf16(const float* x,
+                           const float* weight,
+                           uint16_t* out,
+                           uint32_t rows,
+                           uint32_t cols,
+                           float eps,
+                           hipStream_t stream);
+
+// Fused per-head Q/K RMSNorm (direct weight) + 2D Axial NeoX RoPE -> RNE BF16.
+// First half [0, D/2) rotates with pos_x on pairs (j, j + D/4);
+// Second half [D/2, D) rotates with pos_y on pairs (D/2 + j, D/2 + j + D/4).
+void qk_norm_rope2d_to_bf16(const float* src,
+                            const float* norm_w,
+                            const int32_t* pos_x,
+                            const int32_t* pos_y,
+                            uint16_t* dst,
+                            uint32_t num_patches,
+                            uint32_t num_heads,
+                            uint32_t head_dim,
+                            float eps,
+                            float rope_theta,
+                            hipStream_t stream);
+
+// Per-head scale-free RMSNorm (with_scale=False) for V -> RNE BF16.
+void v_norm_noscale_to_bf16(const float* src,
+                            uint16_t* dst,
+                            uint32_t num_patches,
+                            uint32_t num_heads,
+                            uint32_t head_dim,
+                            float eps,
+                            hipStream_t stream);
+
+// Tiled online bidirectional ViT self-attention (O(S) VRAM, zero [H, S, S] materialization).
+// Reads BF16 Q/K/V [S, H, D], accumulates exact FP32 online softmax + V, writes out_bf16 and/or out_fp32.
+void vit_tiled_attention_bf16(const uint16_t* q,
+                              const uint16_t* k,
+                              const uint16_t* v,
+                              uint16_t* out_bf16,
+                              float* out_fp32,
+                              uint32_t num_patches,
+                              uint32_t num_heads,
+                              uint32_t head_dim,
+                              float scale,
+                              hipStream_t stream);
+
+// Fused post-RMSNorm + FP32 residual addition: residual += rmsnorm(x_proj, norm_w, eps).
+void post_rmsnorm_residual_add(const float* x_proj,
+                               const float* norm_w,
+                               float* residual,
+                               uint32_t rows,
+                               uint32_t cols,
+                               float eps,
+                               hipStream_t stream);
+
+// In-place FP32 GeGLU: gate[i] = gelu_pytorch_tanh(gate[i]) * up[i].
+void geglu_inplace_fp32(float* gate, const float* up, size_t n, hipStream_t stream);
+
+// Non-overlapping k x k spatial average pooling + sqrt(hidden_size) scaling +
+// optional (val - std_bias) * std_scale in FP32.
+void spatial_pool_and_std(const float* x,
+                          const float* std_bias,
+                          const float* std_scale,
+                          float* out_fp32,
+                          uint32_t grid_h,
+                          uint32_t grid_w,
+                          uint32_t hidden_size,
+                          uint32_t pool_k,
+                          hipStream_t stream);
+
+void dequant_q8_0_to_fp32(const void* src, float* dst, size_t num_elements, hipStream_t stream);
+void cast_f16_to_fp32(const uint16_t* src, float* dst, size_t n, hipStream_t stream);
+void cast_bf16_to_fp32(const uint16_t* src, float* dst, size_t n, hipStream_t stream);
+void cast_fp32_to_bf16(const float* src, uint16_t* dst, size_t n, hipStream_t stream);
+
+} // namespace vision_gpu
+} // namespace g4

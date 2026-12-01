@@ -255,8 +255,46 @@ void test_paged_kernels_and_graph() {
     std::cout << "PASS paged_kv kernels + fast_attention_gqa_wave + HIP-Graph + BlasAttention WMMA (all 5 K/V pairs, B=4)\n";
 }
 
+void test_auto_pool_sizing(const g4::GgufReader& reader) {
+    g4::ModelOptions opts{};
+    opts.context = 32768;
+    opts.diagnostic_name = "paged-auto";
+    opts.paged_kv = true;
+    opts.kv_pool_tokens = g4::kKvPageTokens;
+    opts.prefill_backend = g4::PrefillBackend::wmma;
+    opts.prefill_chunk = 1024;
+    opts.fast_attention = true;
+    opts.tiled_prefill_attention = true;
+    const auto one_page = g4::inspect_model(reader, opts);
+    opts.kv_pool_tokens *= 2;
+    const auto two_pages = g4::inspect_model(reader, opts);
+    const auto page_bytes = two_pages.total_bytes() - one_page.total_bytes();
+    const auto full_pool = uint64_t(opts.context) * opts.sessions;
+    const auto fixed_bytes = one_page.total_bytes() - page_bytes;
+    const auto expected_tokens = [&](uint64_t available) {
+        return std::min(full_pool, (available - fixed_bytes) / page_bytes * g4::kKvPageTokens);
+    };
+
+    const auto before = one_page.total_bytes() + one_page.second_lane_bytes;
+    for (const auto available : {one_page.total_bytes(), two_pages.total_bytes(), before, before + 1}) {
+        require(g4::recommend_paged_kv_pool_tokens(reader, opts, available) == expected_tokens(available),
+                "auto KV pool did not select the largest fitting page count");
+    }
+    const auto full_bytes = fixed_bytes + full_pool / g4::kKvPageTokens * page_bytes;
+    require(g4::recommend_paged_kv_pool_tokens(reader, opts, full_bytes + one_page.second_lane_bytes) == full_pool,
+            "auto KV pool did not reach sessions * context");
+
+    opts.sessions = 1;
+    opts.context = g4::kKvPageTokens - 1;
+    opts.kv_pool_tokens = 0;
+    const auto small_pool = g4::inspect_model(reader, opts);
+    require(g4::recommend_paged_kv_pool_tokens(reader, opts, small_pool.total_bytes()) == opts.context,
+            "auto KV pool did not fit a context smaller than one page");
+}
+
 void test_paged_model_asymmetric_sharing(const std::string& model_path) {
     g4::GgufReader reader(model_path);
+    test_auto_pool_sizing(reader);
     g4::gpu::set_linear_backend(g4::gpu::LinearBackend::packed4);
 
     // Reference non-paged B=1 model (context=2048) to verify exact greedy parity
@@ -340,7 +378,86 @@ void test_paged_model_asymmetric_sharing(const std::string& model_path) {
     for (int i = 0; i < 8; ++i) { s1_tok = model.step(1, s1_tok); s1_tokens.push_back(s1_tok); }
     require(s1_tokens == ref_tokens, "reclaimed-page session 1 greedy tokens diverged from reference!");
 
-    std::cout << "PASS paged_kv real-model asymmetric sharing (1500+150+150+100 in 2048-tok pool) + reclamation + exact greedy parity\n";
+    // Prefix cache truncation parity (pre-wrap: P=1508 <= local_cap=1535)
+    require(model.local_cache_capacity() == 1535, "expected local_cache_capacity==1535 for WMMA chunk=1024");
+    require(model.can_truncate(1, 1499) && model.can_truncate(1, 1000) && model.can_truncate(1, 200),
+            "expected pre-wrap truncate targets to be valid");
+    require(!model.can_truncate(1, 1509), "expected truncate past position to be rejected");
+
+    // 1-token decode-graph cache hit replay (1499 cached + 1 step)
+    model.truncate(1, 1499, std::span<const uint32_t>(long_prompt).first(1499));
+    require(model.position(1) == 1499, "truncate(1499) position mismatch");
+    uint32_t hit1_tok = model.step(1, long_prompt[1499]);
+    std::vector<uint32_t> hit1_tokens{hit1_tok};
+    for (int i = 0; i < 8; ++i) { hit1_tok = model.step(1, hit1_tok); hit1_tokens.push_back(hit1_tok); }
+    require(hit1_tokens == ref_tokens, "1-token prefix cache hit diverged from reference!");
+
+    // Multi-token incremental prefill cache hit (1000 cached + 500 suffix) + page reclamation check
+    const uint32_t pages_before_trunc = model.paged_kv_stats().session_pages[1];
+    model.truncate(1, 1000, std::span<const uint32_t>(long_prompt).first(1000));
+    const uint32_t pages_after_trunc = model.paged_kv_stats().session_pages[1];
+    require(pages_before_trunc == 24 && pages_after_trunc == 16,
+            "truncate(1000) did not release 8 excess global KV pages");
+    uint32_t hit500_tok = model.prefill(1, std::span<const uint32_t>(long_prompt).subspan(1000));
+    std::vector<uint32_t> hit500_tokens{hit500_tok};
+    for (int i = 0; i < 8; ++i) { hit500_tok = model.step(1, hit500_tok); hit500_tokens.push_back(hit500_tok); }
+    require(hit500_tokens == ref_tokens, "500-token suffix prefix cache hit diverged from reference!");
+
+    // Post-wrap local ring boundary parity (P=1808 > local_cap=1535)
+    model.reset(1); model.reset(2); model.reset(3);
+    std::vector<uint32_t> wrap_prompt = long_prompt;
+    for (size_t i = 0; i < 300; ++i) wrap_prompt.push_back(short_prompt[i % short_prompt.size()]);
+    require(wrap_prompt.size() == 1800, "wrap_prompt size mismatch");
+    // Use the same prefill chunk shapes for both the reference and boundary rewind.
+    constexpr uint32_t rewind_boundary = 1296;
+    (void)model.prefill(1, std::span<const uint32_t>(wrap_prompt).first(rewind_boundary));
+    uint32_t wref_tok = model.prefill(1, std::span<const uint32_t>(wrap_prompt).subspan(rewind_boundary));
+    std::vector<uint32_t> wrap_ref{wref_tok};
+    for (int i = 0; i < 8; ++i) { wref_tok = model.step(1, wref_tok); wrap_ref.push_back(wref_tok); }
+    // The first new query includes its own key and 1023 retained keys.
+    // The oldest valid key is 1808 - 1535 = 273, so the earliest query can be 1296.
+    require(model.position(1) == 1808, "wrap position mismatch");
+    require(model.can_truncate(1, 1296), "expected exact post-wrap boundary 1296 to be valid");
+    require(!model.can_truncate(1, 1295), "expected post-wrap overwritten boundary 1295 to be rejected");
+    bool bad_trunc_threw = false;
+    try { model.truncate(1, 1295); } catch (const std::invalid_argument&) { bad_trunc_threw = true; }
+    require(bad_trunc_threw, "truncate past local ring wrap did not throw");
+
+    // Rewind twice before replaying from the first query with a complete window.
+    model.truncate(1, 1500, std::span<const uint32_t>(wrap_prompt).first(1500));
+    require(model.paged_kv_stats().session_pages[1] == 24, "post-wrap truncate(1500) page count mismatch");
+    // Even though position is now 1500 <= local_cap(1535), slots [0..272] were overwritten when
+    // the session reached 1808. A second consecutive rewind below 1296 must still be rejected.
+    require(model.can_truncate(1, 1296), "consecutive rewind to exact watermark boundary 1296 should be valid");
+    require(!model.can_truncate(1, 1295), "consecutive rewind past overwritten ring (1295) must be rejected");
+    require(!model.can_truncate(1, 200), "consecutive rewind to overwritten slot 200 must be rejected");
+    bool consec_trunc_threw = false;
+    try { model.truncate(1, 200); } catch (const std::invalid_argument&) { consec_trunc_threw = true; }
+    require(consec_trunc_threw, "consecutive rewind to overwritten local KV did not throw");
+
+    model.truncate(1, rewind_boundary, std::span<const uint32_t>(wrap_prompt).first(rewind_boundary));
+    uint32_t whit_tok = model.prefill(1, std::span<const uint32_t>(wrap_prompt).subspan(rewind_boundary));
+    std::vector<uint32_t> wrap_hit{whit_tok};
+    for (int i = 0; i < 8; ++i) { whit_tok = model.step(1, whit_tok); wrap_hit.push_back(whit_tok); }
+    require(wrap_hit == wrap_ref, "post-wrap rewind prefix cache hit diverged from reference!");
+
+    // 2) Post-wrap multi-turn continuation (1808 -> 1800) + 120-token follow-up turn vs cold reference
+    std::vector<uint32_t> turn2_suffix(short_prompt.begin() + 1, short_prompt.begin() + 121);
+    model.truncate(1, 1800, wrap_prompt);
+    require(model.paged_kv_stats().session_pages[1] == 29, "post-wrap truncate(1800) page count mismatch");
+    uint32_t t2_hit_tok = model.prefill(1, turn2_suffix);
+    std::vector<uint32_t> turn2_hit{t2_hit_tok};
+    for (int i = 0; i < 8; ++i) { t2_hit_tok = model.step(1, t2_hit_tok); turn2_hit.push_back(t2_hit_tok); }
+
+    model.reset(1);
+    (void)model.prefill(1, std::span<const uint32_t>(wrap_prompt).first(rewind_boundary));
+    (void)model.prefill(1, std::span<const uint32_t>(wrap_prompt).subspan(rewind_boundary));
+    uint32_t t2_ref_tok = model.prefill(1, turn2_suffix);
+    std::vector<uint32_t> turn2_ref{t2_ref_tok};
+    for (int i = 0; i < 8; ++i) { t2_ref_tok = model.step(1, t2_ref_tok); turn2_ref.push_back(t2_ref_tok); }
+    require(turn2_hit == turn2_ref, "post-wrap multi-turn continuation cache hit diverged from cold reference!");
+
+    std::cout << "PASS paged_kv real-model asymmetric sharing + reclamation + pre/post-wrap prefix cache exact parity\n";
 }
 
 } // namespace
