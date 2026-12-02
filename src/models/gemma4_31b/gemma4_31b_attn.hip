@@ -4176,15 +4176,15 @@ bool fa2_prefill_local_31b(const float* q, const void* cache_k, const void* cach
     const auto arch = g4::gpu_arch::current_device_wmma_arch();
     if (arch == g4::gpu_arch::WmmaArch::unsupported) return false;
 
-    const int group_size = p.query_heads / p.kv_heads;
-    pack_prefill_q_half_31b(q, q_h_scratch, p.N, p.kv_heads, group_size, 256, stream);
-
     const bool aligned16 =
         ((reinterpret_cast<uintptr_t>(cache_k) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(cache_v) & 15u) == 0) &&
         (!p.stage_k || ((reinterpret_cast<uintptr_t>(p.stage_k) & 15u) == 0)) &&
         (!p.stage_v || ((reinterpret_cast<uintptr_t>(p.stage_v) & 15u) == 0));
     if (!aligned16) return false;
+
+    const int group_size = p.query_heads / p.kv_heads;
+    pack_prefill_q_half_31b(q, q_h_scratch, p.N, p.kv_heads, group_size, 256, stream);
 
     const int total_q = p.N * group_size;
     const int m_blocks = (total_q + 63) / 64;
@@ -4229,15 +4229,15 @@ bool fa2_prefill_global_31b(const float* q, const void* cache_s, const void* /*c
     const auto arch = g4::gpu_arch::current_device_wmma_arch();
     if (arch == g4::gpu_arch::WmmaArch::unsupported) return false;
 
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(cache_s) & 15u) == 0);
+    if (!aligned16) return false;
+
     const int group_size = p.query_heads / p.kv_heads;
     auto* q_eff = reinterpret_cast<_Float16*>(q_eff_scratch);
     const int qh_total = p.query_heads;
     hipLaunchKernelGGL(pack_prefill_q_eff_half_kernel,
                        dim3(static_cast<unsigned>(p.N), static_cast<unsigned>((qh_total + 3) / 4)),
                        dim3(128), 0, stream, q, w_k_norm, q_eff, p.N, p.kv_heads, group_size);
-
-    const bool aligned16 = ((reinterpret_cast<uintptr_t>(cache_s) & 15u) == 0);
-    if (!aligned16) return false;
     const int total_q = p.N * group_size;
     const int m_blocks = (total_q + 63) / 64;
     const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(p.kv_heads));

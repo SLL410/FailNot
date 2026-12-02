@@ -781,7 +781,7 @@ void BlasGlobalAttn31B::enqueue(const float* q, const void* cache_s,
         // 1,548 ms F16 / 1,544 ms Q8_0 vs 2,240 ms / 1,993 ms FA2 Global across N=16..512).
         // Set G4_31B_FA2_GLOBAL=1 to opt into zero-materialization FA2 Global WMMA.
         const char* fa2_env = std::getenv("G4_31B_FA2_GLOBAL");
-        const bool use_fa2_global = (fa2_env != nullptr && fa2_env[0] != '0');
+        const bool use_fa2_global = (fa2_env != nullptr && fa2_env[0] != '\0' && fa2_env[0] != '0');
         if (use_fa2_global && p.bidir_span_count == 0 && p.k_fmt != KvFormat::f32 && p.keqv) {
             PrefillAttn31BParams sub = p;
             sub.start_position = cur_start;

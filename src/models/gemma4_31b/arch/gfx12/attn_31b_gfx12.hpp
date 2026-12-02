@@ -14,7 +14,7 @@
 //   4. Global k_eq_v Verify wmma_nk16 (D=512, NK=16, 1-pass, 0 spills):
 //      - MaxQ=32  (B=2..4):  256T (2x4, Q in 32 VGPRs), 25.6 KB LDS
 //      - MaxQ=64  (B=5..8):  256T (4x2, 1-pass),        29.8 KB LDS
-//      - MaxQ=128 (B=9..16): 512T (8x2, 1-pass),        38.6 KB LDS (strictly 1x KV HBM read!)
+//      - MaxQ=128 (B=9..16): 512T (8x2, 1-pass),        31.0 KB LDS (strictly 1x KV HBM read!)
 // Strictly isolated from gfx11; fail-closed (#else __builtin_trap()) on non-gfx12 device compiles.
 // All QH, KVH, G=QH/KVH are runtime-parameterized for multi-GPU TP=2/TP=4 head sharding.
 namespace g4::gpu::m31b::arch_gfx12 {
@@ -279,7 +279,7 @@ void fa2_prefill_local_gfx12_kernel(const _Float16* __restrict__ q_h,
                 }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int row = m_tile * 16 + 2 * i + half_w;
+                    const int row = m_tile * 16 + half_w * 8 + i;
                     if (d_half == 0) s_scores0[row][l16] = qk[i];
                     else             s_scores1[row][l16] = qk[i];
                 }
@@ -293,7 +293,7 @@ void fa2_prefill_local_gfx12_kernel(const _Float16* __restrict__ q_h,
                 }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int row = m_tile * 16 + 2 * i + half_w;
+                    const int row = m_tile * 16 + half_w * 8 + i;
                     if (d_half == 0) s_scores0[row][16 + l16] = qk[i];
                     else             s_scores1[row][16 + l16] = qk[i];
                 }
@@ -374,7 +374,7 @@ void fa2_prefill_local_gfx12_kernel(const _Float16* __restrict__ q_h,
         if (wave_has_q) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float al = s_scores0[m_tile * 16 + 2 * i + half_w][0];
+                const float al = s_scores0[m_tile * 16 + half_w * 8 + i][0];
                 #pragma unroll
                 for (int dt = 0; dt < 8; ++dt) out_acc[dt][i] *= al;
             }
@@ -410,7 +410,7 @@ void fa2_prefill_local_gfx12_kernel(const _Float16* __restrict__ q_h,
         const int d_base = d_half * 128;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int row_loc = m_tile * 16 + 2 * i + half_w;
+            const int row_loc = m_tile * 16 + half_w * 8 + i;
             const int r = r_first + row_loc;
             if (r >= total_q) continue;
             const int n = r / group_size;
@@ -639,7 +639,7 @@ void fa2_prefill_global_keqv_gfx12_kernel(const _Float16* __restrict__ q_eff,
                 }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int row = m_tile * 16 + 2 * i + half_w;
+                    const int row = m_tile * 16 + half_w * 8 + i;
                     if (d_half == 0) s_scores0[row][l16] = qk0[i];
                     else             s_scores1[row][l16] = qk0[i];
                 }
@@ -699,7 +699,7 @@ void fa2_prefill_global_keqv_gfx12_kernel(const _Float16* __restrict__ q_eff,
             if (wave_has_q) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const float al = s_scores0[m_tile * 16 + 2 * i + half_w][0];
+                    const float al = s_scores0[m_tile * 16 + half_w * 8 + i][0];
                     #pragma unroll
                     for (int dt = 0; dt < 16; ++dt) out_acc[dt][i] *= al;
                 }
@@ -721,7 +721,7 @@ void fa2_prefill_global_keqv_gfx12_kernel(const _Float16* __restrict__ q_eff,
         const int d_base = d_half * 256;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int row_loc = m_tile * 16 + 2 * i + half_w;
+            const int row_loc = m_tile * 16 + half_w * 8 + i;
             const int r = r_first + row_loc;
             if (r >= total_q) continue;
             const int n = r / group_size;
@@ -955,7 +955,7 @@ void decode_attn_local_wmma_gfx12_kernel(const float* __restrict__ q,
                 }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int row = m_base + 2 * i + half_w;
+                    const int row = m_base + half_w * 8 + i;
                     if (d_half == 0) s_scores0[row][l16] = qk[i];
                     else             s_scores1[row][l16] = qk[i];
                 }
@@ -969,7 +969,7 @@ void decode_attn_local_wmma_gfx12_kernel(const float* __restrict__ q,
                 }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int row = m_base + 2 * i + half_w;
+                    const int row = m_base + half_w * 8 + i;
                     if (d_half == 0) s_scores0[row][16 + l16] = qk[i];
                     else             s_scores1[row][16 + l16] = qk[i];
                 }
@@ -1068,7 +1068,7 @@ void decode_attn_local_wmma_gfx12_kernel(const float* __restrict__ q,
         if (wave_has_q) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int row = m_base + 2 * i + half_w;
+                const int row = m_base + half_w * 8 + i;
                 const float al = (row < total_q) ? s_scores0[row][0] : 1.0f;
                 #pragma unroll
                 for (int dt = 0; dt < 8; ++dt) out_acc[dt][i] *= al;
@@ -1099,7 +1099,7 @@ void decode_attn_local_wmma_gfx12_kernel(const float* __restrict__ q,
         const int d_base = d_half * 128;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int q_idx = m_base + 2 * i + half_w;
+            const int q_idx = m_base + half_w * 8 + i;
             if (q_idx >= total_q) continue;
             const int b = q_idx / g;
             const int q_head = kh * g + (q_idx - b * g);
@@ -1448,7 +1448,7 @@ void decode_attn_global_keqv_wmma_nk16_gfx12_kernel(const _Float16* __restrict__
                     if (d_part < 2) {
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            const int row = m_base + 2 * i + half_w;
+                            const int row = m_base + half_w * 8 + i;
                             if (d_part == 0) s_scores0[row][l16] = qk[i];
                             else             s_scores1[row][l16] = qk[i];
                         }
@@ -1458,7 +1458,7 @@ void decode_attn_global_keqv_wmma_nk16_gfx12_kernel(const _Float16* __restrict__
                 if (wave_has_q && d_part >= 2) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        const int row = m_base + 2 * i + half_w;
+                        const int row = m_base + half_w * 8 + i;
                         if (d_part == 2) s_scores0[row][l16] += qk[i];
                         else             s_scores1[row][l16] += qk[i];
                     }
@@ -1499,19 +1499,19 @@ void decode_attn_global_keqv_wmma_nk16_gfx12_kernel(const _Float16* __restrict__
                 if constexpr (kSingleScoreBuf) {
                     if (wave_has_q && d_part == 0) {
                         #pragma unroll
-                        for (int i = 0; i < 8; ++i) s_scores0[m_base + 2 * i + half_w][l16] = qk[i];
+                        for (int i = 0; i < 8; ++i) s_scores0[m_base + half_w * 8 + i][l16] = qk[i];
                     }
                     __syncthreads();
                     if (wave_has_q && d_part == 1) {
                         #pragma unroll
-                        for (int i = 0; i < 8; ++i) s_scores0[m_base + 2 * i + half_w][l16] += qk[i];
+                        for (int i = 0; i < 8; ++i) s_scores0[m_base + half_w * 8 + i][l16] += qk[i];
                     }
                     __syncthreads();
                 } else {
                     if (wave_has_q) {
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            const int row = m_base + 2 * i + half_w;
+                            const int row = m_base + half_w * 8 + i;
                             if (d_part == 0) s_scores0[row][l16] = qk[i];
                             else             s_scores1[row][l16] = qk[i];
                         }
@@ -1611,7 +1611,7 @@ void decode_attn_global_keqv_wmma_nk16_gfx12_kernel(const _Float16* __restrict__
             if (wave_has_q) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int row = m_base + 2 * i + half_w;
+                    const int row = m_base + half_w * 8 + i;
                     float al = 1.0f;
                     if (row < total_q) {
                         if constexpr (kSingleScoreBuf) al = s_alpha[row];
@@ -1640,7 +1640,7 @@ void decode_attn_global_keqv_wmma_nk16_gfx12_kernel(const _Float16* __restrict__
         const int d_base = d_part * (kOutTiles * 16);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int q_idx = m_base + 2 * i + half_w;
+            const int q_idx = m_base + half_w * 8 + i;
             if (q_idx >= total_q) continue;
             const int b = q_idx / g;
             const int q_head = kh * g + (q_idx - b * g);
