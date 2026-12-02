@@ -1,5 +1,6 @@
 #include "g4/models/gemma4_31b_kernels.hpp"
 #include "g4/models/gemma4_31b_blas.hpp"
+#include "g4/gpu_arch.hpp"
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cmath>
@@ -2052,11 +2053,6 @@ void decode_attn_global_keqv_b1_stream_kernel(const float* __restrict__ q,
 // - Native fdot2 (v_dot2_f32_f16) on RDNA3 (gfx11) & RDNA4 (gfx12), <= 99 VGPRs, 0 spills!
 // - Supports f16, q8_0, q4_0, dynamic 1 <= G <= 8, paged == linear (0.000e+00),
 //   separate_caches, exclusive_kv_end, and 8-bit speculative tree masks.
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
-#define G4_31B_ATTN_WMMA_GFX12 1
-#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
-#define G4_31B_ATTN_WMMA_GFX11 1
-#endif
 
 template<KvFormat SFmt>
 __device__ __forceinline__ uint4 pack_raw8_to_half8(const RawVec8<SFmt>& r) {
@@ -2296,7 +2292,7 @@ void decode_attn_global_keqv_b1_cta8_kernel(const float* __restrict__ q,
                         float da = 0.0f, db = 0.0f;
                         #pragma unroll
                         for (int c = 0; c < 4; ++c) {
-#if defined(G4_31B_ATTN_WMMA_GFX11) || defined(G4_31B_ATTN_WMMA_GFX12)
+#if G4_DEVICE_WMMA_ANY
                             da = __builtin_amdgcn_fdot2(__builtin_bit_cast(Half2Vec, klo.h[c]), qlo[c], da, false);
                             db = __builtin_amdgcn_fdot2(__builtin_bit_cast(Half2Vec, khi.h[c]), qhi[c], db, false);
 #else
@@ -2414,9 +2410,9 @@ void decode_attn_global_keqv_wmma_nk32_kernel(const _Float16* __restrict__ q_eff
                                               const int32_t* __restrict__ page_table,
                                               uint32_t page_table_stride, Sessions8 sessions,
                                               Mask8 tree_mask, uint32_t tree_kv_base) {
-#if defined(G4_31B_ATTN_WMMA_GFX11) || defined(G4_31B_ATTN_WMMA_GFX12)
+#if G4_DEVICE_WMMA_ANY
     using Float8 = float __attribute__((ext_vector_type(8)));
-#if defined(G4_31B_ATTN_WMMA_GFX12)
+#if G4_DEVICE_WMMA_GFX12
     using HalfFrag = _Float16 __attribute__((ext_vector_type(8)));
 #else
     using HalfFrag = _Float16 __attribute__((ext_vector_type(16)));
@@ -2649,7 +2645,7 @@ void decode_attn_global_keqv_wmma_nk32_kernel(const _Float16* __restrict__ q_eff
                 for (int kk = 0; kk < 256; kk += 16) {
                     const int d_abs = k_base + kk;
                     HalfFrag a_frag{}, b0_frag{}, b1_frag{};
-#if defined(G4_31B_ATTN_WMMA_GFX12)
+#if G4_DEVICE_WMMA_GFX12
                     const int k_sub = half_w * 8;
                     if (q_eff_row) {
                         const uint4 qa = *reinterpret_cast<const uint4*>(q_eff_row + d_abs + k_sub);
@@ -2691,7 +2687,7 @@ void decode_attn_global_keqv_wmma_nk32_kernel(const _Float16* __restrict__ q_eff
                 // Direct write to separate s_scores0 / s_scores1 (0 extra barrier!).
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-#if defined(G4_31B_ATTN_WMMA_GFX12)
+#if G4_DEVICE_WMMA_GFX12
                     const int row = m_base + half_w * 8 + i;
 #else
                     const int row = m_base + 2 * i + half_w;
@@ -2764,7 +2760,7 @@ void decode_attn_global_keqv_wmma_nk32_kernel(const _Float16* __restrict__ q_eff
                 float al[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-#if defined(G4_31B_ATTN_WMMA_GFX12)
+#if G4_DEVICE_WMMA_GFX12
                     const int row = m_base + half_w * 8 + i;
 #else
                     const int row = m_base + 2 * i + half_w;
@@ -2778,7 +2774,7 @@ void decode_attn_global_keqv_wmma_nk32_kernel(const _Float16* __restrict__ q_eff
                 }
 
                 HalfFrag p0_frag{}, p1_frag{};
-#if defined(G4_31B_ATTN_WMMA_GFX12)
+#if G4_DEVICE_WMMA_GFX12
                 const int k_sub = half_w * 8;
                 const uint4 qp0 = *reinterpret_cast<const uint4*>(&s_P[m_base + l16][k_sub]);
                 const uint4 qp1 = *reinterpret_cast<const uint4*>(&s_P[m_base + l16][16 + k_sub]);
@@ -2800,7 +2796,7 @@ void decode_attn_global_keqv_wmma_nk32_kernel(const _Float16* __restrict__ q_eff
                 for (int dt = 0; dt < 16; ++dt) {
                     const int col = d_base + dt * 16 + l16;
                     HalfFrag v0_frag{}, v1_frag{};
-#if defined(G4_31B_ATTN_WMMA_GFX12)
+#if G4_DEVICE_WMMA_GFX12
                     #pragma unroll
                     for (int k = 0; k < 8; ++k) v0_frag[k] = s_S[k_sub + k][col];
                     out_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p0_frag, v0_frag, out_acc[dt]);
@@ -2827,7 +2823,7 @@ void decode_attn_global_keqv_wmma_nk32_kernel(const _Float16* __restrict__ q_eff
         const int d_base = d_half * 256;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-#if defined(G4_31B_ATTN_WMMA_GFX12)
+#if G4_DEVICE_WMMA_GFX12
             const int row = m_base + half_w * 8 + i;
 #else
             const int row = m_base + 2 * i + half_w;
@@ -2856,6 +2852,9 @@ void decode_attn_global_keqv_wmma_nk32_kernel(const _Float16* __restrict__ q_eff
     (void)exclusive_kv_end; (void)splits; (void)aligned16;
     (void)s_offs; (void)page_table; (void)page_table_stride; (void)sessions;
     (void)tree_mask; (void)tree_kv_base;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_trap();
+#endif
 #endif
 }
 
@@ -3198,7 +3197,8 @@ void launch_global_keqv_dispatch(const float* q, const unsigned char* csb, const
     }
 
     if constexpr (SFmt != KvFormat::f32) {
-        if (default_rope && splits > 1 && q != out) {
+        if (default_rope && splits > 1 && q != out &&
+            g4::gpu_arch::current_device_wmma_arch() != g4::gpu_arch::WmmaArch::unsupported) {
             // Pack Q_eff (_Float16[KVH, B*G, 512]) into the idle `out` buffer (half the byte size of `out`;
             // merge_attn_splits_kernel overwrites `out` immediately after). Zero extra workspace required!
             auto* q_eff = reinterpret_cast<_Float16*>(out);
