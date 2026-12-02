@@ -930,6 +930,7 @@ struct MtpAssistant31B::Impl {
         bool valid = false;
         bool capture_failed = false;
         std::array<hipGraphExec_t, 2> exec_b1_nologit{nullptr, nullptr};
+        std::array<hipGraphExec_t, 2> exec_b1_prob{nullptr, nullptr};
         std::array<hipGraphExec_t, 2> exec_b1_logit{nullptr, nullptr};
         std::array<hipGraphExec_t, 7> exec_chain{};
         std::array<std::array<hipGraphExec_t, 2>, 2> exec_tree{};
@@ -942,6 +943,7 @@ struct MtpAssistant31B::Impl {
                 }
             };
             for (auto& e : exec_b1_nologit) drop(e);
+            for (auto& e : exec_b1_prob) drop(e);
             for (auto& e : exec_b1_logit) drop(e);
             for (auto& e : exec_chain) drop(e);
             for (auto& row : exec_tree) {
@@ -1632,7 +1634,9 @@ struct MtpAssistant31B::Impl {
         const float* h_in = d_h_buf[parity];
         float* h_out = d_h_buf[1 - parity];
         auto& sg = session_graphs.at(session);
-        hipGraphExec_t& slot = write_logits ? sg.exec_b1_logit[parity] : sg.exec_b1_nologit[parity];
+        hipGraphExec_t& slot = write_logits
+            ? sg.exec_b1_logit[parity]
+            : (compute_max_prob ? sg.exec_b1_prob[parity] : sg.exec_b1_nologit[parity]);
         capture_or_launch_graph(session, v58, v59, slot, stream, [&] {
             enqueue_draft_step_b1(v58, v59, h_in, h_out, write_logits, compute_max_prob, stream);
         });

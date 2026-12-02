@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -297,7 +298,7 @@ int main(int argc, char** argv) {
             mtp_reader = std::make_unique<g4::GgufReader>(mtp_model_path);
             mtp_plan = g4::inspect_gemma4_31b_mtp(*mtp_reader);
         }
-        const uint64_t mtp_reserve_bytes = mtp_plan ? (mtp_plan->weight_bytes + (4ull << 20)) : 0;
+        const uint64_t mtp_reserve_bytes = mtp_plan ? (mtp_plan->weight_bytes + (8ull << 20)) : 0;
         const auto device_free_bytes = [] {
             size_t free_bytes = 0, total_bytes = 0;
             const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
