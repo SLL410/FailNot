@@ -96,15 +96,17 @@ __device__ __forceinline__ float gelu_tanh_exact(float x) {
 // 1. Norms & Dense Residual Fusions
 // ============================================================================
 
-template<int Cols>
+template<int Cols, bool WriteFp16>
 __global__ __launch_bounds__(256)
 void rms_norm_fixed_kernel(const float* __restrict__ x, const float* __restrict__ w,
-                           float* __restrict__ out, float eps) {
+                           float* __restrict__ out, _Float16* __restrict__ out_fp16,
+                           float eps) {
     constexpr int kElems = Cols / 256;
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const float* xr = x + size_t(row) * Cols;
     float* yr = out + size_t(row) * Cols;
+    _Float16* yh = WriteFp16 ? (out_fp16 + size_t(row) * Cols) : nullptr;
 
     float v[kElems];
     float sum_sq = 0.0f;
@@ -120,17 +122,21 @@ void rms_norm_fixed_kernel(const float* __restrict__ x, const float* __restrict_
     for (int i = 0; i < kElems; ++i) {
         const int col = i * 256 + tid;
         const float norm = v[i] * inv;
-        yr[col] = w ? (norm * w[col]) : norm;
+        const float res = w ? (norm * w[col]) : norm;
+        yr[col] = res;
+        if constexpr (WriteFp16) yh[col] = static_cast<_Float16>(res);
     }
 }
 
 __global__ __launch_bounds__(256)
 void rms_norm_generic_kernel(const float* __restrict__ x, const float* __restrict__ w,
-                             float* __restrict__ out, int cols, float eps) {
+                             float* __restrict__ out, _Float16* __restrict__ out_fp16,
+                             int cols, float eps) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const float* xr = x + size_t(row) * cols;
     float* yr = out + size_t(row) * cols;
+    _Float16* yh = out_fp16 ? (out_fp16 + size_t(row) * cols) : nullptr;
 
     float sum_sq = 0.0f;
     for (int col = tid; col < cols; col += 256) {
@@ -141,11 +147,13 @@ void rms_norm_generic_kernel(const float* __restrict__ x, const float* __restric
     const float inv = rsqrtf(total / float(cols) + eps);
     for (int col = tid; col < cols; col += 256) {
         const float norm = xr[col] * inv;
-        yr[col] = w ? (norm * w[col]) : norm;
+        const float res = w ? (norm * w[col]) : norm;
+        yr[col] = res;
+        if (yh) yh[col] = static_cast<_Float16>(res);
     }
 }
 
-template<int Cols>
+template<int Cols, bool WriteFp16>
 __global__ __launch_bounds__(256)
 void post_attn_norm_dense_fixed_kernel(const float* __restrict__ att_raw,
                                        const float* __restrict__ post_w,
@@ -153,6 +161,7 @@ void post_attn_norm_dense_fixed_kernel(const float* __restrict__ att_raw,
                                        const float* __restrict__ ffn_w,
                                        float* __restrict__ res_out,
                                        float* __restrict__ ffn_in,
+                                       _Float16* __restrict__ out_fp16,
                                        float eps) {
     constexpr int kElems = Cols / 256;
     const int row = blockIdx.x;
@@ -185,7 +194,9 @@ void post_attn_norm_dense_fixed_kernel(const float* __restrict__ att_raw,
     #pragma unroll
     for (int i = 0; i < kElems; ++i) {
         const int col = i * 256 + tid;
-        ffn_in[base + col] = (r[i] * inv2) * ffn_w[col];
+        const float fin = (r[i] * inv2) * ffn_w[col];
+        ffn_in[base + col] = fin;
+        if constexpr (WriteFp16) out_fp16[base + col] = static_cast<_Float16>(fin);
     }
 }
 
@@ -196,6 +207,7 @@ void post_attn_norm_dense_generic_kernel(const float* __restrict__ att_raw,
                                          const float* __restrict__ ffn_w,
                                          float* __restrict__ res_out,
                                          float* __restrict__ ffn_in,
+                                         _Float16* __restrict__ out_fp16,
                                          int cols, float eps) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -217,11 +229,13 @@ void post_attn_norm_dense_generic_kernel(const float* __restrict__ att_raw,
     const float inv2 = rsqrtf(block_sum_256(sum_sq2) / float(cols) + eps);
 
     for (int col = tid; col < cols; col += 256) {
-        ffn_in[base + col] = (res_out[base + col] * inv2) * ffn_w[col];
+        const float fin = (res_out[base + col] * inv2) * ffn_w[col];
+        ffn_in[base + col] = fin;
+        if (out_fp16) out_fp16[base + col] = static_cast<_Float16>(fin);
     }
 }
 
-template<int Cols>
+template<int Cols, bool WriteFp16>
 __global__ __launch_bounds__(256)
 void ffn_finish_dense_fixed_kernel(const float* __restrict__ ffn_raw,
                                    const float* __restrict__ post_w,
@@ -230,6 +244,7 @@ void ffn_finish_dense_fixed_kernel(const float* __restrict__ ffn_raw,
                                    const float* __restrict__ next_norm_w,
                                    float* __restrict__ out,
                                    float* __restrict__ next_norm_out,
+                                   _Float16* __restrict__ out_fp16,
                                    float eps) {
     constexpr int kElems = Cols / 256;
     const int row = blockIdx.x;
@@ -258,6 +273,8 @@ void ffn_finish_dense_fixed_kernel(const float* __restrict__ ffn_raw,
         out[base + col] = val;
         if (do_next) {
             sum_sq2 = __builtin_fmaf(val, val, sum_sq2);
+        } else if constexpr (WriteFp16) {
+            out_fp16[base + col] = static_cast<_Float16>(val);
         }
     }
     if (do_next) {
@@ -265,7 +282,9 @@ void ffn_finish_dense_fixed_kernel(const float* __restrict__ ffn_raw,
         #pragma unroll
         for (int i = 0; i < kElems; ++i) {
             const int col = i * 256 + tid;
-            next_norm_out[base + col] = (y[i] * inv2) * next_norm_w[col];
+            const float nn = (y[i] * inv2) * next_norm_w[col];
+            next_norm_out[base + col] = nn;
+            if constexpr (WriteFp16) out_fp16[base + col] = static_cast<_Float16>(nn);
         }
     }
 }
@@ -278,6 +297,7 @@ void ffn_finish_dense_generic_kernel(const float* __restrict__ ffn_raw,
                                      const float* __restrict__ next_norm_w,
                                      float* __restrict__ out,
                                      float* __restrict__ next_norm_out,
+                                     _Float16* __restrict__ out_fp16,
                                      int cols, float eps) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -296,12 +316,18 @@ void ffn_finish_dense_generic_kernel(const float* __restrict__ ffn_raw,
     for (int col = tid; col < cols; col += 256) {
         const float val = (res_in[base + col] + (ffn_raw[base + col] * inv1) * post_w[col]) * sc;
         out[base + col] = val;
-        if (do_next) sum_sq2 = __builtin_fmaf(val, val, sum_sq2);
+        if (do_next) {
+            sum_sq2 = __builtin_fmaf(val, val, sum_sq2);
+        } else if (out_fp16) {
+            out_fp16[base + col] = static_cast<_Float16>(val);
+        }
     }
     if (do_next) {
         const float inv2 = rsqrtf(block_sum_256(sum_sq2) / float(cols) + eps);
         for (int col = tid; col < cols; col += 256) {
-            next_norm_out[base + col] = (out[base + col] * inv2) * next_norm_w[col];
+            const float nn = (out[base + col] * inv2) * next_norm_w[col];
+            next_norm_out[base + col] = nn;
+            if (out_fp16) out_fp16[base + col] = static_cast<_Float16>(nn);
         }
     }
 }
@@ -1103,15 +1129,15 @@ void top2_softmax_stage2_kernel(const Top2Partial31B* __restrict__ partials, int
     }
 }
 
-struct KvCompactMoves7 {
+struct KvCompactMoves15 {
     int count;
-    KvCompactMove31B m[7];
+    KvCompactMove31B m[15];
 };
 
 __global__ __launch_bounds__(256)
 void compact_kv_slots_31b_kernel(void* const* __restrict__ d_buf_ptrs,
                                  size_t token_bytes,
-                                 KvCompactMoves7 moves) {
+                                 KvCompactMoves15 moves) {
     unsigned char* buf = static_cast<unsigned char*>(d_buf_ptrs[blockIdx.x]);
     if (!buf) return;
     const int tid = threadIdx.x;
@@ -1131,6 +1157,165 @@ void compact_kv_slots_31b_kernel(void* const* __restrict__ d_buf_ptrs,
             }
         }
         __syncthreads();
+    }
+}
+
+__device__ __forceinline__ float spine_safe_logp(float prob, int32_t id, uint32_t bad) {
+    if (bad || id < 0 || !__builtin_isfinite(prob) || prob <= 0.0f) return -1.0e30f;
+    return logf(fmaxf(prob, 1.0e-30f));
+}
+
+__global__ __launch_bounds__(1)
+void mtp_spine_tree16_init_kernel(SpineTree16State31B* __restrict__ st,
+                                  const int32_t* __restrict__ d_root_token,
+                                  const uint32_t* __restrict__ d_root_pos,
+                                  const Top2Prob31B* __restrict__ d_d0_top2) {
+    const int32_t root_tok = d_root_token[0];
+    const uint32_t root_pos = d_root_pos[0];
+    const Top2Prob31B d0 = d_d0_top2[0];
+
+    const bool bad0 = (d0.bad != 0u) || (d0.id0 < 0);
+    const int32_t tok1 = bad0 ? 0 : d0.id0;
+    const bool valid2 = (!bad0) && (d0.id1 >= 0) && __builtin_isfinite(d0.prob1) && (d0.prob1 > 0.0f);
+    const int32_t tok2 = valid2 ? d0.id1 : tok1;
+
+    st->kv_base = root_pos;
+    st->any_bad = bad0 ? 1u : 0u;
+
+    // Node 0: root
+    st->tokens[0] = root_tok;
+    st->positions[0] = static_cast<int32_t>(root_pos);
+    st->parents[0] = -1;
+    st->tree_mask[0] = static_cast<uint16_t>(1u << 0);
+    st->node_depth[0] = 0;
+    st->cum_logprob[0] = 0.0f;
+
+    // Node 1: spine child (d0.id0)
+    st->tokens[1] = tok1;
+    st->positions[1] = static_cast<int32_t>(root_pos + 1u);
+    st->parents[1] = 0;
+    st->tree_mask[1] = static_cast<uint16_t>((1u << 0) | (1u << 1));
+    st->node_depth[1] = 1;
+    st->cum_logprob[1] = spine_safe_logp(d0.prob0, d0.id0, d0.bad);
+
+    // Node 2: side branch (d0.id1)
+    st->tokens[2] = tok2;
+    st->positions[2] = static_cast<int32_t>(root_pos + 1u);
+    st->parents[2] = 0;
+    st->tree_mask[2] = static_cast<uint16_t>((1u << 0) | (1u << 2));
+    st->node_depth[2] = 1;
+    st->cum_logprob[2] = valid2 ? spine_safe_logp(d0.prob1, d0.id1, d0.bad) : -1.0e30f;
+
+    #pragma unroll
+    for (int i = 3; i < 16; ++i) {
+        st->tokens[i] = 0;
+        st->positions[i] = static_cast<int32_t>(root_pos);
+        st->parents[i] = -1;
+        st->tree_mask[i] = 0u;
+        st->node_depth[i] = 0;
+        st->cum_logprob[i] = -1.0e30f;
+    }
+
+    st->frontier_idx[0] = 1;
+    st->frontier_idx[1] = 2;
+    st->frontier_tokens[0] = tok1;
+    st->frontier_tokens[1] = tok2;
+    st->frontier_pos[0] = static_cast<int32_t>(root_pos + 1u);
+    st->frontier_pos[1] = static_cast<int32_t>(root_pos + 1u);
+    st->num_nodes = 3;
+}
+
+__global__ __launch_bounds__(1)
+void mtp_spine_tree16_step_kernel(SpineTree16State31B* __restrict__ st,
+                                  int depth,
+                                  const Top2Prob31B* __restrict__ d_top2_pair,
+                                  bool final_depth) {
+    const int32_t p0 = st->frontier_idx[0];
+    const int32_t p1 = st->frontier_idx[1];
+    const Top2Prob31B t0 = d_top2_pair[0];
+    const Top2Prob31B t1 = d_top2_pair[1];
+
+    if (t0.bad != 0u || t1.bad != 0u || t0.id0 < 0) {
+        st->any_bad = 1u;
+    }
+
+    const int32_t base = st->num_nodes;
+    const int32_t child_depth = depth + 1;
+    const int32_t child_pos = static_cast<int32_t>(st->kv_base + static_cast<uint32_t>(child_depth));
+    const float lp_p0 = st->cum_logprob[p0];
+    const float lp_p1 = st->cum_logprob[p1];
+
+    // Always promote slot0.id0 as the next spine node at index `base` (guarantees K=7 linear chain!).
+    const int32_t spine_tok = (t0.bad == 0u && t0.id0 >= 0) ? t0.id0 : 0;
+    const float spine_lp = lp_p0 + spine_safe_logp(t0.prob0, t0.id0, t0.bad);
+    st->tokens[base] = spine_tok;
+    st->positions[base] = child_pos;
+    st->parents[base] = p0;
+    st->tree_mask[base] = static_cast<uint16_t>(st->tree_mask[p0] | (1u << base));
+    st->node_depth[base] = child_depth;
+    st->cum_logprob[base] = spine_lp;
+
+    struct Cand {
+        int32_t parent;
+        int32_t tok;
+        float lp;
+        int valid;
+        int order;
+    };
+    auto make_cand = [&](int32_t parent, float parent_lp, int32_t id, float prob, uint32_t bad, int ord) -> Cand {
+        const bool ok = (bad == 0u) && (id >= 0) && __builtin_isfinite(prob) && (prob > 0.0f) && (parent_lp > -1.0e29f);
+        return Cand{
+            parent,
+            ok ? id : spine_tok,
+            ok ? (parent_lp + logf(fmaxf(prob, 1.0e-30f))) : -1.0e30f,
+            ok ? 1 : 0,
+            ord
+        };
+    };
+
+    Cand c[3] = {
+        make_cand(p0, lp_p0, t0.id1, t0.prob1, t0.bad, 0),
+        make_cand(p1, lp_p1, t1.id0, t1.prob0, t1.bad, 1),
+        make_cand(p1, lp_p1, t1.id1, t1.prob1, t1.bad, 2),
+    };
+
+    auto better = [](const Cand& a, const Cand& b) -> bool {
+        if (a.valid != b.valid) return a.valid > b.valid;
+        if (a.lp != b.lp) return a.lp > b.lp;
+        return a.order < b.order;
+    };
+    // 3-element sorting network (descending)
+    if (better(c[1], c[0])) { Cand tmp = c[0]; c[0] = c[1]; c[1] = tmp; }
+    if (better(c[2], c[1])) { Cand tmp = c[1]; c[1] = c[2]; c[2] = tmp; }
+    if (better(c[1], c[0])) { Cand tmp = c[0]; c[0] = c[1]; c[1] = tmp; }
+
+    // Promote best remaining candidate c[0] at base + 1.
+    const int32_t idx1 = base + 1;
+    st->tokens[idx1] = c[0].tok;
+    st->positions[idx1] = child_pos;
+    st->parents[idx1] = c[0].parent;
+    st->tree_mask[idx1] = static_cast<uint16_t>(st->tree_mask[c[0].parent] | (1u << idx1));
+    st->node_depth[idx1] = child_depth;
+    st->cum_logprob[idx1] = c[0].lp;
+
+    if (!final_depth) {
+        st->frontier_idx[0] = base;
+        st->frontier_idx[1] = idx1;
+        st->frontier_tokens[0] = spine_tok;
+        st->frontier_tokens[1] = c[0].tok;
+        st->frontier_pos[0] = child_pos;
+        st->frontier_pos[1] = child_pos;
+        st->num_nodes = base + 2;
+    } else {
+        // Final depth (depth == 6): also promote c[1] as leaf at base + 2 -> 16 nodes exact!
+        const int32_t idx2 = base + 2;
+        st->tokens[idx2] = c[1].tok;
+        st->positions[idx2] = child_pos;
+        st->parents[idx2] = c[1].parent;
+        st->tree_mask[idx2] = static_cast<uint16_t>(st->tree_mask[c[1].parent] | (1u << idx2));
+        st->node_depth[idx2] = child_depth;
+        st->cum_logprob[idx2] = c[1].lp;
+        st->num_nodes = base + 3;
     }
 }
 
@@ -1397,27 +1582,33 @@ void launch_q4_gate_up_b(const unsigned char* wg, const unsigned char* wu,
 // ============================================================================
 
 void rms_norm_31b(const float* x, const float* w, float* out,
-                  int rows, int cols, float eps, hipStream_t stream) {
+                  int rows, int cols, float eps, hipStream_t stream,
+                  _Float16* out_fp16) {
     require(x != nullptr && out != nullptr, "rms_norm_31b: null pointer");
     require(rows > 0 && cols > 0, "rms_norm_31b: non-positive shape");
     require(std::isfinite(eps) && eps > 0.0f, "rms_norm_31b: invalid eps");
 
     const dim3 grid(static_cast<unsigned>(rows));
+    const bool wfp16 = (out_fp16 != nullptr);
     switch (cols) {
         case 256:
-            hipLaunchKernelGGL(rms_norm_fixed_kernel<256>, grid, dim3(256), 0, stream, x, w, out, eps);
+            if (wfp16) hipLaunchKernelGGL((rms_norm_fixed_kernel<256, true>), grid, dim3(256), 0, stream, x, w, out, out_fp16, eps);
+            else       hipLaunchKernelGGL((rms_norm_fixed_kernel<256, false>), grid, dim3(256), 0, stream, x, w, out, nullptr, eps);
             break;
         case 512:
-            hipLaunchKernelGGL(rms_norm_fixed_kernel<512>, grid, dim3(256), 0, stream, x, w, out, eps);
+            if (wfp16) hipLaunchKernelGGL((rms_norm_fixed_kernel<512, true>), grid, dim3(256), 0, stream, x, w, out, out_fp16, eps);
+            else       hipLaunchKernelGGL((rms_norm_fixed_kernel<512, false>), grid, dim3(256), 0, stream, x, w, out, nullptr, eps);
             break;
         case 1024:
-            hipLaunchKernelGGL(rms_norm_fixed_kernel<1024>, grid, dim3(256), 0, stream, x, w, out, eps);
+            if (wfp16) hipLaunchKernelGGL((rms_norm_fixed_kernel<1024, true>), grid, dim3(256), 0, stream, x, w, out, out_fp16, eps);
+            else       hipLaunchKernelGGL((rms_norm_fixed_kernel<1024, false>), grid, dim3(256), 0, stream, x, w, out, nullptr, eps);
             break;
         case 5376:
-            hipLaunchKernelGGL(rms_norm_fixed_kernel<5376>, grid, dim3(256), 0, stream, x, w, out, eps);
+            if (wfp16) hipLaunchKernelGGL((rms_norm_fixed_kernel<5376, true>), grid, dim3(256), 0, stream, x, w, out, out_fp16, eps);
+            else       hipLaunchKernelGGL((rms_norm_fixed_kernel<5376, false>), grid, dim3(256), 0, stream, x, w, out, nullptr, eps);
             break;
         default:
-            hipLaunchKernelGGL(rms_norm_generic_kernel, grid, dim3(256), 0, stream, x, w, out, cols, eps);
+            hipLaunchKernelGGL(rms_norm_generic_kernel, grid, dim3(256), 0, stream, x, w, out, out_fp16, cols, eps);
             break;
     }
     check_hip(hipGetLastError());
@@ -1426,7 +1617,8 @@ void rms_norm_31b(const float* x, const float* w, float* out,
 void post_attn_norm_dense_31b(const float* att_raw, const float* post_w,
                               const float* res_in, const float* ffn_w,
                               float* res_out, float* ffn_in,
-                              int rows, int cols, float eps, hipStream_t stream) {
+                              int rows, int cols, float eps, hipStream_t stream,
+                              _Float16* out_fp16) {
     require(att_raw && post_w && res_in && ffn_w && res_out && ffn_in,
             "post_attn_norm_dense_31b: null pointer");
     require(res_out != ffn_in, "post_attn_norm_dense_31b: res_out aliases ffn_in");
@@ -1434,15 +1626,20 @@ void post_attn_norm_dense_31b(const float* att_raw, const float* post_w,
     require(std::isfinite(eps) && eps > 0.0f, "post_attn_norm_dense_31b: invalid eps");
 
     const dim3 grid(static_cast<unsigned>(rows));
+    const bool wfp16 = (out_fp16 != nullptr);
     if (cols == 5376) {
-        hipLaunchKernelGGL(post_attn_norm_dense_fixed_kernel<5376>, grid, dim3(256), 0, stream,
-                           att_raw, post_w, res_in, ffn_w, res_out, ffn_in, eps);
+        if (wfp16) hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<5376, true>), grid, dim3(256), 0, stream,
+                                      att_raw, post_w, res_in, ffn_w, res_out, ffn_in, out_fp16, eps);
+        else       hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<5376, false>), grid, dim3(256), 0, stream,
+                                      att_raw, post_w, res_in, ffn_w, res_out, ffn_in, nullptr, eps);
     } else if (cols == 1024) {
-        hipLaunchKernelGGL(post_attn_norm_dense_fixed_kernel<1024>, grid, dim3(256), 0, stream,
-                           att_raw, post_w, res_in, ffn_w, res_out, ffn_in, eps);
+        if (wfp16) hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<1024, true>), grid, dim3(256), 0, stream,
+                                      att_raw, post_w, res_in, ffn_w, res_out, ffn_in, out_fp16, eps);
+        else       hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<1024, false>), grid, dim3(256), 0, stream,
+                                      att_raw, post_w, res_in, ffn_w, res_out, ffn_in, nullptr, eps);
     } else {
         hipLaunchKernelGGL(post_attn_norm_dense_generic_kernel, grid, dim3(256), 0, stream,
-                           att_raw, post_w, res_in, ffn_w, res_out, ffn_in, cols, eps);
+                           att_raw, post_w, res_in, ffn_w, res_out, ffn_in, out_fp16, cols, eps);
     }
     check_hip(hipGetLastError());
 }
@@ -1451,7 +1648,8 @@ void ffn_finish_dense_31b(const float* ffn_raw, const float* post_w,
                           const float* res_in, const float* layer_scale,
                           const float* next_norm_w, float* out,
                           float* next_norm_out, int rows, int cols,
-                          float eps, hipStream_t stream) {
+                          float eps, hipStream_t stream,
+                          _Float16* out_fp16) {
     require(ffn_raw && post_w && res_in && out, "ffn_finish_dense_31b: null pointer");
     require((next_norm_w == nullptr) == (next_norm_out == nullptr),
             "ffn_finish_dense_31b: next_norm_w and next_norm_out must both be set or both null");
@@ -1461,15 +1659,20 @@ void ffn_finish_dense_31b(const float* ffn_raw, const float* post_w,
     require(std::isfinite(eps) && eps > 0.0f, "ffn_finish_dense_31b: invalid eps");
 
     const dim3 grid(static_cast<unsigned>(rows));
+    const bool wfp16 = (out_fp16 != nullptr);
     if (cols == 5376) {
-        hipLaunchKernelGGL(ffn_finish_dense_fixed_kernel<5376>, grid, dim3(256), 0, stream,
-                           ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, eps);
+        if (wfp16) hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<5376, true>), grid, dim3(256), 0, stream,
+                                      ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, out_fp16, eps);
+        else       hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<5376, false>), grid, dim3(256), 0, stream,
+                                      ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, nullptr, eps);
     } else if (cols == 1024) {
-        hipLaunchKernelGGL(ffn_finish_dense_fixed_kernel<1024>, grid, dim3(256), 0, stream,
-                           ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, eps);
+        if (wfp16) hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<1024, true>), grid, dim3(256), 0, stream,
+                                      ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, out_fp16, eps);
+        else       hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<1024, false>), grid, dim3(256), 0, stream,
+                                      ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, nullptr, eps);
     } else {
         hipLaunchKernelGGL(ffn_finish_dense_generic_kernel, grid, dim3(256), 0, stream,
-                           ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, cols, eps);
+                           ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, out_fp16, cols, eps);
     }
     check_hip(hipGetLastError());
 }
@@ -1692,12 +1895,36 @@ void compact_kv_slots_31b(void* const* d_buf_ptrs, int num_bufs, size_t token_by
                           hipStream_t stream) {
     if (num_moves == 0 || num_bufs == 0 || token_bytes == 0) return;
     require(d_buf_ptrs && moves, "compact_kv_slots_31b: null pointer");
-    require(num_bufs > 0 && num_moves >= 1 && num_moves <= 7, "compact_kv_slots_31b: invalid counts");
-    KvCompactMoves7 packed{};
+    require(num_bufs > 0 && num_moves >= 1 && num_moves <= 15, "compact_kv_slots_31b: invalid counts");
+    KvCompactMoves15 packed{};
     packed.count = num_moves;
     for (int i = 0; i < num_moves; ++i) packed.m[i] = moves[i];
     hipLaunchKernelGGL(compact_kv_slots_31b_kernel, dim3(static_cast<unsigned>(num_bufs)),
                        dim3(256), 0, stream, d_buf_ptrs, token_bytes, packed);
+    check_hip(hipGetLastError());
+}
+
+void mtp_spine_tree16_init_31b(SpineTree16State31B* st,
+                               const int32_t* d_root_token,
+                               const uint32_t* d_root_pos,
+                               const Top2Prob31B* d_d0_top2,
+                               hipStream_t stream) {
+    require(st && d_root_token && d_root_pos && d_d0_top2, "mtp_spine_tree16_init_31b: null pointer");
+    hipLaunchKernelGGL(mtp_spine_tree16_init_kernel, dim3(1), dim3(1), 0, stream,
+                       st, d_root_token, d_root_pos, d_d0_top2);
+    check_hip(hipGetLastError());
+}
+
+void mtp_spine_tree16_step_31b(SpineTree16State31B* st,
+                               int depth,
+                               const Top2Prob31B* d_top2_pair,
+                               bool final_depth,
+                               hipStream_t stream) {
+    require(st && d_top2_pair, "mtp_spine_tree16_step_31b: null pointer");
+    require(depth >= 1 && depth <= 6, "mtp_spine_tree16_step_31b: depth must be in 1..6");
+    require(!final_depth || depth == 6, "mtp_spine_tree16_step_31b: final_depth requires depth == 6");
+    hipLaunchKernelGGL(mtp_spine_tree16_step_kernel, dim3(1), dim3(1), 0, stream,
+                       st, depth, d_top2_pair, final_depth);
     check_hip(hipGetLastError());
 }
 

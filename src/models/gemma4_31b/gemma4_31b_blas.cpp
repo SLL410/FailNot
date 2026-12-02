@@ -266,6 +266,10 @@ struct AttnBlasCore31B {
     // Key: (is_pv, batch, M_q, T, D)
     using PlanKey = std::tuple<int, int, int, int, int>;
     std::map<PlanKey, std::unique_ptr<LtPlan31B>> plans;
+    bool has_qk_algo = false;
+    bool has_pv_algo = false;
+    hipblasLtMatmulAlgo_t canonical_qk_algo{};
+    hipblasLtMatmulAlgo_t canonical_pv_algo{};
 
     AttnBlasCore31B(int kvh, int grp, int dim, int max_q, int tile_t,
                     void* ext_ws, size_t ext_ws_bytes,
@@ -318,16 +322,22 @@ struct AttnBlasCore31B {
         auto it = plans.find(key);
         if (it != plans.end()) return *it->second;
         // Col-major: A = K_h(D, T)^T -> (T, D); B = Q_h(D, mq) -> (D, mq); C = Scores(T, mq).
-        const bool bench = (mq >= 64 && T >= 64);
+        // One-shot canonical algo cache: benchmark only once per AttnBlasCore31B instance!
+        const bool bench = (!has_qk_algo && mq >= 64 && T >= 64);
         auto plan = build_gemm_plan(handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
                                     T, mq, D, D, D, T, batch,
                                     int64_t(T) * D, int64_t(mq) * D, int64_t(mq) * T,
-                                    blas_ws_bytes, false, "BlasAttn31B QK", nullptr,
+                                    blas_ws_bytes, false, "BlasAttn31B QK",
+                                    has_qk_algo ? &canonical_qk_algo : nullptr,
                                     bench ? k_h() : nullptr,
                                     bench ? q_h() : nullptr,
                                     bench ? scores() : nullptr,
                                     bench ? blas_ws() : nullptr,
                                     bench ? stream : nullptr);
+        if (bench) {
+            canonical_qk_algo = plan->algo;
+            has_qk_algo = true;
+        }
         auto* raw = plan.get();
         plans.emplace(key, std::move(plan));
         return *raw;
@@ -338,23 +348,28 @@ struct AttnBlasCore31B {
         auto it = plans.find(key);
         if (it != plans.end()) return *it->second;
         // Col-major: A = V_h(D, T) -> (D, T); B = P_h(T, mq) -> (T, mq); C = Acc(D, mq).
-        const bool bench = (first_tile && mq >= 64 && T >= 64);
+        const bool bench = (!has_pv_algo && first_tile && mq >= 64 && T >= 64);
         auto plan = build_gemm_plan(handle, HIPBLAS_OP_N, HIPBLAS_OP_N,
                                     D, mq, T, D, T, D, batch,
                                     int64_t(T) * D, int64_t(mq) * T, int64_t(mq) * D,
-                                    blas_ws_bytes, false, "BlasAttn31B PV", nullptr,
+                                    blas_ws_bytes, false, "BlasAttn31B PV",
+                                    has_pv_algo ? &canonical_pv_algo : nullptr,
                                     bench ? v_h() : nullptr,
                                     bench ? p_h() : nullptr,
                                     bench ? acc() : nullptr,
                                     bench ? blas_ws() : nullptr,
                                     bench ? stream : nullptr);
+        if (bench) {
+            canonical_pv_algo = plan->algo;
+            has_pv_algo = true;
+        }
         auto* raw = plan.get();
         plans.emplace(key, std::move(plan));
         return *raw;
     }
 
-    void run_qk(int mq, int T, hipStream_t stream) {
-        LtPlan31B& plan = get_qk_plan(kv_heads, mq, T, head_dim, stream);
+    void run_qk(int batch, int mq, int T, hipStream_t stream) {
+        LtPlan31B& plan = get_qk_plan(batch, mq, T, head_dim, stream);
         const float alpha = 1.0f, beta = 0.0f;
         lt_check(hipblasLtMatmul(handle, plan.op, &alpha,
                                  k_h(), plan.a, q_h(), plan.b,
@@ -363,8 +378,8 @@ struct AttnBlasCore31B {
                  "BlasAttn31B QK");
     }
 
-    void run_pv(int mq, int T, bool first_tile, hipStream_t stream) {
-        LtPlan31B& plan = get_pv_plan(kv_heads, mq, T, head_dim, first_tile, stream);
+    void run_pv(int batch, int mq, int T, bool first_tile, hipStream_t stream) {
+        LtPlan31B& plan = get_pv_plan(batch, mq, T, head_dim, first_tile, stream);
         const float alpha = 1.0f;
         const float beta = first_tile ? 0.0f : 1.0f;
         lt_check(hipblasLtMatmul(handle, plan.op, &alpha,
@@ -633,20 +648,33 @@ void BlasLocalAttn31B::enqueue(const float* q, const void* cache_k, const void* 
                                float* out, const PrefillAttn31BParams& p, hipStream_t stream) {
     require(q && cache_k && cache_v && out, "BlasLocalAttn31B::enqueue: null pointer");
     require(p.N >= 1, "BlasLocalAttn31B::enqueue: N must be >= 1");
-    require(p.query_heads == kGemma4_31B_QueryHeads &&
-            p.kv_heads == kGemma4_31B_LocalKvHeads &&
-            p.head_dim == kGemma4_31B_LocalHeadDim,
-            "BlasLocalAttn31B::enqueue: expected QH=32, KVH=16, D=256");
+    require(p.kv_heads > 0 && p.query_heads > 0 && (p.query_heads % p.kv_heads) == 0 &&
+            p.kv_heads <= impl_->kv_heads &&
+            (p.query_heads / p.kv_heads) <= impl_->group_size &&
+            p.head_dim == impl_->head_dim,
+            "BlasLocalAttn31B::enqueue: invalid head geometry (expected D=256, KVH<=16, G<=2)");
     require(p.capacity > 0, "BlasLocalAttn31B::enqueue: capacity must be > 0");
     require(p.kv_end >= p.start_position + uint32_t(p.N),
             "BlasLocalAttn31B::enqueue: kv_end < start_position + N");
 
-    const int qh = impl_->kv_heads * impl_->group_size;
+    const int kvh = p.kv_heads;
+    const int grp = p.query_heads / p.kv_heads;
+    const int qh = p.query_heads;
     for (int n0 = 0; n0 < p.N; n0 += impl_->max_queries) {
         const int n_cur = std::min(impl_->max_queries, p.N - n0);
         const uint32_t cur_start = p.start_position + uint32_t(n0);
         const float* q_cur = q + size_t(n0) * size_t(qh) * size_t(impl_->head_dim);
         float* out_cur = out + size_t(n0) * size_t(qh) * size_t(impl_->head_dim);
+
+        if (p.bidir_span_count == 0 && p.k_fmt != KvFormat::f32 && p.v_fmt != KvFormat::f32) {
+            PrefillAttn31BParams sub = p;
+            sub.start_position = cur_start;
+            sub.N = n_cur;
+            if (detail31b::fa2_prefill_local_31b(q_cur, cache_k, cache_v, out_cur,
+                                                 impl_->q_h(), sub, stream)) {
+                continue;
+            }
+        }
 
         uint32_t kv_lo = p.kv_begin;
         if (p.window > 0 && cur_start + 1u > p.window) {
@@ -663,10 +691,9 @@ void BlasLocalAttn31B::enqueue(const float* q, const void* cache_k, const void* 
             continue;
         }
 
-        const int mq = n_cur * impl_->group_size;
+        const int mq = n_cur * grp;
         detail31b::pack_prefill_q_half_31b(q_cur, impl_->q_h(), n_cur,
-                                           impl_->kv_heads, impl_->group_size, impl_->head_dim,
-                                           stream);
+                                           kvh, grp, impl_->head_dim, stream);
 
         bool first_tile = true;
         for (uint32_t t0 = kv_lo; t0 < kv_hi; t0 += uint32_t(impl_->tile_tokens)) {
@@ -674,23 +701,23 @@ void BlasLocalAttn31B::enqueue(const float* q, const void* cache_k, const void* 
             detail31b::unpack_prefill_local_kv_tile_31b(
                 cache_k, cache_v, p.stage_k, p.stage_v, p.stage_begin, p.stage_count,
                 impl_->k_h(), impl_->v_h(), t0, T, p.capacity, p.ring,
-                p.k_fmt, p.v_fmt, impl_->kv_heads, impl_->head_dim, stream);
+                p.k_fmt, p.v_fmt, kvh, impl_->head_dim, stream);
 
-            impl_->run_qk(mq, T, stream);
+            impl_->run_qk(kvh, mq, T, stream);
 
             detail31b::prefill_online_softmax_rescale_31b(
                 impl_->scores(), impl_->p_h(), impl_->acc(), impl_->stats(),
-                n_cur, impl_->kv_heads, impl_->group_size, impl_->head_dim,
+                n_cur, kvh, grp, impl_->head_dim,
                 cur_start, t0, T, p.window, p.bidir_span_count, p.bidir_spans,
                 first_tile, stream);
 
-            impl_->run_pv(mq, T, first_tile, stream);
+            impl_->run_pv(kvh, mq, T, first_tile, stream);
             first_tile = false;
         }
 
         detail31b::prefill_finalize_out_31b(
             impl_->acc(), impl_->stats(), out_cur, n_cur,
-            impl_->kv_heads, impl_->group_size, impl_->head_dim, stream);
+            kvh, grp, impl_->head_dim, stream);
     }
 }
 
@@ -731,21 +758,34 @@ void BlasGlobalAttn31B::enqueue(const float* q, const void* cache_s,
     require(p.keqv || cache_v_dual != nullptr,
             "BlasGlobalAttn31B::enqueue: dual-KV mode requires cache_v_dual");
     require(p.N >= 1, "BlasGlobalAttn31B::enqueue: N must be >= 1");
-    require(p.query_heads == kGemma4_31B_QueryHeads &&
-            p.kv_heads == kGemma4_31B_GlobalKvHeads &&
-            p.head_dim == kGemma4_31B_GlobalHeadDim,
-            "BlasGlobalAttn31B::enqueue: expected QH=32, KVH=4, D=512");
+    require(p.kv_heads > 0 && p.query_heads > 0 && (p.query_heads % p.kv_heads) == 0 &&
+            p.kv_heads <= impl_->kv_heads &&
+            (p.query_heads / p.kv_heads) <= impl_->group_size &&
+            p.head_dim == impl_->head_dim,
+            "BlasGlobalAttn31B::enqueue: invalid head geometry (expected D=512, KVH<=4, G<=8)");
     require(p.page_table != nullptr || p.capacity >= p.kv_end,
             "BlasGlobalAttn31B::enqueue: linear capacity < kv_end");
     require(p.kv_end >= p.start_position + uint32_t(p.N),
             "BlasGlobalAttn31B::enqueue: kv_end < start_position + N");
 
-    const int qh = impl_->kv_heads * impl_->group_size;
+    const int kvh = p.kv_heads;
+    const int grp = p.query_heads / p.kv_heads;
+    const int qh = p.query_heads;
     for (int n0 = 0; n0 < p.N; n0 += impl_->max_queries) {
         const int n_cur = std::min(impl_->max_queries, p.N - n0);
         const uint32_t cur_start = p.start_position + uint32_t(n0);
         const float* q_cur = q + size_t(n0) * size_t(qh) * size_t(impl_->head_dim);
         float* out_cur = out + size_t(n0) * size_t(qh) * size_t(impl_->head_dim);
+
+        if (p.bidir_span_count == 0 && p.k_fmt != KvFormat::f32 && p.keqv) {
+            PrefillAttn31BParams sub = p;
+            sub.start_position = cur_start;
+            sub.N = n_cur;
+            if (detail31b::fa2_prefill_global_31b(q_cur, cache_s, cache_v_dual, w_k_norm,
+                                                  rope_freqs, out_cur, impl_->q_h(), sub, stream)) {
+                continue;
+            }
+        }
 
         const uint32_t kv_lo = p.kv_begin;
         const uint32_t kv_hi = std::min(p.kv_end, cur_start + uint32_t(n_cur));
@@ -757,10 +797,9 @@ void BlasGlobalAttn31B::enqueue(const float* q, const void* cache_s,
             continue;
         }
 
-        const int mq = n_cur * impl_->group_size;
+        const int mq = n_cur * grp;
         detail31b::pack_prefill_q_half_31b(q_cur, impl_->q_h(), n_cur,
-                                           impl_->kv_heads, impl_->group_size, impl_->head_dim,
-                                           stream);
+                                           kvh, grp, impl_->head_dim, stream);
 
         bool first_tile = true;
         for (uint32_t t0 = kv_lo; t0 < kv_hi; t0 += uint32_t(impl_->tile_tokens)) {
@@ -769,22 +808,22 @@ void BlasGlobalAttn31B::enqueue(const float* q, const void* cache_s,
                 cache_s, cache_v_dual, w_k_norm, rope_freqs, p.page_table,
                 impl_->k_h(), impl_->v_h(), t0, T,
                 p.k_fmt, p.v_fmt, p.keqv, p.rope_base,
-                impl_->kv_heads, impl_->head_dim, stream);
+                kvh, impl_->head_dim, stream);
 
-            impl_->run_qk(mq, T, stream);
+            impl_->run_qk(kvh, mq, T, stream);
 
             detail31b::prefill_online_softmax_rescale_31b(
                 impl_->scores(), impl_->p_h(), impl_->acc(), impl_->stats(),
-                n_cur, impl_->kv_heads, impl_->group_size, impl_->head_dim,
+                n_cur, kvh, grp, impl_->head_dim,
                 cur_start, t0, T, 0u, 0u, nullptr, first_tile, stream);
 
-            impl_->run_pv(mq, T, first_tile, stream);
+            impl_->run_pv(kvh, mq, T, first_tile, stream);
             first_tile = false;
         }
 
         detail31b::prefill_finalize_out_31b(
             impl_->acc(), impl_->stats(), out_cur, n_cur,
-            impl_->kv_heads, impl_->group_size, impl_->head_dim, stream);
+            kvh, grp, impl_->head_dim, stream);
     }
 }
 

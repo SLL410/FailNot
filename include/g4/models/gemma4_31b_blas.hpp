@@ -204,5 +204,17 @@ void prefill_finalize_out_31b(const float* acc_f32, const float* stats_ml,
                               float* out, int N, int kv_heads, int group_size, int head_dim,
                               hipStream_t stream);
 
+// Fused RDNA3 (gfx11) / RDNA4 (gfx12) FlashAttention-2 WMMA prefill fastpaths
+// (dispatched transparently inside BlasLocalAttn31B / BlasGlobalAttn31B when
+// bidir_span_count == 0 && k_fmt != f32). Returns true if handled via fused FA2.
+bool fa2_prefill_local_31b(const float* q, const void* cache_k, const void* cache_v,
+                           float* out, __half* q_h_scratch,
+                           const PrefillAttn31BParams& p, hipStream_t stream);
+
+bool fa2_prefill_global_31b(const float* q, const void* cache_s, const void* cache_v_dual,
+                            const float* w_k_norm, const float* rope_freqs,
+                            float* out, __half* q_eff_scratch,
+                            const PrefillAttn31BParams& p, hipStream_t stream);
+
 } // namespace detail31b
 } // namespace g4::gpu

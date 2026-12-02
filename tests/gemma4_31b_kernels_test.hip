@@ -532,13 +532,20 @@ void test_local_swa_attention() {
         DevBuf<uint8_t> dck(cache_bytes), dcv(cache_bytes);
         dck.zero(); dcv.zero();
 
-        KvStore31BParams sp{};
-        sp.batch = TOTAL_POS;
-        sp.query_heads = QH; sp.kv_heads = KVH; sp.head_dim = D;
-        sp.capacity = CAP; sp.start_position = 0; sp.ring = true;
-        sp.k_fmt = fmt; sp.v_fmt = fmt; sp.eps = eps; sp.rope_base = 10000.0;
-        qkv_norm_rope_kvstore_local_31b(nullptr, dk_raw.ptr, dv_raw.ptr, dqw.ptr, dkw.ptr,
-                                        dck.ptr, dcv.ptr, nullptr, sp);
+        // Chunk ring kvstore launches by <= 512 so wrapped slots never race inside one launch.
+        for (uint32_t off = 0; off < TOTAL_POS; off += 512u) {
+            const uint32_t cnt = std::min(512u, TOTAL_POS - off);
+            KvStore31BParams sp{};
+            sp.batch = int(cnt);
+            sp.query_heads = QH; sp.kv_heads = KVH; sp.head_dim = D;
+            sp.capacity = CAP; sp.start_position = off; sp.ring = true;
+            sp.k_fmt = fmt; sp.v_fmt = fmt; sp.eps = eps; sp.rope_base = 10000.0;
+            qkv_norm_rope_kvstore_local_31b(nullptr,
+                                            dk_raw.ptr + size_t(off) * KVH * D,
+                                            dv_raw.ptr + size_t(off) * KVH * D,
+                                            dqw.ptr, dkw.ptr,
+                                            dck.ptr, dcv.ptr, nullptr, sp);
+        }
         hip_ok(hipDeviceSynchronize(), "local kvstore");
 
         // Test single-session causal verify (B = 8 at positions TOTAL_POS-8 .. TOTAL_POS-1)
@@ -1387,13 +1394,22 @@ void test_speculative_tree_mask_attention() {
             DevBuf<uint8_t> dck(cb), dcv(cb);
             DevBuf<float> dout(size_t(B) * QH * D);
 
-            // Store prefix
+            // Store prefix in chunks <= 512 so ring-wrapped slots never race inside one launch.
             KvStore31BParams sp{};
-            sp.batch = PREFIX_LEN; sp.query_heads = QH; sp.kv_heads = KVH; sp.head_dim = D;
-            sp.capacity = CAP; sp.start_position = 0; sp.ring = true;
+            sp.query_heads = QH; sp.kv_heads = KVH; sp.head_dim = D;
+            sp.capacity = CAP; sp.ring = true;
             sp.k_fmt = fmt; sp.v_fmt = fmt; sp.eps = eps; sp.rope_base = 10000.0;
-            qkv_norm_rope_kvstore_local_31b(nullptr, dk_pref.ptr, dv_pref.ptr, dqw.ptr, dkw.ptr,
-                                            dck.ptr, dcv.ptr, nullptr, sp);
+            for (uint32_t off = 0; off < PREFIX_LEN; off += 512u) {
+                const uint32_t cnt = std::min(512u, PREFIX_LEN - off);
+                sp.batch = int(cnt);
+                sp.start_position = off;
+                qkv_norm_rope_kvstore_local_31b(nullptr,
+                                                dk_pref.ptr + size_t(off) * KVH * D,
+                                                dv_pref.ptr + size_t(off) * KVH * D,
+                                                dqw.ptr, dkw.ptr,
+                                                dck.ptr, dcv.ptr, nullptr, sp);
+            }
+            sp.start_position = 0;
 
             // Store tree nodes at contiguous ring slots [PREFIX_LEN..PREFIX_LEN+B-1] with tree-depth RoPE!
             dq_tree.upload(hq_tree);
@@ -1839,6 +1855,1025 @@ void test_tp_head_sharding() {
     }
 }
 
+// ============================================================================
+// Test 10: Phase-4 Wave 4A Comprehensive FP64-Oracle Verification
+//   10A: RoPE precomputed tables vs FP64 pow() up to pos=200,000
+//   10B: Optional out_fp16 on rms_norm, post_attn_norm_dense, ffn_finish_dense
+//   10C: FA2 Prefill Local SWA & Global k_eq_v (f16/q8_0/q4_0, N=1/17/128/512,
+//        pos_base=0/1024/15000, TP-sharded QH/KVH, paged==linear)
+//   10D: Cooperative Local SWA Verify B=2,8,16 (linear + 16-bit tree_mask +
+//        device d_tree_mask/d_tree_kv_base/d_kv_slot_base)
+//   10E: wmma_nk16 Global k_eq_v Verify B=2,8,16 (f16/q8_0/q4_0, linear +
+//        16-bit tree_mask + d_tree_mask + fused q_eff_out vs pack_q_eff) + b1_cta8 B=2
+//   10F: compact_kv_slots_31b num_moves=15
+//   10G: SpineTree16 7-depth GPU state machine (K=7 spine invariant + ancestor masks)
+// ============================================================================
+void test_phase4_wave4a() {
+    std::printf("=== Test 10: Phase-4 Wave 4A (RoPE 200k, FA2 Prefill, Verify B<=16, SpineTree16) ===\n");
+    constexpr float eps = 1e-6f;
+
+    // --- 10A: RoPE Table vs FP64 pow() up to pos = 200,000 ---
+    {
+        const std::vector<uint32_t> hpos = {0, 1, 17, 1023, 1024, 15000, 65536, 131072, 199999, 200000};
+        const int B = int(hpos.size());
+        DevBuf<uint32_t> dpos(B);
+        dpos.upload(hpos);
+
+        // Local D=256, theta=1e4
+        {
+            constexpr int QH = 4, KVH = 2, D = 256;
+            auto hqw = make_rand_f32(D, 10101, 0.2f, 0.5f);
+            auto hkw = make_rand_f32(D, 10102, 0.2f, 0.5f);
+            auto hq = make_rand_f32(size_t(B) * QH * D, 10103, -0.5f, 0.5f);
+            auto hk = make_rand_f32(size_t(B) * KVH * D, 10104, -0.5f, 0.5f);
+            auto hv = make_rand_f32(size_t(B) * KVH * D, 10105, -0.5f, 0.5f);
+            DevBuf<float> dqw(D), dkw(D), dq1(hq.size()), dq2(hq.size()), dk(hk.size()), dv(hv.size());
+            dqw.upload(hqw); dkw.upload(hkw); dq1.upload(hq); dq2.upload(hq); dk.upload(hk); dv.upload(hv);
+            DevBuf<float> dck(size_t(B) * KVH * D), dcv(size_t(B) * KVH * D);
+
+            q_norm_rope_mtp_31b(dq1.ptr, dqw.ptr, nullptr, dpos.ptr, B, QH, D, eps, 10000.0);
+            KvStore31BParams sp{};
+            sp.batch = B; sp.query_heads = QH; sp.kv_heads = KVH; sp.head_dim = D;
+            sp.capacity = uint32_t(B + 4); sp.ring = false; sp.k_fmt = KvFormat::f32; sp.v_fmt = KvFormat::f32;
+            sp.eps = eps; sp.rope_base = 10000.0; sp.separate_kv_slot_pos = true; sp.kv_slot_base = 0;
+            qkv_norm_rope_kvstore_local_31b(dq2.ptr, dk.ptr, dv.ptr, dqw.ptr, dkw.ptr,
+                                            dck.ptr, dcv.ptr, dpos.ptr, sp);
+            hip_ok(hipDeviceSynchronize(), "10A local rope 200k");
+
+            std::vector<double> ref_q(hq.size()), ref_k(hk.size());
+            std::vector<double> qw_d(D), kw_d(D), tmp(D);
+            for (int d = 0; d < D; ++d) { qw_d[d] = hqw[d]; kw_d[d] = hkw[d]; }
+            for (int b = 0; b < B; ++b) {
+                for (int h = 0; h < QH; ++h) {
+                    for (int d = 0; d < D; ++d) tmp[d] = hq[(size_t(b) * QH + h) * D + d];
+                    double* dst = ref_q.data() + (size_t(b) * QH + h) * D;
+                    cpu_rms_norm_f64(tmp.data(), qw_d.data(), dst, D, eps);
+                    cpu_rope_neox_f64(dst, D, hpos[b], 10000.0, nullptr);
+                }
+                for (int h = 0; h < KVH; ++h) {
+                    for (int d = 0; d < D; ++d) tmp[d] = hk[(size_t(b) * KVH + h) * D + d];
+                    double* dst = ref_k.data() + (size_t(b) * KVH + h) * D;
+                    cpu_rms_norm_f64(tmp.data(), kw_d.data(), dst, D, eps);
+                    cpu_rope_neox_f64(dst, D, hpos[b], 10000.0, nullptr);
+                }
+            }
+            check_tol("RoPE 200k local mtp_q vs FP64 pow()", max_abs_diff(dq1.download(), ref_q), 1e-6);
+            check_tol("RoPE 200k local kvstore Q vs FP64 pow()", max_abs_diff(dq2.download(), ref_q), 1e-6);
+            check_tol("RoPE 200k local kvstore K vs FP64 pow()", max_abs_diff(dck.download(), ref_k), 1e-6);
+        }
+
+        // Global D=512, theta=1e6, partial rotary
+        {
+            constexpr int QH = 8, KVH = 1, D = 512;
+            std::vector<float> hfreqs(256, 1e30f);
+            for (int i = 0; i < 64; ++i) hfreqs[i] = 1.0f;
+            DevBuf<float> dfreqs(256); dfreqs.upload(hfreqs);
+            auto hqw = make_rand_f32(D, 10111, 0.2f, 0.5f);
+            auto hkw = make_rand_f32(D, 10112, 0.2f, 0.5f);
+            auto hq = make_rand_f32(size_t(B) * QH * D, 10113, -0.5f, 0.5f);
+            auto hk = make_rand_f32(size_t(B) * KVH * D, 10114, -0.5f, 0.5f);
+            DevBuf<float> dqw(D), dkw(D), dq1(hq.size()), dq2(hq.size()), dk(hk.size());
+            dqw.upload(hqw); dkw.upload(hkw); dq1.upload(hq); dq2.upload(hq); dk.upload(hk);
+            DevBuf<float> dcs(size_t(B) * KVH * D);
+
+            q_norm_rope_mtp_31b(dq1.ptr, dqw.ptr, dfreqs.ptr, dpos.ptr, B, QH, D, eps, 1000000.0);
+            KvStore31BParams sp{};
+            sp.batch = B; sp.query_heads = QH; sp.kv_heads = KVH; sp.head_dim = D;
+            sp.capacity = uint32_t(B + 4); sp.ring = false; sp.keqv = true;
+            sp.k_fmt = KvFormat::f32; sp.v_fmt = KvFormat::f32;
+            sp.eps = eps; sp.rope_base = 1000000.0; sp.separate_kv_slot_pos = true; sp.kv_slot_base = 0;
+            qkv_norm_rope_kvstore_global_keqv_31b(dq2.ptr, dk.ptr, dqw.ptr, dkw.ptr, dfreqs.ptr,
+                                                 dcs.ptr, nullptr, dpos.ptr, sp);
+            hip_ok(hipDeviceSynchronize(), "10A global rope 200k");
+
+            std::vector<double> ref_q(hq.size());
+            std::vector<double> qw_d(D), tmp(D);
+            for (int d = 0; d < D; ++d) qw_d[d] = hqw[d];
+            for (int b = 0; b < B; ++b) {
+                for (int h = 0; h < QH; ++h) {
+                    for (int d = 0; d < D; ++d) tmp[d] = hq[(size_t(b) * QH + h) * D + d];
+                    double* dst = ref_q.data() + (size_t(b) * QH + h) * D;
+                    cpu_rms_norm_f64(tmp.data(), qw_d.data(), dst, D, eps);
+                    cpu_rope_neox_f64(dst, D, hpos[b], 1000000.0, hfreqs.data());
+                }
+            }
+            check_tol("RoPE 200k global mtp_q vs FP64 pow()", max_abs_diff(dq1.download(), ref_q), 1e-6);
+            check_tol("RoPE 200k global kvstore Q vs FP64 pow()", max_abs_diff(dq2.download(), ref_q), 1e-6);
+        }
+    }
+
+    // --- 10B: Optional out_fp16 on rms_norm_31b, post_attn_norm_dense_31b, ffn_finish_dense_31b ---
+    {
+        for (int cols : {5376, 1024, 320}) {
+            constexpr int B = 4;
+            auto hx = make_rand_f32(size_t(B) * cols, 10200 + cols, -1.0f, 1.0f);
+            auto hr = make_rand_f32(size_t(B) * cols, 10201 + cols, -1.0f, 1.0f);
+            auto hw1 = make_rand_f32(cols, 10202 + cols, 0.5f, 1.5f);
+            auto hw2 = make_rand_f32(cols, 10203 + cols, 0.5f, 1.5f);
+            auto hls = make_rand_f32(1, 10204 + cols, 0.8f, 1.2f);
+            DevBuf<float> dx(hx.size()), dr(hr.size()), dw1(cols), dw2(cols), dls(1);
+            dx.upload(hx); dr.upload(hr); dw1.upload(hw1); dw2.upload(hw2); dls.upload(hls);
+
+            DevBuf<float> o_ref(hx.size()), o_f32(hx.size()), r_ref(hx.size()), r_f32(hx.size());
+            DevBuf<_Float16> o_f16(hx.size());
+
+            // rms_norm_31b
+            rms_norm_31b(dx.ptr, dw1.ptr, o_ref.ptr, B, cols, eps, nullptr, nullptr);
+            rms_norm_31b(dx.ptr, dw1.ptr, o_f32.ptr, B, cols, eps, nullptr, o_f16.ptr);
+            hip_ok(hipDeviceSynchronize(), "10B rms_norm out_fp16");
+            auto g_ref = o_ref.download(), g_f32 = o_f32.download();
+            auto g_f16 = o_f16.download();
+            double fp16_err = 0.0;
+            for (size_t i = 0; i < g_f32.size(); ++i) {
+                fp16_err = std::max(fp16_err, std::abs(double(float(g_f16[i])) - double(g_f32[i])));
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "rms_norm f32 parity cols=%d", cols);
+            check_tol(lbl, max_abs_diff_f32(g_ref, g_f32), 0.0);
+            std::snprintf(lbl, sizeof(lbl), "rms_norm out_fp16 vs f32 cols=%d", cols);
+            check_tol(lbl, fp16_err, 2e-3);
+
+            // post_attn_norm_dense_31b(att_raw, post_attn_norm_w, res_in, ffn_norm_w, res_out, ffn_in, ...)
+            post_attn_norm_dense_31b(dx.ptr, dw1.ptr, dr.ptr, dw2.ptr, r_ref.ptr, o_ref.ptr, B, cols, eps, nullptr, nullptr);
+            post_attn_norm_dense_31b(dx.ptr, dw1.ptr, dr.ptr, dw2.ptr, r_f32.ptr, o_f32.ptr, B, cols, eps, nullptr, o_f16.ptr);
+            hip_ok(hipDeviceSynchronize(), "10B post_attn out_fp16");
+            g_ref = o_ref.download(); g_f32 = o_f32.download(); g_f16 = o_f16.download();
+            fp16_err = 0.0;
+            for (size_t i = 0; i < g_f32.size(); ++i) {
+                fp16_err = std::max(fp16_err, std::abs(double(float(g_f16[i])) - double(g_f32[i])));
+            }
+            std::snprintf(lbl, sizeof(lbl), "post_attn_norm f32 parity cols=%d", cols);
+            check_tol(lbl, max_abs_diff_f32(g_ref, g_f32), 0.0);
+            std::snprintf(lbl, sizeof(lbl), "post_attn_norm out_fp16 vs f32 cols=%d", cols);
+            check_tol(lbl, fp16_err, 2e-3);
+
+            // ffn_finish_dense_31b(ffn_raw, post_ffn_norm_w, res_in, layer_scale, next_norm_w, out, next_norm_out, ...)
+            ffn_finish_dense_31b(dx.ptr, dw1.ptr, dr.ptr, dls.ptr, dw2.ptr, r_ref.ptr, o_ref.ptr, B, cols, eps, nullptr, nullptr);
+            ffn_finish_dense_31b(dx.ptr, dw1.ptr, dr.ptr, dls.ptr, dw2.ptr, r_f32.ptr, o_f32.ptr, B, cols, eps, nullptr, o_f16.ptr);
+            hip_ok(hipDeviceSynchronize(), "10B ffn_finish out_fp16");
+            g_ref = o_ref.download(); g_f32 = o_f32.download(); g_f16 = o_f16.download();
+            fp16_err = 0.0;
+            for (size_t i = 0; i < g_f32.size(); ++i) {
+                fp16_err = std::max(fp16_err, std::abs(double(float(g_f16[i])) - double(g_f32[i])));
+            }
+            std::snprintf(lbl, sizeof(lbl), "ffn_finish f32 parity cols=%d", cols);
+            check_tol(lbl, max_abs_diff_f32(g_ref, g_f32), 0.0);
+            std::snprintf(lbl, sizeof(lbl), "ffn_finish out_fp16 vs f32 cols=%d", cols);
+            check_tol(lbl, fp16_err, 2e-3);
+        }
+    }
+
+    // --- 10C: FA2 Prefill Local SWA & Global k_eq_v (f16/q8_0/q4_0, N=1/17/128/512, pos_base=0/1024/15000, TP) ---
+    {
+        // Local SWA FA2 Prefill
+        BlasLocalAttn31B blas_loc(512);
+        struct LocCase { int qh, kvh, N; uint32_t pos_base, hist; KvFormat fmt; double tol; const char* tag; };
+        const LocCase loc_cases[] = {
+            {32, 16,   1,     0,   0, KvFormat::f16,  1e-3, "FA2 Local N=1 pos=0 F16"},
+            {32, 16,  17,  1024, 128, KvFormat::f16,  1e-3, "FA2 Local N=17 pos=1024 F16"},
+            {32, 16, 128, 15000, 256, KvFormat::f16,  1e-3, "FA2 Local N=128 pos=15000 F16"},
+            {32, 16, 512, 15000, 256, KvFormat::f16,  1e-3, "FA2 Local N=512 pos=15000 F16"},
+            {32, 16, 128,  1024, 128, KvFormat::q8_0, 3e-2, "FA2 Local N=128 pos=1024 Q8_0"},
+            {32, 16, 128,  1024, 128, KvFormat::q4_0, 2e-1, "FA2 Local N=128 pos=1024 Q4_0"},
+            {16,  8, 128,  1024, 128, KvFormat::f16,  1e-3, "FA2 Local TP=2 (16/8) N=128 F16"},
+            { 8,  4, 128,  1024, 128, KvFormat::f16,  1e-3, "FA2 Local TP=4 (8/4) N=128 F16"},
+        };
+        for (size_t ci = 0; ci < sizeof(loc_cases) / sizeof(loc_cases[0]); ++ci) {
+            const auto& tc = loc_cases[ci];
+            constexpr int D = 256;
+            constexpr uint32_t CAP = 1056, W = 1024;
+            const uint32_t kv_begin = tc.pos_base - tc.hist;
+            const uint32_t total_toks = tc.hist + uint32_t(tc.N);
+            const int G = tc.qh / tc.kvh;
+
+            auto hqw = make_rand_f32(D, 10300 + int(ci) * 7, 0.15f, 0.35f);
+            auto hkw = make_rand_f32(D, 10301 + int(ci) * 7, 0.15f, 0.35f);
+            auto hq_raw = make_rand_f32(size_t(tc.N) * tc.qh * D, 10302 + int(ci) * 7, -0.4f, 0.4f);
+            auto hk_raw = make_rand_f32(size_t(total_toks) * tc.kvh * D, 10303 + int(ci) * 7, -0.4f, 0.4f);
+            auto hv_raw = make_rand_f32(size_t(total_toks) * tc.kvh * D, 10304 + int(ci) * 7, -0.4f, 0.4f);
+
+            DevBuf<float> dqw(D), dkw(D), dq(hq_raw.size()), dk(hk_raw.size()), dv(hv_raw.size()), dout(hq_raw.size());
+            dqw.upload(hqw); dkw.upload(hkw); dq.upload(hq_raw); dk.upload(hk_raw); dv.upload(hv_raw);
+
+            const size_t cb = size_t(CAP) * kv_token_bytes(tc.fmt, tc.kvh, D);
+            DevBuf<uint8_t> dck(cb), dcv(cb);
+            dck.zero(); dcv.zero();
+
+            // Store history [kv_begin .. pos_base-1]
+            for (uint32_t off = 0; off < tc.hist; off += 256u) {
+                const uint32_t cnt = std::min(256u, tc.hist - off);
+                KvStore31BParams sp{};
+                sp.batch = int(cnt); sp.query_heads = tc.qh; sp.kv_heads = tc.kvh; sp.head_dim = D;
+                sp.capacity = CAP; sp.start_position = kv_begin + off; sp.ring = true;
+                sp.k_fmt = tc.fmt; sp.v_fmt = tc.fmt; sp.eps = eps; sp.rope_base = 10000.0;
+                qkv_norm_rope_kvstore_local_31b(nullptr,
+                                                dk.ptr + size_t(off) * tc.kvh * D,
+                                                dv.ptr + size_t(off) * tc.kvh * D,
+                                                dqw.ptr, dkw.ptr, dck.ptr, dcv.ptr, nullptr, sp);
+            }
+            // Store chunk [pos_base .. pos_base+N-1] + norm/rope Q
+            {
+                KvStore31BParams sp{};
+                sp.batch = tc.N; sp.query_heads = tc.qh; sp.kv_heads = tc.kvh; sp.head_dim = D;
+                sp.capacity = CAP; sp.start_position = tc.pos_base; sp.ring = true;
+                sp.k_fmt = tc.fmt; sp.v_fmt = tc.fmt; sp.eps = eps; sp.rope_base = 10000.0;
+                qkv_norm_rope_kvstore_local_31b(dq.ptr,
+                                                dk.ptr + size_t(tc.hist) * tc.kvh * D,
+                                                dv.ptr + size_t(tc.hist) * tc.kvh * D,
+                                                dqw.ptr, dkw.ptr, dck.ptr, dcv.ptr, nullptr, sp);
+            }
+
+            PrefillAttn31BParams pp{};
+            pp.N = tc.N; pp.query_heads = tc.qh; pp.kv_heads = tc.kvh; pp.head_dim = D;
+            pp.start_position = tc.pos_base; pp.kv_begin = kv_begin; pp.kv_end = tc.pos_base + uint32_t(tc.N);
+            pp.capacity = CAP; pp.window = W; pp.ring = true;
+            pp.k_fmt = tc.fmt; pp.v_fmt = tc.fmt;
+            blas_loc.enqueue(dq.ptr, dck.ptr, dcv.ptr, dout.ptr, pp, nullptr);
+            hip_ok(hipDeviceSynchronize(), "10C FA2 local");
+
+            auto got = dout.download();
+            auto hq_rot = dq.download();
+            std::vector<double> kw_d(D);
+            for (int d = 0; d < D; ++d) kw_d[d] = hkw[d];
+            std::vector<double> k_f64(size_t(total_toks) * tc.kvh * D), v_f64(size_t(total_toks) * tc.kvh * D);
+            for (uint32_t t = 0; t < total_toks; ++t) {
+                const uint32_t pos = kv_begin + t;
+                for (int kh = 0; kh < tc.kvh; ++kh) {
+                    std::vector<double> kt(D), vt(D);
+                    for (int d = 0; d < D; ++d) {
+                        kt[d] = hk_raw[(size_t(t) * tc.kvh + kh) * D + d];
+                        vt[d] = hv_raw[(size_t(t) * tc.kvh + kh) * D + d];
+                    }
+                    double* kd = k_f64.data() + (size_t(t) * tc.kvh + kh) * D;
+                    double* vd = v_f64.data() + (size_t(t) * tc.kvh + kh) * D;
+                    cpu_rms_norm_f64(kt.data(), kw_d.data(), kd, D, eps);
+                    cpu_rope_neox_f64(kd, D, pos, 10000.0, nullptr);
+                    cpu_rms_norm_f64(vt.data(), nullptr, vd, D, eps);
+                }
+            }
+            double mx_err = 0.0;
+            const int row_step = (tc.N > 128) ? 17 : 1;
+            for (int n = 0; n < tc.N; n += row_step) {
+                const uint32_t qpos = tc.pos_base + uint32_t(n);
+                const uint32_t lo = (qpos + 1u > W) ? std::max(kv_begin, qpos + 1u - W) : kv_begin;
+                const uint32_t hi = qpos + 1u;
+                for (int qh = 0; qh < tc.qh; ++qh) {
+                    const int kh = qh / G;
+                    const float* qp = hq_rot.data() + (size_t(n) * tc.qh + qh) * D;
+                    std::vector<double> sc(hi - lo);
+                    double mx = -1e300;
+                    for (uint32_t p = lo; p < hi; ++p) {
+                        const double* kp = k_f64.data() + (size_t(p - kv_begin) * tc.kvh + kh) * D;
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) dot += double(qp[d]) * kp[d];
+                        sc[p - lo] = dot; mx = std::max(mx, dot);
+                    }
+                    double l = 0.0;
+                    std::vector<double> acc(D, 0.0);
+                    for (uint32_t p = lo; p < hi; ++p) {
+                        const double w = std::exp(sc[p - lo] - mx);
+                        l += w;
+                        const double* vp = v_f64.data() + (size_t(p - kv_begin) * tc.kvh + kh) * D;
+                        for (int d = 0; d < D; ++d) acc[d] += w * vp[d];
+                    }
+                    const float* gp = got.data() + (size_t(n) * tc.qh + qh) * D;
+                    for (int d = 0; d < D; ++d) {
+                        mx_err = std::max(mx_err, std::abs(double(gp[d]) - acc[d] / l));
+                    }
+                }
+            }
+            check_tol(tc.tag, mx_err, tc.tol);
+        }
+
+        // Global k_eq_v FA2 Prefill (linear & paged, including pos_base=15000 via page_table!)
+        BlasGlobalAttn31B blas_glob(512);
+        std::vector<float> hfreqs(256, 1e30f);
+        for (int i = 0; i < 64; ++i) hfreqs[i] = 1.0f;
+        DevBuf<float> dfreqs(256); dfreqs.upload(hfreqs);
+
+        struct GlobCase { int qh, kvh, N; uint32_t pos_base, hist; KvFormat fmt; bool check_linear; double tol; const char* tag; };
+        const GlobCase glob_cases[] = {
+            {32, 4,   1,     0,   0, KvFormat::f16,  true,  1e-3, "FA2 Global N=1 pos=0 F16"},
+            {32, 4,  17,  1024, 128, KvFormat::f16,  true,  1e-3, "FA2 Global N=17 pos=1024 F16"},
+            {32, 4, 128, 15000, 152, KvFormat::f16,  false, 1e-3, "FA2 Global N=128 pos=15000 Paged F16"},
+            {32, 4, 512, 15000, 152, KvFormat::f16,  false, 1e-3, "FA2 Global N=512 pos=15000 Paged F16"},
+            {32, 4, 128,  1024, 128, KvFormat::q8_0, true,  3e-2, "FA2 Global N=128 pos=1024 Q8_0"},
+            {32, 4, 128,  1024, 128, KvFormat::q4_0, true,  2e-1, "FA2 Global N=128 pos=1024 Q4_0"},
+            {16, 2, 128,  1024, 128, KvFormat::f16,  true,  1e-3, "FA2 Global TP=2 (16/2) N=128 F16"},
+            { 8, 1, 128,  1024, 128, KvFormat::f16,  true,  1e-3, "FA2 Global TP=4 (8/1) N=128 F16"},
+        };
+        for (size_t ci = 0; ci < sizeof(glob_cases) / sizeof(glob_cases[0]); ++ci) {
+            const auto& tc = glob_cases[ci];
+            constexpr int D = 512;
+            const uint32_t kv_begin = tc.pos_base - tc.hist;
+            const uint32_t kv_end = tc.pos_base + uint32_t(tc.N);
+            const uint32_t total_toks = kv_end - kv_begin;
+            const int G = tc.qh / tc.kvh;
+
+            auto hqw = make_rand_f32(D, 10400 + int(ci) * 7, 0.12f, 0.28f);
+            auto hkw = make_rand_f32(D, 10401 + int(ci) * 7, 0.12f, 0.28f);
+            auto hq_raw = make_rand_f32(size_t(tc.N) * tc.qh * D, 10402 + int(ci) * 7, -0.4f, 0.4f);
+            auto hk_raw = make_rand_f32(size_t(total_toks) * tc.kvh * D, 10403 + int(ci) * 7, -0.4f, 0.4f);
+
+            DevBuf<float> dqw(D), dkw(D), dq(hq_raw.size()), dk(hk_raw.size());
+            dqw.upload(hqw); dkw.upload(hkw); dq.upload(hq_raw); dk.upload(hk_raw);
+
+            // Build paged pool mapping active logical pages [kv_begin>>6 .. (kv_end-1)>>6] to shuffled phys pages
+            const uint32_t first_pg = kv_begin >> kKvPageShift;
+            const uint32_t last_pg = (kv_end - 1u) >> kKvPageShift;
+            const uint32_t active_pgs = last_pg - first_pg + 1u;
+            std::vector<int32_t> hpt(last_pg + 1u, 0);
+            for (uint32_t i = 0; i < active_pgs; ++i) {
+                hpt[first_pg + i] = int32_t((active_pgs - 1u) - i);
+            }
+            DevBuf<int32_t> dpt(hpt.size()); dpt.upload(hpt);
+            const size_t pag_bytes = size_t(active_pgs * kKvPageTokens) * kv_token_bytes(tc.fmt, tc.kvh, D);
+            DevBuf<uint8_t> dcs_pag(pag_bytes); dcs_pag.zero();
+
+            // Store history + chunk into paged cache
+            if (tc.hist > 0) {
+                KvStore31BParams sp{};
+                sp.batch = int(tc.hist); sp.query_heads = tc.qh; sp.kv_heads = tc.kvh; sp.head_dim = D;
+                sp.capacity = kv_end + 64u; sp.start_position = kv_begin; sp.ring = false; sp.keqv = true;
+                sp.k_fmt = tc.fmt; sp.v_fmt = tc.fmt; sp.eps = eps; sp.rope_base = 1000000.0;
+                sp.page_table = dpt.ptr; sp.page_table_stride = uint32_t(hpt.size());
+                qkv_norm_rope_kvstore_global_keqv_31b(nullptr, dk.ptr, dqw.ptr, dkw.ptr, dfreqs.ptr,
+                                                     dcs_pag.ptr, nullptr, nullptr, sp);
+            }
+            {
+                KvStore31BParams sp{};
+                sp.batch = tc.N; sp.query_heads = tc.qh; sp.kv_heads = tc.kvh; sp.head_dim = D;
+                sp.capacity = kv_end + 64u; sp.start_position = tc.pos_base; sp.ring = false; sp.keqv = true;
+                sp.k_fmt = tc.fmt; sp.v_fmt = tc.fmt; sp.eps = eps; sp.rope_base = 1000000.0;
+                sp.page_table = dpt.ptr; sp.page_table_stride = uint32_t(hpt.size());
+                qkv_norm_rope_kvstore_global_keqv_31b(dq.ptr, dk.ptr + size_t(tc.hist) * tc.kvh * D,
+                                                     dqw.ptr, dkw.ptr, dfreqs.ptr,
+                                                     dcs_pag.ptr, nullptr, nullptr, sp);
+            }
+
+            DevBuf<float> dout_pag(hq_raw.size());
+            PrefillAttn31BParams pp{};
+            pp.N = tc.N; pp.query_heads = tc.qh; pp.kv_heads = tc.kvh; pp.head_dim = D;
+            pp.start_position = tc.pos_base; pp.kv_begin = kv_begin; pp.kv_end = kv_end;
+            pp.capacity = kv_end + 64u; pp.window = 0; pp.ring = false; pp.keqv = true;
+            pp.k_fmt = tc.fmt; pp.v_fmt = tc.fmt;
+            pp.page_table = dpt.ptr;
+            blas_glob.enqueue(dq.ptr, dcs_pag.ptr, dkw.ptr, dfreqs.ptr, dout_pag.ptr, pp, nullptr);
+            hip_ok(hipDeviceSynchronize(), "10C FA2 global paged");
+            auto got_pag = dout_pag.download();
+
+            if (tc.check_linear) {
+                const size_t lin_bytes = size_t(kv_end + 64u) * kv_token_bytes(tc.fmt, tc.kvh, D);
+                DevBuf<uint8_t> dcs_lin(lin_bytes); dcs_lin.zero();
+                KvStore31BParams sp{};
+                sp.batch = int(total_toks); sp.query_heads = tc.qh; sp.kv_heads = tc.kvh; sp.head_dim = D;
+                sp.capacity = kv_end + 64u; sp.start_position = kv_begin; sp.ring = false; sp.keqv = true;
+                sp.k_fmt = tc.fmt; sp.v_fmt = tc.fmt; sp.eps = eps; sp.rope_base = 1000000.0;
+                qkv_norm_rope_kvstore_global_keqv_31b(nullptr, dk.ptr, dqw.ptr, dkw.ptr, dfreqs.ptr,
+                                                     dcs_lin.ptr, nullptr, nullptr, sp);
+                DevBuf<float> dout_lin(hq_raw.size());
+                PrefillAttn31BParams pp_lin = pp; pp_lin.page_table = nullptr;
+                blas_glob.enqueue(dq.ptr, dcs_lin.ptr, dkw.ptr, dfreqs.ptr, dout_lin.ptr, pp_lin, nullptr);
+                hip_ok(hipDeviceSynchronize(), "10C FA2 global linear");
+                check_tol((std::string(tc.tag) + " paged==lin").c_str(),
+                          max_abs_diff_f32(got_pag, dout_lin.download()), 0.0);
+            }
+
+            // FP64 oracle check
+            auto hq_rot = dq.download();
+            std::vector<double> s_f64(size_t(total_toks) * tc.kvh * D), k_f64(size_t(total_toks) * tc.kvh * D);
+            std::vector<double> tmp(D);
+            for (uint32_t t = 0; t < total_toks; ++t) {
+                const uint32_t pos = kv_begin + t;
+                for (int kh = 0; kh < tc.kvh; ++kh) {
+                    for (int d = 0; d < D; ++d) tmp[d] = hk_raw[(size_t(t) * tc.kvh + kh) * D + d];
+                    double* sp_d = s_f64.data() + (size_t(t) * tc.kvh + kh) * D;
+                    double* kp_d = k_f64.data() + (size_t(t) * tc.kvh + kh) * D;
+                    cpu_rms_norm_f64(tmp.data(), nullptr, sp_d, D, eps);
+                    for (int d = 0; d < D; ++d) kp_d[d] = sp_d[d] * double(hkw[d]);
+                    cpu_rope_neox_f64(kp_d, D, pos, 1000000.0, hfreqs.data());
+                }
+            }
+            double mx_err = 0.0;
+            const int row_step = (tc.N > 128) ? 17 : 1;
+            for (int n = 0; n < tc.N; n += row_step) {
+                const uint32_t qpos = tc.pos_base + uint32_t(n);
+                const uint32_t hi = qpos + 1u;
+                for (int qh = 0; qh < tc.qh; ++qh) {
+                    const int kh = qh / G;
+                    const float* qp = hq_rot.data() + (size_t(n) * tc.qh + qh) * D;
+                    std::vector<double> sc(hi - kv_begin);
+                    double mx = -1e300;
+                    for (uint32_t p = kv_begin; p < hi; ++p) {
+                        const double* kp = k_f64.data() + (size_t(p - kv_begin) * tc.kvh + kh) * D;
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) dot += double(qp[d]) * kp[d];
+                        sc[p - kv_begin] = dot; mx = std::max(mx, dot);
+                    }
+                    double l = 0.0;
+                    std::vector<double> acc(D, 0.0);
+                    for (uint32_t p = kv_begin; p < hi; ++p) {
+                        const double w = std::exp(sc[p - kv_begin] - mx);
+                        l += w;
+                        const double* vp = s_f64.data() + (size_t(p - kv_begin) * tc.kvh + kh) * D;
+                        for (int d = 0; d < D; ++d) acc[d] += w * vp[d];
+                    }
+                    const float* gp = got_pag.data() + (size_t(n) * tc.qh + qh) * D;
+                    for (int d = 0; d < D; ++d) {
+                        mx_err = std::max(mx_err, std::abs(double(gp[d]) - acc[d] / l));
+                    }
+                }
+            }
+            check_tol(tc.tag, mx_err, tc.tol);
+        }
+    }
+
+    // Build a deterministic 16-node SpineTree16 topology (depths 0..7) for Tests 10D & 10E:
+    // Spine nodes: 0(d0), 1(d1), 3(d2), 5(d3), 7(d4), 9(d5), 11(d6), 13(d7)
+    // Side nodes:  2(p0,d1), 4(p2,d2), 6(p1,d2), 8(p4,d3), 10(p3,d3), 12(p7,d5), 14(p11,d7), 15(p12,d6)
+    const int tree16_parents[16] = {-1, 0, 0, 1, 2, 3, 1, 5, 4, 7, 3, 9, 7, 11, 11, 12};
+    uint32_t tree16_depth[16] = {};
+    uint16_t tree16_mask[16] = {};
+    for (int i = 0; i < 16; ++i) {
+        if (i == 0) {
+            tree16_depth[0] = 0;
+            tree16_mask[0] = 1u;
+        } else {
+            const int pa = tree16_parents[i];
+            tree16_depth[i] = tree16_depth[pa] + 1u;
+            tree16_mask[i] = uint16_t(tree16_mask[pa] | (1u << i));
+        }
+    }
+
+    // --- 10D: Cooperative Local SWA Verify B=2,8,16 (linear + 16-bit tree_mask + device ptrs) ---
+    {
+        constexpr int QH = 32, KVH = 16, D = 256, G = 2;
+        constexpr uint32_t CAP = 1056, W = 1024, PREFIX = 1100;
+        auto hqw = make_rand_f32(D, 10501, 0.15f, 0.35f);
+        auto hkw = make_rand_f32(D, 10502, 0.15f, 0.35f);
+        auto hk_p = make_rand_f32(size_t(PREFIX) * KVH * D, 10503, -0.4f, 0.4f);
+        auto hv_p = make_rand_f32(size_t(PREFIX) * KVH * D, 10504, -0.4f, 0.4f);
+        DevBuf<float> dqw(D), dkw(D), dkp(hk_p.size()), dvp(hv_p.size());
+        dqw.upload(hqw); dkw.upload(hkw); dkp.upload(hk_p); dvp.upload(hv_p);
+
+        std::vector<double> kw_d(D);
+        for (int d = 0; d < D; ++d) kw_d[d] = hkw[d];
+        std::vector<double> k_pf(size_t(PREFIX) * KVH * D), v_pf(size_t(PREFIX) * KVH * D);
+        for (uint32_t pos = 0; pos < PREFIX; ++pos) {
+            for (int kh = 0; kh < KVH; ++kh) {
+                std::vector<double> kt(D), vt(D);
+                for (int d = 0; d < D; ++d) {
+                    kt[d] = hk_p[(size_t(pos) * KVH + kh) * D + d];
+                    vt[d] = hv_p[(size_t(pos) * KVH + kh) * D + d];
+                }
+                double* kd = k_pf.data() + (size_t(pos) * KVH + kh) * D;
+                double* vd = v_pf.data() + (size_t(pos) * KVH + kh) * D;
+                cpu_rms_norm_f64(kt.data(), kw_d.data(), kd, D, eps);
+                cpu_rope_neox_f64(kd, D, pos, 10000.0, nullptr);
+                cpu_rms_norm_f64(vt.data(), nullptr, vd, D, eps);
+            }
+        }
+
+        for (KvFormat fmt : {KvFormat::f16, KvFormat::q8_0, KvFormat::q4_0}) {
+            const double tol = (fmt == KvFormat::f16) ? 1e-3 : (fmt == KvFormat::q8_0 ? 3e-2 : 2e-1);
+            const char* ftag = (fmt == KvFormat::f16) ? "F16" : (fmt == KvFormat::q8_0 ? "Q8_0" : "Q4_0");
+            const size_t cb = size_t(CAP) * kv_token_bytes(fmt, KVH, D);
+            DevBuf<uint8_t> dck(cb), dcv(cb);
+            for (uint32_t off = 0; off < PREFIX; off += 512u) {
+                const uint32_t cnt = std::min(512u, PREFIX - off);
+                KvStore31BParams sp{};
+                sp.batch = int(cnt); sp.query_heads = QH; sp.kv_heads = KVH; sp.head_dim = D;
+                sp.capacity = CAP; sp.start_position = off; sp.ring = true;
+                sp.k_fmt = fmt; sp.v_fmt = fmt; sp.eps = eps; sp.rope_base = 10000.0;
+                qkv_norm_rope_kvstore_local_31b(nullptr, dkp.ptr + size_t(off) * KVH * D,
+                                                dvp.ptr + size_t(off) * KVH * D,
+                                                dqw.ptr, dkw.ptr, dck.ptr, dcv.ptr, nullptr, sp);
+            }
+
+            for (int B : {2, 8, 16}) {
+                // 1) Linear causal B=2,8,16
+                std::vector<uint32_t> hpos_lin(B);
+                for (int b = 0; b < B; ++b) hpos_lin[b] = PREFIX - uint32_t(B) + uint32_t(b);
+                auto hq = make_rand_f32(size_t(B) * QH * D, 10510 + B + int(fmt) * 31, -0.4f, 0.4f);
+                DevBuf<float> dq(hq.size()), dout(hq.size());
+                DevBuf<uint32_t> dpos(B);
+                dq.upload(hq); dpos.upload(hpos_lin);
+                q_norm_rope_mtp_31b(dq.ptr, dqw.ptr, nullptr, dpos.ptr, B, QH, D, eps, 10000.0);
+
+                Attn31BParams ap{};
+                ap.batch = B; ap.query_heads = QH; ap.kv_heads = KVH; ap.head_dim = D;
+                ap.capacity = CAP; ap.window = W; ap.ring = true; ap.splits = 0;
+                const size_t ws_b = decode_attn_31b_workspace_bytes(ap);
+                DevBuf<uint8_t> dws(ws_b);
+                decode_attn_local_31b(dq.ptr, dck.ptr, dcv.ptr, fmt, fmt, dpos.ptr,
+                                      dout.ptr, dws.ptr, ws_b, ap);
+                hip_ok(hipDeviceSynchronize(), "10D local linear");
+
+                auto got = dout.download();
+                auto hq_rot = dq.download();
+                std::vector<double> ref(hq.size(), 0.0);
+                for (int b = 0; b < B; ++b) {
+                    const uint32_t ke = hpos_lin[b] + 1u;
+                    const uint32_t ks = (ke > W) ? (ke - W) : 0u;
+                    for (int qh = 0; qh < QH; ++qh) {
+                        const int kh = qh / G;
+                        std::vector<double> sc(ke - ks);
+                        double mx = -1e300;
+                        for (uint32_t pk = ks; pk < ke; ++pk) {
+                            double dot = 0.0;
+                            for (int d = 0; d < D; ++d)
+                                dot += double(hq_rot[(size_t(b) * QH + qh) * D + d]) * k_pf[(size_t(pk) * KVH + kh) * D + d];
+                            sc[pk - ks] = dot; mx = std::max(mx, dot);
+                        }
+                        double l = 0.0; std::vector<double> acc(D, 0.0);
+                        for (uint32_t pk = ks; pk < ke; ++pk) {
+                            const double w = std::exp(sc[pk - ks] - mx); l += w;
+                            for (int d = 0; d < D; ++d) acc[d] += w * v_pf[(size_t(pk) * KVH + kh) * D + d];
+                        }
+                        for (int d = 0; d < D; ++d) ref[(size_t(b) * QH + qh) * D + d] = acc[d] / l;
+                    }
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "local_wmma linear B=%d %s", B, ftag);
+                check_tol(lbl, max_abs_diff(got, ref), tol);
+            }
+
+            // 2) 16-node SpineTree16 tree_mask + device d_tree_mask / d_tree_kv_base / d_kv_slot_base
+            {
+                constexpr int B = 16;
+                std::vector<uint32_t> hpos_t(B);
+                for (int b = 0; b < B; ++b) hpos_t[b] = PREFIX + tree16_depth[b];
+                auto hq_t = make_rand_f32(size_t(B) * QH * D, 10550 + int(fmt), -0.4f, 0.4f);
+                auto hk_t = make_rand_f32(size_t(B) * KVH * D, 10551 + int(fmt), -0.4f, 0.4f);
+                auto hv_t = make_rand_f32(size_t(B) * KVH * D, 10552 + int(fmt), -0.4f, 0.4f);
+                DevBuf<float> dq(hq_t.size()), dk(hk_t.size()), dv(hv_t.size()), dout_h(hq_t.size()), dout_d(hq_t.size());
+                DevBuf<uint32_t> dpos(B), dkv_base(1);
+                DevBuf<uint16_t> dtmask(B);
+                dq.upload(hq_t); dk.upload(hk_t); dv.upload(hv_t); dpos.upload(hpos_t);
+                const uint32_t h_kvbase = PREFIX;
+                dkv_base.upload(std::vector<uint32_t>{h_kvbase});
+                dtmask.upload(std::vector<uint16_t>(tree16_mask, tree16_mask + B));
+
+                KvStore31BParams sp{};
+                sp.batch = B; sp.query_heads = QH; sp.kv_heads = KVH; sp.head_dim = D;
+                sp.capacity = CAP; sp.ring = true; sp.k_fmt = fmt; sp.v_fmt = fmt;
+                sp.eps = eps; sp.rope_base = 10000.0;
+                sp.separate_kv_slot_pos = true; sp.d_kv_slot_base = dkv_base.ptr;
+                qkv_norm_rope_kvstore_local_31b(dq.ptr, dk.ptr, dv.ptr, dqw.ptr, dkw.ptr,
+                                                dck.ptr, dcv.ptr, dpos.ptr, sp);
+
+                Attn31BParams ap{};
+                ap.batch = B; ap.query_heads = QH; ap.kv_heads = KVH; ap.head_dim = D;
+                ap.capacity = CAP; ap.window = W; ap.ring = true; ap.splits = 0;
+                ap.use_tree_mask = true; ap.tree_kv_base = PREFIX;
+                for (int b = 0; b < B; ++b) ap.tree_mask[b] = tree16_mask[b];
+                const size_t ws_b = decode_attn_31b_workspace_bytes(ap);
+                DevBuf<uint8_t> dws(ws_b);
+                decode_attn_local_31b(dq.ptr, dck.ptr, dcv.ptr, fmt, fmt, dpos.ptr,
+                                      dout_h.ptr, dws.ptr, ws_b, ap);
+
+                Attn31BParams ap_d = ap;
+                ap_d.tree_kv_base = 0;
+                for (int b = 0; b < B; ++b) ap_d.tree_mask[b] = 0u;
+                ap_d.d_tree_mask = dtmask.ptr;
+                ap_d.d_tree_kv_base = dkv_base.ptr;
+                decode_attn_local_31b(dq.ptr, dck.ptr, dcv.ptr, fmt, fmt, dpos.ptr,
+                                      dout_d.ptr, dws.ptr, ws_b, ap_d);
+                hip_ok(hipDeviceSynchronize(), "10D local tree16");
+
+                auto got_h = dout_h.download();
+                auto got_d = dout_d.download();
+                auto hq_rot = dq.download();
+                std::vector<double> k_t(size_t(B) * KVH * D), v_t(size_t(B) * KVH * D);
+                for (int b = 0; b < B; ++b) {
+                    for (int kh = 0; kh < KVH; ++kh) {
+                        std::vector<double> kt(D), vt(D);
+                        for (int d = 0; d < D; ++d) {
+                            kt[d] = hk_t[(size_t(b) * KVH + kh) * D + d];
+                            vt[d] = hv_t[(size_t(b) * KVH + kh) * D + d];
+                        }
+                        double* kd = k_t.data() + (size_t(b) * KVH + kh) * D;
+                        double* vd = v_t.data() + (size_t(b) * KVH + kh) * D;
+                        cpu_rms_norm_f64(kt.data(), kw_d.data(), kd, D, eps);
+                        cpu_rope_neox_f64(kd, D, hpos_t[b], 10000.0, nullptr);
+                        cpu_rms_norm_f64(vt.data(), nullptr, vd, D, eps);
+                    }
+                }
+                std::vector<double> ref(hq_t.size(), 0.0);
+                for (int b = 0; b < B; ++b) {
+                    const uint32_t ps = (hpos_t[b] + 1u > W) ? (hpos_t[b] + 1u - W) : 0u;
+                    for (int qh = 0; qh < QH; ++qh) {
+                        const int kh = qh / G;
+                        std::vector<double> sc_p(PREFIX - ps), sc_t(B, -1e300);
+                        double mx = -1e300;
+                        for (uint32_t pk = ps; pk < PREFIX; ++pk) {
+                            double dot = 0.0;
+                            for (int d = 0; d < D; ++d)
+                                dot += double(hq_rot[(size_t(b) * QH + qh) * D + d]) * k_pf[(size_t(pk) * KVH + kh) * D + d];
+                            sc_p[pk - ps] = dot; mx = std::max(mx, dot);
+                        }
+                        for (int j = 0; j < B; ++j) {
+                            if ((tree16_mask[b] >> j) & 1u) {
+                                double dot = 0.0;
+                                for (int d = 0; d < D; ++d)
+                                    dot += double(hq_rot[(size_t(b) * QH + qh) * D + d]) * k_t[(size_t(j) * KVH + kh) * D + d];
+                                sc_t[j] = dot; mx = std::max(mx, dot);
+                            }
+                        }
+                        double l = 0.0; std::vector<double> acc(D, 0.0);
+                        for (uint32_t pk = ps; pk < PREFIX; ++pk) {
+                            const double w = std::exp(sc_p[pk - ps] - mx); l += w;
+                            for (int d = 0; d < D; ++d) acc[d] += w * v_pf[(size_t(pk) * KVH + kh) * D + d];
+                        }
+                        for (int j = 0; j < B; ++j) {
+                            if ((tree16_mask[b] >> j) & 1u) {
+                                const double w = std::exp(sc_t[j] - mx); l += w;
+                                for (int d = 0; d < D; ++d) acc[d] += w * v_t[(size_t(j) * KVH + kh) * D + d];
+                            }
+                        }
+                        for (int d = 0; d < D; ++d) ref[(size_t(b) * QH + qh) * D + d] = acc[d] / l;
+                    }
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "local_wmma tree16 B=16 %s", ftag);
+                check_tol(lbl, max_abs_diff(got_h, ref), tol);
+                std::snprintf(lbl, sizeof(lbl), "local_wmma tree16 dev==host %s", ftag);
+                check_tol(lbl, max_abs_diff_f32(got_h, got_d), 0.0);
+            }
+        }
+    }
+
+    // --- 10E: wmma_nk16 Global k_eq_v B=2,8,16 + 16-bit tree + fused q_eff_out + b1_cta8 B=2 ---
+    {
+        constexpr int QH = 32, KVH = 4, D = 512, G = 8;
+        constexpr uint32_t PREFIX = 300, CAP = 384;
+        std::vector<float> hfreqs(256, 1e30f);
+        for (int i = 0; i < 64; ++i) hfreqs[i] = 1.0f;
+        DevBuf<float> dfreqs(256); dfreqs.upload(hfreqs);
+
+        auto hqw = make_rand_f32(D, 10601, 0.12f, 0.28f);
+        auto hkw = make_rand_f32(D, 10602, 0.12f, 0.28f);
+        auto hk_p = make_rand_f32(size_t(PREFIX) * KVH * D, 10603, -0.4f, 0.4f);
+        DevBuf<float> dqw(D), dkw(D), dkp(hk_p.size());
+        dqw.upload(hqw); dkw.upload(hkw); dkp.upload(hk_p);
+
+        const uint32_t num_pages = kv_pages_for_tokens(CAP);
+        std::vector<int32_t> hpt = {3, 5, 1, 4, 0, 2};
+        DevBuf<int32_t> dpt(num_pages); dpt.upload(hpt);
+
+        std::vector<double> s_pf(size_t(PREFIX) * KVH * D), k_pf(size_t(PREFIX) * KVH * D);
+        std::vector<double> tmp(D);
+        for (uint32_t pos = 0; pos < PREFIX; ++pos) {
+            for (int kh = 0; kh < KVH; ++kh) {
+                for (int d = 0; d < D; ++d) tmp[d] = hk_p[(size_t(pos) * KVH + kh) * D + d];
+                double* sp_d = s_pf.data() + (size_t(pos) * KVH + kh) * D;
+                double* kp_d = k_pf.data() + (size_t(pos) * KVH + kh) * D;
+                cpu_rms_norm_f64(tmp.data(), nullptr, sp_d, D, eps);
+                for (int d = 0; d < D; ++d) kp_d[d] = sp_d[d] * double(hkw[d]);
+                cpu_rope_neox_f64(kp_d, D, pos, 1000000.0, hfreqs.data());
+            }
+        }
+
+        for (KvFormat fmt : {KvFormat::f16, KvFormat::q8_0, KvFormat::q4_0}) {
+            const double tol = (fmt == KvFormat::f16) ? 1e-3 : (fmt == KvFormat::q8_0 ? 3e-2 : 2e-1);
+            const char* ftag = (fmt == KvFormat::f16) ? "F16" : (fmt == KvFormat::q8_0 ? "Q8_0" : "Q4_0");
+            const size_t blin = size_t(CAP) * kv_token_bytes(fmt, KVH, D);
+            const size_t bpag = size_t(num_pages * kKvPageTokens) * kv_token_bytes(fmt, KVH, D);
+            DevBuf<uint8_t> dcs_lin(blin), dcs_pag(bpag);
+            dcs_lin.zero(); dcs_pag.zero();
+
+            KvStore31BParams sp_pref{};
+            sp_pref.batch = PREFIX; sp_pref.query_heads = QH; sp_pref.kv_heads = KVH; sp_pref.head_dim = D;
+            sp_pref.capacity = CAP; sp_pref.start_position = 0; sp_pref.ring = false; sp_pref.keqv = true;
+            sp_pref.k_fmt = fmt; sp_pref.v_fmt = fmt; sp_pref.eps = eps; sp_pref.rope_base = 1000000.0;
+            qkv_norm_rope_kvstore_global_keqv_31b(nullptr, dkp.ptr, dqw.ptr, dkw.ptr, dfreqs.ptr,
+                                                 dcs_lin.ptr, nullptr, nullptr, sp_pref);
+            KvStore31BParams sp_pref_p = sp_pref; sp_pref_p.page_table = dpt.ptr; sp_pref_p.page_table_stride = num_pages;
+            qkv_norm_rope_kvstore_global_keqv_31b(nullptr, dkp.ptr, dqw.ptr, dkw.ptr, dfreqs.ptr,
+                                                 dcs_pag.ptr, nullptr, nullptr, sp_pref_p);
+
+            // 1) Linear causal B=2 (MaxQ=32), B=8 (MaxQ=64), B=16 (MaxQ=128)
+            for (int B : {2, 8, 16}) {
+                std::vector<uint32_t> hpos(B);
+                for (int b = 0; b < B; ++b) hpos[b] = PREFIX - uint32_t(B) + uint32_t(b);
+                auto hq = make_rand_f32(size_t(B) * QH * D, 10610 + B + int(fmt) * 29, -0.4f, 0.4f);
+                DevBuf<float> dq(hq.size()), dout_lin(hq.size()), dout_pag(hq.size());
+                DevBuf<uint32_t> dpos(B);
+                dq.upload(hq); dpos.upload(hpos);
+                q_norm_rope_mtp_31b(dq.ptr, dqw.ptr, dfreqs.ptr, dpos.ptr, B, QH, D, eps, 1000000.0);
+
+                Attn31BParams ap{};
+                ap.batch = B; ap.query_heads = QH; ap.kv_heads = KVH; ap.head_dim = D;
+                ap.capacity = CAP; ap.position_upper_bound = PREFIX;
+                ap.window = 0; ap.ring = false; ap.keqv = true; ap.splits = 0;
+                const size_t ws_b = decode_attn_31b_workspace_bytes(ap);
+                DevBuf<uint8_t> dws(ws_b);
+                decode_attn_global_keqv_31b(dq.ptr, dcs_lin.ptr, dkw.ptr, fmt, dpos.ptr,
+                                            dout_lin.ptr, dws.ptr, ws_b, ap);
+                Attn31BParams ap_p = ap; ap_p.page_table = dpt.ptr; ap_p.page_table_stride = num_pages;
+                decode_attn_global_keqv_31b(dq.ptr, dcs_pag.ptr, dkw.ptr, fmt, dpos.ptr,
+                                            dout_pag.ptr, dws.ptr, ws_b, ap_p);
+                hip_ok(hipDeviceSynchronize(), "10E global linear");
+
+                auto g_lin = dout_lin.download();
+                auto g_pag = dout_pag.download();
+                auto hq_rot = dq.download();
+                std::vector<double> ref(hq.size(), 0.0);
+                for (int b = 0; b < B; ++b) {
+                    const uint32_t ke = hpos[b] + 1u;
+                    for (int qh = 0; qh < QH; ++qh) {
+                        const int kh = qh / G;
+                        std::vector<double> sc(ke);
+                        double mx = -1e300;
+                        for (uint32_t pk = 0; pk < ke; ++pk) {
+                            double dot = 0.0;
+                            for (int d = 0; d < D; ++d)
+                                dot += double(hq_rot[(size_t(b) * QH + qh) * D + d]) * k_pf[(size_t(pk) * KVH + kh) * D + d];
+                            sc[pk] = dot; mx = std::max(mx, dot);
+                        }
+                        double l = 0.0; std::vector<double> acc(D, 0.0);
+                        for (uint32_t pk = 0; pk < ke; ++pk) {
+                            const double w = std::exp(sc[pk] - mx); l += w;
+                            for (int d = 0; d < D; ++d) acc[d] += w * s_pf[(size_t(pk) * KVH + kh) * D + d];
+                        }
+                        for (int d = 0; d < D; ++d) ref[(size_t(b) * QH + qh) * D + d] = acc[d] / l;
+                    }
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "wmma_nk16 linear B=%d %s", B, ftag);
+                check_tol(lbl, max_abs_diff(g_lin, ref), tol);
+                std::snprintf(lbl, sizeof(lbl), "wmma_nk16 linear B=%d paged==lin %s", B, ftag);
+                check_tol(lbl, max_abs_diff_f32(g_lin, g_pag), 0.0);
+
+                // Also test b1_cta8 grid.z=B path for B=2 (separate_caches=true)!
+                if (B == 2) {
+                    Attn31BParams ap_sep = ap;
+                    ap_sep.separate_caches = true;
+                    ap_sep.cache_k_byte_offsets[0] = 0;
+                    ap_sep.cache_k_byte_offsets[1] = 0;
+                    const size_t ws_sep = decode_attn_31b_workspace_bytes(ap_sep);
+                    DevBuf<uint8_t> dws_sep(ws_sep);
+                    DevBuf<float> dout_sep(hq.size());
+                    decode_attn_global_keqv_31b(dq.ptr, dcs_lin.ptr, dkw.ptr, fmt, dpos.ptr,
+                                                dout_sep.ptr, dws_sep.ptr, ws_sep, ap_sep);
+                    hip_ok(hipDeviceSynchronize(), "10E b1_cta8 B=2");
+                    std::snprintf(lbl, sizeof(lbl), "b1_cta8 grid.z=2 B=2 %s", ftag);
+                    check_tol(lbl, max_abs_diff(dout_sep.download(), ref), tol);
+                }
+            }
+
+            // 2) 16-node SpineTree16 tree_mask + device d_tree_mask + fused q_eff_out vs pack_q_eff!
+            {
+                constexpr int B = 16;
+                std::vector<uint32_t> hpos_t(B);
+                for (int b = 0; b < B; ++b) hpos_t[b] = PREFIX + tree16_depth[b];
+                auto hq_t = make_rand_f32(size_t(B) * QH * D, 10660 + int(fmt), -0.4f, 0.4f);
+                auto hk_t = make_rand_f32(size_t(B) * KVH * D, 10661 + int(fmt), -0.4f, 0.4f);
+                DevBuf<float> dq(hq_t.size()), dk(hk_t.size());
+                DevBuf<_Float16> dq_eff(hq_t.size());
+                DevBuf<float> dout_sep_q(hq_t.size()), dout_fused_q(hq_t.size()), dout_dev(hq_t.size());
+                DevBuf<uint32_t> dpos(B), dkv_base(1);
+                DevBuf<uint16_t> dtmask(B);
+                dq.upload(hq_t); dk.upload(hk_t); dpos.upload(hpos_t);
+                dkv_base.upload(std::vector<uint32_t>{PREFIX});
+                dtmask.upload(std::vector<uint16_t>(tree16_mask, tree16_mask + B));
+
+                KvStore31BParams sp = sp_pref;
+                sp.batch = B; sp.separate_kv_slot_pos = true; sp.d_kv_slot_base = dkv_base.ptr;
+                qkv_norm_rope_kvstore_global_keqv_31b(dq.ptr, dk.ptr, dqw.ptr, dkw.ptr, dfreqs.ptr,
+                                                     dcs_lin.ptr, nullptr, dpos.ptr, sp, nullptr, dq_eff.ptr);
+
+                Attn31BParams ap{};
+                ap.batch = B; ap.query_heads = QH; ap.kv_heads = KVH; ap.head_dim = D;
+                ap.capacity = CAP; ap.position_upper_bound = PREFIX + B;
+                ap.window = 0; ap.ring = false; ap.keqv = true; ap.splits = 0;
+                ap.use_tree_mask = true; ap.tree_kv_base = PREFIX;
+                for (int b = 0; b < B; ++b) ap.tree_mask[b] = tree16_mask[b];
+                const size_t ws_b = decode_attn_31b_workspace_bytes(ap);
+                DevBuf<uint8_t> dws(ws_b);
+
+                // Path A: q_eff == nullptr (internal pack_q_eff)
+                decode_attn_global_keqv_31b(dq.ptr, dcs_lin.ptr, dkw.ptr, fmt, dpos.ptr,
+                                            dout_sep_q.ptr, dws.ptr, ws_b, ap);
+                // Path B: fused q_eff from kvstore
+                Attn31BParams ap_q = ap; ap_q.q_eff = dq_eff.ptr;
+                decode_attn_global_keqv_31b(dq.ptr, dcs_lin.ptr, dkw.ptr, fmt, dpos.ptr,
+                                            dout_fused_q.ptr, dws.ptr, ws_b, ap_q);
+                // Path C: device d_tree_mask + d_tree_kv_base + fused q_eff
+                Attn31BParams ap_d = ap_q;
+                ap_d.tree_kv_base = 0;
+                for (int b = 0; b < B; ++b) ap_d.tree_mask[b] = 0u;
+                ap_d.d_tree_mask = dtmask.ptr;
+                ap_d.d_tree_kv_base = dkv_base.ptr;
+                decode_attn_global_keqv_31b(dq.ptr, dcs_lin.ptr, dkw.ptr, fmt, dpos.ptr,
+                                            dout_dev.ptr, dws.ptr, ws_b, ap_d);
+                hip_ok(hipDeviceSynchronize(), "10E global tree16");
+
+                auto g_sep = dout_sep_q.download();
+                auto g_fus = dout_fused_q.download();
+                auto g_dev = dout_dev.download();
+                auto hq_rot = dq.download();
+                std::vector<double> s_t(size_t(B) * KVH * D), k_t(size_t(B) * KVH * D);
+                for (int b = 0; b < B; ++b) {
+                    for (int kh = 0; kh < KVH; ++kh) {
+                        for (int d = 0; d < D; ++d) tmp[d] = hk_t[(size_t(b) * KVH + kh) * D + d];
+                        double* sp_d = s_t.data() + (size_t(b) * KVH + kh) * D;
+                        double* kp_d = k_t.data() + (size_t(b) * KVH + kh) * D;
+                        cpu_rms_norm_f64(tmp.data(), nullptr, sp_d, D, eps);
+                        for (int d = 0; d < D; ++d) kp_d[d] = sp_d[d] * double(hkw[d]);
+                        cpu_rope_neox_f64(kp_d, D, hpos_t[b], 1000000.0, hfreqs.data());
+                    }
+                }
+                std::vector<double> ref(hq_t.size(), 0.0);
+                for (int b = 0; b < B; ++b) {
+                    for (int qh = 0; qh < QH; ++qh) {
+                        const int kh = qh / G;
+                        std::vector<double> sc_p(PREFIX), sc_t(B, -1e300);
+                        double mx = -1e300;
+                        for (uint32_t pk = 0; pk < PREFIX; ++pk) {
+                            double dot = 0.0;
+                            for (int d = 0; d < D; ++d)
+                                dot += double(hq_rot[(size_t(b) * QH + qh) * D + d]) * k_pf[(size_t(pk) * KVH + kh) * D + d];
+                            sc_p[pk] = dot; mx = std::max(mx, dot);
+                        }
+                        for (int j = 0; j < B; ++j) {
+                            if ((tree16_mask[b] >> j) & 1u) {
+                                double dot = 0.0;
+                                for (int d = 0; d < D; ++d)
+                                    dot += double(hq_rot[(size_t(b) * QH + qh) * D + d]) * k_t[(size_t(j) * KVH + kh) * D + d];
+                                sc_t[j] = dot; mx = std::max(mx, dot);
+                            }
+                        }
+                        double l = 0.0; std::vector<double> acc(D, 0.0);
+                        for (uint32_t pk = 0; pk < PREFIX; ++pk) {
+                            const double w = std::exp(sc_p[pk] - mx); l += w;
+                            for (int d = 0; d < D; ++d) acc[d] += w * s_pf[(size_t(pk) * KVH + kh) * D + d];
+                        }
+                        for (int j = 0; j < B; ++j) {
+                            if ((tree16_mask[b] >> j) & 1u) {
+                                const double w = std::exp(sc_t[j] - mx); l += w;
+                                for (int d = 0; d < D; ++d) acc[d] += w * s_t[(size_t(j) * KVH + kh) * D + d];
+                            }
+                        }
+                        for (int d = 0; d < D; ++d) ref[(size_t(b) * QH + qh) * D + d] = acc[d] / l;
+                    }
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "wmma_nk16 tree16 B=16 %s", ftag);
+                check_tol(lbl, max_abs_diff(g_sep, ref), tol);
+                std::snprintf(lbl, sizeof(lbl), "wmma_nk16 tree16 B=16 fused %s", ftag);
+                check_tol(lbl, max_abs_diff(g_fus, ref), tol);
+                {
+                    auto hqeff = dq_eff.download();
+                    double qeff_diff = 0.0;
+                    for (int kh = 0; kh < KVH; ++kh) {
+                        for (int b = 0; b < B; ++b) {
+                            for (int gl = 0; gl < G; ++gl) {
+                                const int q_row = b * G + gl;
+                                for (int d = 0; d < D; ++d) {
+                                    const bool is_rot = (d < 64) || (d >= 256 && d < 320);
+                                    const float w = is_rot ? 1.0f : hkw[d];
+                                    const float qv = hq_rot[(size_t(b) * QH + kh * G + gl) * D + d];
+                                    const float exp_h = float(static_cast<_Float16>(qv * w));
+                                    const float got_h = float(hqeff[(size_t(kh) * (B * G) + q_row) * D + d]);
+                                    qeff_diff = std::max(qeff_diff, std::abs(double(got_h) - double(exp_h)));
+                                }
+                            }
+                        }
+                    }
+                    std::snprintf(lbl, sizeof(lbl), "wmma_nk16 fused q_eff vs CPU %s", ftag);
+                    check_tol(lbl, qeff_diff, 0.0);
+                }
+                std::snprintf(lbl, sizeof(lbl), "wmma_nk16 fused q_eff==pack %s", ftag);
+                check_tol(lbl, max_abs_diff_f32(g_sep, g_fus), 1e-4);
+                std::snprintf(lbl, sizeof(lbl), "wmma_nk16 dev_mask==host %s", ftag);
+                check_tol(lbl, max_abs_diff_f32(g_fus, g_dev), 0.0);
+            }
+        }
+    }
+
+    // --- 10F: compact_kv_slots_31b with num_moves = 15 ---
+    {
+        constexpr int NUM_BUFS = 4, SLOTS = 32;
+        constexpr size_t TOK_BYTES = 4096;
+        std::vector<std::vector<uint8_t>> hbufs(NUM_BUFS, std::vector<uint8_t>(SLOTS * TOK_BYTES));
+        std::vector<std::unique_ptr<DevBuf<uint8_t>>> dbufs;
+        std::vector<void*> hptrs(NUM_BUFS);
+        for (int b = 0; b < NUM_BUFS; ++b) {
+            for (size_t i = 0; i < hbufs[b].size(); ++i) {
+                hbufs[b][i] = uint8_t((i * 131u + uint32_t(b) * 37u + 19u) & 0xFFu);
+            }
+            dbufs.push_back(std::make_unique<DevBuf<uint8_t>>(hbufs[b].size()));
+            dbufs.back()->upload(hbufs[b]);
+            hptrs[b] = dbufs.back()->ptr;
+        }
+        DevBuf<void*> d_ptrs(NUM_BUFS);
+        d_ptrs.upload(hptrs);
+
+        KvCompactMove31B moves[15];
+        for (int i = 0; i < 15; ++i) {
+            // Sequential overlapping compaction: slots [2, 4, 5, ..., 17] -> [1..15]
+            moves[i].src_slot = uint32_t(i + 2 + (i >= 1 ? 1 : 0));
+            moves[i].dst_slot = uint32_t(i + 1);
+        }
+        compact_kv_slots_31b(d_ptrs.ptr, NUM_BUFS, TOK_BYTES, moves, 15, nullptr);
+        hip_ok(hipDeviceSynchronize(), "10F compact_kv_slots 15");
+
+        double err = 0.0;
+        for (int b = 0; b < NUM_BUFS; ++b) {
+            auto ref = hbufs[b];
+            for (int m = 0; m < 15; ++m) {
+                std::memcpy(ref.data() + size_t(moves[m].dst_slot) * TOK_BYTES,
+                            ref.data() + size_t(moves[m].src_slot) * TOK_BYTES, TOK_BYTES);
+            }
+            auto got = dbufs[b]->download();
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (got[i] != ref[i]) err = 1.0;
+            }
+        }
+        check_tol("compact_kv_slots_31b num_moves=15", err, 0.0);
+    }
+
+    // --- 10G: SpineTree16 7-Depth GPU State Machine ---
+    {
+        DevBuf<SpineTree16State31B> dst(1);
+        DevBuf<int32_t> d_root_tok(1);
+        DevBuf<uint32_t> d_root_pos(1);
+        DevBuf<Top2Prob31B> d_t2_init(1), d_t2_pair(2);
+
+        const int32_t root_tok = 42;
+        const uint32_t root_pos = 12345;
+        d_root_tok.upload(std::vector<int32_t>{root_tok});
+        d_root_pos.upload(std::vector<uint32_t>{root_pos});
+
+        // d=0: root -> spine id0=100 (p=0.55), side id1=200 (p=0.40)
+        Top2Prob31B d0{};
+        d0.id0 = 100; d0.prob0 = 0.55f; d0.id1 = 200; d0.prob1 = 0.40f; d0.bad = 0u;
+        d_t2_init.upload(std::vector<Top2Prob31B>{d0});
+        mtp_spine_tree16_init_31b(dst.ptr, d_root_tok.ptr, d_root_pos.ptr, d_t2_init.ptr, nullptr);
+
+        // Intentionally make side branch have HIGHER prob than spine slot0.id0 on some depths
+        // to verify spine slot0.id0 is ALWAYS promoted (guaranteeing K=7 greedy chain)!
+        const int32_t expected_spine[8] = {42, 100, 101, 102, 103, 104, 105, 106};
+        for (int depth = 1; depth <= 6; ++depth) {
+            std::vector<Top2Prob31B> pair(2);
+            // Slot 0 = current spine node
+            pair[0].id0 = 100 + depth; pair[0].prob0 = 0.35f; // intentionally smaller than side!
+            pair[0].id1 = 300 + depth; pair[0].prob1 = 0.25f;
+            pair[0].bad = 0u;
+            // Slot 1 = current side node
+            pair[1].id0 = 500 + depth; pair[1].prob0 = (depth % 2 == 1) ? 0.85f : 0.15f;
+            pair[1].id1 = 700 + depth; pair[1].prob1 = 0.10f;
+            pair[1].bad = 0u;
+            d_t2_pair.upload(pair);
+            mtp_spine_tree16_step_31b(dst.ptr, depth, d_t2_pair.ptr, (depth == 6), nullptr);
+        }
+        hip_ok(hipDeviceSynchronize(), "10G spine_tree16");
+        auto st = dst.download()[0];
+
+        bool ok = true;
+        if (st.num_nodes != 16 || st.any_bad != 0u || st.kv_base != root_pos) ok = false;
+        if (st.tokens[0] != root_tok || st.parents[0] != -1 || st.node_depth[0] != 0 || st.tree_mask[0] != 1u) ok = false;
+        // Verify exact ancestor bitmask & depth & position for all 16 nodes
+        for (int i = 1; i < 16; ++i) {
+            const int pa = st.parents[i];
+            if (pa < 0 || pa >= i) { ok = false; break; }
+            if (st.node_depth[i] != st.node_depth[pa] + 1) { ok = false; break; }
+            if (st.positions[i] != int32_t(root_pos) + st.node_depth[i]) { ok = false; break; }
+            const uint16_t exp_mask = uint16_t(st.tree_mask[pa] | (1u << i));
+            if (st.tree_mask[i] != exp_mask) { ok = false; break; }
+        }
+        // Verify exact K=7 greedy spine chain exists as a root-to-leaf path (depths 0..7)
+        int leaf_idx = -1;
+        for (int i = 0; i < 16; ++i) {
+            if (st.node_depth[i] == 7 && st.tokens[i] == expected_spine[7]) {
+                leaf_idx = i;
+                break;
+            }
+        }
+        if (leaf_idx < 0) ok = false;
+        else {
+            int cur = leaf_idx;
+            for (int d = 7; d >= 0; --d) {
+                if (cur < 0 || st.node_depth[cur] != d || st.tokens[cur] != expected_spine[d]) {
+                    ok = false; break;
+                }
+                cur = st.parents[cur];
+            }
+        }
+        check_tol("SpineTree16 7-depth K=7 spine + masks", ok ? 0.0 : 1.0, 0.0);
+
+        // Verify bad-input handling sets any_bad=1 cleanly
+        Top2Prob31B bad_p{};
+        bad_p.id0 = -1; bad_p.prob0 = NAN; bad_p.id1 = -1; bad_p.prob1 = NAN; bad_p.bad = 1u;
+        d_t2_init.upload(std::vector<Top2Prob31B>{bad_p});
+        mtp_spine_tree16_init_31b(dst.ptr, d_root_tok.ptr, d_root_pos.ptr, d_t2_init.ptr, nullptr);
+        hip_ok(hipDeviceSynchronize(), "10G spine_tree16 bad");
+        auto st_bad = dst.download()[0];
+        check_tol("SpineTree16 bad-input sets any_bad=1", (st_bad.any_bad == 1u) ? 0.0 : 1.0, 0.0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1853,6 +2888,7 @@ int main() {
     test_global_keqv_attention();
     test_speculative_tree_mask_attention();
     test_tp_head_sharding();
+    test_phase4_wave4a();
     run_microbench();
     run_attn_14k_microbench();
 

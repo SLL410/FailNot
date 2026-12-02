@@ -8,21 +8,10 @@
 #include <stdexcept>
 #include <string>
 
-namespace g4::gpu {
-namespace {
+namespace g4::gpu::m31b::attn_common {
 
 constexpr double kInvTwoPi = 0.15915494309189533577;
 constexpr double kTwoPi    = 6.28318530717958647692;
-
-void check_hip(hipError_t e) {
-    if (e != hipSuccess) {
-        throw std::runtime_error(std::string("gemma4_31b_attn HIP: ") + hipGetErrorString(e));
-    }
-}
-
-void require(bool ok, const char* msg) {
-    if (!ok) throw std::invalid_argument(std::string("gemma4_31b_attn: ") + msg);
-}
 
 __device__ __forceinline__ float wave_sum_32(float v) {
     #pragma unroll
@@ -38,44 +27,6 @@ __device__ __forceinline__ float wave_max_32(float v) {
         v = fmaxf(v, __shfl_xor(v, off, 32));
     }
     return v;
-}
-
-__device__ __forceinline__ float block_sum_256(float v) {
-    __shared__ float s_wave[8];
-    const int lane = threadIdx.x & 31;
-    const int wave = threadIdx.x >> 5;
-    v = wave_sum_32(v);
-    if (lane == 0) s_wave[wave] = v;
-    __syncthreads();
-    float total = 0.0f;
-    if (wave == 0) {
-        total = (lane < 8) ? s_wave[lane] : 0.0f;
-        total = wave_sum_32(total);
-        if (lane == 0) s_wave[0] = total;
-    }
-    __syncthreads();
-    const float result = s_wave[0];
-    __syncthreads();
-    return result;
-}
-
-__device__ __forceinline__ float block_max_256(float v) {
-    __shared__ float s_wave[8];
-    const int lane = threadIdx.x & 31;
-    const int wave = threadIdx.x >> 5;
-    v = wave_max_32(v);
-    if (lane == 0) s_wave[wave] = v;
-    __syncthreads();
-    float total = -INFINITY;
-    if (wave == 0) {
-        total = (lane < 8) ? s_wave[lane] : -INFINITY;
-        total = wave_max_32(total);
-        if (lane == 0) s_wave[0] = total;
-    }
-    __syncthreads();
-    const float result = s_wave[0];
-    __syncthreads();
-    return result;
 }
 
 // High-precision range-reduced sin/cos for positions up to 262144+.
@@ -96,26 +47,177 @@ __device__ __forceinline__ void rope_sincos_fast_exact(uint32_t pos, double inv_
     __sincosf(rad, &sn, &cs);
 }
 
-// Compile-time Gemma 4 proportional RoPE tables for default rope_base = 1e6, D = 512 (64 pairs).
+// Exact FP64 precomputed RoPE tables (1 / (2*pi) * base^(-2*j/dim)):
 // Static __constant__ initialization requires no hipMemcpyToSymbol and is 100% HIP-Graph safe.
-[[maybe_unused]] __device__ __constant__ double kPropInv2PiOmega[64] = {
+[[maybe_unused]] __device__ __constant__ double kLocalInv2PiOmega256[128] = {
+    1.59154943091895346e-01, 1.48105140217075160e-01, 1.37822502603982849e-01, 1.28253767534227098e-01,
+    1.19349370211248862e-01, 1.11063187021156071e-01, 1.03352296618434064e-01, 9.61767575989878193e-02,
+    8.94994016088910133e-02, 8.32856408171725043e-02, 7.75032887553740585e-02, 7.21223935958522216e-02,
+    6.71150830052272551e-02, 6.24554197693404853e-02, 5.81192674418762462e-02, 5.40841653207257828e-02,
+    5.03292121044870353e-02, 4.68349576264562098e-02, 4.35833021053073297e-02, 4.05574023905914890e-02,
+    3.77415847174197711e-02, 3.51212635184104532e-02, 3.26828658723569976e-02, 3.04137611982708556e-02,
+    2.83021958306233987e-02, 2.63372321368952299e-02, 2.45086918620698521e-02, 2.28071034066034510e-02,
+    2.12236527647776604e-02, 1.97501378693023949e-02, 1.83789261056796667e-02, 1.71029147762584502e-02,
+    1.59154943091895339e-02, 1.48105140217075146e-02, 1.37822502603982839e-02, 1.28253767534227091e-02,
+    1.19349370211248862e-02, 1.11063187021156074e-02, 1.03352296618434061e-02, 9.61767575989878193e-03,
+    8.94994016088910237e-03, 8.32856408171725113e-03, 7.75032887553740550e-03, 7.21223935958522321e-03,
+    6.71150830052272534e-03, 6.24554197693404783e-03, 5.81192674418762410e-03, 5.40841653207257793e-03,
+    5.03292121044870370e-03, 4.68349576264562133e-03, 4.35833021053073314e-03, 4.05574023905914873e-03,
+    3.77415847174197719e-03, 3.51212635184104541e-03, 3.26828658723569932e-03, 3.04137611982708590e-03,
+    2.83021958306233987e-03, 2.63372321368952281e-03, 2.45086918620698521e-03, 2.28071034066034458e-03,
+    2.12236527647776622e-03, 1.97501378693023958e-03, 1.83789261056796667e-03, 1.71029147762584519e-03,
+    1.59154943091895356e-03, 1.48105140217075150e-03, 1.37822502603982878e-03, 1.28253767534227086e-03,
+    1.19349370211248849e-03, 1.11063187021156074e-03, 1.03352296618434048e-03, 9.61767575989878063e-04,
+    8.94994016088910237e-04, 8.32856408171725026e-04, 7.75032887553740507e-04, 7.21223935958522277e-04,
+    6.71150830052272599e-04, 6.24554197693404870e-04, 5.81192674418762388e-04, 5.40841653207257728e-04,
+    5.03292121044870326e-04, 4.68349576264562176e-04, 4.35833021053073292e-04, 4.05574023905914862e-04,
+    3.77415847174197741e-04, 3.51212635184104530e-04, 3.26828658723569922e-04, 3.04137611982708601e-04,
+    2.83021958306233954e-04, 2.63372321368952336e-04, 2.45086918620698543e-04, 2.28071034066034463e-04,
+    2.12236527647776605e-04, 1.97501378693023952e-04, 1.83789261056796662e-04, 1.71029147762584536e-04,
+    1.59154943091895351e-04, 1.48105140217075139e-04, 1.37822502603982856e-04, 1.28253767534227086e-04,
+    1.19349370211248862e-04, 1.11063187021156066e-04, 1.03352296618434061e-04, 9.61767575989878117e-05,
+    8.94994016088910182e-05, 8.32856408171725053e-05, 7.75032887553740561e-05, 7.21223935958522250e-05,
+    6.71150830052272545e-05, 6.24554197693404870e-05, 5.81192674418762388e-05, 5.40841653207257836e-05,
+    5.03292121044870354e-05, 4.68349576264562068e-05, 4.35833021053073225e-05, 4.05574023905914808e-05,
+    3.77415847174197768e-05, 3.51212635184104530e-05, 3.26828658723569989e-05, 3.04137611982708567e-05,
+    2.83021958306233961e-05, 2.63372321368952322e-05, 2.45086918620698523e-05, 2.28071034066034470e-05,
+    2.12236527647776592e-05, 1.97501378693023959e-05, 1.83789261056796682e-05, 1.71029147762584522e-05
+};
+
+[[maybe_unused]] __device__ __constant__ double kGlobalInv2PiOmega512[256] = {
     1.59154943091895346e-01, 1.50793503507327786e-01, 1.42871344478979007e-01, 1.35365387755177091e-01,
     1.28253767534227098e-01, 1.21515766766563713e-01, 1.15131756803364751e-01, 1.09083140215813224e-01,
     1.03352296618434064e-01, 9.79225313386816731e-02, 9.27780267832463285e-02, 8.79037963594034161e-02,
     8.32856408171725043e-02, 7.89101068851054965e-02, 7.47644480792045707e-02, 7.08365875708014126e-02,
     6.71150830052272551e-02, 6.35890931687857902e-02, 6.02483464069259247e-02, 5.70831107016124065e-02,
     5.40841653207257828e-02, 5.12427739569030344e-02, 4.85506592775688042e-02, 4.59999788120181996e-02,
-    4.35833021053073297e-02, 4.12935890723978294e-02, 3.91241694894983241e-02, 3.70687235628585562e-02,
+    4.35833021053073297e-02, 4.12935890723978224e-02, 3.91241694894983241e-02, 3.70687235628585562e-02,
     3.51212635184104532e-02, 3.32761161586246842e-02, 3.15279063357683520e-02, 2.98715412934195262e-02,
-    2.83021958306234021e-02, 2.68152982454713112e-02, 2.54065170171546492e-02, 2.40717481876966365e-02,
-    2.28071034066034510e-02, 2.16088986036072246e-02, 2.04736432565032211e-02, 1.93980302228169421e-02,
+    2.83021958306233987e-02, 2.68152982454713078e-02, 2.54065170171546492e-02, 2.40717481876966365e-02,
+    2.28071034066034510e-02, 2.16088986036072246e-02, 2.04736432565032177e-02, 1.93980302228169421e-02,
     1.83789261056796667e-02, 1.74133621258468763e-02, 1.64985254732686638e-02, 1.56317511130181497e-02,
     1.48105140217075146e-02, 1.40324218317753758e-02, 1.32952078622173581e-02, 1.25967245154575257e-02,
     1.19349370211248862e-02, 1.13079175085098495e-02, 1.07138393904328902e-02, 1.01509720421649827e-02,
     9.61767575989878193e-03, 9.11239698408394111e-03, 8.63366377371158067e-03, 8.18008151836386622e-03,
     7.75032887553740550e-03, 7.34315392140533121e-03, 6.95737050380479047e-03, 6.59185478682560236e-03,
-    6.24554197693404870e-03, 5.91742322109457732e-03, 5.60654266785325615e-03, 5.31199468282154020e-03
+    6.24554197693404783e-03, 5.91742322109457732e-03, 5.60654266785325615e-03, 5.31199468282154020e-03,
+    5.03292121044870370e-03, 4.76850927439744811e-03, 4.51798860924096206e-03, 4.28062941658226802e-03,
+    4.05574023905914873e-03, 3.84266594604135581e-03, 3.64078582515219148e-03, 3.44951177405481086e-03,
+    3.26828658723569932e-03, 3.09658233279451077e-03, 2.93389881451163424e-03, 2.77976211471331900e-03,
+    2.63372321368952281e-03, 2.49535668164268132e-03, 2.36425943935687300e-03, 2.24004958397706422e-03,
+    2.12236527647776622e-03, 2.01086368758016977e-03, 1.90521999904707693e-03, 1.80512645744627465e-03,
+    1.71029147762584519e-03, 1.62043879328972501e-03, 1.53530665219902499e-03, 1.45464705365463943e-03,
+    1.37822502603982878e-03, 1.30581794231816764e-03, 1.23721487149281860e-03, 1.17221596413784822e-03,
+    1.11063187021156074e-03, 1.05228318745586853e-03, 9.96999938774813460e-04, 9.44621077069778274e-04,
+    8.94994016088910237e-04, 8.47974185924062532e-04, 8.03424611860359210e-04, 7.61215515351517410e-04,
+    7.21223935958522277e-04, 6.83333373150308231e-04, 6.47433446922971172e-04, 6.13419576248850642e-04,
+    5.81192674418762388e-04, 5.50658860389877385e-04, 5.21729185298364399e-04, 4.94319373340094959e-04,
+    4.68349576264562176e-04, 4.43744140766823151e-04, 4.20431388099849486e-04, 3.98343405265266771e-04,
+    3.77415847174197741e-04, 3.57587749201875753e-04, 3.38801349589979263e-04, 3.21001921179321203e-04,
+    3.04137611982708601e-04, 2.88159294133543602e-04, 2.73020420770131531e-04, 2.58676890438782931e-04,
+    2.45086918620698543e-04, 2.32210916008379121e-04, 2.20011373176963118e-04, 2.08452751314525949e-04,
+    1.97501378693023952e-04, 1.87125352578289923e-04, 1.77294446293331786e-04, 1.67980021164197701e-04,
+    1.59154943091895351e-04, 1.50793503507327796e-04, 1.42871344478979014e-04, 1.35365387755177118e-04,
+    1.28253767534227086e-04, 1.21515766766563713e-04, 1.15131756803364747e-04, 1.09083140215813216e-04,
+    1.03352296618434061e-04, 9.79225313386816731e-05, 9.27780267832463141e-05, 8.79037963594033904e-05,
+    8.32856408171725053e-05, 7.89101068851055044e-05, 7.47644480792045634e-05, 7.08365875708014185e-05,
+    6.71150830052272545e-05, 6.35890931687857871e-05, 6.02483464069259269e-05, 5.70831107016124027e-05,
+    5.40841653207257836e-05, 5.12427739569030303e-05, 4.85506592775687975e-05, 4.59999788120181975e-05,
+    4.35833021053073225e-05, 4.12935890723978275e-05, 3.91241694894983301e-05, 3.70687235628585528e-05,
+    3.51212635184104530e-05, 3.32761161586246819e-05, 3.15279063357683494e-05, 2.98715412934195269e-05,
+    2.83021958306233961e-05, 2.68152982454713120e-05, 2.54065170171546479e-05, 2.40717481876966396e-05,
+    2.28071034066034470e-05, 2.16088986036072252e-05, 2.04736432565032173e-05, 1.93980302228169414e-05,
+    1.83789261056796682e-05, 1.74133621258468777e-05, 1.64985254732686645e-05, 1.56317511130181502e-05,
+    1.48105140217075146e-05, 1.40324218317753737e-05, 1.32952078622173581e-05, 1.25967245154575241e-05,
+    1.19349370211248859e-05, 1.13079175085098471e-05, 1.07138393904328887e-05, 1.01509720421649833e-05,
+    9.61767575989878083e-06, 9.11239698408394039e-06, 8.63366377371158032e-06, 8.18008151836386663e-06,
+    7.75032887553740595e-06, 7.34315392140533182e-06, 6.95737050380479048e-06, 6.59185478682560178e-06,
+    6.24554197693404819e-06, 5.91742322109457688e-06, 5.60654266785325472e-06, 5.31199468282153991e-06,
+    5.03292121044870404e-06, 4.76850927439744791e-06, 4.51798860924096251e-06, 4.28062941658226836e-06,
+    4.05574023905914825e-06, 3.84266594604135596e-06, 3.64078582515219157e-06, 3.44951177405481056e-06,
+    3.26828658723569989e-06, 3.09658233279451055e-06, 2.93389881451163386e-06, 2.77976211471331911e-06,
+    2.63372321368952305e-06, 2.49535668164268133e-06, 2.36425943935687309e-06, 2.24004958397706407e-06,
+    2.12236527647776600e-06, 2.01086368758016990e-06, 1.90521999904707704e-06, 1.80512645744627459e-06,
+    1.71029147762584539e-06, 1.62043879328972485e-06, 1.53530665219902472e-06, 1.45464705365463928e-06,
+    1.37822502603982848e-06, 1.30581794231816752e-06, 1.23721487149281863e-06, 1.17221596413784812e-06,
+    1.11063187021156066e-06, 1.05228318745586865e-06, 9.96999938774813576e-07, 9.44621077069778296e-07,
+    8.94994016088910301e-07, 8.47974185924062682e-07, 8.03424611860359238e-07, 7.61215515351517369e-07,
+    7.21223935958522259e-07, 6.83333373150308139e-07, 6.47433446922971173e-07, 6.13419576248850756e-07,
+    5.81192674418762439e-07, 5.50658860389877331e-07, 5.21729185298364400e-07, 4.94319373340094896e-07,
+    4.68349576264562091e-07, 4.43744140766823121e-07, 4.20431388099849480e-07, 3.98343405265266760e-07,
+    3.77415847174197696e-07, 3.57587749201875693e-07, 3.38801349589979319e-07, 3.21001921179321225e-07,
+    3.04137611982708552e-07, 2.88159294133543626e-07, 2.73020420770131548e-07, 2.58676890438782951e-07,
+    2.45086918620698514e-07, 2.32210916008379088e-07, 2.20011373176963130e-07, 2.08452751314525982e-07,
+    1.97501378693023945e-07, 1.87125352578289943e-07, 1.77294446293331747e-07, 1.67980021164197704e-07
 };
+
+[[maybe_unused]] __device__ __constant__ double kLocalInv2PiOmega512[256] = {
+    1.59154943091895346e-01, 1.53530665219902496e-01, 1.48105140217075160e-01, 1.42871344478979007e-01,
+    1.37822502603982849e-01, 1.32952078622173564e-01, 1.28253767534227098e-01, 1.23721487149281856e-01,
+    1.19349370211248862e-01, 1.15131756803364751e-01, 1.11063187021156071e-01, 1.07138393904328888e-01,
+    1.03352296618434064e-01, 9.96999938774813660e-02, 9.61767575989878193e-02, 9.27780267832463285e-02,
+    8.94994016088910133e-02, 8.63366377371158067e-02, 8.32856408171725043e-02, 8.03424611860359128e-02,
+    7.75032887553740585e-02, 7.47644480792045707e-02, 7.21223935958522216e-02, 6.95737050380479116e-02,
+    6.71150830052272551e-02, 6.47433446922971306e-02, 6.24554197693404853e-02, 6.02483464069259247e-02,
+    5.81192674418762462e-02, 5.60654266785325581e-02, 5.40841653207257828e-02, 5.21729185298364373e-02,
+    5.03292121044870353e-02, 4.85506592775688042e-02, 4.68349576264562098e-02, 4.51798860924096171e-02,
+    4.35833021053073297e-02, 4.20431388099849479e-02, 4.05574023905914890e-02, 3.91241694894983241e-02,
+    3.77415847174197711e-02, 3.64078582515219157e-02, 3.51212635184104532e-02, 3.38801349589979289e-02,
+    3.26828658723569976e-02, 3.15279063357683520e-02, 3.04137611982708556e-02, 2.93389881451163424e-02,
+    2.83021958306233987e-02, 2.73020420770131583e-02, 2.63372321368952299e-02, 2.54065170171546492e-02,
+    2.45086918620698521e-02, 2.36425943935687291e-02, 2.28071034066034510e-02, 2.20011373176963107e-02,
+    2.12236527647776604e-02, 2.04736432565032177e-02, 1.97501378693023949e-02, 1.90521999904707702e-02,
+    1.83789261056796667e-02, 1.77294446293331763e-02, 1.71029147762584502e-02, 1.64985254732686638e-02,
+    1.59154943091895339e-02, 1.53530665219902482e-02, 1.48105140217075146e-02, 1.42871344478978993e-02,
+    1.37822502603982839e-02, 1.32952078622173581e-02, 1.28253767534227091e-02, 1.23721487149281856e-02,
+    1.19349370211248862e-02, 1.15131756803364751e-02, 1.11063187021156074e-02, 1.07138393904328902e-02,
+    1.03352296618434061e-02, 9.96999938774813591e-03, 9.61767575989878193e-03, 9.27780267832463076e-03,
+    8.94994016088910237e-03, 8.63366377371158067e-03, 8.32856408171725113e-03, 8.03424611860359232e-03,
+    7.75032887553740550e-03, 7.47644480792045672e-03, 7.21223935958522321e-03, 6.95737050380479047e-03,
+    6.71150830052272534e-03, 6.47433446922971237e-03, 6.24554197693404783e-03, 6.02483464069259247e-03,
+    5.81192674418762410e-03, 5.60654266785325615e-03, 5.40841653207257793e-03, 5.21729185298364356e-03,
+    5.03292121044870370e-03, 4.85506592775687956e-03, 4.68349576264562133e-03, 4.51798860924096206e-03,
+    4.35833021053073314e-03, 4.20431388099849496e-03, 4.05574023905914873e-03, 3.91241694894983293e-03,
+    3.77415847174197719e-03, 3.64078582515219148e-03, 3.51212635184104541e-03, 3.38801349589979307e-03,
+    3.26828658723569932e-03, 3.15279063357683503e-03, 3.04137611982708590e-03, 2.93389881451163424e-03,
+    2.83021958306233987e-03, 2.73020420770131575e-03, 2.63372321368952281e-03, 2.54065170171546492e-03,
+    2.45086918620698521e-03, 2.36425943935687300e-03, 2.28071034066034458e-03, 2.20011373176963107e-03,
+    2.12236527647776622e-03, 2.04736432565032211e-03, 1.97501378693023958e-03, 1.90521999904707693e-03,
+    1.83789261056796667e-03, 1.77294446293331759e-03, 1.71029147762584519e-03, 1.64985254732686660e-03,
+    1.59154943091895356e-03, 1.53530665219902499e-03, 1.48105140217075150e-03, 1.42871344478979014e-03,
+    1.37822502603982878e-03, 1.32952078622173577e-03, 1.28253767534227086e-03, 1.23721487149281860e-03,
+    1.19349370211248849e-03, 1.15131756803364747e-03, 1.11063187021156074e-03, 1.07138393904328906e-03,
+    1.03352296618434048e-03, 9.96999938774813460e-04, 9.61767575989878063e-04, 9.27780267832463250e-04,
+    8.94994016088910237e-04, 8.63366377371158045e-04, 8.32856408171725026e-04, 8.03424611860359210e-04,
+    7.75032887553740507e-04, 7.47644480792045607e-04, 7.21223935958522277e-04, 6.95737050380479068e-04,
+    6.71150830052272599e-04, 6.47433446922971172e-04, 6.24554197693404870e-04, 6.02483464069259269e-04,
+    5.81192674418762388e-04, 5.60654266785325550e-04, 5.40841653207257728e-04, 5.21729185298364399e-04,
+    5.03292121044870326e-04, 4.85506592775687988e-04, 4.68349576264562176e-04, 4.51798860924096228e-04,
+    4.35833021053073292e-04, 4.20431388099849486e-04, 4.05574023905914862e-04, 3.91241694894983261e-04,
+    3.77415847174197741e-04, 3.64078582515219159e-04, 3.51212635184104530e-04, 3.38801349589979263e-04,
+    3.26828658723569922e-04, 3.15279063357683481e-04, 3.04137611982708601e-04, 2.93389881451163435e-04,
+    2.83021958306233954e-04, 2.73020420770131531e-04, 2.63372321368952336e-04, 2.54065170171546492e-04,
+    2.45086918620698543e-04, 2.36425943935687305e-04, 2.28071034066034463e-04, 2.20011373176963118e-04,
+    2.12236527647776605e-04, 2.04736432565032201e-04, 1.97501378693023952e-04, 1.90521999904707699e-04,
+    1.83789261056796662e-04, 1.77294446293331786e-04, 1.71029147762584536e-04, 1.64985254732686638e-04,
+    1.59154943091895351e-04, 1.53530665219902494e-04, 1.48105140217075139e-04, 1.42871344478979014e-04,
+    1.37822502603982856e-04, 1.32952078622173561e-04, 1.28253767534227086e-04, 1.23721487149281855e-04,
+    1.19349370211248862e-04, 1.15131756803364747e-04, 1.11063187021156066e-04, 1.07138393904328890e-04,
+    1.03352296618434061e-04, 9.96999938774813542e-05, 9.61767575989878117e-05, 9.27780267832463141e-05,
+    8.94994016088910182e-05, 8.63366377371158099e-05, 8.32856408171725053e-05, 8.03424611860359183e-05,
+    7.75032887553740561e-05, 7.47644480792045634e-05, 7.21223935958522250e-05, 6.95737050380479014e-05,
+    6.71150830052272545e-05, 6.47433446922971253e-05, 6.24554197693404870e-05, 6.02483464069259269e-05,
+    5.81192674418762388e-05, 5.60654266785325591e-05, 5.40841653207257836e-05, 5.21729185298364277e-05,
+    5.03292121044870354e-05, 4.85506592775687975e-05, 4.68349576264562068e-05, 4.51798860924096268e-05,
+    4.35833021053073225e-05, 4.20431388099849472e-05, 4.05574023905914808e-05, 3.91241694894983301e-05,
+    3.77415847174197768e-05, 3.64078582515219200e-05, 3.51212635184104530e-05, 3.38801349589979304e-05,
+    3.26828658723569989e-05, 3.15279063357683494e-05, 3.04137611982708567e-05, 2.93389881451163394e-05,
+    2.83021958306233961e-05, 2.73020420770131524e-05, 2.63372321368952322e-05, 2.54065170171546479e-05,
+    2.45086918620698523e-05, 2.36425943935687292e-05, 2.28071034066034470e-05, 2.20011373176963152e-05,
+    2.12236527647776592e-05, 2.04736432565032173e-05, 1.97501378693023959e-05, 1.90521999904707712e-05,
+    1.83789261056796682e-05, 1.77294446293331779e-05, 1.71029147762584522e-05, 1.64985254732686645e-05
+};
+
 [[maybe_unused]] __device__ __constant__ float kPropStep4Cs[64] = {
     -6.536436209e-01f, -7.971347423e-01f, -9.008139463e-01f, -9.662585847e-01f,
     -9.966581979e-01f, -9.961683430e-01f, -9.694013633e-01f, -9.210476294e-01f,
@@ -189,130 +291,25 @@ __device__ __forceinline__ void rope_sincos_fast_exact(uint32_t pos, double inv_
     3.088038694e-01f, 2.930756190e-01f, 2.781000576e-01f, 2.638485501e-01f
 };
 
-// Store 1 head row (D = 256 or 512) from registers/shared into KvFormat row.
-// Requires blockDim.x == 256 (8 waves x 32 lanes; each wave handles one 32-element block per pass).
-// Layout matches include/g4/kv_format.hpp and src/kv_quant.hip 100%.
-template<KvFormat Fmt>
-__device__ __forceinline__ void store_kv_head_256(const float* __restrict__ src,
-                                                  unsigned char* __restrict__ dst,
-                                                  int dim) {
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wave = tid >> 5;
-    const int passes = dim >> 8; // 1 for 256, 2 for 512
-    for (int p = 0; p < passes; ++p) {
-        const int d = (p << 8) + tid;
-        const int blk = (p << 3) + wave;
-        const float v = src[d];
-        if constexpr (Fmt == KvFormat::f32) {
-            reinterpret_cast<float*>(dst)[d] = v;
-        } else if constexpr (Fmt == KvFormat::f16) {
-            reinterpret_cast<__half*>(dst)[d] = __float2half_rn(v);
-        } else if constexpr (Fmt == KvFormat::q8_0) {
-            const float amax = wave_max_32(fabsf(v));
-            const __half hs = __float2half_rn(amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f);
-            const float rs = __half2float(hs);
-            const float inv = rs > 0.0f ? (1.0f / rs) : 0.0f;
-            int q = __float2int_rn(v * inv);
-            q = max(-127, min(127, q));
-            reinterpret_cast<int8_t*>(dst)[d] = static_cast<int8_t>(q);
-            if (lane == 0) reinterpret_cast<__half*>(dst + dim)[blk] = hs;
-        } else if constexpr (Fmt == KvFormat::q4_0) {
-            const float amax = wave_max_32(fabsf(v));
-            const __half hs = __float2half_rn(amax > 0.0f ? amax * (1.0f / 7.0f) : 0.0f);
-            const float rs = __half2float(hs);
-            const float inv = rs > 0.0f ? (1.0f / rs) : 0.0f;
-            int q = __float2int_rn(v * inv);
-            q = max(-7, min(7, q)) + 8;
-            const int q_hi = __shfl_down(q, 1, 32);
-            if ((lane & 1) == 0) {
-                dst[(blk << 4) + (lane >> 1)] = static_cast<uint8_t>((q & 0xFu) | ((q_hi & 0xFu) << 4));
-            }
-            if (lane == 0) reinterpret_cast<__half*>(dst + (dim >> 1))[blk] = hs;
-        }
-    }
+// Host helper to classify RoPE table mode (1=1e4/D256, 2=1e6/D512, 3=1e4/D512, 0=custom exp fallback).
+inline int classify_rope_mode(double rope_base, int dim) noexcept {
+    if (dim == 256 && std::abs(rope_base - 10000.0) < 1e-6) return 1;
+    if (dim == 512 && std::abs(rope_base - 1000000.0) < 1e-6) return 2;
+    if (dim == 512 && std::abs(rope_base - 10000.0) < 1e-6) return 3;
+    return 0;
 }
 
-// Runtime-format store helper (avoids exponential template bloat in KV-store kernels).
-__device__ __forceinline__ void store_kv_head_rt(const float* __restrict__ src,
-                                                 unsigned char* __restrict__ dst,
-                                                 int dim, KvFormat fmt) {
-    switch (fmt) {
-        case KvFormat::f16:  store_kv_head_256<KvFormat::f16>(src, dst, dim); break;
-        case KvFormat::f32:  store_kv_head_256<KvFormat::f32>(src, dst, dim); break;
-        case KvFormat::q8_0: store_kv_head_256<KvFormat::q8_0>(src, dst, dim); break;
-        case KvFormat::q4_0: store_kv_head_256<KvFormat::q4_0>(src, dst, dim); break;
-    }
+// Device inverse-frequency lookup: 0 FP64 pow() calls!
+__device__ __forceinline__ double rope_inv2pi_lookup(int j, int rope_mode, double neg_2_over_dim_log_base) {
+    if (rope_mode == 1) return kLocalInv2PiOmega256[j];
+    if (rope_mode == 2) return kGlobalInv2PiOmega512[j];
+    if (rope_mode == 3) return kLocalInv2PiOmega512[j];
+    return exp(double(j) * neg_2_over_dim_log_base) * kInvTwoPi;
 }
 
-// Load element d = blk * 32 + lane from a KV head row of format Fmt.
-template<KvFormat Fmt, int Dim>
-__device__ __forceinline__ float load_kv_elem(const unsigned char* __restrict__ row, int d) {
-    if constexpr (Fmt == KvFormat::f32) {
-        return reinterpret_cast<const float*>(row)[d];
-    } else if constexpr (Fmt == KvFormat::f16) {
-        return __half2float(reinterpret_cast<const __half*>(row)[d]);
-    } else if constexpr (Fmt == KvFormat::q8_0) {
-        const float s = __half2float(reinterpret_cast<const __half*>(row + Dim)[d >> 5]);
-        return float(reinterpret_cast<const int8_t*>(row)[d]) * s;
-    } else { // q4_0
-        const float s = __half2float(reinterpret_cast<const __half*>(row + (Dim >> 1))[d >> 5]);
-        const uint8_t b = row[d >> 1];
-        const int q = ((d & 1) ? int(b >> 4) : int(b & 0xFu)) - 8;
-        return float(q) * s;
-    }
-}
-
-__device__ __forceinline__ float load_kv_elem_rt(const unsigned char* __restrict__ row,
-                                                 int dim, int d, KvFormat fmt) {
-    switch (fmt) {
-        case KvFormat::f16:  return __half2float(reinterpret_cast<const __half*>(row)[d]);
-        case KvFormat::f32:  return reinterpret_cast<const float*>(row)[d];
-        case KvFormat::q8_0: {
-            const float s = __half2float(reinterpret_cast<const __half*>(row + dim)[d >> 5]);
-            return float(reinterpret_cast<const int8_t*>(row)[d]) * s;
-        }
-        case KvFormat::q4_0: {
-            const float s = __half2float(reinterpret_cast<const __half*>(row + (dim >> 1))[d >> 5]);
-            const uint8_t b = row[d >> 1];
-            const int q = ((d & 1) ? int(b >> 4) : int(b & 0xFu)) - 8;
-            return float(q) * s;
-        }
-    }
-    return 0.0f;
-}
-
-struct Offsets8 { int64_t o[kGemma4_31B_MaxBatch]; };
-struct Sessions8 { uint32_t s[kGemma4_31B_MaxBatch]; };
-struct Mask8 { uint8_t m[kGemma4_31B_MaxBatch]; };
-
-Offsets8 pack_offsets(const int64_t src[kGemma4_31B_MaxBatch]) {
-    Offsets8 r{};
-    for (int i = 0; i < kGemma4_31B_MaxBatch; ++i) r.o[i] = src[i];
-    return r;
-}
-
-Sessions8 pack_sessions(const uint32_t src[kGemma4_31B_MaxBatch]) {
-    Sessions8 r{};
-    for (int i = 0; i < kGemma4_31B_MaxBatch; ++i) r.s[i] = src[i];
-    return r;
-}
-
-Mask8 pack_masks(const uint8_t src[kGemma4_31B_MaxBatch]) {
-    Mask8 r{};
-    for (int i = 0; i < kGemma4_31B_MaxBatch; ++i) r.m[i] = src[i];
-    return r;
-}
-
-bool ptr_and_offsets_aligned16(const void* ptr, const int64_t offs[kGemma4_31B_MaxBatch],
-                               bool separate_caches, int batch) {
-    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) != 0) return false;
-    const int n = separate_caches ? std::min(batch, kGemma4_31B_MaxBatch) : 1;
-    for (int i = 0; i < n; ++i) {
-        if ((offs[i] & 15) != 0) return false;
-    }
-    return true;
-}
+struct Offsets16 { int64_t o[kGemma4_31B_MaxBatch]; };
+struct Sessions16 { uint32_t s[kGemma4_31B_MaxBatch]; };
+struct Mask16 { uint16_t m[kGemma4_31B_MaxBatch]; };
 
 union Pack8Half {
     uint4 u;
@@ -348,7 +345,6 @@ struct RawVec8<KvFormat::q4_0> {
 
 // Coalesced 8-element vectorized KV load for lane (0..31), covering
 // elements [half_offset + lane * 8 .. half_offset + lane * 8 + 7].
-// Works identically for D=256 (half_offset=0) and D=512 (half_offset in {0, 256}).
 template<KvFormat Fmt, int Dim, bool Aligned16>
 __device__ __forceinline__ RawVec8<Fmt> load_kv_raw8(const unsigned char* __restrict__ row,
                                                      int half_offset, int lane) {
@@ -434,264 +430,21 @@ __device__ __forceinline__ void unpack_kv_raw8(const RawVec8<Fmt>& r, float out[
     }
 }
 
-__device__ __forceinline__ uint32_t resolve_kv_slot(uint32_t pos, uint32_t capacity, bool ring,
-                                                    const int32_t* __restrict__ page_table,
-                                                    uint32_t page_table_stride, uint32_t session) {
-    if (page_table) {
-        const int32_t phys_page = page_table[size_t(session) * page_table_stride + (pos >> kKvPageShift)];
-        return (uint32_t(phys_page) << kKvPageShift) | (pos & kKvPageMask);
-    }
-    return ring ? (pos % capacity) : pos;
-}
-
-// ============================================================================
-// 1. QKV Norm + RoPE + KV Store Kernels (Local SWA, Global k_eq_v, MTP Q-only)
-// ============================================================================
-
-// Shared helper: 1 CTA (256 threads) transforms 1 head vector of length D (256 or 512):
-//   RMSNorm (optional weight) -> NeoX RoPE (optional proportional factors) into s_tmp[D].
-__device__ __forceinline__ void norm_and_rope_to_smem(const float* __restrict__ src,
-                                                      const float* __restrict__ norm_w,
-                                                      const float* __restrict__ rope_freqs,
-                                                      float* __restrict__ s_buf,
-                                                      int dim, uint32_t pos,
-                                                      float eps, double rope_base,
-                                                      bool apply_rope, bool prop_default_64) {
-    const int tid = threadIdx.x;
-    const int passes = dim >> 8; // 1 for 256, 2 for 512
-    float sum_sq = 0.0f;
-    for (int p = 0; p < passes; ++p) {
-        const int d = (p << 8) + tid;
-        const float v = src[d];
-        s_buf[d] = v;
-        sum_sq = __builtin_fmaf(v, v, sum_sq);
-    }
-    const float inv = rsqrtf(block_sum_256(sum_sq) / float(dim) + eps);
-    for (int p = 0; p < passes; ++p) {
-        const int d = (p << 8) + tid;
-        const float n = s_buf[d] * inv;
-        s_buf[d] = norm_w ? (n * norm_w[d]) : n;
-    }
-    __syncthreads();
-
-    if (apply_rope) {
-        const int half = dim >> 1; // 128 for D=256, 256 for D=512
-        if (tid < half) {
-            bool do_rot = true;
-            double factor = 1.0;
-            if (rope_freqs) {
-                const float f = rope_freqs[tid];
-                if (f >= 1e20f) {
-                    do_rot = false;
-                } else {
-                    factor = double(f);
-                }
-            } else if (prop_default_64 && tid >= 64) {
-                do_rot = false;
-            }
-            if (do_rot) {
-                const double omega = pow(rope_base, -2.0 * double(tid) / double(dim)) / factor;
-                float sn, cs;
-                rope_sincos_exact(pos, omega * kInvTwoPi, sn, cs);
-                const float x0 = s_buf[tid];
-                const float x1 = s_buf[tid + half];
-                s_buf[tid]        = x0 * cs - x1 * sn;
-                s_buf[tid + half] = x0 * sn + x1 * cs;
-            }
-        }
-        __syncthreads();
-    }
-}
-
-// Local SWA fused Q/K/V norm + NeoX RoPE + KV store.
-// Grid: (batch, query_heads + 2 * kv_heads) where:
-//   head_idx < QH             -> Q head (in-place norm + RoPE)
-//   QH <= head_idx < QH+KVH   -> K head (norm + RoPE -> store cache_k)
-//   QH+KVH <= head_idx        -> V head (unweighted norm -> store cache_v)
-__global__ __launch_bounds__(256)
-void qkv_norm_rope_kvstore_local_kernel(float* __restrict__ q,
-                                        const float* __restrict__ k_raw,
-                                        const float* __restrict__ v_raw,
-                                        const float* __restrict__ q_norm_w,
-                                        const float* __restrict__ k_norm_w,
-                                        unsigned char* __restrict__ cache_k,
-                                        unsigned char* __restrict__ cache_v,
-                                        const uint32_t* __restrict__ d_positions,
-                                        uint32_t start_position,
-                                        int qh, int kvh, int dim,
-                                        uint32_t capacity, bool ring,
-                                        bool separate_caches, bool stage_write,
-                                        bool separate_kv_slot_pos, uint32_t kv_slot_base,
-                                        KvFormat k_fmt, KvFormat v_fmt,
-                                        float eps, double rope_base,
-                                        Offsets8 k_offs, Offsets8 v_offs) {
-    __shared__ float s_buf[512];
-    const int row = blockIdx.x;
-    const int hidx = blockIdx.y;
-    const int tid = threadIdx.x;
-    const uint32_t pos = d_positions ? d_positions[row] : (start_position + uint32_t(row));
-    const uint32_t kv_pos = separate_kv_slot_pos ? (kv_slot_base + uint32_t(row)) : pos;
-    const int sess_slot = (separate_caches && row < kGemma4_31B_MaxBatch) ? row : 0;
-
-    if (hidx < qh) {
-        if (!q) return;
-        float* qp = q + (size_t(row) * qh + hidx) * dim;
-        norm_and_rope_to_smem(qp, q_norm_w, nullptr, s_buf, dim, pos, eps, rope_base, true, false);
-        const int passes = dim >> 8;
-        for (int p = 0; p < passes; ++p) {
-            const int d = (p << 8) + tid;
-            qp[d] = s_buf[d];
-        }
-    } else if (hidx < qh + kvh) {
-        if (!stage_write && !ring && kv_pos >= capacity) return;
-        if (stage_write && uint32_t(row) >= capacity) return;
-        const int kh = hidx - qh;
-        const float* kp = k_raw + (size_t(row) * kvh + kh) * dim;
-        norm_and_rope_to_smem(kp, k_norm_w, nullptr, s_buf, dim, pos, eps, rope_base, true, false);
-        const uint32_t slot = stage_write ? uint32_t(row) : (ring ? (kv_pos % capacity) : kv_pos);
-        const size_t row_bytes = kv_head_row_bytes(k_fmt, uint32_t(dim));
-        unsigned char* dst = cache_k + (stage_write ? 0 : k_offs.o[sess_slot])
-                           + (size_t(slot) * kvh + kh) * row_bytes;
-        store_kv_head_rt(s_buf, dst, dim, k_fmt);
+template<KvFormat SFmt>
+__device__ __forceinline__ uint4 pack_raw8_to_half8(const RawVec8<SFmt>& r) {
+    if constexpr (SFmt == KvFormat::f16) {
+        return r.pk.u;
     } else {
-        if (!stage_write && !ring && kv_pos >= capacity) return;
-        if (stage_write && uint32_t(row) >= capacity) return;
-        const int kh = hidx - (qh + kvh);
-        const float* vp = v_raw + (size_t(row) * kvh + kh) * dim;
-        // V uses unweighted RMSNorm and NO RoPE!
-        norm_and_rope_to_smem(vp, nullptr, nullptr, s_buf, dim, pos, eps, rope_base, false, false);
-        const uint32_t slot = stage_write ? uint32_t(row) : (ring ? (kv_pos % capacity) : kv_pos);
-        const size_t row_bytes = kv_head_row_bytes(v_fmt, uint32_t(dim));
-        unsigned char* dst = cache_v + (stage_write ? 0 : v_offs.o[sess_slot])
-                           + (size_t(slot) * kvh + kh) * row_bytes;
-        store_kv_head_rt(s_buf, dst, dim, v_fmt);
+        float vals[8];
+        unpack_kv_raw8<SFmt>(r, vals);
+        union { uint4 u; __half2 h[4]; } out;
+        out.h[0] = __floats2half2_rn(vals[0], vals[1]);
+        out.h[1] = __floats2half2_rn(vals[2], vals[3]);
+        out.h[2] = __floats2half2_rn(vals[4], vals[5]);
+        out.h[3] = __floats2half2_rn(vals[6], vals[7]);
+        return out.u;
     }
 }
-
-// Global Full-layer fused Q/K norm + proportional RoPE + single-tensor k_eq_v (or dual-KV) store.
-// Grid: (batch, query_heads + kv_heads).
-__global__ __launch_bounds__(256)
-void qkv_norm_rope_kvstore_global_kernel(float* __restrict__ q,
-                                         const float* __restrict__ k_raw,
-                                         const float* __restrict__ q_norm_w,
-                                         const float* __restrict__ k_norm_w,
-                                         const float* __restrict__ rope_freqs,
-                                         unsigned char* __restrict__ cache_s,
-                                         unsigned char* __restrict__ cache_v_dual,
-                                         const uint32_t* __restrict__ d_positions,
-                                         uint32_t start_position,
-                                         int qh, int kvh, int dim,
-                                         uint32_t capacity, bool separate_caches,
-                                         bool separate_kv_slot_pos, uint32_t kv_slot_base,
-                                         bool keqv, KvFormat k_fmt, KvFormat v_fmt,
-                                         float eps, double rope_base,
-                                         Offsets8 k_offs, Offsets8 v_offs,
-                                         const int32_t* __restrict__ page_table,
-                                         uint32_t page_table_stride,
-                                         Sessions8 sessions) {
-    __shared__ float s_buf[512];
-    const int row = blockIdx.x;
-    const int hidx = blockIdx.y;
-    const int tid = threadIdx.x;
-    const uint32_t pos = d_positions ? d_positions[row] : (start_position + uint32_t(row));
-    const uint32_t kv_pos = separate_kv_slot_pos ? (kv_slot_base + uint32_t(row)) : pos;
-    const int sess_slot = (separate_caches && row < kGemma4_31B_MaxBatch) ? row : 0;
-
-    if (hidx < qh) {
-        if (!q) return;
-        float* qp = q + (size_t(row) * qh + hidx) * dim;
-        norm_and_rope_to_smem(qp, q_norm_w, rope_freqs, s_buf, dim, pos, eps, rope_base, true, true);
-        const int passes = dim >> 8;
-        for (int p = 0; p < passes; ++p) {
-            const int d = (p << 8) + tid;
-            qp[d] = s_buf[d];
-        }
-    } else {
-        if (!page_table && kv_pos >= capacity) return;
-        const int kh = hidx - qh;
-        const float* kp = k_raw + (size_t(row) * kvh + kh) * dim;
-        const uint32_t slot = resolve_kv_slot(kv_pos, capacity, false, page_table, page_table_stride,
-                                              sessions.s[sess_slot]);
-
-        // Step 1: Compute unit-RMS S = rms_norm(k_raw, nullptr, eps) in s_buf[0..dim-1].
-        norm_and_rope_to_smem(kp, nullptr, nullptr, s_buf, dim, pos, eps, rope_base, false, true);
-
-        if (keqv) {
-            // Single-tensor k_eq_v: store ONLY S into cache_s!
-            const size_t s_row_bytes = kv_head_row_bytes(k_fmt, uint32_t(dim));
-            unsigned char* dst_s = cache_s + (page_table ? 0 : k_offs.o[sess_slot])
-                                 + (size_t(slot) * kvh + kh) * s_row_bytes;
-            store_kv_head_rt(s_buf, dst_s, dim, k_fmt);
-        } else {
-            // Dual-KV A/B fallback: store S into cache_v_dual, then apply w_k_norm + RoPE -> cache_s!
-            const size_t v_row_bytes = kv_head_row_bytes(v_fmt, uint32_t(dim));
-            unsigned char* dst_v = cache_v_dual + (page_table ? 0 : v_offs.o[sess_slot])
-                                 + (size_t(slot) * kvh + kh) * v_row_bytes;
-            store_kv_head_rt(s_buf, dst_v, dim, v_fmt);
-            __syncthreads();
-
-            const int passes = dim >> 8;
-            if (k_norm_w) {
-                for (int p = 0; p < passes; ++p) {
-                    const int d = (p << 8) + tid;
-                    s_buf[d] *= k_norm_w[d];
-                }
-                __syncthreads();
-            }
-            const int half = dim >> 1;
-            if (tid < half) {
-                bool do_rot = true;
-                double factor = 1.0;
-                if (rope_freqs) {
-                    const float f = rope_freqs[tid];
-                    if (f >= 1e20f) do_rot = false;
-                    else factor = double(f);
-                } else if (tid >= 64) {
-                    do_rot = false;
-                }
-                if (do_rot) {
-                    const double omega = pow(rope_base, -2.0 * double(tid) / double(dim)) / factor;
-                    float sn, cs;
-                    rope_sincos_exact(pos, omega * kInvTwoPi, sn, cs);
-                    const float x0 = s_buf[tid];
-                    const float x1 = s_buf[tid + half];
-                    s_buf[tid]        = x0 * cs - x1 * sn;
-                    s_buf[tid + half] = x0 * sn + x1 * cs;
-                }
-            }
-            __syncthreads();
-            const size_t k_row_bytes = kv_head_row_bytes(k_fmt, uint32_t(dim));
-            unsigned char* dst_k = cache_s + (page_table ? 0 : k_offs.o[sess_slot])
-                                 + (size_t(slot) * kvh + kh) * k_row_bytes;
-            store_kv_head_rt(s_buf, dst_k, dim, k_fmt);
-        }
-    }
-}
-
-__global__ __launch_bounds__(256)
-void q_norm_rope_mtp_kernel(float* __restrict__ q,
-                            const float* __restrict__ q_norm_w,
-                            const float* __restrict__ rope_freqs,
-                            const uint32_t* __restrict__ d_pos,
-                            int qh, int dim, float eps, double rope_base) {
-    __shared__ float s_buf[512];
-    const int row = blockIdx.x;
-    const int h = blockIdx.y;
-    const int tid = threadIdx.x;
-    const uint32_t pos = d_pos[row];
-
-    float* qp = q + (size_t(row) * qh + h) * dim;
-    norm_and_rope_to_smem(qp, q_norm_w, rope_freqs, s_buf, dim, pos, eps, rope_base, true, false);
-    const int passes = dim >> 8;
-    for (int p = 0; p < passes; ++p) {
-        const int d = (p << 8) + tid;
-        qp[d] = s_buf[d];
-    }
-}
-
-// ============================================================================
-// 2. Decode / Verify / MTP Attention Kernels (Local SWA & Global k_eq_v)
-// ============================================================================
 
 // Computes [kv_start, kv_end) and validates bounds for query position `pos`.
 // Returns false on invalid position (caller writes NAN).
@@ -700,8 +453,6 @@ __device__ __forceinline__ bool compute_kv_range(uint32_t pos, uint32_t kv_begin
                                                  bool exclusive_kv_end,
                                                  uint32_t& out_start, uint32_t& out_end) {
     if (exclusive_kv_end) {
-        // MTP: target KV holds [kv_begin, pos). pos itself is NOT in KV yet.
-        // For local SWA, pos - p_k < window  <=>  p_k >= pos + 1 - window.
         if (!ring && !has_page_table && pos > capacity) return false;
         if (pos <= kv_begin) {
             out_start = pos;
@@ -717,7 +468,6 @@ __device__ __forceinline__ bool compute_kv_range(uint32_t pos, uint32_t kv_begin
         out_end = pos;
         return true;
     } else {
-        // Target decode / verify: attend [max(kv_begin, pos + 1 - window), pos + 1).
         if (pos < kv_begin) return false;
         if (!ring && !has_page_table && pos >= capacity) return false;
         uint32_t s = kv_begin;
@@ -730,6 +480,731 @@ __device__ __forceinline__ bool compute_kv_range(uint32_t pos, uint32_t kv_begin
         return true;
     }
 }
+
+} // namespace g4::gpu::m31b::attn_common
+
+#include "arch/gfx11/attn_31b_gfx11.hpp"
+#include "arch/gfx12/attn_31b_gfx12.hpp"
+
+namespace g4::gpu {
+namespace {
+
+using namespace m31b::attn_common;
+
+void check_hip(hipError_t e) {
+    if (e != hipSuccess) {
+        throw std::runtime_error(std::string("gemma4_31b_attn HIP: ") + hipGetErrorString(e));
+    }
+}
+
+void require(bool ok, const char* msg) {
+    if (!ok) throw std::invalid_argument(std::string("gemma4_31b_attn: ") + msg);
+}
+
+__device__ __forceinline__ float block_sum_256(float v) {
+    __shared__ float s_wave[8];
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    v = wave_sum_32(v);
+    if (lane == 0) s_wave[wave] = v;
+    __syncthreads();
+    float total = 0.0f;
+    if (wave == 0) {
+        total = (lane < 8) ? s_wave[lane] : 0.0f;
+        total = wave_sum_32(total);
+        if (lane == 0) s_wave[0] = total;
+    }
+    __syncthreads();
+    const float result = s_wave[0];
+    __syncthreads();
+    return result;
+}
+
+__device__ __forceinline__ float block_max_256(float v) {
+    __shared__ float s_wave[8];
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    v = wave_max_32(v);
+    if (lane == 0) s_wave[wave] = v;
+    __syncthreads();
+    float total = -INFINITY;
+    if (wave == 0) {
+        total = (lane < 8) ? s_wave[lane] : -INFINITY;
+        total = wave_max_32(total);
+        if (lane == 0) s_wave[0] = total;
+    }
+    __syncthreads();
+    const float result = s_wave[0];
+    __syncthreads();
+    return result;
+}
+
+__device__ __forceinline__ float load_kv_elem_rt(const unsigned char* __restrict__ row,
+                                                 int dim, int d, KvFormat fmt) {
+    switch (fmt) {
+        case KvFormat::f16:  return __half2float(reinterpret_cast<const __half*>(row)[d]);
+        case KvFormat::f32:  return reinterpret_cast<const float*>(row)[d];
+        case KvFormat::q8_0: {
+            const float s = __half2float(reinterpret_cast<const __half*>(row + dim)[d >> 5]);
+            return float(reinterpret_cast<const int8_t*>(row)[d]) * s;
+        }
+        case KvFormat::q4_0: {
+            const float s = __half2float(reinterpret_cast<const __half*>(row + (dim >> 1))[d >> 5]);
+            const uint8_t b = row[d >> 1];
+            const int q = ((d & 1) ? int(b >> 4) : int(b & 0xFu)) - 8;
+            return float(q) * s;
+        }
+    }
+    return 0.0f;
+}
+
+Offsets16 pack_offsets(const int64_t src[kGemma4_31B_MaxBatch]) {
+    Offsets16 r{};
+    for (int i = 0; i < kGemma4_31B_MaxBatch; ++i) r.o[i] = src[i];
+    return r;
+}
+
+Sessions16 pack_sessions(const uint32_t src[kGemma4_31B_MaxBatch]) {
+    Sessions16 r{};
+    for (int i = 0; i < kGemma4_31B_MaxBatch; ++i) r.s[i] = src[i];
+    return r;
+}
+
+Mask16 pack_masks(const uint16_t src[kGemma4_31B_MaxBatch]) {
+    Mask16 r{};
+    for (int i = 0; i < kGemma4_31B_MaxBatch; ++i) r.m[i] = src[i];
+    return r;
+}
+
+bool ptr_and_offsets_aligned16(const void* ptr, const int64_t offs[kGemma4_31B_MaxBatch],
+                               bool separate_caches, int batch) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) != 0) return false;
+    const int n = separate_caches ? std::min(batch, kGemma4_31B_MaxBatch) : 1;
+    for (int i = 0; i < n; ++i) {
+        if ((offs[i] & 15) != 0) return false;
+    }
+    return true;
+}
+
+__device__ __forceinline__ uint32_t resolve_kv_slot(uint32_t pos, uint32_t capacity, bool ring,
+                                                    const int32_t* __restrict__ page_table,
+                                                    uint32_t page_table_stride, uint32_t session) {
+    if (page_table) {
+        const int32_t phys_page = page_table[size_t(session) * page_table_stride + (pos >> kKvPageShift)];
+        return (uint32_t(phys_page) << kKvPageShift) | (pos & kKvPageMask);
+    }
+    return ring ? (pos % capacity) : pos;
+}
+
+// ============================================================================
+// 1. Vectorized Wave-Per-Head QKV Norm + Precomputed-Table RoPE + KV Store
+//    Zero FP64 pow(), zero shared memory, zero __syncthreads(), coalesced float4/uint4!
+// ============================================================================
+
+__device__ __forceinline__ float4 load_f4_safe(const float* p) {
+    float4 v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+__device__ __forceinline__ void store_f4_safe(float* p, float4 v) {
+    __builtin_memcpy(p, &v, sizeof(v));
+}
+
+__device__ __forceinline__ float subwave_max_8(float v) {
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    return v;
+}
+
+__device__ __forceinline__ float subwave_max_4(float v) {
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    return v;
+}
+
+// Store 4-elem low & high halves for D=256 (1 wave = 32 lanes, 4 elems/half/lane -> 8 lanes/block).
+__device__ __forceinline__ void store_kv_d256_wave(const float x0[4], const float x1[4],
+                                                   unsigned char* __restrict__ dst,
+                                                   int lane, KvFormat fmt, bool aligned16) {
+    if (fmt == KvFormat::f16) {
+        union { uint2 u; __half2 h[2]; } p0, p1;
+        p0.h[0] = __floats2half2_rn(x0[0], x0[1]);
+        p0.h[1] = __floats2half2_rn(x0[2], x0[3]);
+        p1.h[0] = __floats2half2_rn(x1[0], x1[1]);
+        p1.h[1] = __floats2half2_rn(x1[2], x1[3]);
+        if (aligned16) {
+            reinterpret_cast<uint2*>(dst)[lane] = p0.u;
+            reinterpret_cast<uint2*>(dst + 256)[lane] = p1.u;
+        } else {
+            __builtin_memcpy(dst + lane * 8, &p0.u, 8);
+            __builtin_memcpy(dst + 256 + lane * 8, &p1.u, 8);
+        }
+    } else if (fmt == KvFormat::f32) {
+        const float4 f0 = make_float4(x0[0], x0[1], x0[2], x0[3]);
+        const float4 f1 = make_float4(x1[0], x1[1], x1[2], x1[3]);
+        if (aligned16) {
+            reinterpret_cast<float4*>(dst)[lane] = f0;
+            reinterpret_cast<float4*>(dst + 512)[lane] = f1;
+        } else {
+            __builtin_memcpy(dst + lane * 16, &f0, 16);
+            __builtin_memcpy(dst + 512 + lane * 16, &f1, 16);
+        }
+    } else if (fmt == KvFormat::q8_0) {
+        const int blk0 = lane >> 3;
+        const int sub = lane & 7;
+        const float am0 = subwave_max_8(fmaxf(fmaxf(fabsf(x0[0]), fabsf(x0[1])), fmaxf(fabsf(x0[2]), fabsf(x0[3]))));
+        const __half hs0 = __float2half_rn(am0 > 0.0f ? am0 * (1.0f / 127.0f) : 0.0f);
+        const float rs0 = __half2float(hs0);
+        const float inv0 = (rs0 > 0.0f) ? (1.0f / rs0) : 0.0f;
+        uint32_t q0 = (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(x0[0] * inv0)))))))
+                    | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(x0[1] * inv0)))))) << 8)
+                    | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(x0[2] * inv0)))))) << 16)
+                    | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(x0[3] * inv0)))))) << 24);
+        __builtin_memcpy(dst + lane * 4, &q0, 4);
+        if (sub == 0) __builtin_memcpy(dst + 256 + blk0 * 2, &hs0, 2);
+
+        const float am1 = subwave_max_8(fmaxf(fmaxf(fabsf(x1[0]), fabsf(x1[1])), fmaxf(fabsf(x1[2]), fabsf(x1[3]))));
+        const __half hs1 = __float2half_rn(am1 > 0.0f ? am1 * (1.0f / 127.0f) : 0.0f);
+        const float rs1 = __half2float(hs1);
+        const float inv1 = (rs1 > 0.0f) ? (1.0f / rs1) : 0.0f;
+        uint32_t q1 = (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(x1[0] * inv1)))))))
+                    | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(x1[1] * inv1)))))) << 8)
+                    | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(x1[2] * inv1)))))) << 16)
+                    | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(x1[3] * inv1)))))) << 24);
+        __builtin_memcpy(dst + 128 + lane * 4, &q1, 4);
+        if (sub == 0) __builtin_memcpy(dst + 256 + (blk0 + 4) * 2, &hs1, 2);
+    } else { // q4_0
+        const int blk0 = lane >> 3;
+        const int sub = lane & 7;
+        const float am0 = subwave_max_8(fmaxf(fmaxf(fabsf(x0[0]), fabsf(x0[1])), fmaxf(fabsf(x0[2]), fabsf(x0[3]))));
+        const __half hs0 = __float2half_rn(am0 > 0.0f ? am0 * (1.0f / 7.0f) : 0.0f);
+        const float rs0 = __half2float(hs0);
+        const float inv0 = (rs0 > 0.0f) ? (1.0f / rs0) : 0.0f;
+        const uint32_t n0 = uint32_t(max(-7, min(7, __float2int_rn(x0[0] * inv0))) + 8);
+        const uint32_t n1 = uint32_t(max(-7, min(7, __float2int_rn(x0[1] * inv0))) + 8);
+        const uint32_t n2 = uint32_t(max(-7, min(7, __float2int_rn(x0[2] * inv0))) + 8);
+        const uint32_t n3 = uint32_t(max(-7, min(7, __float2int_rn(x0[3] * inv0))) + 8);
+        const uint16_t p0 = static_cast<uint16_t>((n0 | (n1 << 4)) | ((n2 | (n3 << 4)) << 8));
+        __builtin_memcpy(dst + lane * 2, &p0, 2);
+        if (sub == 0) __builtin_memcpy(dst + 128 + blk0 * 2, &hs0, 2);
+
+        const float am1 = subwave_max_8(fmaxf(fmaxf(fabsf(x1[0]), fabsf(x1[1])), fmaxf(fabsf(x1[2]), fabsf(x1[3]))));
+        const __half hs1 = __float2half_rn(am1 > 0.0f ? am1 * (1.0f / 7.0f) : 0.0f);
+        const float rs1 = __half2float(hs1);
+        const float inv1 = (rs1 > 0.0f) ? (1.0f / rs1) : 0.0f;
+        const uint32_t m0 = uint32_t(max(-7, min(7, __float2int_rn(x1[0] * inv1))) + 8);
+        const uint32_t m1 = uint32_t(max(-7, min(7, __float2int_rn(x1[1] * inv1))) + 8);
+        const uint32_t m2 = uint32_t(max(-7, min(7, __float2int_rn(x1[2] * inv1))) + 8);
+        const uint32_t m3 = uint32_t(max(-7, min(7, __float2int_rn(x1[3] * inv1))) + 8);
+        const uint16_t p1 = static_cast<uint16_t>((m0 | (m1 << 4)) | ((m2 | (m3 << 4)) << 8));
+        __builtin_memcpy(dst + 64 + lane * 2, &p1, 2);
+        if (sub == 0) __builtin_memcpy(dst + 128 + (blk0 + 4) * 2, &hs1, 2);
+    }
+}
+
+// Store 8-elem low & high halves for D=512 (1 wave = 32 lanes, 8 elems/half/lane -> 4 lanes/block).
+__device__ __forceinline__ void store_kv_d512_wave(const float x0[8], const float x1[8],
+                                                   unsigned char* __restrict__ dst,
+                                                   int lane, KvFormat fmt, bool aligned16) {
+    if (fmt == KvFormat::f16) {
+        union { uint4 u; __half2 h[4]; } p0, p1;
+        p0.h[0] = __floats2half2_rn(x0[0], x0[1]);
+        p0.h[1] = __floats2half2_rn(x0[2], x0[3]);
+        p0.h[2] = __floats2half2_rn(x0[4], x0[5]);
+        p0.h[3] = __floats2half2_rn(x0[6], x0[7]);
+        p1.h[0] = __floats2half2_rn(x1[0], x1[1]);
+        p1.h[1] = __floats2half2_rn(x1[2], x1[3]);
+        p1.h[2] = __floats2half2_rn(x1[4], x1[5]);
+        p1.h[3] = __floats2half2_rn(x1[6], x1[7]);
+        if (aligned16) {
+            reinterpret_cast<uint4*>(dst)[lane] = p0.u;
+            reinterpret_cast<uint4*>(dst + 512)[lane] = p1.u;
+        } else {
+            __builtin_memcpy(dst + lane * 16, &p0.u, 16);
+            __builtin_memcpy(dst + 512 + lane * 16, &p1.u, 16);
+        }
+    } else if (fmt == KvFormat::f32) {
+        const float4 f0a = make_float4(x0[0], x0[1], x0[2], x0[3]);
+        const float4 f0b = make_float4(x0[4], x0[5], x0[6], x0[7]);
+        const float4 f1a = make_float4(x1[0], x1[1], x1[2], x1[3]);
+        const float4 f1b = make_float4(x1[4], x1[5], x1[6], x1[7]);
+        if (aligned16) {
+            reinterpret_cast<float4*>(dst)[lane * 2] = f0a;
+            reinterpret_cast<float4*>(dst)[lane * 2 + 1] = f0b;
+            reinterpret_cast<float4*>(dst + 1024)[lane * 2] = f1a;
+            reinterpret_cast<float4*>(dst + 1024)[lane * 2 + 1] = f1b;
+        } else {
+            __builtin_memcpy(dst + lane * 32, &f0a, 16);
+            __builtin_memcpy(dst + lane * 32 + 16, &f0b, 16);
+            __builtin_memcpy(dst + 1024 + lane * 32, &f1a, 16);
+            __builtin_memcpy(dst + 1024 + lane * 32 + 16, &f1b, 16);
+        }
+    } else if (fmt == KvFormat::q8_0) {
+        const int blk0 = lane >> 2;
+        const int sub = lane & 3;
+        auto store_half_q8 = [&](const float v[8], unsigned char* qdst, unsigned char* sdst) {
+            float am = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) am = fmaxf(am, fabsf(v[c]));
+            am = subwave_max_4(am);
+            const __half hs = __float2half_rn(am > 0.0f ? am * (1.0f / 127.0f) : 0.0f);
+            const float rs = __half2float(hs);
+            const float inv = (rs > 0.0f) ? (1.0f / rs) : 0.0f;
+            uint2 pk;
+            pk.x = (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(v[0] * inv)))))))
+                 | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(v[1] * inv)))))) << 8)
+                 | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(v[2] * inv)))))) << 16)
+                 | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(v[3] * inv)))))) << 24);
+            pk.y = (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(v[4] * inv)))))))
+                 | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(v[5] * inv)))))) << 8)
+                 | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(v[6] * inv)))))) << 16)
+                 | (uint32_t(uint8_t(int8_t(max(-127, min(127, __float2int_rn(v[7] * inv)))))) << 24);
+            __builtin_memcpy(qdst + lane * 8, &pk, 8);
+            if (sub == 0) __builtin_memcpy(sdst, &hs, 2);
+        };
+        store_half_q8(x0, dst, dst + 512 + blk0 * 2);
+        store_half_q8(x1, dst + 256, dst + 512 + (blk0 + 8) * 2);
+    } else { // q4_0
+        const int blk0 = lane >> 2;
+        const int sub = lane & 3;
+        auto store_half_q4 = [&](const float v[8], unsigned char* qdst, unsigned char* sdst) {
+            float am = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) am = fmaxf(am, fabsf(v[c]));
+            am = subwave_max_4(am);
+            const __half hs = __float2half_rn(am > 0.0f ? am * (1.0f / 7.0f) : 0.0f);
+            const float rs = __half2float(hs);
+            const float inv = (rs > 0.0f) ? (1.0f / rs) : 0.0f;
+            uint32_t pk = 0u;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const uint32_t q = uint32_t(max(-7, min(7, __float2int_rn(v[c] * inv))) + 8);
+                pk |= (q << (c * 4));
+            }
+            __builtin_memcpy(qdst + lane * 4, &pk, 4);
+            if (sub == 0) __builtin_memcpy(sdst, &hs, 2);
+        };
+        store_half_q4(x0, dst, dst + 256 + blk0 * 2);
+        store_half_q4(x1, dst + 128, dst + 256 + (blk0 + 8) * 2);
+    }
+}
+
+// Vectorized 1-wave-per-head D=256 norm + RoPE (4 waves = 4 heads/CTA, 0 LDS, 0 barriers, 0 pow()).
+__device__ __forceinline__ void norm_rope_d256_wave(const float* __restrict__ src,
+                                                    const float* __restrict__ norm_w,
+                                                    const float* __restrict__ rope_freqs,
+                                                    int lane, uint32_t pos, float eps,
+                                                    int rope_mode, double neg_2_over_dim_log_base,
+                                                    bool apply_rope,
+                                                    float x0[4], float x1[4]) {
+    const int d0 = lane * 4;
+    const float4 v0 = load_f4_safe(src + d0);
+    const float4 v1 = load_f4_safe(src + 128 + d0);
+    float sum_sq = __builtin_fmaf(v0.x, v0.x, 0.0f);
+    sum_sq = __builtin_fmaf(v0.y, v0.y, sum_sq);
+    sum_sq = __builtin_fmaf(v0.z, v0.z, sum_sq);
+    sum_sq = __builtin_fmaf(v0.w, v0.w, sum_sq);
+    sum_sq = __builtin_fmaf(v1.x, v1.x, sum_sq);
+    sum_sq = __builtin_fmaf(v1.y, v1.y, sum_sq);
+    sum_sq = __builtin_fmaf(v1.z, v1.z, sum_sq);
+    sum_sq = __builtin_fmaf(v1.w, v1.w, sum_sq);
+    const float inv = rsqrtf(wave_sum_32(sum_sq) * (1.0f / 256.0f) + eps);
+
+    if (norm_w) {
+        const float4 w0 = load_f4_safe(norm_w + d0);
+        const float4 w1 = load_f4_safe(norm_w + 128 + d0);
+        x0[0] = (v0.x * inv) * w0.x; x0[1] = (v0.y * inv) * w0.y;
+        x0[2] = (v0.z * inv) * w0.z; x0[3] = (v0.w * inv) * w0.w;
+        x1[0] = (v1.x * inv) * w1.x; x1[1] = (v1.y * inv) * w1.y;
+        x1[2] = (v1.z * inv) * w1.z; x1[3] = (v1.w * inv) * w1.w;
+    } else {
+        x0[0] = v0.x * inv; x0[1] = v0.y * inv; x0[2] = v0.z * inv; x0[3] = v0.w * inv;
+        x1[0] = v1.x * inv; x1[1] = v1.y * inv; x1[2] = v1.z * inv; x1[3] = v1.w * inv;
+    }
+
+    if (apply_rope) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int j = d0 + c;
+            bool do_rot = true;
+            double inv2pi = rope_inv2pi_lookup(j, rope_mode, neg_2_over_dim_log_base);
+            if (rope_freqs) {
+                const float f = rope_freqs[j];
+                if (f >= 1e20f) do_rot = false;
+                else if (f != 1.0f) inv2pi /= double(f);
+            }
+            if (do_rot) {
+                float sn, cs;
+                rope_sincos_fast_exact(pos, inv2pi, sn, cs);
+                const float a = x0[c];
+                const float b = x1[c];
+                x0[c] = __builtin_fmaf(a, cs, -b * sn);
+                x1[c] = __builtin_fmaf(a, sn,  b * cs);
+            }
+        }
+    }
+}
+
+// Vectorized 1-wave-per-head D=512 norm + proportional RoPE (4 waves = 4 heads/CTA, 0 LDS, 0 barriers, 0 pow()).
+__device__ __forceinline__ void norm_rope_d512_wave(const float* __restrict__ src,
+                                                    const float* __restrict__ norm_w,
+                                                    const float* __restrict__ rope_freqs,
+                                                    int lane, uint32_t pos, float eps,
+                                                    int rope_mode, double neg_2_over_dim_log_base,
+                                                    bool apply_rope, bool prop_default_64,
+                                                    float x0[8], float x1[8]) {
+    const int d0 = lane * 8;
+    const float4 v0a = load_f4_safe(src + d0);
+    const float4 v0b = load_f4_safe(src + d0 + 4);
+    const float4 v1a = load_f4_safe(src + 256 + d0);
+    const float4 v1b = load_f4_safe(src + 256 + d0 + 4);
+
+    float s0 = __builtin_fmaf(v0a.x, v0a.x, 0.0f);
+    float s1 = __builtin_fmaf(v0a.y, v0a.y, 0.0f);
+    s0 = __builtin_fmaf(v0a.z, v0a.z, s0); s1 = __builtin_fmaf(v0a.w, v0a.w, s1);
+    s0 = __builtin_fmaf(v0b.x, v0b.x, s0); s1 = __builtin_fmaf(v0b.y, v0b.y, s1);
+    s0 = __builtin_fmaf(v0b.z, v0b.z, s0); s1 = __builtin_fmaf(v0b.w, v0b.w, s1);
+    s0 = __builtin_fmaf(v1a.x, v1a.x, s0); s1 = __builtin_fmaf(v1a.y, v1a.y, s1);
+    s0 = __builtin_fmaf(v1a.z, v1a.z, s0); s1 = __builtin_fmaf(v1a.w, v1a.w, s1);
+    s0 = __builtin_fmaf(v1b.x, v1b.x, s0); s1 = __builtin_fmaf(v1b.y, v1b.y, s1);
+    s0 = __builtin_fmaf(v1b.z, v1b.z, s0); s1 = __builtin_fmaf(v1b.w, v1b.w, s1);
+    const float inv = rsqrtf(wave_sum_32(s0 + s1) * (1.0f / 512.0f) + eps);
+
+    if (norm_w) {
+        const float4 w0a = load_f4_safe(norm_w + d0);
+        const float4 w0b = load_f4_safe(norm_w + d0 + 4);
+        const float4 w1a = load_f4_safe(norm_w + 256 + d0);
+        const float4 w1b = load_f4_safe(norm_w + 256 + d0 + 4);
+        x0[0] = (v0a.x * inv) * w0a.x; x0[1] = (v0a.y * inv) * w0a.y;
+        x0[2] = (v0a.z * inv) * w0a.z; x0[3] = (v0a.w * inv) * w0a.w;
+        x0[4] = (v0b.x * inv) * w0b.x; x0[5] = (v0b.y * inv) * w0b.y;
+        x0[6] = (v0b.z * inv) * w0b.z; x0[7] = (v0b.w * inv) * w0b.w;
+        x1[0] = (v1a.x * inv) * w1a.x; x1[1] = (v1a.y * inv) * w1a.y;
+        x1[2] = (v1a.z * inv) * w1a.z; x1[3] = (v1a.w * inv) * w1a.w;
+        x1[4] = (v1b.x * inv) * w1b.x; x1[5] = (v1b.y * inv) * w1b.y;
+        x1[6] = (v1b.z * inv) * w1b.z; x1[7] = (v1b.w * inv) * w1b.w;
+    } else {
+        x0[0] = v0a.x * inv; x0[1] = v0a.y * inv; x0[2] = v0a.z * inv; x0[3] = v0a.w * inv;
+        x0[4] = v0b.x * inv; x0[5] = v0b.y * inv; x0[6] = v0b.z * inv; x0[7] = v0b.w * inv;
+        x1[0] = v1a.x * inv; x1[1] = v1a.y * inv; x1[2] = v1a.z * inv; x1[3] = v1a.w * inv;
+        x1[4] = v1b.x * inv; x1[5] = v1b.y * inv; x1[6] = v1b.z * inv; x1[7] = v1b.w * inv;
+    }
+
+    if (apply_rope) {
+        // Fast path: when default 64-pair proportional RoPE (no rope_freqs), lanes 8..31 do zero work!
+        if (!rope_freqs && prop_default_64) {
+            if (lane < 8) {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int j = d0 + c;
+                    float sn, cs;
+                    rope_sincos_fast_exact(pos, rope_inv2pi_lookup(j, rope_mode, neg_2_over_dim_log_base), sn, cs);
+                    const float a = x0[c];
+                    const float b = x1[c];
+                    x0[c] = __builtin_fmaf(a, cs, -b * sn);
+                    x1[c] = __builtin_fmaf(a, sn,  b * cs);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int j = d0 + c;
+                bool do_rot = true;
+                double factor = 1.0;
+                if (rope_freqs) {
+                    const float f = rope_freqs[j];
+                    if (f >= 1e20f) do_rot = false;
+                    else factor = double(f);
+                }
+                if (do_rot) {
+                    double inv2pi = rope_inv2pi_lookup(j, rope_mode, neg_2_over_dim_log_base);
+                    if (factor != 1.0) inv2pi /= factor;
+                    float sn, cs;
+                    rope_sincos_fast_exact(pos, inv2pi, sn, cs);
+                    const float a = x0[c];
+                    const float b = x1[c];
+                    x0[c] = __builtin_fmaf(a, cs, -b * sn);
+                    x1[c] = __builtin_fmaf(a, sn,  b * cs);
+                }
+            }
+        }
+    }
+}
+
+// Local SWA vectorized wave-per-head Q/K/V norm + NeoX RoPE + KV store (4 heads/CTA, 0 LDS, 0 pow()).
+__global__ __launch_bounds__(128)
+void qkv_norm_rope_kvstore_local_vec_kernel(float* __restrict__ q,
+                                            const float* __restrict__ k_raw,
+                                            const float* __restrict__ v_raw,
+                                            const float* __restrict__ q_norm_w,
+                                            const float* __restrict__ k_norm_w,
+                                            unsigned char* __restrict__ cache_k,
+                                            unsigned char* __restrict__ cache_v,
+                                            const uint32_t* __restrict__ d_positions,
+                                            uint32_t start_position,
+                                            int qh, int kvh, int dim,
+                                            uint32_t capacity, bool ring,
+                                            bool separate_caches, bool stage_write,
+                                            bool separate_kv_slot_pos, uint32_t kv_slot_base,
+                                            const uint32_t* __restrict__ d_kv_slot_base,
+                                            KvFormat k_fmt, KvFormat v_fmt,
+                                            float eps, int rope_mode, double neg_2_over_dim_log_base,
+                                            bool aligned16_k, bool aligned16_v,
+                                            Offsets16 k_offs, Offsets16 v_offs) {
+    const int row = blockIdx.x;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int hidx = int(blockIdx.y) * 4 + wave;
+    const int total_h = qh + 2 * kvh;
+    if (hidx >= total_h) return;
+
+    const uint32_t pos = d_positions ? d_positions[row] : (start_position + uint32_t(row));
+    const uint32_t slot_base = d_kv_slot_base ? d_kv_slot_base[0] : kv_slot_base;
+    const uint32_t kv_pos = separate_kv_slot_pos ? (slot_base + uint32_t(row)) : pos;
+    const int sess_slot = (separate_caches && row < kGemma4_31B_MaxBatch) ? row : 0;
+
+    if (dim == 256) {
+        if (hidx < qh) {
+            if (!q) return;
+            float* qp = q + (size_t(row) * qh + hidx) * 256;
+            float x0[4], x1[4];
+            norm_rope_d256_wave(qp, q_norm_w, nullptr, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, true, x0, x1);
+            store_f4_safe(qp + lane * 4, make_float4(x0[0], x0[1], x0[2], x0[3]));
+            store_f4_safe(qp + 128 + lane * 4, make_float4(x1[0], x1[1], x1[2], x1[3]));
+        } else if (hidx < qh + kvh) {
+            if (!stage_write && !ring && kv_pos >= capacity) return;
+            if (stage_write && uint32_t(row) >= capacity) return;
+            const int kh = hidx - qh;
+            const float* kp = k_raw + (size_t(row) * kvh + kh) * 256;
+            float x0[4], x1[4];
+            norm_rope_d256_wave(kp, k_norm_w, nullptr, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, true, x0, x1);
+            const uint32_t slot = stage_write ? uint32_t(row) : (ring ? (kv_pos % capacity) : kv_pos);
+            const size_t row_bytes = kv_head_row_bytes(k_fmt, 256u);
+            unsigned char* dst = cache_k + (stage_write ? 0 : k_offs.o[sess_slot])
+                               + (size_t(slot) * kvh + kh) * row_bytes;
+            store_kv_d256_wave(x0, x1, dst, lane, k_fmt, aligned16_k);
+        } else {
+            if (!stage_write && !ring && kv_pos >= capacity) return;
+            if (stage_write && uint32_t(row) >= capacity) return;
+            const int kh = hidx - (qh + kvh);
+            const float* vp = v_raw + (size_t(row) * kvh + kh) * 256;
+            float x0[4], x1[4];
+            norm_rope_d256_wave(vp, nullptr, nullptr, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, false, x0, x1);
+            const uint32_t slot = stage_write ? uint32_t(row) : (ring ? (kv_pos % capacity) : kv_pos);
+            const size_t row_bytes = kv_head_row_bytes(v_fmt, 256u);
+            unsigned char* dst = cache_v + (stage_write ? 0 : v_offs.o[sess_slot])
+                               + (size_t(slot) * kvh + kh) * row_bytes;
+            store_kv_d256_wave(x0, x1, dst, lane, v_fmt, aligned16_v);
+        }
+    } else { // dim == 512
+        if (hidx < qh) {
+            if (!q) return;
+            float* qp = q + (size_t(row) * qh + hidx) * 512;
+            float x0[8], x1[8];
+            norm_rope_d512_wave(qp, q_norm_w, nullptr, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, true, false, x0, x1);
+            store_f4_safe(qp + lane * 8, make_float4(x0[0], x0[1], x0[2], x0[3]));
+            store_f4_safe(qp + lane * 8 + 4, make_float4(x0[4], x0[5], x0[6], x0[7]));
+            store_f4_safe(qp + 256 + lane * 8, make_float4(x1[0], x1[1], x1[2], x1[3]));
+            store_f4_safe(qp + 256 + lane * 8 + 4, make_float4(x1[4], x1[5], x1[6], x1[7]));
+        } else if (hidx < qh + kvh) {
+            if (!stage_write && !ring && kv_pos >= capacity) return;
+            if (stage_write && uint32_t(row) >= capacity) return;
+            const int kh = hidx - qh;
+            const float* kp = k_raw + (size_t(row) * kvh + kh) * 512;
+            float x0[8], x1[8];
+            norm_rope_d512_wave(kp, k_norm_w, nullptr, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, true, false, x0, x1);
+            const uint32_t slot = stage_write ? uint32_t(row) : (ring ? (kv_pos % capacity) : kv_pos);
+            const size_t row_bytes = kv_head_row_bytes(k_fmt, 512u);
+            unsigned char* dst = cache_k + (stage_write ? 0 : k_offs.o[sess_slot])
+                               + (size_t(slot) * kvh + kh) * row_bytes;
+            store_kv_d512_wave(x0, x1, dst, lane, k_fmt, aligned16_k);
+        } else {
+            if (!stage_write && !ring && kv_pos >= capacity) return;
+            if (stage_write && uint32_t(row) >= capacity) return;
+            const int kh = hidx - (qh + kvh);
+            const float* vp = v_raw + (size_t(row) * kvh + kh) * 512;
+            float x0[8], x1[8];
+            norm_rope_d512_wave(vp, nullptr, nullptr, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, false, false, x0, x1);
+            const uint32_t slot = stage_write ? uint32_t(row) : (ring ? (kv_pos % capacity) : kv_pos);
+            const size_t row_bytes = kv_head_row_bytes(v_fmt, 512u);
+            unsigned char* dst = cache_v + (stage_write ? 0 : v_offs.o[sess_slot])
+                               + (size_t(slot) * kvh + kh) * row_bytes;
+            store_kv_d512_wave(x0, x1, dst, lane, v_fmt, aligned16_v);
+        }
+    }
+}
+
+// Global Full-layer vectorized wave-per-head Q/K norm + proportional RoPE + k_eq_v store
+// + optional fused Q_eff[KVH, batch*G, 512] FP16 output (eliminates pack_q_eff launch!).
+__global__ __launch_bounds__(128)
+void qkv_norm_rope_kvstore_global_vec_kernel(float* __restrict__ q,
+                                             const float* __restrict__ k_raw,
+                                             const float* __restrict__ q_norm_w,
+                                             const float* __restrict__ k_norm_w,
+                                             const float* __restrict__ rope_freqs,
+                                             unsigned char* __restrict__ cache_s,
+                                             unsigned char* __restrict__ cache_v_dual,
+                                             _Float16* __restrict__ q_eff_out,
+                                             const uint32_t* __restrict__ d_positions,
+                                             uint32_t start_position,
+                                             int batch, int qh, int kvh,
+                                             uint32_t capacity, bool separate_caches,
+                                             bool separate_kv_slot_pos, uint32_t kv_slot_base,
+                                             const uint32_t* __restrict__ d_kv_slot_base,
+                                             bool keqv, KvFormat k_fmt, KvFormat v_fmt,
+                                             float eps, int rope_mode, double neg_2_over_dim_log_base,
+                                             bool aligned16_k, bool aligned16_v,
+                                             Offsets16 k_offs, Offsets16 v_offs,
+                                             const int32_t* __restrict__ page_table,
+                                             uint32_t page_table_stride,
+                                             Sessions16 sessions) {
+    const int row = blockIdx.x;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int hidx = int(blockIdx.y) * 4 + wave;
+    if (hidx >= qh + kvh) return;
+
+    const uint32_t pos = d_positions ? d_positions[row] : (start_position + uint32_t(row));
+    const uint32_t slot_base = d_kv_slot_base ? d_kv_slot_base[0] : kv_slot_base;
+    const uint32_t kv_pos = separate_kv_slot_pos ? (slot_base + uint32_t(row)) : pos;
+    const int sess_slot = (separate_caches && row < kGemma4_31B_MaxBatch) ? row : 0;
+
+    if (hidx < qh) {
+        if (!q) return;
+        float* qp = q + (size_t(row) * qh + hidx) * 512;
+        float x0[8], x1[8];
+        norm_rope_d512_wave(qp, q_norm_w, rope_freqs, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, true, true, x0, x1);
+        store_f4_safe(qp + lane * 8, make_float4(x0[0], x0[1], x0[2], x0[3]));
+        store_f4_safe(qp + lane * 8 + 4, make_float4(x0[4], x0[5], x0[6], x0[7]));
+        store_f4_safe(qp + 256 + lane * 8, make_float4(x1[0], x1[1], x1[2], x1[3]));
+        store_f4_safe(qp + 256 + lane * 8 + 4, make_float4(x1[4], x1[5], x1[6], x1[7]));
+
+        if (q_eff_out) {
+            const int g = qh / kvh;
+            const int kh = hidx / g;
+            const int gl = hidx - kh * g;
+            const int total_q = batch * g;
+            const int q_row = row * g + gl;
+            _Float16* dst = q_eff_out + (size_t(kh) * total_q + q_row) * 512;
+            const bool is_rot = (lane < 8);
+            if (!is_rot && k_norm_w) {
+                const int d0 = lane * 8;
+                const float4 w0a = load_f4_safe(k_norm_w + d0);
+                const float4 w0b = load_f4_safe(k_norm_w + d0 + 4);
+                const float4 w1a = load_f4_safe(k_norm_w + 256 + d0);
+                const float4 w1b = load_f4_safe(k_norm_w + 256 + d0 + 4);
+                x0[0] *= w0a.x; x0[1] *= w0a.y; x0[2] *= w0a.z; x0[3] *= w0a.w;
+                x0[4] *= w0b.x; x0[5] *= w0b.y; x0[6] *= w0b.z; x0[7] *= w0b.w;
+                x1[0] *= w1a.x; x1[1] *= w1a.y; x1[2] *= w1a.z; x1[3] *= w1a.w;
+                x1[4] *= w1b.x; x1[5] *= w1b.y; x1[6] *= w1b.z; x1[7] *= w1b.w;
+            }
+            union { uint4 u; _Float16 h[8]; } p0, p1;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                p0.h[c] = static_cast<_Float16>(x0[c]);
+                p1.h[c] = static_cast<_Float16>(x1[c]);
+            }
+            reinterpret_cast<uint4*>(dst)[lane] = p0.u;
+            reinterpret_cast<uint4*>(dst + 256)[lane] = p1.u;
+        }
+    } else {
+        if (!page_table && kv_pos >= capacity) return;
+        const int kh = hidx - qh;
+        const float* kp = k_raw + (size_t(row) * kvh + kh) * 512;
+        const uint32_t slot = resolve_kv_slot(kv_pos, capacity, false, page_table, page_table_stride,
+                                              sessions.s[sess_slot]);
+
+        float x0[8], x1[8];
+        norm_rope_d512_wave(kp, nullptr, nullptr, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, false, true, x0, x1);
+
+        if (keqv) {
+            const size_t s_row_bytes = kv_head_row_bytes(k_fmt, 512u);
+            unsigned char* dst_s = cache_s + (page_table ? 0 : k_offs.o[sess_slot])
+                                 + (size_t(slot) * kvh + kh) * s_row_bytes;
+            store_kv_d512_wave(x0, x1, dst_s, lane, k_fmt, aligned16_k);
+        } else {
+            const size_t v_row_bytes = kv_head_row_bytes(v_fmt, 512u);
+            unsigned char* dst_v = cache_v_dual + (page_table ? 0 : v_offs.o[sess_slot])
+                                 + (size_t(slot) * kvh + kh) * v_row_bytes;
+            store_kv_d512_wave(x0, x1, dst_v, lane, v_fmt, aligned16_v);
+
+            if (k_norm_w) {
+                const int d0 = lane * 8;
+                const float4 w0a = load_f4_safe(k_norm_w + d0);
+                const float4 w0b = load_f4_safe(k_norm_w + d0 + 4);
+                const float4 w1a = load_f4_safe(k_norm_w + 256 + d0);
+                const float4 w1b = load_f4_safe(k_norm_w + 256 + d0 + 4);
+                x0[0] *= w0a.x; x0[1] *= w0a.y; x0[2] *= w0a.z; x0[3] *= w0a.w;
+                x0[4] *= w0b.x; x0[5] *= w0b.y; x0[6] *= w0b.z; x0[7] *= w0b.w;
+                x1[0] *= w1a.x; x1[1] *= w1a.y; x1[2] *= w1a.z; x1[3] *= w1a.w;
+                x1[4] *= w1b.x; x1[5] *= w1b.y; x1[6] *= w1b.z; x1[7] *= w1b.w;
+            }
+            const int d0 = lane * 8;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int j = d0 + c;
+                bool do_rot = true;
+                double factor = 1.0;
+                if (rope_freqs) {
+                    const float f = rope_freqs[j];
+                    if (f >= 1e20f) do_rot = false;
+                    else factor = double(f);
+                } else if (j >= 64) {
+                    do_rot = false;
+                }
+                if (do_rot) {
+                    double inv2pi = rope_inv2pi_lookup(j, rope_mode, neg_2_over_dim_log_base);
+                    if (factor != 1.0) inv2pi /= factor;
+                    float sn, cs;
+                    rope_sincos_fast_exact(pos, inv2pi, sn, cs);
+                    const float a = x0[c];
+                    const float b = x1[c];
+                    x0[c] = __builtin_fmaf(a, cs, -b * sn);
+                    x1[c] = __builtin_fmaf(a, sn,  b * cs);
+                }
+            }
+            const size_t k_row_bytes = kv_head_row_bytes(k_fmt, 512u);
+            unsigned char* dst_k = cache_s + (page_table ? 0 : k_offs.o[sess_slot])
+                                 + (size_t(slot) * kvh + kh) * k_row_bytes;
+            store_kv_d512_wave(x0, x1, dst_k, lane, k_fmt, aligned16_k);
+        }
+    }
+}
+
+__global__ __launch_bounds__(128)
+void q_norm_rope_mtp_vec_kernel(float* __restrict__ q,
+                                const float* __restrict__ q_norm_w,
+                                const float* __restrict__ rope_freqs,
+                                const uint32_t* __restrict__ d_pos,
+                                int qh, int dim, float eps,
+                                int rope_mode, double neg_2_over_dim_log_base) {
+    const int row = blockIdx.x;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = int(blockIdx.y) * 4 + wave;
+    if (h >= qh) return;
+    const uint32_t pos = d_pos[row];
+    float* qp = q + (size_t(row) * qh + h) * dim;
+    if (dim == 256) {
+        float x0[4], x1[4];
+        norm_rope_d256_wave(qp, q_norm_w, rope_freqs, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, true, x0, x1);
+        store_f4_safe(qp + lane * 4, make_float4(x0[0], x0[1], x0[2], x0[3]));
+        store_f4_safe(qp + 128 + lane * 4, make_float4(x1[0], x1[1], x1[2], x1[3]));
+    } else {
+        float x0[8], x1[8];
+        norm_rope_d512_wave(qp, q_norm_w, rope_freqs, lane, pos, eps, rope_mode, neg_2_over_dim_log_base, true, false, x0, x1);
+        store_f4_safe(qp + lane * 8, make_float4(x0[0], x0[1], x0[2], x0[3]));
+        store_f4_safe(qp + lane * 8 + 4, make_float4(x0[4], x0[5], x0[6], x0[7]));
+        store_f4_safe(qp + 256 + lane * 8, make_float4(x1[0], x1[1], x1[2], x1[3]));
+        store_f4_safe(qp + 256 + lane * 8 + 4, make_float4(x1[4], x1[5], x1[6], x1[7]));
+    }
+}
+
+// ============================================================================
+// 2. Decode / Verify / MTP Attention Kernels (Local SWA & Global k_eq_v)
+// ============================================================================
 
 // Vectorized runtime-format 8-element loader (used only for rare mixed KFmt != VFmt pairs).
 template<int Dim>
@@ -959,14 +1434,17 @@ void decode_attn_local_fast_kernel(const float* __restrict__ q,
                                    uint32_t kv_begin, uint32_t window,
                                    bool ring, bool separate_caches, bool exclusive_kv_end,
                                    int splits, bool aligned16,
-                                   Offsets8 k_offs, Offsets8 v_offs,
-                                   Mask8 tree_mask, uint32_t tree_kv_base) {
+                                   Offsets16 k_offs, Offsets16 v_offs,
+                                   Mask16 tree_mask, uint32_t tree_kv_base,
+                                   const uint16_t* __restrict__ d_tree_mask,
+                                   const uint32_t* __restrict__ d_tree_kv_base) {
     constexpr int D = 256;
     const int sp = blockIdx.x;
     const int kh = blockIdx.y;
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int g = qh / kvh;
+    const uint32_t kv_base_eff = d_tree_kv_base ? d_tree_kv_base[0] : tree_kv_base;
 
     int b_base = 0;
     int g_local = 0;
@@ -1004,16 +1482,16 @@ void decode_attn_local_fast_kernel(const float* __restrict__ q,
     if constexpr (QB == 1) {
         const uint32_t pos = d_pos[b_base];
         if constexpr (UseTreeMask) {
-            valid_q[0] = ring || (tree_kv_base + uint32_t(batch) <= capacity);
+            valid_q[0] = ring || (kv_base_eff + uint32_t(batch) <= capacity);
             uint32_t ps = kv_begin;
             if (window > 0 && pos + 1u > window) {
                 const uint32_t ws = pos + 1u - window;
                 if (ws > ps) ps = ws;
             }
-            start_q[0] = min(ps, tree_kv_base);
-            end_q[0] = tree_kv_base;
+            start_q[0] = min(ps, kv_base_eff);
+            end_q[0] = kv_base_eff;
             union_start = start_q[0];
-            union_end = tree_kv_base + uint32_t(batch);
+            union_end = kv_base_eff + uint32_t(batch);
         } else {
             valid_q[0] = compute_kv_range(pos, kv_begin, window, capacity, ring, false,
                                           exclusive_kv_end, start_q[0], end_q[0]);
@@ -1032,14 +1510,14 @@ void decode_attn_local_fast_kernel(const float* __restrict__ q,
             uint32_t sb = 0, eb = 0;
             bool vb = false;
             if constexpr (UseTreeMask) {
-                vb = ring || (tree_kv_base + uint32_t(batch) <= capacity);
+                vb = ring || (kv_base_eff + uint32_t(batch) <= capacity);
                 uint32_t ps = kv_begin;
                 if (window > 0 && pos + 1u > window) {
                     const uint32_t ws = pos + 1u - window;
                     if (ws > ps) ps = ws;
                 }
-                sb = min(ps, tree_kv_base);
-                eb = tree_kv_base;
+                sb = min(ps, kv_base_eff);
+                eb = kv_base_eff;
             } else {
                 vb = compute_kv_range(pos, kv_begin, window, capacity, ring, false,
                                       exclusive_kv_end, sb, eb);
@@ -1057,7 +1535,7 @@ void decode_attn_local_fast_kernel(const float* __restrict__ q,
             }
         }
         if constexpr (UseTreeMask) {
-            if (any_valid_cta) union_end = tree_kv_base + uint32_t(batch);
+            if (any_valid_cta) union_end = kv_base_eff + uint32_t(batch);
         }
         if (!any_valid_cta) {
             union_start = 0u;
@@ -1151,9 +1629,10 @@ void decode_attn_local_fast_kernel(const float* __restrict__ q,
             bool attend = false;
             if (active_q[i]) {
                 if constexpr (UseTreeMask) {
-                    if (pk >= tree_kv_base) {
-                        const uint32_t j = pk - tree_kv_base;
-                        attend = (j < uint32_t(batch)) && (((tree_mask.m[b_base + i] >> j) & 1u) != 0u);
+                    if (pk >= kv_base_eff) {
+                        const uint32_t j = pk - kv_base_eff;
+                        const uint16_t mask_i = d_tree_mask ? d_tree_mask[b_base + i] : tree_mask.m[b_base + i];
+                        attend = (j < uint32_t(batch)) && (((mask_i >> j) & 1u) != 0u);
                     } else {
                         attend = (pk >= start_q[i]);
                     }
@@ -1312,10 +1791,13 @@ void decode_attn_global_keqv_coop_kernel(const float* __restrict__ q,
                                          int batch, int qh, int kvh, uint32_t capacity,
                                          uint32_t kv_begin, bool separate_caches,
                                          bool exclusive_kv_end, int splits, bool aligned16,
-                                         double rope_base, Offsets8 s_offs,
+                                         int rope_mode, double neg_2_over_dim_log_base,
+                                         Offsets16 s_offs,
                                          const int32_t* __restrict__ page_table,
-                                         uint32_t page_table_stride, Sessions8 sessions,
-                                         Mask8 tree_mask, uint32_t tree_kv_base) {
+                                         uint32_t page_table_stride, Sessions16 sessions,
+                                         Mask16 tree_mask, uint32_t tree_kv_base,
+                                         const uint16_t* __restrict__ d_tree_mask,
+                                         const uint32_t* __restrict__ d_tree_kv_base) {
     static_assert(T == 4 || T == 8, "T must be 4 or 8");
     static_assert(QB == 1 || QB == 2 || QB == 4, "QB must be 1, 2, or 4");
     constexpr int D = 512;
@@ -1344,31 +1826,34 @@ void decode_attn_global_keqv_coop_kernel(const float* __restrict__ q,
     __shared__ uint32_t s_pos[kGemma4_31B_MaxBatch];
     __shared__ uint32_t s_start[kGemma4_31B_MaxBatch];
     __shared__ uint32_t s_end[kGemma4_31B_MaxBatch];
+    __shared__ uint16_t s_tmask[kGemma4_31B_MaxBatch];
     __shared__ uint8_t s_valid[kGemma4_31B_MaxBatch];
-    __shared__ uint32_t s_union[2];      // [0]=union_start, [1]=union_end
+    __shared__ uint32_t s_union[3];      // [0]=union_start, [1]=union_end, [2]=kv_base
 
-    // Initialize 64 proportional RoPE frequencies & per-thread RoPE constants.
+    // Initialize 64 proportional RoPE frequencies from precomputed table (0 pow()!).
     const int t_rot = tid >> 6; // 0..T-1
     const int j_rot = tid & 63; // 0..63
     if (tid < 64) {
-        const double omega = pow(rope_base, -2.0 * double(tid) / 512.0);
-        s_inv2pi_w[tid] = omega * kInvTwoPi;
+        s_inv2pi_w[tid] = rope_inv2pi_lookup(tid, rope_mode, neg_2_over_dim_log_base);
     }
 
     // Initialize CTA-uniform query ranges in LDS (saves VGPRs & prevents scratch spills!).
     if (tid == 0) {
+        const uint32_t kv_base = d_tree_kv_base ? d_tree_kv_base[0] : tree_kv_base;
+        s_union[2] = kv_base;
         uint32_t u_s = 0xFFFFFFFFu;
         uint32_t u_e = 0u;
         bool any_v = false;
         if constexpr (QB == 1) {
             const uint32_t pos = d_pos[b_base];
             s_pos[0] = pos;
+            s_tmask[b_base] = d_tree_mask ? d_tree_mask[b_base] : tree_mask.m[b_base];
             uint32_t sb = 0u, eb = 0u;
             bool vb = false;
             if constexpr (UseTreeMask) {
-                vb = (page_table != nullptr) || (tree_kv_base + uint32_t(batch) <= capacity);
-                sb = min(kv_begin, tree_kv_base);
-                eb = tree_kv_base;
+                vb = (page_table != nullptr) || (kv_base + uint32_t(batch) <= capacity);
+                sb = min(kv_begin, kv_base);
+                eb = kv_base;
                 for (int j = 0; j < batch; ++j) s_pos[j] = d_pos[j];
             } else {
                 vb = compute_kv_range(pos, kv_begin, 0u, capacity, false,
@@ -1380,18 +1865,19 @@ void decode_attn_global_keqv_coop_kernel(const float* __restrict__ q,
             if (vb) {
                 any_v = true;
                 u_s = sb;
-                u_e = UseTreeMask ? (tree_kv_base + uint32_t(batch)) : eb;
+                u_e = UseTreeMask ? (kv_base + uint32_t(batch)) : eb;
             }
         } else {
             for (int b = 0; b < batch; ++b) {
                 const uint32_t pos = d_pos[b];
                 s_pos[b] = pos;
+                s_tmask[b] = d_tree_mask ? d_tree_mask[b] : tree_mask.m[b];
                 uint32_t sb = 0u, eb = 0u;
                 bool vb = false;
                 if constexpr (UseTreeMask) {
-                    vb = (page_table != nullptr) || (tree_kv_base + uint32_t(batch) <= capacity);
-                    sb = min(kv_begin, tree_kv_base);
-                    eb = tree_kv_base;
+                    vb = (page_table != nullptr) || (kv_base + uint32_t(batch) <= capacity);
+                    sb = min(kv_begin, kv_base);
+                    eb = kv_base;
                 } else {
                     vb = compute_kv_range(pos, kv_begin, 0u, capacity, false,
                                           page_table != nullptr, exclusive_kv_end, sb, eb);
@@ -1406,7 +1892,7 @@ void decode_attn_global_keqv_coop_kernel(const float* __restrict__ q,
                 }
             }
             if constexpr (UseTreeMask) {
-                if (any_v) u_e = tree_kv_base + uint32_t(batch);
+                if (any_v) u_e = kv_base + uint32_t(batch);
             }
         }
         s_union[0] = any_v ? u_s : 0u;
@@ -1416,6 +1902,7 @@ void decode_attn_global_keqv_coop_kernel(const float* __restrict__ q,
 
     const uint32_t union_start = s_union[0];
     const uint32_t union_end = s_union[1];
+    const uint32_t kv_base_eff = s_union[2];
     const uint32_t total_keys = (union_end > union_start) ? (union_end - union_start) : 0u;
     const uint32_t chunk_sz = (total_keys + uint32_t(splits) - 1u) / uint32_t(splits);
     const uint32_t k0 = union_start + uint32_t(sp) * chunk_sz;
@@ -1539,9 +2026,9 @@ void decode_attn_global_keqv_coop_kernel(const float* __restrict__ q,
         uint32_t chunk_end = min(k1, (p & ~63u) + 64u);
         bool is_tree_chunk = false;
         if constexpr (UseTreeMask) {
-            if (p < tree_kv_base && chunk_end > tree_kv_base) {
-                chunk_end = tree_kv_base;
-            } else if (p >= tree_kv_base) {
+            if (p < kv_base_eff && chunk_end > kv_base_eff) {
+                chunk_end = kv_base_eff;
+            } else if (p >= kv_base_eff) {
                 is_tree_chunk = true;
             }
         }
@@ -1579,7 +2066,7 @@ void decode_attn_global_keqv_coop_kernel(const float* __restrict__ q,
                 float sn = cur_sn;
                 if constexpr (UseTreeMask) {
                     if (is_tree_chunk) {
-                        const uint32_t j_node = (ptile + uint32_t(t_rot)) - tree_kv_base;
+                        const uint32_t j_node = (ptile + uint32_t(t_rot)) - kv_base_eff;
                         const uint32_t rpos = (j_node < uint32_t(batch)) ? s_pos[j_node] : (ptile + uint32_t(t_rot));
                         rope_sincos_exact(rpos, inv2pi_my, sn, cs);
                     }
@@ -1661,9 +2148,9 @@ void decode_attn_global_keqv_coop_kernel(const float* __restrict__ q,
                             if (attend) {
                                 if constexpr (UseTreeMask) {
                                     if (is_tree_chunk) {
-                                        const uint32_t j_node = pk_t - tree_kv_base;
+                                        const uint32_t j_node = pk_t - kv_base_eff;
                                         attend = (j_node < uint32_t(batch)) &&
-                                                 (((tree_mask.m[b] >> j_node) & 1u) != 0u);
+                                                 (((s_tmask[b] >> j_node) & 1u) != 0u);
                                     } else {
                                         attend = (pk_t >= s_start[sm]) && (pk_t < s_end[sm]);
                                     }
@@ -1783,10 +2270,13 @@ void decode_attn_global_keqv_b1_stream_kernel(const float* __restrict__ q,
                                               int batch, int qh, int kvh, uint32_t capacity,
                                               uint32_t kv_begin, bool separate_caches,
                                               bool exclusive_kv_end, int splits, bool aligned16,
-                                              double rope_base, Offsets8 s_offs,
+                                              int rope_mode, double neg_2_over_dim_log_base,
+                                              Offsets16 s_offs,
                                               const int32_t* __restrict__ page_table,
-                                              uint32_t page_table_stride, Sessions8 sessions,
-                                              Mask8 tree_mask, uint32_t tree_kv_base) {
+                                              uint32_t page_table_stride, Sessions16 sessions,
+                                              Mask16 tree_mask, uint32_t tree_kv_base,
+                                              const uint16_t* __restrict__ d_tree_mask,
+                                              const uint32_t* __restrict__ d_tree_kv_base) {
     constexpr int D = 512;
     const int sp = blockIdx.x;
     const int kh = blockIdx.y;
@@ -1797,6 +2287,8 @@ void decode_attn_global_keqv_b1_stream_kernel(const float* __restrict__ q,
     const int g = qh / kvh;
     const bool is_compute_wave = (wave < g);
     const int q_head = kh * g + (is_compute_wave ? wave : 0);
+    const uint32_t kv_base_eff = d_tree_kv_base ? d_tree_kv_base[0] : tree_kv_base;
+    const uint16_t mask_b = d_tree_mask ? d_tree_mask[b] : tree_mask.m[b];
 
     // Transposed [c][lane] layout (j = lane*8 + c) -> 100% bank-conflict-free LDS for lane 0..7!
     __shared__ double s_inv2pi_w[64];
@@ -1810,8 +2302,9 @@ void decode_attn_global_keqv_b1_stream_kernel(const float* __restrict__ q,
     for (int j = tid; j < 64; j += blockDim.x) {
         const int l_idx = j >> 3;
         const int c_idx = j & 7;
-        const double omega = pow(rope_base, -2.0 * double(j) / 512.0);
-        s_inv2pi_w[j] = omega * kInvTwoPi;
+        const double inv2pi = rope_inv2pi_lookup(j, rope_mode, neg_2_over_dim_log_base);
+        const double omega = inv2pi * kTwoPi;
+        s_inv2pi_w[j] = inv2pi;
         s_step_cs[c_idx][l_idx] = float(cos(omega));
         s_step_sn[c_idx][l_idx] = float(sin(omega));
         s_wk_lo[c_idx][l_idx] = w_k_norm ? w_k_norm[j] : 1.0f;
@@ -1823,9 +2316,9 @@ void decode_attn_global_keqv_b1_stream_kernel(const float* __restrict__ q,
     uint32_t range_start = 0u, range_end = 0u;
     bool valid = false;
     if constexpr (UseTreeMask) {
-        valid = (page_table != nullptr) || (tree_kv_base + uint32_t(batch) <= capacity);
-        range_start = min(kv_begin, tree_kv_base);
-        range_end = tree_kv_base + uint32_t(batch);
+        valid = (page_table != nullptr) || (kv_base_eff + uint32_t(batch) <= capacity);
+        range_start = min(kv_begin, kv_base_eff);
+        range_end = kv_base_eff + uint32_t(batch);
     } else {
         valid = compute_kv_range(pos, kv_begin, 0u, capacity, false,
                                  page_table != nullptr, exclusive_kv_end,
@@ -1921,7 +2414,7 @@ void decode_attn_global_keqv_b1_stream_kernel(const float* __restrict__ q,
         return wave_sum_32(local_dot);
     };
 
-    const uint32_t prefix_end = UseTreeMask ? min(k1, tree_kv_base) : k1;
+    const uint32_t prefix_end = UseTreeMask ? min(k1, kv_base_eff) : k1;
     uint32_t p = k0;
 
     // 64-token page-aligned outer loop: ONLY 1 parallel FP64 RoPE init & 1 __syncthreads() per 64 tokens!
@@ -2004,9 +2497,9 @@ void decode_attn_global_keqv_b1_stream_kernel(const float* __restrict__ q,
 
     if constexpr (UseTreeMask) {
         if (is_compute_wave) {
-            for (uint32_t pk = max(k0, tree_kv_base); pk < k1; ++pk) {
-                const uint32_t j = pk - tree_kv_base;
-                if (j < uint32_t(batch) && (((tree_mask.m[b] >> j) & 1u) != 0u)) {
+            for (uint32_t pk = max(k0, kv_base_eff); pk < k1; ++pk) {
+                const uint32_t j = pk - kv_base_eff;
+                if (j < uint32_t(batch) && (((mask_b >> j) & 1u) != 0u)) {
                     const uint32_t phys = pt
                         ? ((uint32_t(pt[pk >> kKvPageShift]) << kKvPageShift) | (pk & kKvPageMask))
                         : pk;
@@ -2054,22 +2547,6 @@ void decode_attn_global_keqv_b1_stream_kernel(const float* __restrict__ q,
 // - Supports f16, q8_0, q4_0, dynamic 1 <= G <= 8, paged == linear (0.000e+00),
 //   separate_caches, exclusive_kv_end, and 8-bit speculative tree masks.
 
-template<KvFormat SFmt>
-__device__ __forceinline__ uint4 pack_raw8_to_half8(const RawVec8<SFmt>& r) {
-    if constexpr (SFmt == KvFormat::f16) {
-        return r.pk.u;
-    } else {
-        float vals[8];
-        unpack_kv_raw8<SFmt>(r, vals);
-        union { uint4 u; __half2 h[4]; } out;
-        out.h[0] = __floats2half2_rn(vals[0], vals[1]);
-        out.h[1] = __floats2half2_rn(vals[2], vals[3]);
-        out.h[2] = __floats2half2_rn(vals[4], vals[5]);
-        out.h[3] = __floats2half2_rn(vals[6], vals[7]);
-        return out.u;
-    }
-}
-
 template<KvFormat SFmt, bool UseTreeMask>
 __global__ __launch_bounds__(256)
 void decode_attn_global_keqv_b1_cta8_kernel(const float* __restrict__ q,
@@ -2080,28 +2557,33 @@ void decode_attn_global_keqv_b1_cta8_kernel(const float* __restrict__ q,
                                             int batch, int qh, int kvh, uint32_t capacity,
                                             uint32_t kv_begin, bool separate_caches,
                                             bool exclusive_kv_end, int splits, bool aligned16,
-                                            Offsets8 s_offs,
+                                            bool interleave_b_sp,
+                                            Offsets16 s_offs,
                                             const int32_t* __restrict__ page_table,
-                                            uint32_t page_table_stride, Sessions8 sessions,
-                                            Mask8 tree_mask, uint32_t tree_kv_base) {
+                                            uint32_t page_table_stride, Sessions16 sessions,
+                                            Mask16 tree_mask, uint32_t tree_kv_base,
+                                            const uint16_t* __restrict__ d_tree_mask,
+                                            const uint32_t* __restrict__ d_tree_kv_base) {
     constexpr int D = 512;
-    const int sp = blockIdx.x;
+    const int sp = interleave_b_sp ? (int(blockIdx.x) / batch) : int(blockIdx.x);
     const int kh = blockIdx.y;
-    const int b  = blockIdx.z;
+    const int b  = interleave_b_sp ? (int(blockIdx.x) - sp * batch) : int(blockIdx.z);
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int g = qh / kvh;
     const bool is_compute_wave = (wave < g);
     const int q_head = kh * g + (is_compute_wave ? wave : 0);
+    const uint32_t kv_base_eff = d_tree_kv_base ? d_tree_kv_base[0] : tree_kv_base;
+    const uint16_t mask_b = d_tree_mask ? d_tree_mask[b] : tree_mask.m[b];
 
     const uint32_t pos = d_pos[b];
     uint32_t range_start = 0u, range_end = 0u;
     bool valid = false;
     if constexpr (UseTreeMask) {
-        valid = (page_table != nullptr) || (tree_kv_base + uint32_t(batch) <= capacity);
-        range_start = min(kv_begin, tree_kv_base);
-        range_end = tree_kv_base + uint32_t(batch);
+        valid = (page_table != nullptr) || (kv_base_eff + uint32_t(batch) <= capacity);
+        range_start = min(kv_begin, kv_base_eff);
+        range_end = kv_base_eff + uint32_t(batch);
     } else {
         valid = compute_kv_range(pos, kv_begin, 0u, capacity, false,
                                  page_table != nullptr, exclusive_kv_end,
@@ -2200,9 +2682,9 @@ void decode_attn_global_keqv_b1_cta8_kernel(const float* __restrict__ q,
         uint32_t chunk_end = min(k1, (p & ~63u) + 64u);
         bool is_tree_chunk = false;
         if constexpr (UseTreeMask) {
-            if (p < tree_kv_base && chunk_end > tree_kv_base) {
-                chunk_end = tree_kv_base;
-            } else if (p >= tree_kv_base) {
+            if (p < kv_base_eff && chunk_end > kv_base_eff) {
+                chunk_end = kv_base_eff;
+            } else if (p >= kv_base_eff) {
                 is_tree_chunk = true;
             }
         }
@@ -2214,8 +2696,8 @@ void decode_attn_global_keqv_b1_cta8_kernel(const float* __restrict__ q,
 
         float cs0 = 1.0f, sn0 = 0.0f, cs1 = 1.0f, sn1 = 0.0f;
         if (!is_tree_chunk) {
-            rope_sincos_fast_exact(p + uint32_t(wave), kPropInv2PiOmega[rj0], sn0, cs0);
-            rope_sincos_fast_exact(p + uint32_t(wave), kPropInv2PiOmega[rj1], sn1, cs1);
+            rope_sincos_fast_exact(p + uint32_t(wave), kGlobalInv2PiOmega512[rj0], sn0, cs0);
+            rope_sincos_fast_exact(p + uint32_t(wave), kGlobalInv2PiOmega512[rj1], sn1, cs1);
         }
 
         uint32_t pk = p;
@@ -2237,10 +2719,10 @@ void decode_attn_global_keqv_b1_cta8_kernel(const float* __restrict__ q,
                 float rcs0 = cs0, rsn0 = sn0, rcs1 = cs1, rsn1 = sn1;
                 if constexpr (UseTreeMask) {
                     if (is_tree_chunk) {
-                        const uint32_t j_node = (pk + uint32_t(wave)) - tree_kv_base;
+                        const uint32_t j_node = (pk + uint32_t(wave)) - kv_base_eff;
                         const uint32_t rpos = (j_node < uint32_t(batch)) ? d_pos[j_node] : (pk + uint32_t(wave));
-                        rope_sincos_fast_exact(rpos, kPropInv2PiOmega[rj0], rsn0, rcs0);
-                        rope_sincos_fast_exact(rpos, kPropInv2PiOmega[rj1], rsn1, rcs1);
+                        rope_sincos_fast_exact(rpos, kGlobalInv2PiOmega512[rj0], rsn0, rcs0);
+                        rope_sincos_fast_exact(rpos, kGlobalInv2PiOmega512[rj1], rsn1, rcs1);
                     }
                 }
                 const float2 rl = __half22float2(reinterpret_cast<const __half2*>(s_v[wave])[lane]);
@@ -2275,9 +2757,9 @@ void decode_attn_global_keqv_b1_cta8_kernel(const float* __restrict__ q,
                     bool attend = (t < ntok);
                     if constexpr (UseTreeMask) {
                         if (attend && is_tree_chunk) {
-                            const uint32_t j_node = (pk + t) - tree_kv_base;
+                            const uint32_t j_node = (pk + t) - kv_base_eff;
                             attend = (j_node < uint32_t(batch)) &&
-                                     (((tree_mask.m[b] >> j_node) & 1u) != 0u);
+                                     (((mask_b >> j_node) & 1u) != 0u);
                         }
                     }
                     if (attend) {
@@ -2359,17 +2841,8 @@ void decode_attn_global_keqv_b1_cta8_kernel(const float* __restrict__ q,
 }
 
 // ============================================================================
-// 2B-3. Native RDNA3 (gfx11) & RDNA4 (gfx12) N_k=32 Reused-Q WMMA Multi-Query Kernel
+// 2B-3. Vectorized Q_eff FP16 Packer (used only when Attn31BParams::q_eff == nullptr)
 // ============================================================================
-// Packs Q_eff = _Float16[KVH, B*G, 512] with w_k_norm folded into unrotated dims ONCE
-// (into the idle `out` buffer when splits > 1 && q != out — zero extra workspace!).
-// Then each 256-thread CTA (8 waves = 4 M-tiles x 2 D-halves) processes NK = 32 KV tokens/tile:
-// - Burst 4+4 coalesced uint4 loads/thread -> s_S[32][520] (33.3 KB)
-// - Shared 1x 64-pair proportional RoPE -> s_krot[32][136] (8.7 KB)
-// - Reused-Q QK WMMA: loads each Q_eff 16-elem fragment ONCE across BOTH t=0..15 & t=16..31!
-// - Separate s_scores0/s_scores1 (16.4 KB) eliminates Barrier 3 (total LDS 63.3 KB <= 64 KB).
-// - Full 32-lane wave-parallel Softmax over all B*G <= 64 rows x 32 tokens.
-// - Interleaved v0/wmma0/v1/wmma1 PV WMMA directly into FP32 accumulators (0 scratch spills!).
 __global__ __launch_bounds__(256)
 void pack_q_eff_kvh_fp16_kernel(const float* __restrict__ q,
                                 const float* __restrict__ w_k_norm,
@@ -2396,468 +2869,6 @@ void pack_q_eff_kvh_fp16_kernel(const float* __restrict__ q,
     }
 }
 
-template<KvFormat SFmt, bool UseTreeMask>
-__global__ __launch_bounds__(256)
-void decode_attn_global_keqv_wmma_nk32_kernel(const _Float16* __restrict__ q_eff,
-                                              const unsigned char* __restrict__ c_s,
-                                              const float* __restrict__ w_k_norm,
-                                              const uint32_t* __restrict__ d_pos,
-                                              float* __restrict__ partials,
-                                              int batch, int qh, int kvh, uint32_t capacity,
-                                              uint32_t kv_begin, bool exclusive_kv_end,
-                                              int splits, bool aligned16,
-                                              Offsets8 s_offs,
-                                              const int32_t* __restrict__ page_table,
-                                              uint32_t page_table_stride, Sessions8 sessions,
-                                              Mask8 tree_mask, uint32_t tree_kv_base) {
-#if G4_DEVICE_WMMA_ANY
-    using Float8 = float __attribute__((ext_vector_type(8)));
-#if G4_DEVICE_WMMA_GFX12
-    using HalfFrag = _Float16 __attribute__((ext_vector_type(8)));
-#else
-    using HalfFrag = _Float16 __attribute__((ext_vector_type(16)));
-#endif
-
-    constexpr int D = 512;
-    constexpr int NK = 32;
-    constexpr int MAX_Q = 64;
-
-    const int sp = blockIdx.x;
-    const int kh = blockIdx.y;
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;   // 0..7
-    const int lane = tid & 31;   // 0..31
-    const int l16 = lane & 15;   // 0..15
-    const int half_w = lane >> 4;// 0 or 1
-    const int g = qh / kvh;
-    const int total_q = batch * g; // <= 64
-    const int m_tile = wave >> 1;  // 0..3 (16 queries each)
-    const int d_half = wave & 1;   // 0 or 1 (256 dims each)
-    const int m_base = m_tile * 16;
-    const bool wave_has_q = (m_base < total_q);
-
-    // 63,344 B LDS <= 65,536 B (separate s_krot & s_scores eliminates Barrier 3!).
-    alignas(16) __shared__ _Float16 s_S[NK][D + 8];       // 33,280 B
-    alignas(16) __shared__ _Float16 s_krot[NK][128 + 8];  //  8,704 B
-    alignas(16) __shared__ float s_scores0[MAX_Q][NK];    //  8,192 B
-    alignas(16) __shared__ float s_scores1[MAX_Q][NK];    //  8,192 B
-    alignas(16) __shared__ _Float16 s_P[MAX_Q][NK];       //  4,096 B
-    __shared__ float s_m[MAX_Q];                          //    256 B
-    __shared__ float s_l[MAX_Q];                          //    256 B
-    __shared__ float s_alpha[MAX_Q];                      //    256 B
-    __shared__ uint32_t s_pos[kGemma4_31B_MaxBatch];
-    __shared__ uint32_t s_start[kGemma4_31B_MaxBatch];
-    __shared__ uint32_t s_end[kGemma4_31B_MaxBatch];
-    __shared__ uint8_t s_valid[kGemma4_31B_MaxBatch];
-    __shared__ uint32_t s_union[2];
-
-    if (tid < MAX_Q) {
-        s_m[tid] = -INFINITY;
-        s_l[tid] = 0.0f;
-        s_alpha[tid] = 0.0f;
-    }
-    if (tid == 0) {
-        uint32_t u_s = 0xFFFFFFFFu, u_e = 0u;
-        bool any_v = false;
-        for (int b = 0; b < batch; ++b) {
-            const uint32_t pos = d_pos[b];
-            s_pos[b] = pos;
-            uint32_t sb = 0u, eb = 0u;
-            bool vb = false;
-            if constexpr (UseTreeMask) {
-                vb = (page_table != nullptr) || (tree_kv_base + uint32_t(batch) <= capacity);
-                sb = min(kv_begin, tree_kv_base);
-                eb = tree_kv_base;
-            } else {
-                vb = compute_kv_range(pos, kv_begin, 0u, capacity, false,
-                                      page_table != nullptr, exclusive_kv_end, sb, eb);
-            }
-            s_valid[b] = vb ? 1u : 0u;
-            s_start[b] = sb;
-            s_end[b] = eb;
-            if (vb) {
-                any_v = true;
-                if (sb < u_s) u_s = sb;
-                if (eb > u_e) u_e = eb;
-            }
-        }
-        if constexpr (UseTreeMask) {
-            if (any_v) u_e = tree_kv_base + uint32_t(batch);
-        }
-        s_union[0] = any_v ? u_s : 0u;
-        s_union[1] = any_v ? u_e : 0u;
-    }
-    __syncthreads();
-
-    const uint32_t union_start = s_union[0];
-    const uint32_t union_end = s_union[1];
-    const uint32_t total_keys = (union_end > union_start) ? (union_end - union_start) : 0u;
-    const uint32_t chunk_sz = (total_keys + uint32_t(splits) - 1u) / uint32_t(splits);
-    const uint32_t k0 = union_start + uint32_t(sp) * chunk_sz;
-    const uint32_t k1 = (k0 < union_end) ? min(union_end, k0 + chunk_sz) : k0;
-
-    if (k0 >= k1) {
-        for (int q_idx = wave; q_idx < total_q; q_idx += 8) {
-            const int b = q_idx / g;
-            const int q_head = kh * g + (q_idx - b * g);
-            const bool vb = (s_valid[b] != 0u);
-            const float fill = vb ? 0.0f : NAN;
-            float* part = partials + ((size_t(b) * qh + q_head) * splits + sp) * (D + 2);
-            if (lane == 0) { part[0] = vb ? -INFINITY : NAN; part[1] = 0.0f; }
-            for (int d = lane; d < D; d += 32) part[2 + d] = fill;
-        }
-        return;
-    }
-
-    const int j_rot = tid & 63;
-    const int t_rot0 = tid >> 6; // 0..3
-    const double inv2pi_my = kPropInv2PiOmega[j_rot];
-    const float step4_cs = kPropStep4Cs[j_rot];
-    const float step4_sn = kPropStep4Sn[j_rot];
-    const float wk_lo_my = w_k_norm ? w_k_norm[j_rot] : 1.0f;
-    const float wk_hi_my = w_k_norm ? w_k_norm[256 + j_rot] : 1.0f;
-
-    const int q_row_my = m_base + l16;
-    const bool q_row_valid = (q_row_my < total_q) && (s_valid[q_row_my / g] != 0u);
-    const _Float16* q_eff_row = q_row_valid
-        ? (q_eff + (size_t(kh) * total_q + q_row_my) * D)
-        : nullptr;
-
-    const unsigned char* cs_base = page_table ? c_s : (c_s + s_offs.o[0]);
-    const int32_t* __restrict__ pt = page_table
-        ? (page_table + size_t(sessions.s[0]) * page_table_stride)
-        : nullptr;
-    const size_t s_row_bytes = kv_head_row_bytes(SFmt, D);
-    const size_t kv_stride_bytes = size_t(kvh) * s_row_bytes;
-
-    uint32_t common_start = 0u, common_end = 0xFFFFFFFFu;
-    bool any_v_c = false;
-    for (int b = 0; b < batch; ++b) {
-        if (s_valid[b]) {
-            any_v_c = true;
-            if (s_start[b] > common_start) common_start = s_start[b];
-            if (s_end[b] < common_end) common_end = s_end[b];
-        }
-    }
-    if (!any_v_c) { common_start = union_end; common_end = union_end; }
-
-    Float8 out_acc[16]{};
-
-    const int t_ld_base = tid >> 6;            // 0..3
-    const int half_ld = ((tid >> 5) & 1) * 256;// 0 or 256
-    const int lane_ld = tid & 31;              // 0..31
-
-    uint32_t p = k0;
-    while (p < k1) {
-        uint32_t chunk_end = min(k1, (p & ~63u) + 64u);
-        bool is_tree_chunk = false;
-        if constexpr (UseTreeMask) {
-            if (p < tree_kv_base && chunk_end > tree_kv_base) {
-                chunk_end = tree_kv_base;
-            } else if (p >= tree_kv_base) {
-                is_tree_chunk = true;
-            }
-        }
-
-        const uint32_t phys_start = pt
-            ? ((uint32_t(pt[p >> kKvPageShift]) << kKvPageShift) | (p & kKvPageMask))
-            : p;
-        const unsigned char* s_chunk_ptr = cs_base + (size_t(phys_start) * kvh + kh) * s_row_bytes;
-
-        float cur_cs = 1.0f, cur_sn = 0.0f;
-        if (!is_tree_chunk) {
-            rope_sincos_fast_exact(p + uint32_t(t_rot0), inv2pi_my, cur_sn, cur_cs);
-        }
-
-        for (uint32_t ptile = p; ptile < chunk_end; ptile += uint32_t(NK)) {
-            const int tile_n = int(min(uint32_t(NK), chunk_end - ptile));
-
-            // Step 1: Burst 4+4 coalesced loads of tile_n (<= 32) tokens into s_S[0..31][512].
-            #pragma unroll
-            for (int grp = 0; grp < 2; ++grp) {
-                RawVec8<SFmt> buf[4]{};
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const int t = (grp * 4 + u) * 4 + t_ld_base;
-                    if (t < tile_n) {
-                        const unsigned char* row_ptr = s_chunk_ptr + size_t((ptile - p) + uint32_t(t)) * kv_stride_bytes;
-                        if constexpr (SFmt == KvFormat::f16) {
-                            if (aligned16) {
-                                buf[u].pk.u = reinterpret_cast<const uint4*>(
-                                    reinterpret_cast<const __half*>(row_ptr) + half_ld)[lane_ld];
-                            } else {
-                                buf[u] = load_kv_raw8<KvFormat::f16, D, false>(row_ptr, half_ld, lane_ld);
-                            }
-                        } else {
-                            buf[u] = aligned16 ? load_kv_raw8<SFmt, D, true>(row_ptr, half_ld, lane_ld)
-                                               : load_kv_raw8<SFmt, D, false>(row_ptr, half_ld, lane_ld);
-                        }
-                    }
-                }
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const int t = (grp * 4 + u) * 4 + t_ld_base;
-                    _Float16* dst = &s_S[t][half_ld + lane_ld * 8];
-                    if (t < tile_n) {
-                        *reinterpret_cast<uint4*>(dst) = pack_raw8_to_half8<SFmt>(buf[u]);
-                    } else {
-                        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
-                    }
-                }
-            }
-            __syncthreads();
-
-            // Step 2: Cooperative 64-pair proportional RoPE (8 passes x 4 tokens) into s_krot[0..31][128].
-            #pragma unroll
-            for (int u = 0; u < 8; ++u) {
-                const int t = u * 4 + t_rot0;
-                if (t < tile_n) {
-                    float cs = cur_cs;
-                    float sn = cur_sn;
-                    if constexpr (UseTreeMask) {
-                        if (is_tree_chunk) {
-                            const uint32_t j_node = (ptile + uint32_t(t)) - tree_kv_base;
-                            const uint32_t rpos = (j_node < uint32_t(batch)) ? s_pos[j_node] : (ptile + uint32_t(t));
-                            rope_sincos_fast_exact(rpos, inv2pi_my, sn, cs);
-                        }
-                    }
-                    const float a = float(s_S[t][j_rot]) * wk_lo_my;
-                    const float bv = float(s_S[t][256 + j_rot]) * wk_hi_my;
-                    s_krot[t][j_rot]      = static_cast<_Float16>(fmaf(a, cs, -bv * sn));
-                    s_krot[t][64 + j_rot] = static_cast<_Float16>(fmaf(a, sn,  bv * cs));
-                    if (!is_tree_chunk) {
-                        cur_cs = fmaf(cs, step4_cs, -sn * step4_sn);
-                        cur_sn = fmaf(sn, step4_cs,  cs * step4_sn);
-                    }
-                } else {
-                    s_krot[t][j_rot] = static_cast<_Float16>(0.0f);
-                    s_krot[t][64 + j_rot] = static_cast<_Float16>(0.0f);
-                }
-            }
-            __syncthreads();
-
-            // Step 3: Reused-Q QK WMMA GEMM across BOTH t=0..15 (qk0) & t=16..31 (qk1)!
-            Float8 qk0{}, qk1{};
-            if (wave_has_q) {
-                const int k_base = d_half * 256;
-                const int krot_off = d_half * 64;
-                #pragma unroll 4
-                for (int kk = 0; kk < 256; kk += 16) {
-                    const int d_abs = k_base + kk;
-                    HalfFrag a_frag{}, b0_frag{}, b1_frag{};
-#if G4_DEVICE_WMMA_GFX12
-                    const int k_sub = half_w * 8;
-                    if (q_eff_row) {
-                        const uint4 qa = *reinterpret_cast<const uint4*>(q_eff_row + d_abs + k_sub);
-                        __builtin_memcpy(&a_frag, &qa, 16);
-                    }
-                    const _Float16* k0s = (kk < 64) ? (&s_krot[l16][krot_off + kk + k_sub])
-                                                    : (&s_S[l16][d_abs + k_sub]);
-                    const _Float16* k1s = (kk < 64) ? (&s_krot[16 + l16][krot_off + kk + k_sub])
-                                                    : (&s_S[16 + l16][d_abs + k_sub]);
-                    const uint4 kb0 = *reinterpret_cast<const uint4*>(k0s);
-                    const uint4 kb1 = *reinterpret_cast<const uint4*>(k1s);
-                    __builtin_memcpy(&b0_frag, &kb0, 16);
-                    __builtin_memcpy(&b1_frag, &kb1, 16);
-                    qk0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b0_frag, qk0);
-                    qk1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b1_frag, qk1);
-#else
-                    if (q_eff_row) {
-                        const uint4 qa0 = *reinterpret_cast<const uint4*>(q_eff_row + d_abs);
-                        const uint4 qa1 = *reinterpret_cast<const uint4*>(q_eff_row + d_abs + 8);
-                        __builtin_memcpy(&a_frag, &qa0, 16);
-                        __builtin_memcpy(reinterpret_cast<char*>(&a_frag) + 16, &qa1, 16);
-                    }
-                    const _Float16* k0s = (kk < 64) ? (&s_krot[l16][krot_off + kk])
-                                                    : (&s_S[l16][d_abs]);
-                    const _Float16* k1s = (kk < 64) ? (&s_krot[16 + l16][krot_off + kk])
-                                                    : (&s_S[16 + l16][d_abs]);
-                    const uint4 kb00 = *reinterpret_cast<const uint4*>(k0s);
-                    const uint4 kb01 = *reinterpret_cast<const uint4*>(k0s + 8);
-                    const uint4 kb10 = *reinterpret_cast<const uint4*>(k1s);
-                    const uint4 kb11 = *reinterpret_cast<const uint4*>(k1s + 8);
-                    __builtin_memcpy(&b0_frag, &kb00, 16);
-                    __builtin_memcpy(reinterpret_cast<char*>(&b0_frag) + 16, &kb01, 16);
-                    __builtin_memcpy(&b1_frag, &kb10, 16);
-                    __builtin_memcpy(reinterpret_cast<char*>(&b1_frag) + 16, &kb11, 16);
-                    qk0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b0_frag, qk0);
-                    qk1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b1_frag, qk1);
-#endif
-                }
-                // Direct write to separate s_scores0 / s_scores1 (0 extra barrier!).
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-#if G4_DEVICE_WMMA_GFX12
-                    const int row = m_base + half_w * 8 + i;
-#else
-                    const int row = m_base + 2 * i + half_w;
-#endif
-                    if (d_half == 0) {
-                        s_scores0[row][l16]      = qk0[i];
-                        s_scores0[row][16 + l16] = qk1[i];
-                    } else {
-                        s_scores1[row][l16]      = qk0[i];
-                        s_scores1[row][16 + l16] = qk1[i];
-                    }
-                }
-            }
-            __syncthreads();
-
-            // Step 4: Full 32-lane wave-parallel Softmax over total_q <= 64 rows x 32 tokens!
-            const bool fully_unmasked = (!is_tree_chunk) &&
-                                        (ptile >= common_start) &&
-                                        (ptile + uint32_t(tile_n) <= common_end) &&
-                                        (tile_n == NK);
-            for (int row = wave; row < total_q; row += 8) {
-                const int b = row / g;
-                float sc = -INFINITY;
-                if (lane < tile_n && s_valid[b]) {
-                    bool attend = true;
-                    if (!fully_unmasked) {
-                        const uint32_t pk_t = ptile + uint32_t(lane);
-                        if constexpr (UseTreeMask) {
-                            if (is_tree_chunk) {
-                                const uint32_t j_node = pk_t - tree_kv_base;
-                                attend = (j_node < uint32_t(batch)) &&
-                                         (((tree_mask.m[b] >> j_node) & 1u) != 0u);
-                            } else {
-                                attend = (pk_t >= s_start[b]) && (pk_t < s_end[b]);
-                            }
-                        } else {
-                            attend = (pk_t >= s_start[b]) && (pk_t < s_end[b]);
-                        }
-                    }
-                    if (attend) {
-                        sc = s_scores0[row][lane] + s_scores1[row][lane];
-                    }
-                }
-                const float m_tile = wave_max_32(sc);
-                const float m_old = s_m[row];
-                const float l_old = s_l[row];
-                if (m_tile > -INFINITY) {
-                    const float m_new = fmaxf(m_old, m_tile);
-                    const float alpha = (l_old > 0.0f) ? expf(m_old - m_new) : 0.0f;
-                    const float prob = (sc > -INFINITY) ? expf(sc - m_new) : 0.0f;
-                    s_P[row][lane] = static_cast<_Float16>(prob);
-                    const float l_tile = wave_sum_32(prob);
-                    if (lane == 0) {
-                        s_m[row] = m_new;
-                        s_l[row] = l_old * alpha + l_tile;
-                        s_alpha[row] = alpha;
-                    }
-                } else {
-                    s_P[row][lane] = static_cast<_Float16>(0.0f);
-                    if (lane == 0) s_alpha[row] = 1.0f;
-                }
-            }
-            for (int row = total_q + wave; row < ((total_q + 15) & ~15); row += 8) {
-                s_P[row][lane] = static_cast<_Float16>(0.0f);
-            }
-            __syncthreads();
-
-            // Step 5: Interleaved PV WMMA GEMM — 1 acc rescale per 32 tokens, 0 spills!
-            if (wave_has_q) {
-                float al[8];
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-#if G4_DEVICE_WMMA_GFX12
-                    const int row = m_base + half_w * 8 + i;
-#else
-                    const int row = m_base + 2 * i + half_w;
-#endif
-                    al[i] = (row < total_q) ? s_alpha[row] : 1.0f;
-                }
-                #pragma unroll
-                for (int dt = 0; dt < 16; ++dt) {
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) out_acc[dt][i] *= al[i];
-                }
-
-                HalfFrag p0_frag{}, p1_frag{};
-#if G4_DEVICE_WMMA_GFX12
-                const int k_sub = half_w * 8;
-                const uint4 qp0 = *reinterpret_cast<const uint4*>(&s_P[m_base + l16][k_sub]);
-                const uint4 qp1 = *reinterpret_cast<const uint4*>(&s_P[m_base + l16][16 + k_sub]);
-                __builtin_memcpy(&p0_frag, &qp0, 16);
-                __builtin_memcpy(&p1_frag, &qp1, 16);
-#else
-                const uint4 qp00 = *reinterpret_cast<const uint4*>(&s_P[m_base + l16][0]);
-                const uint4 qp01 = *reinterpret_cast<const uint4*>(&s_P[m_base + l16][8]);
-                const uint4 qp10 = *reinterpret_cast<const uint4*>(&s_P[m_base + l16][16]);
-                const uint4 qp11 = *reinterpret_cast<const uint4*>(&s_P[m_base + l16][24]);
-                __builtin_memcpy(&p0_frag, &qp00, 16);
-                __builtin_memcpy(reinterpret_cast<char*>(&p0_frag) + 16, &qp01, 16);
-                __builtin_memcpy(&p1_frag, &qp10, 16);
-                __builtin_memcpy(reinterpret_cast<char*>(&p1_frag) + 16, &qp11, 16);
-#endif
-
-                const int d_base = d_half * 256;
-                #pragma unroll
-                for (int dt = 0; dt < 16; ++dt) {
-                    const int col = d_base + dt * 16 + l16;
-                    HalfFrag v0_frag{}, v1_frag{};
-#if G4_DEVICE_WMMA_GFX12
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) v0_frag[k] = s_S[k_sub + k][col];
-                    out_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p0_frag, v0_frag, out_acc[dt]);
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) v1_frag[k] = s_S[16 + k_sub + k][col];
-                    out_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p1_frag, v1_frag, out_acc[dt]);
-#else
-                    #pragma unroll
-                    for (int k = 0; k < 16; ++k) v0_frag[k] = s_S[k][col];
-                    out_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p0_frag, v0_frag, out_acc[dt]);
-                    #pragma unroll
-                    for (int k = 0; k < 16; ++k) v1_frag[k] = s_S[16 + k][col];
-                    out_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p1_frag, v1_frag, out_acc[dt]);
-#endif
-                }
-            }
-            __syncthreads();
-        }
-        p = chunk_end;
-    }
-
-    // Write split partials (splits > 1 guaranteed by caller).
-    if (wave_has_q) {
-        const int d_base = d_half * 256;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-#if G4_DEVICE_WMMA_GFX12
-            const int row = m_base + half_w * 8 + i;
-#else
-            const int row = m_base + 2 * i + half_w;
-#endif
-            if (row >= total_q) continue;
-            const int b = row / g;
-            const int q_head = kh * g + (row - b * g);
-            const bool vb = (s_valid[b] != 0u);
-            const float mr = s_m[row];
-            const float lr = s_l[row];
-            float* part = partials + ((size_t(b) * qh + q_head) * splits + sp) * (D + 2);
-            if (d_half == 0 && l16 == 0) {
-                part[0] = vb ? ((lr > 0.0f) ? mr : -INFINITY) : NAN;
-                part[1] = vb ? lr : 0.0f;
-            }
-            float* dst = part + 2 + d_base + l16;
-            #pragma unroll
-            for (int dt = 0; dt < 16; ++dt) {
-                dst[dt * 16] = vb ? out_acc[dt][i] : NAN;
-            }
-        }
-    }
-#else
-    (void)q_eff; (void)c_s; (void)w_k_norm; (void)d_pos; (void)partials;
-    (void)batch; (void)qh; (void)kvh; (void)capacity; (void)kv_begin;
-    (void)exclusive_kv_end; (void)splits; (void)aligned16;
-    (void)s_offs; (void)page_table; (void)page_table_stride; (void)sessions;
-    (void)tree_mask; (void)tree_kv_base;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_trap();
-#endif
-#endif
-}
-
 // ============================================================================
 // 2C. Global Dual-KV A/B Fallback Kernel (!p.keqv) — Vectorized + Tree Mask
 // ============================================================================
@@ -2872,10 +2883,12 @@ void decode_attn_global_dual_split_kernel(const float* __restrict__ q,
                                           int batch, int qh, int kvh, uint32_t capacity,
                                           uint32_t kv_begin, bool separate_caches,
                                           bool exclusive_kv_end, int splits, bool aligned16,
-                                          Offsets8 k_offs, Offsets8 v_offs,
+                                          Offsets16 k_offs, Offsets16 v_offs,
                                           const int32_t* __restrict__ page_table,
-                                          uint32_t page_table_stride, Sessions8 sessions,
-                                          Mask8 tree_mask, uint32_t tree_kv_base) {
+                                          uint32_t page_table_stride, Sessions16 sessions,
+                                          Mask16 tree_mask, uint32_t tree_kv_base,
+                                          const uint16_t* __restrict__ d_tree_mask,
+                                          const uint32_t* __restrict__ d_tree_kv_base) {
     constexpr int D = 512;
     const int sp = blockIdx.x;
     const int kh = blockIdx.y;
@@ -2885,14 +2898,16 @@ void decode_attn_global_dual_split_kernel(const float* __restrict__ q,
     const int g = qh / kvh;
     if (wave >= g) return;
     const int q_head = kh * g + wave;
+    const uint32_t kv_base_eff = d_tree_kv_base ? d_tree_kv_base[0] : tree_kv_base;
+    const uint16_t mask_b = d_tree_mask ? d_tree_mask[b] : tree_mask.m[b];
 
     const uint32_t pos = d_pos[b];
     uint32_t range_start = 0u, range_end = 0u;
     bool valid = false;
     if constexpr (UseTreeMask) {
-        valid = (page_table != nullptr) || (tree_kv_base + uint32_t(batch) <= capacity);
-        range_start = min(kv_begin, tree_kv_base);
-        range_end = tree_kv_base + uint32_t(batch);
+        valid = (page_table != nullptr) || (kv_base_eff + uint32_t(batch) <= capacity);
+        range_start = min(kv_begin, kv_base_eff);
+        range_end = kv_base_eff + uint32_t(batch);
     } else {
         valid = compute_kv_range(pos, kv_begin, 0u, capacity, false,
                                  page_table != nullptr, exclusive_kv_end,
@@ -2939,9 +2954,9 @@ void decode_attn_global_dual_split_kernel(const float* __restrict__ q,
 
     for (uint32_t pk = k0; pk < k1; ++pk) {
         if constexpr (UseTreeMask) {
-            if (pk >= tree_kv_base) {
-                const uint32_t j = pk - tree_kv_base;
-                if (j >= uint32_t(batch) || (((tree_mask.m[b] >> j) & 1u) == 0u)) continue;
+            if (pk >= kv_base_eff) {
+                const uint32_t j = pk - kv_base_eff;
+                if (j >= uint32_t(batch) || (((mask_b >> j) & 1u) == 0u)) continue;
             }
         }
         const uint32_t slot = pt
@@ -3123,8 +3138,8 @@ template<int QB, bool UseTreeMask>
 void launch_local_fmt_dispatch(KvFormat kf, KvFormat vf, dim3 grid, dim3 block,
                                const float* q, const unsigned char* ck, const unsigned char* cv,
                                const uint32_t* d_pos, float* dst, const Attn31BParams& p,
-                               int splits, bool aligned16, Offsets8 ko, Offsets8 vo,
-                               Mask8 tm, hipStream_t stream) {
+                               int splits, bool aligned16, Offsets16 ko, Offsets16 vo,
+                               Mask16 tm, hipStream_t stream) {
     if (kf == vf) {
         switch (kf) {
             case KvFormat::f16:
@@ -3132,28 +3147,28 @@ void launch_local_fmt_dispatch(KvFormat kf, KvFormat vf, dim3 grid, dim3 block,
                                    grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                                    p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin, p.window,
                                    p.ring, p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                                   ko, vo, tm, p.tree_kv_base);
+                                   ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
                 break;
             case KvFormat::f32:
                 hipLaunchKernelGGL((decode_attn_local_fast_kernel<KvFormat::f32, QB, UseTreeMask, false>),
                                    grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                                    p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin, p.window,
                                    p.ring, p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                                   ko, vo, tm, p.tree_kv_base);
+                                   ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
                 break;
             case KvFormat::q8_0:
                 hipLaunchKernelGGL((decode_attn_local_fast_kernel<KvFormat::q8_0, QB, UseTreeMask, false>),
                                    grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                                    p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin, p.window,
                                    p.ring, p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                                   ko, vo, tm, p.tree_kv_base);
+                                   ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
                 break;
             case KvFormat::q4_0:
                 hipLaunchKernelGGL((decode_attn_local_fast_kernel<KvFormat::q4_0, QB, UseTreeMask, false>),
                                    grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                                    p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin, p.window,
                                    p.ring, p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                                   ko, vo, tm, p.tree_kv_base);
+                                   ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
                 break;
         }
     } else {
@@ -3161,87 +3176,187 @@ void launch_local_fmt_dispatch(KvFormat kf, KvFormat vf, dim3 grid, dim3 block,
                            grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin, p.window,
                            p.ring, p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                           ko, vo, tm, p.tree_kv_base);
+                           ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+    }
+}
+
+template<KvFormat Fmt, bool UseTreeMask>
+void launch_local_wmma_arch(g4::gpu_arch::WmmaArch arch, dim3 grid,
+                            const float* q, const unsigned char* ck, const unsigned char* cv,
+                            const uint32_t* d_pos, float* dst, const Attn31BParams& p,
+                            int splits, bool aligned16, Offsets16 ko, Offsets16 vo,
+                            Mask16 tm, hipStream_t stream) {
+    if (arch == g4::gpu_arch::WmmaArch::rdna4) {
+        hipLaunchKernelGGL((m31b::arch_gfx12::decode_attn_local_wmma_gfx12_kernel<Fmt, UseTreeMask>),
+                           grid, dim3(128), 0, stream, q, ck, cv, d_pos, dst,
+                           p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin, p.window,
+                           p.ring, p.exclusive_kv_end, splits, aligned16,
+                           ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+    } else {
+        hipLaunchKernelGGL((m31b::arch_gfx11::decode_attn_local_wmma_gfx11_kernel<Fmt, UseTreeMask>),
+                           grid, dim3(128), 0, stream, q, ck, cv, d_pos, dst,
+                           p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin, p.window,
+                           p.ring, p.exclusive_kv_end, splits, aligned16,
+                           ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+    }
+}
+
+template<bool UseTreeMask>
+void launch_local_wmma_dispatch(g4::gpu_arch::WmmaArch arch, KvFormat fmt, dim3 grid,
+                                const float* q, const unsigned char* ck, const unsigned char* cv,
+                                const uint32_t* d_pos, float* dst, const Attn31BParams& p,
+                                int splits, bool aligned16, Offsets16 ko, Offsets16 vo,
+                                Mask16 tm, hipStream_t stream) {
+    switch (fmt) {
+        case KvFormat::f16:
+            launch_local_wmma_arch<KvFormat::f16, UseTreeMask>(arch, grid, q, ck, cv, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+            break;
+        case KvFormat::q8_0:
+            launch_local_wmma_arch<KvFormat::q8_0, UseTreeMask>(arch, grid, q, ck, cv, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+            break;
+        case KvFormat::q4_0:
+            launch_local_wmma_arch<KvFormat::q4_0, UseTreeMask>(arch, grid, q, ck, cv, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+            break;
+        case KvFormat::f32:
+            break;
+    }
+}
+
+template<KvFormat SFmt, bool UseTreeMask, int MaxQ>
+void launch_global_wmma_nk16_arch(g4::gpu_arch::WmmaArch arch, dim3 grid,
+                                  const _Float16* q_eff, const unsigned char* csb,
+                                  const float* w_k_norm, const uint32_t* d_pos, float* dst,
+                                  const Attn31BParams& p, int splits, bool aligned16,
+                                  Offsets16 ko, Sessions16 sess, Mask16 tm, hipStream_t stream) {
+    const dim3 block(static_cast<unsigned>((MaxQ == 128) ? 512 : 256));
+    if (arch == g4::gpu_arch::WmmaArch::rdna4) {
+        hipLaunchKernelGGL((m31b::arch_gfx12::decode_attn_global_keqv_wmma_nk16_gfx12_kernel<SFmt, UseTreeMask, MaxQ>),
+                           grid, block, 0, stream, q_eff, csb, w_k_norm, d_pos, dst,
+                           p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
+                           p.exclusive_kv_end, splits, aligned16, ko,
+                           p.page_table, p.page_table_stride, sess,
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+    } else {
+        hipLaunchKernelGGL((m31b::arch_gfx11::decode_attn_global_keqv_wmma_nk16_gfx11_kernel<SFmt, UseTreeMask, MaxQ>),
+                           grid, block, 0, stream, q_eff, csb, w_k_norm, d_pos, dst,
+                           p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
+                           p.exclusive_kv_end, splits, aligned16, ko,
+                           p.page_table, p.page_table_stride, sess,
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
     }
 }
 
 template<KvFormat SFmt, bool UseTreeMask>
 void launch_global_keqv_dispatch(const float* q, const unsigned char* csb, const float* w_k_norm,
                                  const uint32_t* d_pos, float* dst, float* out, const Attn31BParams& p,
-                                 int splits, bool aligned16, Offsets8 ko, Sessions8 sess,
-                                 Mask8 tm, hipStream_t stream) {
-    const bool default_rope = (std::abs(p.rope_base - 1000000.0) < 1e-6);
+                                 int splits, bool aligned16, Offsets16 ko, Sessions16 sess,
+                                 Mask16 tm, hipStream_t stream) {
+    const int rope_mode = classify_rope_mode(p.rope_base, 512);
+    const double neg_2_over_dim_log_base = -2.0 * std::log(p.rope_base) / 512.0;
+    const bool default_rope = (rope_mode == 2);
+    const int g = p.query_heads / p.kv_heads;
+    const int total_q = p.batch * g;
     const bool use_mq = (!p.separate_caches) && (p.batch >= 2) && (p.batch <= kGemma4_31B_MaxBatch);
-    if (!use_mq) {
-        const dim3 grid(static_cast<unsigned>(splits),
-                        static_cast<unsigned>(p.kv_heads),
-                        static_cast<unsigned>(p.batch));
+
+    // B=1 or separate_caches: b1_cta8 (3 CTAs/CU, 0 pack kernel!).
+    // Also supports grid.z=B for B=2 when splits==1 or q==out without p.q_eff.
+    const bool can_wmma = (SFmt != KvFormat::f32) && default_rope && use_mq && aligned16 && (total_q <= 128) &&
+                          (g4::gpu_arch::current_device_wmma_arch() != g4::gpu_arch::WmmaArch::unsupported) &&
+                          (p.q_eff != nullptr || (splits > 1 && q != out));
+    if (!use_mq || (!can_wmma && p.batch == 2 && SFmt != KvFormat::f32 && default_rope)) {
         if constexpr (SFmt != KvFormat::f32) {
             if (default_rope) {
+                const dim3 grid(static_cast<unsigned>(splits),
+                                static_cast<unsigned>(p.kv_heads),
+                                static_cast<unsigned>(p.batch));
                 hipLaunchKernelGGL((decode_attn_global_keqv_b1_cta8_kernel<SFmt, UseTreeMask>),
                                    grid, dim3(256), 0, stream, q, csb, w_k_norm, d_pos, dst,
                                    p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                                    p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                                   ko, p.page_table, p.page_table_stride, sess,
-                                   tm, p.tree_kv_base);
+                                   false, ko, p.page_table, p.page_table_stride, sess,
+                                   tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
                 return;
             }
         }
+        const dim3 grid(static_cast<unsigned>(splits),
+                        static_cast<unsigned>(p.kv_heads),
+                        static_cast<unsigned>(p.batch));
         hipLaunchKernelGGL((decode_attn_global_keqv_b1_stream_kernel<SFmt, UseTreeMask>),
                            grid, dim3(256), 0, stream, q, csb, w_k_norm, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                            p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                           p.rope_base, ko, p.page_table, p.page_table_stride, sess,
-                           tm, p.tree_kv_base);
+                           rope_mode, neg_2_over_dim_log_base, ko, p.page_table, p.page_table_stride, sess,
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
         return;
     }
 
     if constexpr (SFmt != KvFormat::f32) {
-        if (default_rope && splits > 1 && q != out &&
-            g4::gpu_arch::current_device_wmma_arch() != g4::gpu_arch::WmmaArch::unsupported) {
-            // Pack Q_eff (_Float16[KVH, B*G, 512]) into the idle `out` buffer (half the byte size of `out`;
-            // merge_attn_splits_kernel overwrites `out` immediately after). Zero extra workspace required!
-            auto* q_eff = reinterpret_cast<_Float16*>(out);
-            const int total_q = p.batch * (p.query_heads / p.kv_heads);
-            hipLaunchKernelGGL(pack_q_eff_kvh_fp16_kernel,
-                               dim3(static_cast<unsigned>(total_q), static_cast<unsigned>(p.kv_heads)),
-                               dim3(256), 0, stream, q, w_k_norm, q_eff,
-                               p.batch, p.query_heads, p.kv_heads);
+        const auto arch = g4::gpu_arch::current_device_wmma_arch();
+        const bool can_pack_to_out = (splits > 1 && q != out);
+        if (default_rope && aligned16 && total_q <= 128 &&
+            arch != g4::gpu_arch::WmmaArch::unsupported &&
+            (p.q_eff != nullptr || can_pack_to_out)) {
+            const _Float16* q_eff_ptr = p.q_eff;
+            if (!q_eff_ptr) {
+                // Pack Q_eff (_Float16[KVH, B*G, 512]) into idle `out` (half the size of `out`;
+                // merge_attn_splits_kernel overwrites `out` immediately after). Zero extra workspace!
+                auto* q_eff_scratch = reinterpret_cast<_Float16*>(out);
+                hipLaunchKernelGGL(pack_q_eff_kvh_fp16_kernel,
+                                   dim3(static_cast<unsigned>(total_q), static_cast<unsigned>(p.kv_heads)),
+                                   dim3(256), 0, stream, q, w_k_norm, q_eff_scratch,
+                                   p.batch, p.query_heads, p.kv_heads);
+                q_eff_ptr = q_eff_scratch;
+            }
             const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
-            hipLaunchKernelGGL((decode_attn_global_keqv_wmma_nk32_kernel<SFmt, UseTreeMask>),
-                               grid, dim3(256), 0, stream, q_eff, csb, w_k_norm, d_pos, dst,
-                               p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
-                               p.exclusive_kv_end, splits, aligned16, ko,
-                               p.page_table, p.page_table_stride, sess, tm, p.tree_kv_base);
+            if (total_q <= 32) {
+                launch_global_wmma_nk16_arch<SFmt, UseTreeMask, 32>(
+                    arch, grid, q_eff_ptr, csb, w_k_norm, d_pos, dst, p, splits, aligned16, ko, sess, tm, stream);
+            } else if (total_q <= 64) {
+                launch_global_wmma_nk16_arch<SFmt, UseTreeMask, 64>(
+                    arch, grid, q_eff_ptr, csb, w_k_norm, d_pos, dst, p, splits, aligned16, ko, sess, tm, stream);
+            } else {
+                launch_global_wmma_nk16_arch<SFmt, UseTreeMask, 128>(
+                    arch, grid, q_eff_ptr, csb, w_k_norm, d_pos, dst, p, splits, aligned16, ko, sess, tm, stream);
+            }
             return;
         }
     }
 
-    // Pure-FP32 (SFmt == f32), splits == 1, custom rope_base, or q == out fallback.
+    // Pure-FP32 (SFmt == f32), splits == 1 (without p.q_eff), custom rope_base, or q == out fallback.
     if (p.batch == 2) {
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
         hipLaunchKernelGGL((decode_attn_global_keqv_coop_kernel<SFmt, 4, 2, UseTreeMask>),
                            grid, dim3(256), 0, stream, q, csb, w_k_norm, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                            false, p.exclusive_kv_end, splits, aligned16,
-                           p.rope_base, ko, p.page_table, p.page_table_stride, sess,
-                           tm, p.tree_kv_base);
+                           rope_mode, neg_2_over_dim_log_base, ko, p.page_table, p.page_table_stride, sess,
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
     } else if (p.batch <= 4) {
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
         hipLaunchKernelGGL((decode_attn_global_keqv_coop_kernel<SFmt, 4, 4, UseTreeMask>),
                            grid, dim3(256), 0, stream, q, csb, w_k_norm, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                            false, p.exclusive_kv_end, splits, aligned16,
-                           p.rope_base, ko, p.page_table, p.page_table_stride, sess,
-                           tm, p.tree_kv_base);
-    } else {
+                           rope_mode, neg_2_over_dim_log_base, ko, p.page_table, p.page_table_stride, sess,
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+    } else if (((p.batch + 3) / 4) * g <= 16) {
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
         hipLaunchKernelGGL((decode_attn_global_keqv_coop_kernel<SFmt, 8, 4, UseTreeMask>),
                            grid, dim3(512), 0, stream, q, csb, w_k_norm, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                            false, p.exclusive_kv_end, splits, aligned16,
-                           p.rope_base, ko, p.page_table, p.page_table_stride, sess,
-                           tm, p.tree_kv_base);
+                           rope_mode, neg_2_over_dim_log_base, ko, p.page_table, p.page_table_stride, sess,
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+    } else {
+        const dim3 grid(static_cast<unsigned>(splits),
+                        static_cast<unsigned>(p.kv_heads),
+                        static_cast<unsigned>(p.batch));
+        hipLaunchKernelGGL((decode_attn_global_keqv_b1_stream_kernel<SFmt, UseTreeMask>),
+                           grid, dim3(256), 0, stream, q, csb, w_k_norm, d_pos, dst,
+                           p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
+                           false, p.exclusive_kv_end, splits, aligned16,
+                           rope_mode, neg_2_over_dim_log_base, ko, p.page_table, p.page_table_stride, sess,
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
     }
 }
 
@@ -3249,8 +3364,8 @@ template<bool UseTreeMask>
 void launch_global_dual_dispatch(KvFormat kf, KvFormat vf, dim3 grid, dim3 block,
                                  const float* q, const unsigned char* ck, const unsigned char* cv,
                                  const uint32_t* d_pos, float* dst, const Attn31BParams& p,
-                                 int splits, bool aligned16, Offsets8 ko, Offsets8 vo,
-                                 Sessions8 sess, Mask8 tm, hipStream_t stream) {
+                                 int splits, bool aligned16, Offsets16 ko, Offsets16 vo,
+                                 Sessions16 sess, Mask16 tm, hipStream_t stream) {
     if (kf == vf) {
         switch (kf) {
             case KvFormat::f16:
@@ -3258,28 +3373,32 @@ void launch_global_dual_dispatch(KvFormat kf, KvFormat vf, dim3 grid, dim3 block
                                    grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                                    p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                                    p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                                   ko, vo, p.page_table, p.page_table_stride, sess, tm, p.tree_kv_base);
+                                   ko, vo, p.page_table, p.page_table_stride, sess,
+                                   tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
                 break;
             case KvFormat::f32:
                 hipLaunchKernelGGL((decode_attn_global_dual_split_kernel<KvFormat::f32, UseTreeMask, false>),
                                    grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                                    p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                                    p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                                   ko, vo, p.page_table, p.page_table_stride, sess, tm, p.tree_kv_base);
+                                   ko, vo, p.page_table, p.page_table_stride, sess,
+                                   tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
                 break;
             case KvFormat::q8_0:
                 hipLaunchKernelGGL((decode_attn_global_dual_split_kernel<KvFormat::q8_0, UseTreeMask, false>),
                                    grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                                    p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                                    p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                                   ko, vo, p.page_table, p.page_table_stride, sess, tm, p.tree_kv_base);
+                                   ko, vo, p.page_table, p.page_table_stride, sess,
+                                   tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
                 break;
             case KvFormat::q4_0:
                 hipLaunchKernelGGL((decode_attn_global_dual_split_kernel<KvFormat::q4_0, UseTreeMask, false>),
                                    grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                                    p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                                    p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                                   ko, vo, p.page_table, p.page_table_stride, sess, tm, p.tree_kv_base);
+                                   ko, vo, p.page_table, p.page_table_stride, sess,
+                                   tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
                 break;
         }
     } else {
@@ -3287,29 +3406,105 @@ void launch_global_dual_dispatch(KvFormat kf, KvFormat vf, dim3 grid, dim3 block
                            grid, block, 0, stream, q, ck, cv, kf, vf, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                            p.separate_caches, p.exclusive_kv_end, splits, aligned16,
-                           ko, vo, p.page_table, p.page_table_stride, sess, tm, p.tree_kv_base);
+                           ko, vo, p.page_table, p.page_table_stride, sess,
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
     }
 }
 
 // ============================================================================
-// 3. Prefill-Attention Helper Kernels (for gemma4_31b_blas.cpp)
+// 3. Prefill-Attention Helper Kernels (for gemma4_31b_blas.cpp & FA2 Prefill)
 // ============================================================================
 
-__global__ __launch_bounds__(256)
+// Vectorized 4-heads/CTA Q pack: FP32[N, QH, D] -> FP16[KVH, N*G, D].
+__global__ __launch_bounds__(128)
 void pack_prefill_q_half_kernel(const float* __restrict__ q, __half* __restrict__ q_h,
                                 int N, int kv_heads, int group_size, int head_dim) {
     const int n = blockIdx.x;
-    const int qh = blockIdx.y;
-    const int kvh = qh / group_size;
-    const int g = qh % group_size;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int qh = int(blockIdx.y) * 4 + wave;
     const int qh_total = kv_heads * group_size;
+    if (qh >= qh_total) return;
+
+    const int kvh = qh / group_size;
+    const int g = qh - kvh * group_size;
     const float* src = q + (size_t(n) * qh_total + qh) * head_dim;
-    // Row within kvh batch = n * group_size + g
     const size_t dst_row = size_t(kvh) * size_t(N * group_size) + size_t(n * group_size + g);
     __half* dst = q_h + dst_row * head_dim;
-    for (int d = threadIdx.x; d < head_dim; d += 256) {
-        dst[d] = __float2half_rn(src[d]);
+
+    if (head_dim == 256) {
+        const float4 f0 = load_f4_safe(src + lane * 4);
+        const float4 f1 = load_f4_safe(src + 128 + lane * 4);
+        union { uint2 u; __half2 h[2]; } p0, p1;
+        p0.h[0] = __floats2half2_rn(f0.x, f0.y);
+        p0.h[1] = __floats2half2_rn(f0.z, f0.w);
+        p1.h[0] = __floats2half2_rn(f1.x, f1.y);
+        p1.h[1] = __floats2half2_rn(f1.z, f1.w);
+        reinterpret_cast<uint2*>(dst)[lane] = p0.u;
+        reinterpret_cast<uint2*>(dst + 128)[lane] = p1.u;
+    } else if (head_dim == 512) {
+        const float4 f0a = load_f4_safe(src + lane * 8);
+        const float4 f0b = load_f4_safe(src + lane * 8 + 4);
+        const float4 f1a = load_f4_safe(src + 256 + lane * 8);
+        const float4 f1b = load_f4_safe(src + 256 + lane * 8 + 4);
+        union { uint4 u; __half2 h[4]; } p0, p1;
+        p0.h[0] = __floats2half2_rn(f0a.x, f0a.y); p0.h[1] = __floats2half2_rn(f0a.z, f0a.w);
+        p0.h[2] = __floats2half2_rn(f0b.x, f0b.y); p0.h[3] = __floats2half2_rn(f0b.z, f0b.w);
+        p1.h[0] = __floats2half2_rn(f1a.x, f1a.y); p1.h[1] = __floats2half2_rn(f1a.z, f1a.w);
+        p1.h[2] = __floats2half2_rn(f1b.x, f1b.y); p1.h[3] = __floats2half2_rn(f1b.z, f1b.w);
+        reinterpret_cast<uint4*>(dst)[lane] = p0.u;
+        reinterpret_cast<uint4*>(dst + 256)[lane] = p1.u;
+    } else {
+        for (int d = lane; d < head_dim; d += 32) {
+            dst[d] = __float2half_rn(src[d]);
+        }
     }
+}
+
+// Vectorized 4-heads/CTA Global k_eq_v Q_eff pack: FP32[N, QH, 512] -> FP16[KVH, N*G, 512]
+// Folds w_k_norm into unrotated dims [64..255] and [320..511] (leaving [0..63] and [256..319] unscaled).
+__global__ __launch_bounds__(128)
+void pack_prefill_q_eff_half_kernel(const float* __restrict__ q,
+                                    const float* __restrict__ w_k_norm,
+                                    _Float16* __restrict__ q_eff,
+                                    int N, int kv_heads, int group_size) {
+    const int n = blockIdx.x;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int qh = int(blockIdx.y) * 4 + wave;
+    const int qh_total = kv_heads * group_size;
+    if (qh >= qh_total) return;
+
+    const int kvh = qh / group_size;
+    const int g = qh - kvh * group_size;
+    const float* src = q + (size_t(n) * qh_total + qh) * 512;
+    const size_t dst_row = size_t(kvh) * size_t(N * group_size) + size_t(n * group_size + g);
+    _Float16* dst = q_eff + dst_row * 512;
+
+    const int d0 = lane * 8;
+    float4 f0a = load_f4_safe(src + d0);
+    float4 f0b = load_f4_safe(src + d0 + 4);
+    float4 f1a = load_f4_safe(src + 256 + d0);
+    float4 f1b = load_f4_safe(src + 256 + d0 + 4);
+
+    if (lane >= 8 && w_k_norm) {
+        const float4 w0a = load_f4_safe(w_k_norm + d0);
+        const float4 w0b = load_f4_safe(w_k_norm + d0 + 4);
+        const float4 w1a = load_f4_safe(w_k_norm + 256 + d0);
+        const float4 w1b = load_f4_safe(w_k_norm + 256 + d0 + 4);
+        f0a.x *= w0a.x; f0a.y *= w0a.y; f0a.z *= w0a.z; f0a.w *= w0a.w;
+        f0b.x *= w0b.x; f0b.y *= w0b.y; f0b.z *= w0b.z; f0b.w *= w0b.w;
+        f1a.x *= w1a.x; f1a.y *= w1a.y; f1a.z *= w1a.z; f1a.w *= w1a.w;
+        f1b.x *= w1b.x; f1b.y *= w1b.y; f1b.z *= w1b.z; f1b.w *= w1b.w;
+    }
+
+    union { uint4 u; __half2 h[4]; } p0, p1;
+    p0.h[0] = __floats2half2_rn(f0a.x, f0a.y); p0.h[1] = __floats2half2_rn(f0a.z, f0a.w);
+    p0.h[2] = __floats2half2_rn(f0b.x, f0b.y); p0.h[3] = __floats2half2_rn(f0b.z, f0b.w);
+    p1.h[0] = __floats2half2_rn(f1a.x, f1a.y); p1.h[1] = __floats2half2_rn(f1a.z, f1a.w);
+    p1.h[2] = __floats2half2_rn(f1b.x, f1b.y); p1.h[3] = __floats2half2_rn(f1b.z, f1b.w);
+    reinterpret_cast<uint4*>(dst)[lane] = p0.u;
+    reinterpret_cast<uint4*>(dst + 256)[lane] = p1.u;
 }
 
 __global__ __launch_bounds__(256)
@@ -3354,7 +3549,7 @@ void unpack_prefill_global_kv_tile_kernel(const unsigned char* __restrict__ cach
                                           __half* __restrict__ k_h, __half* __restrict__ v_h,
                                           uint32_t t0, int T,
                                           KvFormat k_fmt, KvFormat v_fmt,
-                                          bool keqv, double rope_base,
+                                          bool keqv, int rope_mode, double neg_2_over_dim_log_base,
                                           int kv_heads, int head_dim) {
     __shared__ float s_val[512];
     const int t = blockIdx.x;
@@ -3406,9 +3601,10 @@ void unpack_prefill_global_kv_tile_kernel(const unsigned char* __restrict__ cach
         const float x0 = s_val[tid];
         const float x1 = s_val[tid + half];
         if (do_rot) {
-            const double omega = pow(rope_base, -2.0 * double(tid) / double(head_dim)) / factor;
+            double inv2pi = rope_inv2pi_lookup(tid, rope_mode, neg_2_over_dim_log_base);
+            if (factor != 1.0) inv2pi /= factor;
             float sn, cs;
-            rope_sincos_exact(pos, omega * kInvTwoPi, sn, cs);
+            rope_sincos_fast_exact(pos, inv2pi, sn, cs);
             k_dst[tid]        = __float2half_rn(x0 * cs - x1 * sn);
             k_dst[tid + half] = __float2half_rn(x0 * sn + x1 * cs);
         } else {
@@ -3552,19 +3748,30 @@ void qkv_norm_rope_kvstore_local_31b(float* q, const float* k_raw, const float* 
     require(p.head_dim == 256 || p.head_dim == 512, "qkv_norm_rope_kvstore_local_31b: head_dim must be 256 or 512");
     require(p.capacity > 0, "qkv_norm_rope_kvstore_local_31b: capacity must be > 0");
     require(!p.separate_caches || p.batch <= kGemma4_31B_MaxBatch,
-            "qkv_norm_rope_kvstore_local_31b: separate_caches requires batch <= 8");
+            "qkv_norm_rope_kvstore_local_31b: separate_caches requires batch <= 16");
 
-    const dim3 grid(static_cast<unsigned>(p.batch),
-                    static_cast<unsigned>(p.query_heads + 2 * p.kv_heads));
-    hipLaunchKernelGGL(qkv_norm_rope_kvstore_local_kernel, grid, dim3(256), 0, stream,
+    const int total_h = p.query_heads + 2 * p.kv_heads;
+    const int h_blocks = (total_h + 3) / 4;
+    const int rope_mode = classify_rope_mode(p.rope_base, p.head_dim);
+    const double neg_2_over_dim_log_base = -2.0 * std::log(p.rope_base) / double(p.head_dim);
+    const bool aligned16_k = p.stage_write
+        ? ((reinterpret_cast<uintptr_t>(cache_k) & 15u) == 0)
+        : ptr_and_offsets_aligned16(cache_k, p.cache_k_byte_offsets, p.separate_caches, p.batch);
+    const bool aligned16_v = p.stage_write
+        ? ((reinterpret_cast<uintptr_t>(cache_v) & 15u) == 0)
+        : ptr_and_offsets_aligned16(cache_v, p.cache_v_byte_offsets, p.separate_caches, p.batch);
+
+    const dim3 grid(static_cast<unsigned>(p.batch), static_cast<unsigned>(h_blocks));
+    hipLaunchKernelGGL(qkv_norm_rope_kvstore_local_vec_kernel, grid, dim3(128), 0, stream,
                        q, k_raw, v_raw, q_norm_w, k_norm_w,
                        static_cast<unsigned char*>(cache_k),
                        static_cast<unsigned char*>(cache_v),
                        d_positions, p.start_position,
                        p.query_heads, p.kv_heads, p.head_dim,
                        p.capacity, p.ring, p.separate_caches, p.stage_write,
-                       p.separate_kv_slot_pos, p.kv_slot_base,
-                       p.k_fmt, p.v_fmt, p.eps, p.rope_base,
+                       p.separate_kv_slot_pos, p.kv_slot_base, p.d_kv_slot_base,
+                       p.k_fmt, p.v_fmt, p.eps, rope_mode, neg_2_over_dim_log_base,
+                       aligned16_k, aligned16_v,
                        pack_offsets(p.cache_k_byte_offsets),
                        pack_offsets(p.cache_v_byte_offsets));
     check_hip(hipGetLastError());
@@ -3575,7 +3782,8 @@ void qkv_norm_rope_kvstore_global_keqv_31b(float* q, const float* k_raw,
                                            const float* rope_freqs,
                                            void* cache_s, void* cache_v_dual,
                                            const uint32_t* d_positions,
-                                           const KvStore31BParams& p, hipStream_t stream) {
+                                           const KvStore31BParams& p, hipStream_t stream,
+                                           _Float16* q_eff_out) {
     require(k_raw && cache_s, "qkv_norm_rope_kvstore_global_keqv_31b: null pointer");
     require(p.keqv || cache_v_dual != nullptr,
             "qkv_norm_rope_kvstore_global_keqv_31b: dual-KV mode requires cache_v_dual");
@@ -3584,19 +3792,33 @@ void qkv_norm_rope_kvstore_global_keqv_31b(float* q, const float* k_raw,
     require(p.page_table != nullptr || p.capacity > 0,
             "qkv_norm_rope_kvstore_global_keqv_31b: linear mode requires capacity > 0");
     require(!p.separate_caches || p.batch <= kGemma4_31B_MaxBatch,
-            "qkv_norm_rope_kvstore_global_keqv_31b: separate_caches requires batch <= 8");
+            "qkv_norm_rope_kvstore_global_keqv_31b: separate_caches requires batch <= 16");
 
-    const dim3 grid(static_cast<unsigned>(p.batch),
-                    static_cast<unsigned>(p.query_heads + p.kv_heads));
-    hipLaunchKernelGGL(qkv_norm_rope_kvstore_global_kernel, grid, dim3(256), 0, stream,
+    _Float16* q_eff_eff = q_eff_out ? q_eff_out : p.q_eff_out;
+    const int total_h = p.query_heads + p.kv_heads;
+    const int h_blocks = (total_h + 3) / 4;
+    const int rope_mode = classify_rope_mode(p.rope_base, 512);
+    const double neg_2_over_dim_log_base = -2.0 * std::log(p.rope_base) / 512.0;
+    const bool aligned16_k = p.page_table
+        ? ((reinterpret_cast<uintptr_t>(cache_s) & 15u) == 0)
+        : ptr_and_offsets_aligned16(cache_s, p.cache_k_byte_offsets, p.separate_caches, p.batch);
+    const bool aligned16_v = (!p.keqv && cache_v_dual)
+        ? (p.page_table
+            ? ((reinterpret_cast<uintptr_t>(cache_v_dual) & 15u) == 0)
+            : ptr_and_offsets_aligned16(cache_v_dual, p.cache_v_byte_offsets, p.separate_caches, p.batch))
+        : true;
+
+    const dim3 grid(static_cast<unsigned>(p.batch), static_cast<unsigned>(h_blocks));
+    hipLaunchKernelGGL(qkv_norm_rope_kvstore_global_vec_kernel, grid, dim3(128), 0, stream,
                        q, k_raw, q_norm_w, k_norm_w, rope_freqs,
                        static_cast<unsigned char*>(cache_s),
                        static_cast<unsigned char*>(cache_v_dual),
-                       d_positions, p.start_position,
-                       p.query_heads, p.kv_heads, p.head_dim,
+                       q_eff_eff, d_positions, p.start_position,
+                       p.batch, p.query_heads, p.kv_heads,
                        p.capacity, p.separate_caches,
-                       p.separate_kv_slot_pos, p.kv_slot_base, p.keqv,
-                       p.k_fmt, p.v_fmt, p.eps, p.rope_base,
+                       p.separate_kv_slot_pos, p.kv_slot_base, p.d_kv_slot_base,
+                       p.keqv, p.k_fmt, p.v_fmt, p.eps, rope_mode, neg_2_over_dim_log_base,
+                       aligned16_k, aligned16_v,
                        pack_offsets(p.cache_k_byte_offsets),
                        pack_offsets(p.cache_v_byte_offsets),
                        p.page_table, p.page_table_stride,
@@ -3610,9 +3832,13 @@ void q_norm_rope_mtp_31b(float* q, const float* q_norm_w, const float* rope_freq
     require(q && d_pos, "q_norm_rope_mtp_31b: null pointer");
     require(batch >= 1 && query_heads >= 1, "q_norm_rope_mtp_31b: non-positive batch/heads");
     require(head_dim == 256 || head_dim == 512, "q_norm_rope_mtp_31b: head_dim must be 256 or 512");
-    const dim3 grid(static_cast<unsigned>(batch), static_cast<unsigned>(query_heads));
-    hipLaunchKernelGGL(q_norm_rope_mtp_kernel, grid, dim3(256), 0, stream,
-                       q, q_norm_w, rope_freqs, d_pos, query_heads, head_dim, eps, rope_base);
+    const int h_blocks = (query_heads + 3) / 4;
+    const int rope_mode = classify_rope_mode(rope_base, head_dim);
+    const double neg_2_over_dim_log_base = -2.0 * std::log(rope_base) / double(head_dim);
+    const dim3 grid(static_cast<unsigned>(batch), static_cast<unsigned>(h_blocks));
+    hipLaunchKernelGGL(q_norm_rope_mtp_vec_kernel, grid, dim3(128), 0, stream,
+                       q, q_norm_w, rope_freqs, d_pos, query_heads, head_dim, eps,
+                       rope_mode, neg_2_over_dim_log_base);
     check_hip(hipGetLastError());
 }
 
@@ -3626,11 +3852,14 @@ int decode_attn_31b_splits(const Attn31BParams& p) {
         : ((p.position_upper_bound > 0) ? p.position_upper_bound : p.capacity);
     if (p.window > 0) {
         if (bound <= 128) return 1;
+        if (!p.separate_caches && p.batch >= 2 && p.kv_heads >= 16) {
+            return std::min(12, std::max(1, int((bound + 63u) / 64u)));
+        }
         return std::min(16, std::max(1, int((bound + 63u) / 64u)));
     }
     if (bound <= 128) return 1;
-    // Scale splits for exact RX 7900 XTX (96 CU) wave balance while keeping
-    // batch * splits <= 512 so pre-allocated B=8 / splits=64 model workspaces always fit.
+    // Scale splits for exact RX 7900 XTX (48 WGP / 96 CU) wave balance while keeping
+    // batch * splits <= 512 so pre-allocated B=8/splits=64 or B=16/splits=32 workspaces always fit.
     if (p.batch <= 1 || p.separate_caches) {
         // CTA-coop 8-token kernel: 10.5 KB LDS -> 3 CTAs/CU = 288 CTAs (S=72 for KVH=4).
         const int max_sp = (p.kv_heads <= 1) ? 128
@@ -3639,10 +3868,28 @@ int decode_attn_31b_splits(const Attn31BParams& p) {
         const int capped = std::min(max_sp, std::max(1, 512 / std::max(1, p.batch)));
         return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
     }
-    // N_k=32 WMMA multi-query kernel: 63.3 KB LDS -> 1 CTA/CU = 96 CTAs (S=24 for KVH=4, S=48 for TP=2, S=64 for TP=4).
-    const int max_sp = (p.kv_heads <= 1) ? 64
-                     : (p.kv_heads <= 2) ? 48
-                     : 24;
+    const int g = (p.kv_heads > 0) ? (p.query_heads / p.kv_heads) : 8;
+    const int total_q = p.batch * g;
+    if (total_q <= 32) {
+        // 256T wmma_nk16 MaxQ=32 (Q in VGPRs, 25.6 KB LDS -> 3 CTAs/WGP = 144 CTAs -> S=36 for KVH=4).
+        const int max_sp = (p.kv_heads <= 1) ? 64
+                         : (p.kv_heads <= 2) ? 64
+                         : 36;
+        const int capped = std::min(max_sp, std::max(1, 512 / std::max(1, p.batch)));
+        return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
+    }
+    if (total_q <= 64) {
+        // 256T wmma_nk16 MaxQ=64 (29.8 KB LDS -> 2 CTAs/WGP = 96 CTAs -> S=24 for KVH=4; cuts merge BW 33%).
+        const int max_sp = (p.kv_heads <= 1) ? 64
+                         : (p.kv_heads <= 2) ? 48
+                         : 24;
+        const int capped = std::min(max_sp, std::max(1, 512 / std::max(1, p.batch)));
+        return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
+    }
+    // 512T wmma_nk16 (MaxQ=128, 38.6 KB LDS -> 1 CTA/WGP = 48 CTAs -> S=12 for KVH=4 = 48 CTAs exact!).
+    const int max_sp = (p.kv_heads <= 1) ? 32
+                     : (p.kv_heads <= 2) ? 24
+                     : 12;
     const int capped = std::min(max_sp, std::max(1, 512 / std::max(1, p.batch)));
     return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
 }
@@ -3660,7 +3907,7 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
     require(q && ck && cv && d_pos && out, "decode_attn_local_31b: null pointer");
     require(p.batch >= 1, "decode_attn_local_31b: batch must be >= 1");
     require(!p.separate_caches || p.batch <= kGemma4_31B_MaxBatch,
-            "decode_attn_local_31b: separate_caches requires batch <= 8");
+            "decode_attn_local_31b: separate_caches requires batch <= 16");
     require(p.head_dim == 256, "decode_attn_local_31b: head_dim must be 256");
     require(p.kv_heads > 0 && p.query_heads > 0 && (p.query_heads % p.kv_heads) == 0 &&
             (p.query_heads / p.kv_heads) <= 8,
@@ -3668,7 +3915,7 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
     require(p.capacity > 0, "decode_attn_local_31b: capacity must be > 0");
     if (p.use_tree_mask) {
         require(p.batch >= 1 && p.batch <= kGemma4_31B_MaxBatch,
-                "decode_attn_local_31b: use_tree_mask requires batch in 1..8");
+                "decode_attn_local_31b: use_tree_mask requires batch in 1..16");
         require(!p.separate_caches && !p.exclusive_kv_end,
                 "decode_attn_local_31b: use_tree_mask requires !separate_caches and !exclusive_kv_end");
     }
@@ -3682,17 +3929,28 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
     float* dst = (splits == 1) ? out : static_cast<float*>(ws);
     const auto* ckb = static_cast<const unsigned char*>(ck);
     const auto* cvb = static_cast<const unsigned char*>(cv);
-    const Offsets8 ko = pack_offsets(p.cache_k_byte_offsets);
-    const Offsets8 vo = pack_offsets(p.cache_v_byte_offsets);
-    const Mask8 tm = pack_masks(p.tree_mask);
+    const Offsets16 ko = pack_offsets(p.cache_k_byte_offsets);
+    const Offsets16 vo = pack_offsets(p.cache_v_byte_offsets);
+    const Mask16 tm = pack_masks(p.tree_mask);
     const bool aligned16 =
         ptr_and_offsets_aligned16(ck, p.cache_k_byte_offsets, p.separate_caches, p.batch) &&
         ptr_and_offsets_aligned16(cv, p.cache_v_byte_offsets, p.separate_caches, p.batch);
 
     const int g = p.query_heads / p.kv_heads;
+    const int total_q = p.batch * g;
     const bool use_mq = (!p.separate_caches) && (p.batch >= 2) && (p.batch <= kGemma4_31B_MaxBatch);
+    const auto arch = g4::gpu_arch::current_device_wmma_arch();
 
-    if (!use_mq) {
+    // Cooperative LDS + WMMA fastpath (B=2..16, total_q <= 32, f16/q8_0/q4_0, 1 KV load across all queries!)
+    if (use_mq && aligned16 && total_q <= 32 && kf == vf && kf != KvFormat::f32 &&
+        arch != g4::gpu_arch::WmmaArch::unsupported) {
+        const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
+        if (p.use_tree_mask) {
+            launch_local_wmma_dispatch<true>(arch, kf, grid, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+        } else {
+            launch_local_wmma_dispatch<false>(arch, kf, grid, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+        }
+    } else if (!use_mq) {
         const dim3 grid(static_cast<unsigned>(splits),
                         static_cast<unsigned>(p.kv_heads),
                         static_cast<unsigned>(p.batch));
@@ -3712,12 +3970,24 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
         }
     } else {
         const int b_groups = (p.batch + 3) / 4;
-        const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
-        const dim3 block(static_cast<unsigned>(b_groups * g * 32));
-        if (p.use_tree_mask) {
-            launch_local_fmt_dispatch<4, true>(kf, vf, grid, block, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+        if (b_groups * g * 32 <= 512) {
+            const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
+            const dim3 block(static_cast<unsigned>(b_groups * g * 32));
+            if (p.use_tree_mask) {
+                launch_local_fmt_dispatch<4, true>(kf, vf, grid, block, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+            } else {
+                launch_local_fmt_dispatch<4, false>(kf, vf, grid, block, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+            }
         } else {
-            launch_local_fmt_dispatch<4, false>(kf, vf, grid, block, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+            const dim3 grid(static_cast<unsigned>(splits),
+                            static_cast<unsigned>(p.kv_heads),
+                            static_cast<unsigned>(p.batch));
+            const dim3 block(static_cast<unsigned>(g * 32));
+            if (p.use_tree_mask) {
+                launch_local_fmt_dispatch<1, true>(kf, vf, grid, block, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+            } else {
+                launch_local_fmt_dispatch<1, false>(kf, vf, grid, block, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
+            }
         }
     }
 
@@ -3740,7 +4010,7 @@ void decode_attn_global_keqv_31b(const float* q, const void* c_s,
             "decode_attn_global_keqv_31b: dual-KV fallback requires c_v_dual");
     require(p.batch >= 1, "decode_attn_global_keqv_31b: batch must be >= 1");
     require(!p.separate_caches || p.batch <= kGemma4_31B_MaxBatch,
-            "decode_attn_global_keqv_31b: separate_caches requires batch <= 8");
+            "decode_attn_global_keqv_31b: separate_caches requires batch <= 16");
     require(p.head_dim == 512, "decode_attn_global_keqv_31b: head_dim must be 512");
     require(p.kv_heads > 0 && p.query_heads > 0 && (p.query_heads % p.kv_heads) == 0 &&
             (p.query_heads / p.kv_heads) <= 8,
@@ -3749,7 +4019,7 @@ void decode_attn_global_keqv_31b(const float* q, const void* c_s,
             "decode_attn_global_keqv_31b: linear mode requires capacity > 0");
     if (p.use_tree_mask) {
         require(p.batch >= 1 && p.batch <= kGemma4_31B_MaxBatch,
-                "decode_attn_global_keqv_31b: use_tree_mask requires batch in 1..8");
+                "decode_attn_global_keqv_31b: use_tree_mask requires batch in 1..16");
         require(!p.separate_caches && !p.exclusive_kv_end,
                 "decode_attn_global_keqv_31b: use_tree_mask requires !separate_caches and !exclusive_kv_end");
     }
@@ -3762,10 +4032,10 @@ void decode_attn_global_keqv_31b(const float* q, const void* c_s,
 
     float* dst = (splits == 1) ? out : static_cast<float*>(ws);
     const auto* csb = static_cast<const unsigned char*>(c_s);
-    const Offsets8 ko = pack_offsets(p.cache_k_byte_offsets);
-    const Offsets8 vo = pack_offsets(p.cache_v_byte_offsets);
-    const Sessions8 sess = pack_sessions(p.sessions);
-    const Mask8 tm = pack_masks(p.tree_mask);
+    const Offsets16 ko = pack_offsets(p.cache_k_byte_offsets);
+    const Offsets16 vo = pack_offsets(p.cache_v_byte_offsets);
+    const Sessions16 sess = pack_sessions(p.sessions);
+    const Mask16 tm = pack_masks(p.tree_mask);
 
     if (p.keqv) {
         const bool aligned16 = p.page_table
@@ -3820,8 +4090,9 @@ namespace detail31b {
 void pack_prefill_q_half_31b(const float* q, __half* q_h,
                              int N, int kv_heads, int group_size, int head_dim,
                              hipStream_t stream) {
-    const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(kv_heads * group_size));
-    hipLaunchKernelGGL(pack_prefill_q_half_kernel, grid, dim3(256), 0, stream,
+    const int qh_total = kv_heads * group_size;
+    const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>((qh_total + 3) / 4));
+    hipLaunchKernelGGL(pack_prefill_q_half_kernel, grid, dim3(128), 0, stream,
                        q, q_h, N, kv_heads, group_size, head_dim);
     check_hip(hipGetLastError());
 }
@@ -3852,12 +4123,15 @@ void unpack_prefill_global_kv_tile_31b(const void* cache_s, const void* cache_v_
                                        KvFormat k_fmt, KvFormat v_fmt,
                                        bool keqv, double rope_base,
                                        int kv_heads, int head_dim, hipStream_t stream) {
+    const int rope_mode = classify_rope_mode(rope_base, head_dim);
+    const double neg_2_over_dim_log_base = -2.0 * std::log(rope_base) / double(head_dim);
     const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(kv_heads));
     hipLaunchKernelGGL(unpack_prefill_global_kv_tile_kernel, grid, dim3(256), 0, stream,
                        static_cast<const unsigned char*>(cache_s),
                        static_cast<const unsigned char*>(cache_v_dual),
                        w_k_norm, rope_freqs, page_table, k_h, v_h,
-                       t0, T, k_fmt, v_fmt, keqv, rope_base, kv_heads, head_dim);
+                       t0, T, k_fmt, v_fmt, keqv, rope_mode, neg_2_over_dim_log_base,
+                       kv_heads, head_dim);
     check_hip(hipGetLastError());
 }
 
@@ -3891,6 +4165,105 @@ void prefill_finalize_out_31b(const float* acc_f32, const float* stats_ml,
     hipLaunchKernelGGL(prefill_finalize_out_kernel, grid, dim3(256), 0, stream,
                        acc_f32, stats_ml, out, N, kv_heads, group_size, head_dim);
     check_hip(hipGetLastError());
+}
+
+bool fa2_prefill_local_31b(const float* q, const void* cache_k, const void* cache_v,
+                           float* out, __half* q_h_scratch,
+                           const PrefillAttn31BParams& p, hipStream_t stream) {
+    if (!q || !q_h_scratch || !cache_k || !cache_v || !out) return false;
+    if (p.bidir_span_count != 0 || p.head_dim != 256) return false;
+    if (p.k_fmt != p.v_fmt || p.k_fmt == KvFormat::f32) return false;
+    const auto arch = g4::gpu_arch::current_device_wmma_arch();
+    if (arch == g4::gpu_arch::WmmaArch::unsupported) return false;
+
+    const int group_size = p.query_heads / p.kv_heads;
+    pack_prefill_q_half_31b(q, q_h_scratch, p.N, p.kv_heads, group_size, 256, stream);
+
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(cache_k) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(cache_v) & 15u) == 0) &&
+        (!p.stage_k || ((reinterpret_cast<uintptr_t>(p.stage_k) & 15u) == 0)) &&
+        (!p.stage_v || ((reinterpret_cast<uintptr_t>(p.stage_v) & 15u) == 0));
+    if (!aligned16) return false;
+
+    const int total_q = p.N * group_size;
+    const int m_blocks = (total_q + 63) / 64;
+    const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(p.kv_heads));
+    const auto* q_fp16 = reinterpret_cast<const _Float16*>(q_h_scratch);
+    const auto* ckb = static_cast<const unsigned char*>(cache_k);
+    const auto* cvb = static_cast<const unsigned char*>(cache_v);
+    const auto* skb = static_cast<const unsigned char*>(p.stage_k);
+    const auto* svb = static_cast<const unsigned char*>(p.stage_v);
+
+    auto launch_fmt = [&]<KvFormat F>() {
+        if (arch == g4::gpu_arch::WmmaArch::rdna4) {
+            hipLaunchKernelGGL((m31b::arch_gfx12::fa2_prefill_local_gfx12_kernel<F>),
+                               grid, dim3(256), 0, stream, q_fp16, ckb, cvb, skb, svb,
+                               p.stage_begin, p.stage_count, out, p.N, p.kv_heads, group_size,
+                               p.start_position, p.kv_begin, p.kv_end, p.capacity, p.window, p.ring, aligned16);
+        } else {
+            hipLaunchKernelGGL((m31b::arch_gfx11::fa2_prefill_local_gfx11_kernel<F>),
+                               grid, dim3(256), 0, stream, q_fp16, ckb, cvb, skb, svb,
+                               p.stage_begin, p.stage_count, out, p.N, p.kv_heads, group_size,
+                               p.start_position, p.kv_begin, p.kv_end, p.capacity, p.window, p.ring, aligned16);
+        }
+    };
+    switch (p.k_fmt) {
+        case KvFormat::f16:  launch_fmt.template operator()<KvFormat::f16>();  break;
+        case KvFormat::q8_0: launch_fmt.template operator()<KvFormat::q8_0>(); break;
+        case KvFormat::q4_0: launch_fmt.template operator()<KvFormat::q4_0>(); break;
+        case KvFormat::f32:  return false;
+    }
+    check_hip(hipGetLastError());
+    return true;
+}
+
+bool fa2_prefill_global_31b(const float* q, const void* cache_s, const void* /*cache_v_dual*/,
+                            const float* w_k_norm, const float* rope_freqs,
+                            float* out, __half* q_eff_scratch,
+                            const PrefillAttn31BParams& p, hipStream_t stream) {
+    if (!q || !q_eff_scratch || !cache_s || !out) return false;
+    if (p.bidir_span_count != 0 || !p.keqv || p.head_dim != 512) return false;
+    if (p.k_fmt == KvFormat::f32) return false;
+    if (std::abs(p.rope_base - 1000000.0) >= 1e-6) return false;
+    const auto arch = g4::gpu_arch::current_device_wmma_arch();
+    if (arch == g4::gpu_arch::WmmaArch::unsupported) return false;
+
+    const int group_size = p.query_heads / p.kv_heads;
+    auto* q_eff = reinterpret_cast<_Float16*>(q_eff_scratch);
+    const int qh_total = p.query_heads;
+    hipLaunchKernelGGL(pack_prefill_q_eff_half_kernel,
+                       dim3(static_cast<unsigned>(p.N), static_cast<unsigned>((qh_total + 3) / 4)),
+                       dim3(128), 0, stream, q, w_k_norm, q_eff, p.N, p.kv_heads, group_size);
+
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(cache_s) & 15u) == 0);
+    if (!aligned16) return false;
+    const int total_q = p.N * group_size;
+    const int m_blocks = (total_q + 63) / 64;
+    const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(p.kv_heads));
+    const auto* csb = static_cast<const unsigned char*>(cache_s);
+
+    auto launch_fmt = [&]<KvFormat F>() {
+        if (arch == g4::gpu_arch::WmmaArch::rdna4) {
+            hipLaunchKernelGGL((m31b::arch_gfx12::fa2_prefill_global_keqv_gfx12_kernel<F>),
+                               grid, dim3(256), 0, stream, q_eff, csb, w_k_norm, rope_freqs,
+                               p.page_table, out, p.N, p.kv_heads, group_size,
+                               p.start_position, p.kv_begin, p.kv_end, aligned16);
+        } else {
+            hipLaunchKernelGGL((m31b::arch_gfx11::fa2_prefill_global_keqv_gfx11_kernel<F>),
+                               grid, dim3(256), 0, stream, q_eff, csb, w_k_norm, rope_freqs,
+                               p.page_table, out, p.N, p.kv_heads, group_size,
+                               p.start_position, p.kv_begin, p.kv_end, aligned16);
+        }
+    };
+    switch (p.k_fmt) {
+        case KvFormat::f16:  launch_fmt.template operator()<KvFormat::f16>();  break;
+        case KvFormat::q8_0: launch_fmt.template operator()<KvFormat::q8_0>(); break;
+        case KvFormat::q4_0: launch_fmt.template operator()<KvFormat::q4_0>(); break;
+        case KvFormat::f32:  return false;
+    }
+    check_hip(hipGetLastError());
+    return true;
 }
 
 } // namespace detail31b
