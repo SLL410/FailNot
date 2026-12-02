@@ -251,6 +251,10 @@ public:
     bool is_stop(uint32_t token) const noexcept;
     // Appends exactly one target-model token and returns its greedy successor.
     uint32_t step(uint32_t session, uint32_t token);
+    // Single-session burst decode: consumes `token` and returns 1..max_remaining verified
+    // output tokens in one speculative round (or 1 token when MTP is detached/max_remaining==1).
+    // Stops immediately after any stop token. All returned tokens except the last have entered KV.
+    std::vector<uint32_t> step_burst(uint32_t session, uint32_t token, uint32_t max_remaining);
     // Consumes one token per distinct session in input order (1..configured sessions).
     // Mixed positions are supported. Preflight rejection changes no state; GPU
     // failure invalidates every participating session until reset. Positions commit

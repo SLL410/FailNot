@@ -29,7 +29,7 @@ constexpr uint32_t kMaxPenaltyTokens = 512;
 constexpr size_t kRecentHistoryCap = 2048;
 constexpr size_t kDeviceAlign = 256;
 constexpr int kMtpLocalAttnSplits = 16;
-constexpr int kMtpGlobalAttnSplits = 32;
+constexpr int kMtpGlobalAttnMaxSplits = 72; // 72 * 4 = 288 CTAs = 3.0 full waves on RX 7900 XTX (96 CUs).
 
 inline size_t align_up(size_t n, size_t a = kDeviceAlign) noexcept {
     return (n + a - 1) & ~(a - 1);
@@ -925,10 +925,7 @@ struct MtpAssistant31B::Impl {
 
     static constexpr int kTreeMaxBatch = 2;
 
-    struct SessionGraph {
-        GraphKey key{};
-        bool valid = false;
-        bool capture_failed = false;
+    struct SplitGraphSlots {
         std::array<hipGraphExec_t, 2> exec_b1_nologit{nullptr, nullptr};
         std::array<hipGraphExec_t, 2> exec_b1_prob{nullptr, nullptr};
         std::array<hipGraphExec_t, 2> exec_b1_logit{nullptr, nullptr};
@@ -949,9 +946,35 @@ struct MtpAssistant31B::Impl {
             for (auto& row : exec_tree) {
                 for (auto& e : row) drop(e);
             }
+        }
+        SplitGraphSlots() = default;
+        ~SplitGraphSlots() { destroy(); }
+        SplitGraphSlots(const SplitGraphSlots&) = delete;
+        SplitGraphSlots& operator=(const SplitGraphSlots&) = delete;
+    };
+
+    struct SessionGraph {
+        GraphKey key{};
+        bool valid = false;
+        bool capture_failed = false;
+        std::unordered_map<int, std::unique_ptr<SplitGraphSlots>> by_splits;
+
+        SplitGraphSlots& slots_for(int global_splits) {
+            auto& ptr = by_splits[global_splits];
+            if (!ptr) ptr = std::make_unique<SplitGraphSlots>();
+            return *ptr;
+        }
+
+        void destroy() noexcept {
+            by_splits.clear();
             valid = false;
         }
+        SessionGraph() = default;
         ~SessionGraph() { destroy(); }
+        SessionGraph(SessionGraph&&) noexcept = default;
+        SessionGraph& operator=(SessionGraph&&) noexcept = default;
+        SessionGraph(const SessionGraph&) = delete;
+        SessionGraph& operator=(const SessionGraph&) = delete;
     };
 
     struct SessionRng {
@@ -1028,6 +1051,7 @@ struct MtpAssistant31B::Impl {
     uint64_t stat_drafted = 0;
     uint64_t stat_accepted = 0;
     uint64_t stat_emitted = 0;
+    uint64_t stat_graph_captures = 0;
 
     Impl(Gemma4_31B_MtpHost& h, const GgufReader& gguf, const MtpOptions& o)
         : host(h), opts(o) {
@@ -1124,19 +1148,24 @@ struct MtpAssistant31B::Impl {
         local_p.exclusive_kv_end = true;
         local_p.splits = kMtpLocalAttnSplits;
 
-        gpu::Attn31BParams global_p{};
-        global_p.batch = kTreeMaxBatch;
-        global_p.query_heads = kMtp31B_QueryHeads;
-        global_p.kv_heads = kMtp31B_GlobalKvHeads;
-        global_p.head_dim = kMtp31B_GlobalHeadDim;
-        global_p.window = 0;
-        global_p.ring = false;
-        global_p.exclusive_kv_end = true;
-        global_p.keqv = true;
-        global_p.splits = kMtpGlobalAttnSplits;
+        gpu::Attn31BParams global_b1{};
+        global_b1.batch = 1;
+        global_b1.query_heads = kMtp31B_QueryHeads;
+        global_b1.kv_heads = kMtp31B_GlobalKvHeads;
+        global_b1.head_dim = kMtp31B_GlobalHeadDim;
+        global_b1.window = 0;
+        global_b1.ring = false;
+        global_b1.exclusive_kv_end = true;
+        global_b1.keqv = true;
+        global_b1.splits = kMtpGlobalAttnMaxSplits;
 
-        attn_ws_bytes = std::max(gpu::decode_attn_31b_workspace_bytes(local_p),
-                                 gpu::decode_attn_31b_workspace_bytes(global_p));
+        gpu::Attn31BParams global_b2 = global_b1;
+        global_b2.batch = kTreeMaxBatch;
+        global_b2.splits = std::max(1, kMtpGlobalAttnMaxSplits / kTreeMaxBatch);
+
+        attn_ws_bytes = std::max({gpu::decode_attn_31b_workspace_bytes(local_p),
+                                  gpu::decode_attn_31b_workspace_bytes(global_b1),
+                                  gpu::decode_attn_31b_workspace_bytes(global_b2)});
         argmax_ws_bytes = std::max({
             gpu::argmax_batch_31b_workspace_bytes(
                 static_cast<int>(kMtp31B_Vocab),
@@ -1299,12 +1328,33 @@ struct MtpAssistant31B::Impl {
         }
     }
 
+    int choose_mtp_global_splits(const KvLayerView31B& v59, int batch, uint32_t pos0) const {
+        uint32_t bucket = 128u;
+        while (bucket < pos0 && bucket < (1u << 20)) bucket *= 2u;
+        gpu::Attn31BParams gp{};
+        gp.batch = batch;
+        gp.query_heads = static_cast<int>(kMtp31B_QueryHeads);
+        gp.kv_heads = v59.kv_heads;
+        gp.head_dim = v59.head_dim;
+        gp.capacity = v59.capacity;
+        gp.position_upper_bound = bucket;
+        gp.window = 0;
+        gp.ring = v59.ring;
+        gp.separate_caches = false;
+        gp.exclusive_kv_end = true;
+        gp.keqv = v59.keqv;
+        gp.splits = 0;
+        const int cap = std::max(1, kMtpGlobalAttnMaxSplits / std::max(1, batch));
+        return std::min(gpu::decode_attn_31b_splits(gp), cap);
+    }
+
     void enqueue_draft_step_b1(const KvLayerView31B& v58,
                                const KvLayerView31B& v59,
                                const float* d_h_in_ptr,
                                float* d_h_out_ptr,
                                bool write_logits,
                                bool compute_max_prob,
+                               int global_splits,
                                hipStream_t stream) const {
         // Step A: Target 31B token_embd lookup * sqrt(5376) concat with h_in[5376] -> [10752] -> [1024].
         const float emb_scale = std::sqrt(static_cast<float>(kMtp31B_BackboneHidden));
@@ -1347,7 +1397,7 @@ struct MtpAssistant31B::Impl {
         global_p.separate_caches = false;
         global_p.exclusive_kv_end = true;
         global_p.keqv = v59.keqv;
-        global_p.splits = kMtpGlobalAttnSplits;
+        global_p.splits = global_splits;
         global_p.rope_base = v59.rope_base;
         global_p.page_table = v59.paged ? v59.page_table : nullptr;
         global_p.page_table_stride = v59.paged ? v59.page_table_stride : 0;
@@ -1430,10 +1480,12 @@ struct MtpAssistant31B::Impl {
                                  int batch,
                                  const float* d_h_in_ptr,
                                  float* d_h_out_ptr,
+                                 int global_splits,
                                  hipStream_t stream) const {
         if (batch == 1) {
             enqueue_draft_step_b1(v58, v59, d_h_in_ptr, d_h_out_ptr,
-                                  /*write_logits=*/true, /*compute_max_prob=*/false, stream);
+                                  /*write_logits=*/true, /*compute_max_prob=*/false,
+                                  global_splits, stream);
             gpu::top2_softmax_batch_31b(d_logits, static_cast<int>(kMtp31B_Vocab), 1,
                                         d_top2_out, d_argmax_ws, argmax_ws_bytes, stream);
             return;
@@ -1489,7 +1541,7 @@ struct MtpAssistant31B::Impl {
         global_p.separate_caches = false;
         global_p.exclusive_kv_end = true;
         global_p.keqv = v59.keqv;
-        global_p.splits = kMtpGlobalAttnSplits;
+        global_p.splits = global_splits;
         global_p.rope_base = v59.rope_base;
         global_p.page_table = v59.paged ? v59.page_table : nullptr;
         global_p.page_table_stride = v59.paged ? v59.page_table_stride : 0;
@@ -1564,11 +1616,12 @@ struct MtpAssistant31B::Impl {
                                     d_top2_out, d_argmax_ws, argmax_ws_bytes, stream);
     }
 
-    template <class EnqueueFn>
+    template <class SlotSelectorFn, class EnqueueFn>
     void capture_or_launch_graph(uint32_t session,
                                  const KvLayerView31B& v58,
                                  const KvLayerView31B& v59,
-                                 hipGraphExec_t& slot,
+                                 int global_splits,
+                                 SlotSelectorFn&& select_slot,
                                  hipStream_t stream,
                                  EnqueueFn&& enqueue_fn) {
         auto& sg = session_graphs.at(session);
@@ -1584,6 +1637,7 @@ struct MtpAssistant31B::Impl {
             sg.valid = true;
         }
 
+        hipGraphExec_t& slot = select_slot(sg.slots_for(global_splits));
         if (!slot) {
             hipGraph_t graph = nullptr;
             hipError_t begin_err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
@@ -1619,6 +1673,7 @@ struct MtpAssistant31B::Impl {
                 enqueue_fn();
                 return;
             }
+            ++stat_graph_captures;
         }
 
         hip_check(hipGraphLaunch(slot, stream), "hipGraphLaunch(mtp)");
@@ -1627,49 +1682,69 @@ struct MtpAssistant31B::Impl {
     void launch_draft_step_b1(uint32_t session,
                               const KvLayerView31B& v58,
                               const KvLayerView31B& v59,
+                              uint32_t pos0,
                               int parity,
                               bool write_logits,
                               bool compute_max_prob,
                               hipStream_t stream) {
         const float* h_in = d_h_buf[parity];
         float* h_out = d_h_buf[1 - parity];
-        auto& sg = session_graphs.at(session);
-        hipGraphExec_t& slot = write_logits
-            ? sg.exec_b1_logit[parity]
-            : (compute_max_prob ? sg.exec_b1_prob[parity] : sg.exec_b1_nologit[parity]);
-        capture_or_launch_graph(session, v58, v59, slot, stream, [&] {
-            enqueue_draft_step_b1(v58, v59, h_in, h_out, write_logits, compute_max_prob, stream);
-        });
+        const int global_splits = choose_mtp_global_splits(v59, 1, pos0);
+        capture_or_launch_graph(
+            session, v58, v59, global_splits,
+            [&](SplitGraphSlots& s) -> hipGraphExec_t& {
+                return write_logits
+                    ? s.exec_b1_logit[parity]
+                    : (compute_max_prob ? s.exec_b1_prob[parity] : s.exec_b1_nologit[parity]);
+            },
+            stream,
+            [&] {
+                enqueue_draft_step_b1(v58, v59, h_in, h_out, write_logits, compute_max_prob,
+                                      global_splits, stream);
+            });
     }
 
     void launch_draft_chain_k(uint32_t session,
                               const KvLayerView31B& v58,
                               const KvLayerView31B& v59,
+                              uint32_t pos0,
                               uint32_t k_steps,
                               hipStream_t stream) {
-        auto& sg = session_graphs.at(session);
-        hipGraphExec_t& slot = sg.exec_chain.at(k_steps - 1u);
-        capture_or_launch_graph(session, v58, v59, slot, stream, [&] {
-            for (uint32_t k = 0; k < k_steps; ++k) {
-                const int parity = static_cast<int>(k & 1u);
-                enqueue_draft_step_b1(v58, v59, d_h_buf[parity], d_h_buf[1 - parity],
-                                      /*write_logits=*/false, /*compute_max_prob=*/false, stream);
-                gpu::mtp_chain_draft_token_31b(d_argmax_id, d_tok, d_draft_chain, d_draft_bad,
-                                               static_cast<int>(k), static_cast<int>(kMtp31B_Vocab), stream);
-            }
-        });
+        const int global_splits = choose_mtp_global_splits(v59, 1, pos0);
+        capture_or_launch_graph(
+            session, v58, v59, global_splits,
+            [&](SplitGraphSlots& s) -> hipGraphExec_t& {
+                return s.exec_chain.at(k_steps - 1u);
+            },
+            stream,
+            [&] {
+                for (uint32_t k = 0; k < k_steps; ++k) {
+                    const int parity = static_cast<int>(k & 1u);
+                    enqueue_draft_step_b1(v58, v59, d_h_buf[parity], d_h_buf[1 - parity],
+                                          /*write_logits=*/false, /*compute_max_prob=*/false,
+                                          global_splits, stream);
+                    gpu::mtp_chain_draft_token_31b(d_argmax_id, d_tok, d_draft_chain, d_draft_bad,
+                                                   static_cast<int>(k), static_cast<int>(kMtp31B_Vocab), stream);
+                }
+            });
     }
 
     void launch_draft_step_tree(uint32_t session,
                                 const KvLayerView31B& v58,
                                 const KvLayerView31B& v59,
+                                uint32_t pos0,
                                 int batch,
                                 hipStream_t stream) {
-        auto& sg = session_graphs.at(session);
-        hipGraphExec_t& slot = sg.exec_tree.at(static_cast<size_t>(batch - 1))[0];
-        capture_or_launch_graph(session, v58, v59, slot, stream, [&] {
-            enqueue_draft_step_tree(v58, v59, batch, d_h_buf[0], d_h_buf[1], stream);
-        });
+        const int global_splits = choose_mtp_global_splits(v59, batch, pos0);
+        capture_or_launch_graph(
+            session, v58, v59, global_splits,
+            [&](SplitGraphSlots& s) -> hipGraphExec_t& {
+                return s.exec_tree.at(static_cast<size_t>(batch - 1))[0];
+            },
+            stream,
+            [&] {
+                enqueue_draft_step_tree(v58, v59, batch, d_h_buf[0], d_h_buf[1], global_splits, stream);
+            });
     }
 
     uint32_t draft_one_step(uint32_t session,
@@ -1710,7 +1785,7 @@ struct MtpAssistant31B::Impl {
                   "hipMemcpyAsync(mtp h_in)");
 
         const bool want_logits = !h_logits_out.empty();
-        launch_draft_step_b1(session, v58, v59, 0, want_logits, /*compute_max_prob=*/false, stream);
+        launch_draft_step_b1(session, v58, v59, pos0, 0, want_logits, /*compute_max_prob=*/false, stream);
 
         hip_check(hipMemcpyAsync(d_h_out, d_h_buf[1], size_t(kMtp31B_BackboneHidden) * sizeof(float),
                                  hipMemcpyDeviceToDevice, stream),
@@ -1791,7 +1866,7 @@ struct MtpAssistant31B::Impl {
             hip_check(hipMemcpyAsync(d_tok, h_tok, size_t(f_count) * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream),
                       "hipMemcpyAsync(mtp tree tok)");
-            launch_draft_step_tree(session, v58, v59, f_count, stream);
+            launch_draft_step_tree(session, v58, v59, pos0, f_count, stream);
             hip_check(hipMemcpyAsync(h_top2_out, d_top2_out, size_t(f_count) * sizeof(gpu::Top2Prob31B),
                                      hipMemcpyDeviceToHost, stream),
                       "hipMemcpyAsync(mtp tree top2)");
@@ -2067,7 +2142,7 @@ struct MtpAssistant31B::Impl {
             hip_check(hipMemcpyAsync(d_draft_bad, h_draft_bad, sizeof(uint32_t), hipMemcpyHostToDevice, stream),
                       "hipMemcpyAsync(mtp chain bad)");
 
-            launch_draft_chain_k(session, v58, v59, k_budget, stream);
+            launch_draft_chain_k(session, v58, v59, pos0, k_budget, stream);
 
             hip_check(hipMemcpyAsync(h_draft_chain, d_draft_chain,
                                      size_t(k_budget) * sizeof(int32_t),
@@ -2104,7 +2179,7 @@ struct MtpAssistant31B::Impl {
 
                 const bool write_logits = !greedy;
                 const bool compute_prob = greedy && (opts.min_prob > 0.0f);
-                launch_draft_step_b1(session, v58, v59, parity, write_logits, compute_prob, stream);
+                launch_draft_step_b1(session, v58, v59, pos0, parity, write_logits, compute_prob, stream);
 
                 hip_check(hipMemcpyAsync(h_argmax_id, d_argmax_id, sizeof(int32_t),
                                          hipMemcpyDeviceToHost, stream),
@@ -2320,9 +2395,9 @@ struct MtpAssistant31B::Impl {
     }
 
     void on_session_reset(uint32_t session) noexcept {
-        if (session < session_graphs.size()) {
-            session_graphs[session].destroy();
-        }
+        // Keep valid captured MTP HIP Graphs alive across session resets: graph topology
+        // depends only on stable device buffer pointers, KV formats, and split count
+        // (validated on every launch via GraphKey), not session KV contents.
         if (session < session_rngs.size()) {
             session_rngs[session].seeded = false;
         }
@@ -2373,6 +2448,10 @@ uint64_t MtpAssistant31B::weight_bytes() const noexcept {
 
 uint64_t MtpAssistant31B::scratch_bytes() const noexcept {
     return impl_->scratch_slab.bytes;
+}
+
+uint64_t MtpAssistant31B::graph_capture_count() const noexcept {
+    return impl_->stat_graph_captures;
 }
 
 std::unique_ptr<IMtpAssistant31B> make_mtp_assistant_31b(Gemma4_31B_MtpHost& host,

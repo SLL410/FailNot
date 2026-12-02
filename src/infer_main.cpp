@@ -705,11 +705,10 @@ int main(int argc, char** argv) {
                     tokenizer ? std::make_unique<g4::Gemma4OutputParser>(*tokenizer, false) : nullptr;
                 bool budget_closed = false;
                 auto d0 = std::chrono::steady_clock::now();
-                while (results[s].tokens.size() < output) {
-                    if (model.is_stop(next_tok)) { results[s].stopped_eos = true; break; }
-                    results[s].tokens.push_back(next_tok);
-                    if (parser) parser->push(g4::TokenId(next_tok));
-                    bool hit_stop = false;
+                auto process_token = [&](uint32_t tok, bool& hit_stop, bool& need_force_close) -> bool {
+                    if (model.is_stop(tok)) { results[s].stopped_eos = true; return true; }
+                    results[s].tokens.push_back(tok);
+                    if (parser) parser->push(g4::TokenId(tok));
                     if (parser) {
                         for (const auto& st : stop_strings) {
                             if (!st.empty() && parser->full_content().find(st) != std::string::npos) {
@@ -718,10 +717,20 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    if (hit_stop || results[s].tokens.size() >= output) break;
+                    if (hit_stop || results[s].tokens.size() >= output) return true;
                     if (parser && enable_thinking && thinking_budget > 0 && !budget_closed &&
                         parser->in_thinking() && parser->thinking_tokens() >= thinking_budget) {
                         budget_closed = true;
+                        need_force_close = true;
+                    }
+                    return false;
+                };
+                bool done = false;
+                while (!done && results[s].tokens.size() < output) {
+                    bool hit_stop = false;
+                    bool need_force_close = false;
+                    if (process_token(next_tok, hit_stop, need_force_close)) break;
+                    if (need_force_close) {
                         // Commit the last generated token, then force-close the thinking channel.
                         if (model.position(s) + 2 >= options.context) break;
                         (void)model.step(s, next_tok);
@@ -730,7 +739,56 @@ int main(int argc, char** argv) {
                         parser->push(id_close_channel);
                         continue;
                     }
-                    next_tok = model.step(s, next_tok);
+                    if (model.has_mtp()) {
+                        const uint32_t pos0 = model.position(s);
+                        if (pos0 >= options.context) break;
+                        uint32_t max_rem = std::min<uint32_t>(
+                            output - uint32_t(results[s].tokens.size()),
+                            options.context - pos0);
+                        if (parser && enable_thinking && thinking_budget > 0 && !budget_closed &&
+                            parser->in_thinking()) {
+                            const uint32_t think_rem = (thinking_budget > parser->thinking_tokens())
+                                ? (thinking_budget - parser->thinking_tokens()) : 1u;
+                            max_rem = std::min(max_rem, think_rem);
+                        }
+                        const auto burst = model.step_burst(s, next_tok, max_rem);
+                        if (burst.empty()) break;
+                        uint32_t consumed = 0;
+                        bool force_close_mid = false;
+                        for (size_t k = 0; k < burst.size(); ++k) {
+                            consumed = uint32_t(k + 1);
+                            if (k + 1 == burst.size()) {
+                                next_tok = burst[k];
+                                break;
+                            }
+                            bool hstop = false;
+                            bool fc = false;
+                            if (process_token(burst[k], hstop, fc)) {
+                                done = true;
+                                break;
+                            }
+                            if (fc) {
+                                next_tok = burst[k];
+                                force_close_mid = true;
+                                break;
+                            }
+                        }
+                        if (consumed < burst.size()) {
+                            const uint32_t target_pos = pos0 + consumed;
+                            if (model.position(s) > target_pos && model.can_truncate(s, target_pos)) {
+                                model.truncate(s, target_pos);
+                            }
+                        }
+                        if (force_close_mid) {
+                            if (model.position(s) + 2 >= options.context) break;
+                            (void)model.step(s, next_tok);
+                            next_tok = model.step(s, uint32_t(id_close_channel));
+                            results[s].tokens.push_back(uint32_t(id_close_channel));
+                            parser->push(id_close_channel);
+                        }
+                    } else {
+                        next_tok = model.step(s, next_tok);
+                    }
                 }
                 auto d1 = std::chrono::steady_clock::now();
                 results[s].decode_seconds = std::chrono::duration<double>(d1 - d0).count();

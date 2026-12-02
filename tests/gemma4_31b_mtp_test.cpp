@@ -544,6 +544,11 @@ public:
     hipStream_t stream = nullptr;
     void* dummy_embd = nullptr;
     float* dummy_h = nullptr;
+    float* dummy_h_out = nullptr;
+    void* dummy_l58_k = nullptr;
+    void* dummy_l58_v = nullptr;
+    void* dummy_l59_s = nullptr;
+    float* dummy_l59_knorm = nullptr;
     uint32_t pos = 0;
     bool has_pending = false;
     uint32_t single_step_calls = 0;
@@ -552,10 +557,33 @@ public:
 
     MockMtpHost() {
         require(hipStreamCreate(&stream) == hipSuccess, "hipStreamCreate");
-        require(hipMalloc(&dummy_embd, 256) == hipSuccess, "hipMalloc dummy_embd");
+        // Allocate enough Q4_0 rows for token ID 0..3 (each row: 5376/32 * 18 = 3024 B).
+        const size_t embd_b = 4ull * (kHidden / 32u) * 18u;
+        const size_t l58_b = 1056ull * 16u * 256u * 2u;
+        const size_t l59_b = 256ull * 4u * 512u * 2u;
+        require(hipMalloc(&dummy_embd, embd_b) == hipSuccess, "hipMalloc dummy_embd");
         require(hipMalloc(&dummy_h, kHidden * sizeof(float)) == hipSuccess, "hipMalloc dummy_h");
+        require(hipMalloc(&dummy_h_out, kHidden * sizeof(float)) == hipSuccess, "hipMalloc dummy_h_out");
+        require(hipMalloc(&dummy_l58_k, l58_b) == hipSuccess, "hipMalloc dummy_l58_k");
+        require(hipMalloc(&dummy_l58_v, l58_b) == hipSuccess, "hipMalloc dummy_l58_v");
+        require(hipMalloc(&dummy_l59_s, l59_b) == hipSuccess, "hipMalloc dummy_l59_s");
+        require(hipMalloc(&dummy_l59_knorm, 512u * sizeof(float)) == hipSuccess, "hipMalloc dummy_l59_knorm");
+        require(hipMemset(dummy_embd, 0, embd_b) == hipSuccess, "hipMemset dummy_embd");
+        require(hipMemset(dummy_h, 0, kHidden * sizeof(float)) == hipSuccess, "hipMemset dummy_h");
+        require(hipMemset(dummy_h_out, 0, kHidden * sizeof(float)) == hipSuccess, "hipMemset dummy_h_out");
+        require(hipMemset(dummy_l58_k, 0, l58_b) == hipSuccess, "hipMemset dummy_l58_k");
+        require(hipMemset(dummy_l58_v, 0, l58_b) == hipSuccess, "hipMemset dummy_l58_v");
+        require(hipMemset(dummy_l59_s, 0, l59_b) == hipSuccess, "hipMemset dummy_l59_s");
+        std::vector<float> ones(512u, 1.0f);
+        require(hipMemcpy(dummy_l59_knorm, ones.data(), ones.size() * sizeof(float),
+                          hipMemcpyHostToDevice) == hipSuccess, "hipMemcpy dummy_l59_knorm");
     }
     ~MockMtpHost() override {
+        if (dummy_l59_knorm) (void)hipFree(dummy_l59_knorm);
+        if (dummy_l59_s) (void)hipFree(dummy_l59_s);
+        if (dummy_l58_v) (void)hipFree(dummy_l58_v);
+        if (dummy_l58_k) (void)hipFree(dummy_l58_k);
+        if (dummy_h_out) (void)hipFree(dummy_h_out);
         if (dummy_h) (void)hipFree(dummy_h);
         if (dummy_embd) (void)hipFree(dummy_embd);
         if (stream) (void)hipStreamDestroy(stream);
@@ -573,8 +601,40 @@ public:
     hipStream_t execution_stream() const noexcept override { return stream; }
     const void* target_token_embd_q4() const noexcept override { return dummy_embd; }
     const float* target_rope_freqs() const noexcept override { return nullptr; }
-    g4::KvLayerView31B kv_layer_view_58(uint32_t) const override { return {}; }
-    g4::KvLayerView31B kv_layer_view_59(uint32_t) const override { return {}; }
+    g4::KvLayerView31B kv_layer_view_58(uint32_t) const override {
+        g4::KvLayerView31B v{};
+        v.is_global = false;
+        v.ring = true;
+        v.keqv = false;
+        v.paged = false;
+        v.kv_heads = 16;
+        v.head_dim = 256;
+        v.window = 1024;
+        v.capacity = 1056;
+        v.k_fmt = g4::KvFormat::f16;
+        v.v_fmt = g4::KvFormat::f16;
+        v.cache_k = dummy_l58_k;
+        v.cache_v = dummy_l58_v;
+        v.rope_base = 10000.0;
+        return v;
+    }
+    g4::KvLayerView31B kv_layer_view_59(uint32_t) const override {
+        g4::KvLayerView31B v{};
+        v.is_global = true;
+        v.ring = false;
+        v.keqv = true;
+        v.paged = false;
+        v.kv_heads = 4;
+        v.head_dim = 512;
+        v.window = 0;
+        v.capacity = 256;
+        v.k_fmt = g4::KvFormat::f16;
+        v.v_fmt = g4::KvFormat::f16;
+        v.cache_k = dummy_l59_s;
+        v.w_k_norm = dummy_l59_knorm;
+        v.rope_base = 1000000.0;
+        return v;
+    }
     const float* pending_hidden_device(uint32_t) const override { return has_pending ? dummy_h : nullptr; }
     void set_pending_hidden_device(uint32_t, const float*) override { has_pending = true; }
     void invalidate_pending_hidden(uint32_t) noexcept override { has_pending = false; }
@@ -628,8 +688,8 @@ void test_mtp_gpu_load_and_mock_host(const std::filesystem::path& mtp_path) {
         opts.draft_tokens = 6;
         opts.min_prob = 0.0f;
         opts.use_graph = true;
-        auto mtp = g4::make_mtp_assistant_31b(host, mtp_r, opts);
-        const auto st0 = mtp->stats();
+        g4::MtpAssistant31B mtp_direct(host, mtp_r, opts);
+        const auto st0 = mtp_direct.stats();
         require(st0.attached, "MTP stats attached");
         require(st0.draft_tokens == 6, "MTP stats draft_tokens == 6");
         require(st0.weight_bytes >= 264169488ull && st0.weight_bytes < (260ull << 20),
@@ -640,33 +700,54 @@ void test_mtp_gpu_load_and_mock_host(const std::filesystem::path& mtp_path) {
         // Fallback 1: pending_hidden_device == nullptr -> delegates to step_target_single.
         host.pos = 16;
         host.has_pending = false;
-        auto out1 = mtp->speculative_step(0, 42, 10);
+        auto out1 = mtp_direct.speculative_step(0, 42, 10);
         require(out1.size() == 1 && out1[0] == 43, "fallback when pending_h invalid");
         require(host.single_step_calls == 1 && host.pos == 17 && host.has_pending,
                 "single step updated host pos and pending_h");
 
-        // Fallback 2: max_remaining == 1 -> delegates to step_target_single.
-        auto out2 = mtp->speculative_step(0, 43, 1);
+        // Fallback 2: max_remaining == 1 -> delegates to step_target_single (0 tail-round overshoot).
+        auto out2 = mtp_direct.speculative_step(0, 43, 1);
         require(out2.size() == 1 && out2[0] == 44, "fallback when max_remaining == 1");
         require(host.single_step_calls == 2 && host.pos == 18, "single step count == 2");
 
         // Fallback 3: pos0 == 0 -> delegates to step_target_single.
         host.pos = 0;
-        auto out3 = mtp->speculative_step(0, 44, 10);
+        auto out3 = mtp_direct.speculative_step(0, 44, 10);
         require(out3.size() == 1 && out3[0] == 45, "fallback when pos0 == 0");
         require(host.single_step_calls == 3 && host.pos == 1, "single step count == 3");
 
-        const auto st1 = mtp->stats();
+        const auto st1 = mtp_direct.stats();
         require(st1.rounds == 3 && st1.emitted_tokens == 3 && st1.drafted_tokens == 0,
                 "fallback stats accounting");
         require(std::abs(st1.avg_tokens_per_round - 1.0) < 1e-9, "avg_tokens_per_round == 1.0");
 
-        mtp->reset_stats();
-        const auto st2 = mtp->stats();
+        mtp_direct.reset_stats();
+        const auto st2 = mtp_direct.stats();
         require(st2.attached && st2.rounds == 0 && st2.emitted_tokens == 0 &&
                     st2.weight_bytes == st0.weight_bytes,
                 "reset_stats preserves weight_bytes");
-        mtp->on_session_reset(0);
+
+        // Sequential reset graph persistence test:
+        // Capture graph at pos0=16 (S=1), reset session, and verify ZERO re-capture + bit-exact output!
+        const uint32_t d0 = mtp_direct.draft_one_step(0, 0, 16, host.dummy_h, host.dummy_h_out);
+        const uint64_t cap1 = mtp_direct.graph_capture_count();
+        require(cap1 == 1, "first draft_one_step captured 1 HIP graph");
+        mtp_direct.on_session_reset(0);
+        const uint32_t d1 = mtp_direct.draft_one_step(0, 0, 16, host.dummy_h, host.dummy_h_out);
+        require(d1 == d0, "post-reset draft_one_step matches pre-reset token");
+        require(mtp_direct.graph_capture_count() == cap1,
+                "on_session_reset MUST preserve valid MTP HIP graphs (0 re-captures)");
+        // Switch to a second split bucket (pos0=200 -> S=2), reset again, and confirm both buckets persist!
+        const uint32_t d2 = mtp_direct.draft_one_step(0, 0, 200, host.dummy_h, host.dummy_h_out);
+        const uint64_t cap2 = mtp_direct.graph_capture_count();
+        require(cap2 == 2, "second split bucket captured 2nd HIP graph");
+        mtp_direct.on_session_reset(0);
+        require(mtp_direct.draft_one_step(0, 0, 16, host.dummy_h, host.dummy_h_out) == d0,
+                "returning to bucket 1 after reset matches");
+        require(mtp_direct.draft_one_step(0, 0, 200, host.dummy_h, host.dummy_h_out) == d2,
+                "returning to bucket 2 after reset matches");
+        require(mtp_direct.graph_capture_count() == cap2,
+                "split-bucketed MTP HIP graphs persist across resets without re-capture");
     }
 
     size_t free_after = 0;
@@ -748,7 +829,7 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
     opts.kv_format = g4::KvFormat::f16;
     opts.keqv_global_kv = true;
     opts.prefill_backend = g4::PrefillBackend::wmma;
-    opts.prefill_chunk = 512;
+    opts.prefill_chunk = 1024;
     opts.decode_graph = true;
     opts.fast_attention = true;
     opts.sampling.greedy = true;
@@ -864,7 +945,57 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
             "greedy with repeat/presence/frequency penalties MUST be 100% bit-identical to target-only");
     std::cout << "[PASS] real_greedy_penalties_parity (" << mtp_pen.tokens.size() << "/32 exact)\n";
 
-    // 2. >1024-token SWA ring-wrap rollback parity!
+    // 1c. step_burst() max_remaining exact truncation + zero tail-round overshoot + sequential reset parity!
+    {
+        model.set_sampling(pure_greedy);
+        auto run_burst_exact = [&](uint32_t target_len) {
+            model.reset(0);
+            std::vector<uint32_t> out;
+            out.reserve(target_len);
+            uint32_t tok = model.prefill(0, short_prompt);
+            out.push_back(tok);
+            while (out.size() < target_len && !model.is_stop(tok)) {
+                const uint32_t rem = target_len - uint32_t(out.size());
+                const auto st_before = model.mtp_stats();
+                auto burst = model.step_burst(0, tok, rem);
+                const auto st_after = model.mtp_stats();
+                require(!burst.empty() && burst.size() <= rem,
+                        "step_burst must return 1..max_remaining tokens");
+                if (rem == 1u) {
+                    require(st_after.drafted_tokens == st_before.drafted_tokens,
+                            "step_burst(max_remaining=1) must draft 0 tokens (no tail overshoot)");
+                }
+                for (uint32_t t : burst) {
+                    out.push_back(t);
+                    tok = t;
+                    if (model.is_stop(t) || out.size() >= target_len) break;
+                }
+            }
+            return out;
+        };
+
+        // Test exact stop at lengths 1, 2, 3, 17, and 64 (exercising rem==1, rem==2, and sequential resets!).
+        for (uint32_t L : {1u, 2u, 3u, 17u, kGenTokens}) {
+            const auto burst_toks = run_burst_exact(L);
+            const uint32_t expected_len = std::min<uint32_t>(L, uint32_t(base_short.tokens.size()));
+            require(burst_toks.size() == expected_len, "step_burst exact length");
+            for (uint32_t i = 0; i < expected_len; ++i) {
+                require(burst_toks[i] == base_short.tokens[i], "step_burst exact token parity");
+            }
+        }
+        // Verify explicit rem==1 call after a burst also drafts 0 tokens.
+        model.reset(0);
+        uint32_t t0 = model.prefill(0, short_prompt);
+        const auto st_b = model.mtp_stats();
+        auto single = model.step_burst(0, t0, 1u);
+        const auto st_a = model.mtp_stats();
+        require(single.size() == 1 && single[0] == base_short.tokens[1], "step_burst(rem=1) exact token");
+        require(st_a.drafted_tokens == st_b.drafted_tokens, "step_burst(rem=1) drafted 0 tokens");
+        require(model.step_burst(0, single[0], 0u).empty(), "step_burst(rem=0) returns empty");
+        std::cout << "[PASS] real_step_burst_max_remaining_and_reset_parity\n";
+    }
+
+    // 2. >1024-token SWA ring-wrap rollback + N=1024 prefill + L59 tail skip parity!
     model.set_sampling(pure_greedy);
     const auto mtp_long = model.generate(0, long_prompt, kGenTokens);
     require(mtp_long.tokens == base_long.tokens,
@@ -965,6 +1096,116 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
     }
 }
 
+void test_prefill_chunk1024_and_l59_skip_parity(const std::filesystem::path& model_path) {
+    g4::GgufReader model_r(model_path);
+    g4::Tokenizer tok(model_r);
+    std::string long_text;
+    for (int i = 0; i < 120; ++i) {
+        long_text += "Section " + std::to_string(i) +
+                     ": Sliding window attention wraps modulo ring capacity after 1024 tokens. ";
+    }
+    long_text += "\nSummarize the key invariant in one clear paragraph.";
+    const auto long_prompt = encode_chat_u32(tok, long_text);
+    require(long_prompt.size() > 1100, "long prompt spans > 1024 tokens");
+
+    const auto tmp_dump = std::filesystem::temp_directory_path() / "g4_31b_l59_ref_dump";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dump, ec);
+
+    std::vector<float> ref_full_l59_logits(262144, 0.0f);
+    std::vector<uint32_t> ref_full_l59_toks;
+    {
+        g4::ModelOptions ref_opts{};
+        ref_opts.sessions = 1;
+        ref_opts.context = 4096;
+        ref_opts.diagnostic_name = "l59_ref";
+        ref_opts.dump_dir = tmp_dump.string(); // Disables L59 tail skip -> full N-row L59 reference.
+        ref_opts.kv_format = g4::KvFormat::f16;
+        ref_opts.keqv_global_kv = true;
+        ref_opts.prefill_backend = g4::PrefillBackend::wmma;
+        ref_opts.prefill_chunk = 512;
+        ref_opts.decode_graph = false;
+        ref_opts.sampling.greedy = true;
+
+        g4::Model ref_model(model_r, ref_opts);
+        uint32_t t = ref_model.prefill(0, long_prompt, ref_full_l59_logits);
+        ref_full_l59_toks.push_back(t);
+        for (int i = 0; i < 8 && !ref_model.is_stop(t); ++i) {
+            t = ref_model.step(0, t);
+            ref_full_l59_toks.push_back(t);
+        }
+    }
+    std::filesystem::remove_all(tmp_dump, ec);
+
+    std::vector<float> chunk512_logits(262144, 0.0f);
+    std::vector<uint32_t> chunk512_toks;
+    {
+        g4::ModelOptions opts512{};
+        opts512.sessions = 1;
+        opts512.context = 4096;
+        opts512.diagnostic_name = "l59_fast512";
+        opts512.kv_format = g4::KvFormat::f16;
+        opts512.keqv_global_kv = true;
+        opts512.prefill_backend = g4::PrefillBackend::wmma;
+        opts512.prefill_chunk = 512;
+        opts512.decode_graph = true;
+        opts512.sampling.greedy = true;
+
+        g4::Model m512(model_r, opts512);
+        uint32_t t = m512.prefill(0, long_prompt, chunk512_logits);
+        chunk512_toks.push_back(t);
+        for (int i = 0; i < 8 && !m512.is_stop(t); ++i) {
+            t = m512.step(0, t);
+            chunk512_toks.push_back(t);
+        }
+    }
+
+    std::vector<float> fast_logits(262144, 0.0f);
+    std::vector<uint32_t> fast_toks;
+    {
+        g4::ModelOptions fast_opts{};
+        fast_opts.sessions = 1;
+        fast_opts.context = 4096;
+        fast_opts.diagnostic_name = "l59_fast1024";
+        fast_opts.kv_format = g4::KvFormat::f16;
+        fast_opts.keqv_global_kv = true;
+        fast_opts.prefill_backend = g4::PrefillBackend::wmma;
+        fast_opts.prefill_chunk = 1024;
+        fast_opts.decode_graph = true;
+        fast_opts.sampling.greedy = true;
+
+        g4::Model fast_model(model_r, fast_opts);
+        uint32_t t = fast_model.prefill(0, long_prompt, fast_logits);
+        fast_toks.push_back(t);
+        for (int i = 0; i < 8 && !fast_model.is_stop(t); ++i) {
+            t = fast_model.step(0, t);
+            fast_toks.push_back(t);
+        }
+    }
+
+    float max_diff_1024_vs_512 = 0.0f;
+    float max_diff_l59_skip = 0.0f;
+    for (size_t i = 0; i < fast_logits.size(); ++i) {
+        max_diff_1024_vs_512 = std::max(max_diff_1024_vs_512, std::abs(fast_logits[i] - chunk512_logits[i]));
+        max_diff_l59_skip = std::max(max_diff_l59_skip, std::abs(fast_logits[i] - ref_full_l59_logits[i]));
+    }
+    std::cout << "  [N1024 vs N512] prompt=" << long_prompt.size()
+              << " tok, max_raw_logit_diff=" << std::scientific << std::setprecision(3) << max_diff_1024_vs_512
+              << ", tokens=" << fast_toks.size() << "/" << chunk512_toks.size() << "\n";
+    std::cout << "  [L59 tail-skip vs full-L59 FP16-BLAS] max_raw_logit_diff="
+              << std::scientific << std::setprecision(3) << max_diff_l59_skip
+              << ", tokens=" << fast_toks.size() << "/" << ref_full_l59_toks.size() << "\n";
+    require(fast_toks == chunk512_toks,
+            "N=1024 prefill must match N=512 prefill greedy tokens 100%");
+    require(max_diff_1024_vs_512 < 1e-3f,
+            "N=1024 prefill max raw logit diff vs N=512 must be < 1e-3");
+    require(fast_toks == ref_full_l59_toks,
+            "N=1024 + L59 tail skip must match N=512 full-L59 greedy tokens 100%");
+    require(max_diff_l59_skip < 1e-2f,
+            "N=1024 + L59 tail skip max raw logit diff vs FP16-BLAS full-L59 must be < 1e-2");
+    std::cout << "[PASS] test_prefill_chunk1024_and_l59_skip_parity\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1007,6 +1248,7 @@ int main(int argc, char** argv) {
             test_mtp_gguf_validation(mtp_path);
             test_31b_admission_checks(model_path, mtp_path);
             test_real_short_prompt_and_ring_wrap_parity(model_path, mtp_path, run_bench);
+            test_prefill_chunk1024_and_l59_skip_parity(model_path);
             std::cout << "ALL MTP UNIT + REAL 31B INTEGRATION TESTS PASSED\n";
         } else {
             std::cout << "ALL MTP SYNTHETIC UNIT TESTS PASSED "

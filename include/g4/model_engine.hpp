@@ -42,6 +42,10 @@ public:
     virtual bool is_stop(uint32_t token) const noexcept = 0;
 
     virtual uint32_t step(uint32_t session, uint32_t token) = 0;
+    virtual std::vector<uint32_t> step_burst(uint32_t session, uint32_t token, uint32_t max_remaining) {
+        if (max_remaining == 0) return {};
+        return {step(session, token)};
+    }
     virtual std::vector<uint32_t> step_batch(std::span<const DecodeInput> inputs) = 0;
     virtual std::vector<uint32_t> decode_fixed(uint32_t session, uint32_t input_token, uint32_t steps) = 0;
     virtual std::vector<float> batch_logits() const = 0;

@@ -51,7 +51,8 @@ constexpr uint32_t kVocab = 262144;
 constexpr uint32_t kMaxBatch = 8; // Max single-session MTP verify batch (K <= 7 -> B <= 8).
 constexpr uint32_t kMaxSessions = 4;
 constexpr uint32_t kMaxPenaltyTokens = 512;
-constexpr uint32_t kPrefillTileCap = 512;
+constexpr uint32_t kPrefillTileCap = 1024;
+constexpr uint32_t kPrefillAttnMaxQueries = 512;
 constexpr float kRmsEps = 1e-6f;
 constexpr float kSoftcap = 30.0f;
 constexpr double kRopeBaseLocal = 10000.0;
@@ -120,6 +121,27 @@ struct DevBuffer {
     DevBuffer& operator=(const DevBuffer&) = delete;
 };
 
+struct PinnedBuffer {
+    void* p = nullptr;
+    PinnedBuffer() = default;
+    explicit PinnedBuffer(uint64_t n) {
+        if (n) hip_check(hipHostMalloc(&p, n));
+    }
+    ~PinnedBuffer() {
+        if (p) (void)hipHostFree(p);
+    }
+    PinnedBuffer(PinnedBuffer&& o) noexcept : p(std::exchange(o.p, nullptr)) {}
+    PinnedBuffer& operator=(PinnedBuffer&& o) noexcept {
+        if (this != &o) {
+            if (p) (void)hipHostFree(p);
+            p = std::exchange(o.p, nullptr);
+        }
+        return *this;
+    }
+    PinnedBuffer(const PinnedBuffer&) = delete;
+    PinnedBuffer& operator=(const PinnedBuffer&) = delete;
+};
+
 void validate_sampling_options_31b(const SamplingOptions& s) {
     if (!std::isfinite(s.repeat_penalty) || s.repeat_penalty <= 0.f)
         throw std::invalid_argument("repeat_penalty must be finite and > 0");
@@ -173,7 +195,7 @@ struct SamplingDeviceLayout31B {
 
 struct DecodeWorkspaceLayout31B {
     uint64_t x = 0, norm = 0, q = 0, k = 0, v = 0, att = 0, tmp = 0;
-    uint64_t ffn_gate = 0, ffn_up = 0, logit = 0, pending_h = 0;
+    uint64_t ffn_gate = 0, logit = 0, pending_h = 0;
     uint64_t tokens = 0, positions = 0, next = 0, kv_ptrs = 0;
     uint64_t attn_ws = 0, attn_ws_bytes = 0;
     uint64_t total_bytes = 0;
@@ -198,7 +220,6 @@ DecodeWorkspaceLayout31B make_decode_layout_31b(const ModelOptions& o) {
     L.att = take(f32_rows(uint64_t(kQH) * kGlobalDim)); // 16384
     L.tmp = take(f32_rows(kH));
     L.ffn_gate = take(f32_rows(kFfn));
-    L.ffn_up = take(f32_rows(kFfn));
     L.logit = take(f32_rows(kVocab));
     L.pending_h = take(f32_rows(kH, o.sessions));
     L.tokens = take(uint64_t(kMaxBatch) * sizeof(uint32_t));
@@ -249,14 +270,17 @@ inline uint32_t prefill_tile_rows_31b(const ModelOptions& o) noexcept {
 
 struct PrefillLaneLayout31B {
     uint32_t row_capacity = 0;
+    uint32_t attn_max_queries = 0;
     // Persistent across layer phases.
     uint64_t x = 0, norm = 0, tokens = 0, status = 0;
     // Phase-aliased transient activations.
     uint64_t phase_base = 0;
-    // Phase 1: QKV + staged local K/V + attention output.
+    // Phase 1: QKV + staged local K/V + attention output ((k, v) aliased with att).
     uint64_t q = 0, k = 0, v = 0, att = 0, stage_k = 0, stage_v = 0;
-    // Phase 2: Post-attn norm + Dense GeGLU FFN.
-    uint64_t tmp = 0, gate = 0, up = 0;
+    // Phase 2: Post-attn norm + Dense GeGLU FFN (fused WMMA needs no separate up buffer;
+    // optional Q4Blas31B fallback aliases trailing Phase-1 space at up_alias).
+    uint64_t tmp = 0, gate = 0, up_alias = 0;
+    uint32_t up_alias_rows = 0;
     // Disjoint shared scratch for Q4Blas31B / BlasLocalAttn31B / BlasGlobalAttn31B.
     uint64_t shared_ws = 0, shared_ws_bytes = 0;
     uint64_t total_bytes = 0;
@@ -267,6 +291,7 @@ PrefillLaneLayout31B make_prefill_layout_31b(const ModelOptions& o) {
     const uint32_t rows = prefill_tile_rows_31b(o);
     if (rows == 0) return L;
     L.row_capacity = rows;
+    L.attn_max_queries = std::min<uint32_t>(rows, kPrefillAttnMaxQueries);
     uint64_t off = 0;
     auto take = [&](uint64_t bytes) {
         const uint64_t p = off;
@@ -281,7 +306,9 @@ PrefillLaneLayout31B make_prefill_layout_31b(const ModelOptions& o) {
     L.status = take(sizeof(uint32_t));
     L.phase_base = off;
 
-    // Phase 1: Q[rows, 16384], K[rows, 4096], V[rows, 4096], ATT[rows, 16384], stage_k, stage_v.
+    // Phase 1: Q[rows, 16384], then aliased (K[rows, 4096]+V[rows, 4096]) vs ATT[rows, 16384]
+    // (K/V are dead after kvstore before attention writes ATT; ATT sits after Q so it stays
+    // strictly disjoint from Phase-2 tmp during attn_output), plus stage_k and stage_v.
     uint64_t p1 = L.phase_base;
     auto take_p1 = [&](uint64_t bytes) {
         const uint64_t p = p1;
@@ -289,13 +316,17 @@ PrefillLaneLayout31B make_prefill_layout_31b(const ModelOptions& o) {
         return p;
     };
     L.q = take_p1(sz(uint64_t(kQH) * kGlobalDim));
-    L.k = take_p1(sz(uint64_t(kLocalKvh) * kLocalDim));
-    L.v = take_p1(sz(uint64_t(kLocalKvh) * kLocalDim));
-    L.att = take_p1(sz(uint64_t(kQH) * kGlobalDim));
+    const uint64_t kv_or_att_base = p1;
+    L.k = kv_or_att_base;
+    L.v = plus64(L.k, aligned256(sz(uint64_t(kLocalKvh) * kLocalDim)));
+    const uint64_t kv_end = plus64(L.v, aligned256(sz(uint64_t(kLocalKvh) * kLocalDim)));
+    L.att = kv_or_att_base;
+    const uint64_t att_end = plus64(L.att, aligned256(sz(uint64_t(kQH) * kGlobalDim)));
+    p1 = std::max(kv_end, att_end);
     L.stage_k = take_p1(times64(uint64_t(rows), kv_token_bytes(o.effective_kv_k_format(), kLocalKvh, kLocalDim)));
     L.stage_v = take_p1(times64(uint64_t(rows), kv_token_bytes(o.effective_kv_v_format(), kLocalKvh, kLocalDim)));
 
-    // Phase 2: tmp[rows, 5376], gate[rows, 21504], up[rows, 21504].
+    // Phase 2: tmp[rows, 5376], gate[rows, 21504] (no separate up allocation).
     uint64_t p2 = L.phase_base;
     auto take_p2 = [&](uint64_t bytes) {
         const uint64_t p = p2;
@@ -304,11 +335,15 @@ PrefillLaneLayout31B make_prefill_layout_31b(const ModelOptions& o) {
     };
     L.tmp = take_p2(sz(kH));
     L.gate = take_p2(sz(kFfn));
-    L.up = take_p2(sz(kFfn));
 
     off = std::max(p1, p2);
-    const size_t local_attn_b = gpu::BlasLocalAttn31B::workspace_bytes(int(rows), 1024);
-    const size_t global_attn_b = gpu::BlasGlobalAttn31B::workspace_bytes(int(rows), 1024);
+    L.up_alias = p2;
+    const uint64_t spare_p2_bytes = (off > p2) ? (off - p2) : 0ull;
+    L.up_alias_rows = uint32_t(std::min<uint64_t>(rows, spare_p2_bytes / (uint64_t(kFfn) * 4ull)));
+
+    // Keep BlasLocalAttn31B & BlasGlobalAttn31B subtiled at <= 512 queries so shared_ws never doubles.
+    const size_t local_attn_b = gpu::BlasLocalAttn31B::workspace_bytes(int(L.attn_max_queries), 1024);
+    const size_t global_attn_b = gpu::BlasGlobalAttn31B::workspace_bytes(int(L.attn_max_queries), 1024);
     L.shared_ws_bytes = aligned256(std::max({uint64_t(gpu::Q4Blas31B::workspace_bytes),
                                              uint64_t(local_attn_b),
                                              uint64_t(global_attn_b)}));
@@ -550,7 +585,6 @@ public:
         d_att_ = df(dec_layout_.att);
         d_tmp_ = df(dec_layout_.tmp);
         d_ffn_gate_ = df(dec_layout_.ffn_gate);
-        d_ffn_up_ = df(dec_layout_.ffn_up);
         d_logit_ = df(dec_layout_.logit);
         d_pending_h_ = df(dec_layout_.pending_h);
         d_tokens_ = reinterpret_cast<uint32_t*>(d_base + dec_layout_.tokens);
@@ -600,6 +634,43 @@ public:
         device_pen_pp_ = reinterpret_cast<float*>(sb + so); so += sl.penalty;
         device_pen_fp_ = reinterpret_cast<float*>(sb + so);
 
+        // 4b. Allocate pinned host staging slab for zero-stall H2D/D2H transfers.
+        {
+            uint64_t hoff = 0;
+            auto htake = [&](uint64_t bytes) {
+                const uint64_t p = hoff;
+                hoff = plus64(hoff, aligned256(bytes));
+                return p;
+            };
+            const uint64_t o_tok = htake(uint64_t(kMaxBatch) * sizeof(uint32_t));
+            const uint64_t o_pos = htake(uint64_t(kMaxBatch) * sizeof(uint32_t));
+            const uint64_t o_chosen = htake(uint64_t(kMaxBatch) * sizeof(int32_t));
+            const uint64_t o_status = htake(sizeof(uint32_t));
+            const uint64_t o_pf_pos = htake(sizeof(uint32_t));
+            const uint64_t o_scfg = htake(uint64_t(kMaxBatch) * sizeof(gpu::SampleConfig));
+            const uint64_t o_pids = htake(uint64_t(kMaxBatch) * kMaxPenaltyTokens * sizeof(uint32_t));
+            const uint64_t o_pcnt = htake(uint64_t(kMaxBatch) * kMaxPenaltyTokens * sizeof(uint32_t));
+            const uint64_t o_plen = htake(uint64_t(kMaxBatch) * sizeof(uint32_t));
+            const uint64_t o_prp = htake(uint64_t(kMaxBatch) * sizeof(float));
+            const uint64_t o_ppp = htake(uint64_t(kMaxBatch) * sizeof(float));
+            const uint64_t o_pfp = htake(uint64_t(kMaxBatch) * sizeof(float));
+            pinned_host_work_ = PinnedBuffer(hoff);
+            auto* hb = static_cast<unsigned char*>(pinned_host_work_.p);
+            std::memset(hb, 0, size_t(hoff));
+            h_tokens_ = reinterpret_cast<uint32_t*>(hb + o_tok);
+            h_positions_ = reinterpret_cast<uint32_t*>(hb + o_pos);
+            h_chosen_ = reinterpret_cast<int32_t*>(hb + o_chosen);
+            h_status_ = reinterpret_cast<uint32_t*>(hb + o_status);
+            h_prefill_last_pos_ = reinterpret_cast<uint32_t*>(hb + o_pf_pos);
+            h_sample_cfgs_ = reinterpret_cast<gpu::SampleConfig*>(hb + o_scfg);
+            h_pen_ids_ = reinterpret_cast<uint32_t*>(hb + o_pids);
+            h_pen_counts_ = reinterpret_cast<uint32_t*>(hb + o_pcnt);
+            h_pen_lens_ = reinterpret_cast<uint32_t*>(hb + o_plen);
+            h_pen_rp_ = reinterpret_cast<float*>(hb + o_prp);
+            h_pen_pp_ = reinterpret_cast<float*>(hb + o_ppp);
+            h_pen_fp_ = reinterpret_cast<float*>(hb + o_pfp);
+        }
+
         // 5. Allocate chunked prefill lane + Q4Blas31B + BlasLocalAttn31B + BlasGlobalAttn31B.
         has_wmma_arch_ = gpu::m31b::is_gfx11_device() || gpu::m31b::is_gfx12_device();
         prefill_fast_fp16_ = (options_.prefill_passes == 1) ||
@@ -627,7 +698,8 @@ public:
             pf_stage_v_ = pb + pf_layout_.stage_v;
             pf_tmp_ = pf(pf_layout_.tmp);
             pf_gate_ = pf(pf_layout_.gate);
-            pf_up_ = pf(pf_layout_.up);
+            pf_up_alias_ = pf_layout_.up_alias_rows > 0 ? pf(pf_layout_.up_alias) : nullptr;
+            pf_up_alias_rows_ = pf_layout_.up_alias_rows;
             void* shared_ws = pb + pf_layout_.shared_ws;
             const size_t shared_ws_b = size_t(pf_layout_.shared_ws_bytes);
 
@@ -635,9 +707,9 @@ public:
                                                      nullptr, false);
             blas_->set_fast_mode(prefill_fast_fp16_);
             blas_local_attn_ = std::make_unique<gpu::BlasLocalAttn31B>(
-                int(pf_layout_.row_capacity), 1024, shared_ws, shared_ws_b, blas_->lt_handle());
+                int(pf_layout_.attn_max_queries), 1024, shared_ws, shared_ws_b, blas_->lt_handle());
             blas_global_attn_ = std::make_unique<gpu::BlasGlobalAttn31B>(
-                int(pf_layout_.row_capacity), 1024, shared_ws, shared_ws_b, blas_->lt_handle());
+                int(pf_layout_.attn_max_queries), 1024, shared_ws, shared_ws_b, blas_->lt_handle());
         }
 
         // 6. Preallocate multimodal atomic staging arena when vision_max_tokens exceeds direct tile.
@@ -842,6 +914,50 @@ public:
         return step_target_single(session, token);
     }
 
+    std::vector<uint32_t> step_burst(uint32_t session, uint32_t token, uint32_t max_remaining) override {
+        require_healthy();
+        if (session >= positions_.size()) throw std::out_of_range("session ID");
+        if (failed_sessions_[session]) throw std::logic_error("session execution failed; reset required");
+        if (max_remaining == 0) return {};
+
+        if (mtp_queue_[session].active) {
+            auto& q = mtp_queue_[session];
+            if (token == q.expected_input && q.cursor < q.tokens.size()) {
+                std::vector<uint32_t> out;
+                const size_t avail = q.tokens.size() - q.cursor;
+                const size_t take = std::min<size_t>(avail, size_t(max_remaining));
+                out.reserve(take);
+                for (size_t i = 0; i < take; ++i) {
+                    const uint32_t t = q.tokens[q.cursor++];
+                    q.logical_pos += 1u;
+                    out.push_back(t);
+                    if (is_stop(t)) break;
+                }
+                if (q.cursor >= q.tokens.size()) {
+                    q.clear();
+                } else {
+                    q.expected_input = out.back();
+                }
+                return out;
+            }
+            flush_mtp_lookahead(session);
+        }
+
+        if (mtp_ && options_.dump_dir.empty()) {
+            const uint32_t pos0 = positions_[session];
+            validate_request(options_.context - pos0, std::span<const uint32_t>(&token, 1), 0);
+            const uint32_t rem = std::min<uint32_t>(options_.context - pos0, max_remaining);
+            if (rem >= 2u && pending_h_valid_[session]) {
+                auto emitted = mtp_->speculative_step(session, token, rem);
+                if (emitted.empty()) {
+                    throw std::runtime_error("MTP speculative_step returned empty token list");
+                }
+                return emitted;
+            }
+        }
+        return {step_target_single(session, token)};
+    }
+
     std::vector<uint32_t> step_batch(std::span<const DecodeInput> inputs) override {
         require_healthy();
         if (inputs.empty() || inputs.size() > options_.sessions) {
@@ -875,8 +991,10 @@ public:
         std::vector<uint32_t> result(steps);
         const uint32_t one_session = session;
         (void)prepare_sampling_rows(std::span<const uint32_t>(&one_session, 1));
-        hip_check(hipMemcpyAsync(d_tokens_, &token, sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
-        hip_check(hipMemcpyAsync(d_positions_, &start, sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
+        h_tokens_[0] = token;
+        h_positions_[0] = start;
+        hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
+        hip_check(hipMemcpyAsync(d_positions_, h_positions_, sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
         valid_logits_ = false;
         batch_rows_ = 0;
         pending_h_valid_[session] = false;
@@ -1080,10 +1198,15 @@ public:
                 }
             }
 
-            int32_t chosen = -1;
-            hip_check(hipMemcpyAsync(&chosen, d_next_, sizeof(chosen), hipMemcpyDeviceToHost, stream_));
+            *h_chosen_ = -1;
+            *h_status_ = 0u;
+            hip_check(hipMemcpyAsync(h_chosen_, d_next_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
+            if (pf_status_) {
+                hip_check(hipMemcpyAsync(h_status_, pf_status_, sizeof(uint32_t), hipMemcpyDeviceToHost, stream_));
+            }
             hip_check(hipStreamSynchronize(stream_));
-            check_prefill_status();
+            check_prefill_status_host(*h_status_);
+            const int32_t chosen = *h_chosen_;
             if (chosen < 0 || chosen >= int32_t(kVocab)) throw std::runtime_error("nonfinite model logits");
             const uint32_t np = start + uint32_t(tokens.size());
             positions_[session] = np;
@@ -1115,9 +1238,10 @@ public:
             hip_check(hipMemcpyAsync(d_logit_, raw_logits.data(), raw_logits.size_bytes(),
                                      hipMemcpyHostToDevice, stream_));
             select_logits(1, nullptr, pos - 1u);
-            int32_t chosen = -1;
-            hip_check(hipMemcpyAsync(&chosen, d_next_, sizeof(chosen), hipMemcpyDeviceToHost, stream_));
+            *h_chosen_ = -1;
+            hip_check(hipMemcpyAsync(h_chosen_, d_next_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
             hip_check(hipStreamSynchronize(stream_));
+            const int32_t chosen = *h_chosen_;
             if (chosen < 0 || chosen >= int32_t(kVocab)) throw std::runtime_error("nonfinite model logits");
             return uint32_t(chosen);
         } catch (...) {
@@ -1385,15 +1509,15 @@ public:
         ensure_global_pages_batch(std::span(&page_req, 1));
 
         for (uint32_t i = 0; i < B; ++i) {
-            host_verify_tokens_[i] = tokens[i];
-            host_verify_positions_[i] = pos0 + i;
+            h_tokens_[i] = tokens[i];
+            h_positions_[i] = pos0 + i;
         }
         valid_logits_ = false;
         batch_rows_ = 0;
         try {
-            hip_check(hipMemcpyAsync(d_tokens_, host_verify_tokens_.data(), B * sizeof(uint32_t),
+            hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
-            hip_check(hipMemcpyAsync(d_positions_, host_verify_positions_.data(), B * sizeof(uint32_t),
+            hip_check(hipMemcpyAsync(d_positions_, h_positions_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
 
             const bool use_wmma = use_verify_wmma_ && (B >= 2u);
@@ -1470,8 +1594,8 @@ public:
                 throw std::invalid_argument("step_verify_tree position out of range");
             }
             if (batch.positions[i] > max_pos) max_pos = batch.positions[i];
-            host_verify_tokens_[i] = batch.tokens[i];
-            host_verify_positions_[i] = batch.positions[i];
+            h_tokens_[i] = batch.tokens[i];
+            h_positions_[i] = batch.positions[i];
         }
         const uint32_t needed_slots = std::max(pos0 + B, max_pos + 1u);
         const std::pair<uint32_t, uint32_t> page_req{session, needed_slots};
@@ -1480,9 +1604,9 @@ public:
         valid_logits_ = false;
         batch_rows_ = 0;
         try {
-            hip_check(hipMemcpyAsync(d_tokens_, host_verify_tokens_.data(), B * sizeof(uint32_t),
+            hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
-            hip_check(hipMemcpyAsync(d_positions_, host_verify_positions_.data(), B * sizeof(uint32_t),
+            hip_check(hipMemcpyAsync(d_positions_, h_positions_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
 
             const bool use_wmma = use_verify_wmma_ && (B >= 2u);
@@ -1752,19 +1876,19 @@ private:
         for (size_t row = 0; row < nrows; ++row) {
             const auto& so = session_sampling_[row_sessions[row]];
             const bool has_pen = so.has_penalties() && !session_recent_tokens_[row_sessions[row]].empty();
-            host_sample_cfgs_[row] = {so.is_greedy() ? 0.f : so.temperature,
-                                      so.top_k, so.top_p, so.min_p,
-                                      has_pen ? 0.f : kSoftcap, so.seed};
-            host_pen_rp_[row] = so.repeat_penalty;
-            host_pen_pp_[row] = so.presence_penalty;
-            host_pen_fp_[row] = so.frequency_penalty;
+            h_sample_cfgs_[row] = {so.is_greedy() ? 0.f : so.temperature,
+                                   so.top_k, so.top_p, so.min_p,
+                                   has_pen ? 0.f : kSoftcap, so.seed};
+            h_pen_rp_[row] = so.repeat_penalty;
+            h_pen_pp_[row] = so.presence_penalty;
+            h_pen_fp_[row] = so.frequency_penalty;
             uint32_t n_unique = 0;
             if (has_pen) {
                 const auto& rec = session_recent_tokens_[row_sessions[row]];
                 const size_t win = so.repeat_last_n > 0 ? std::min<size_t>(rec.size(), so.repeat_last_n) : rec.size();
                 const size_t start = rec.size() - win;
-                auto* dst_ids = host_pen_ids_.data() + row * kMaxPenaltyTokens;
-                auto* dst_cnt = host_pen_counts_.data() + row * kMaxPenaltyTokens;
+                auto* dst_ids = h_pen_ids_ + row * kMaxPenaltyTokens;
+                auto* dst_cnt = h_pen_counts_ + row * kMaxPenaltyTokens;
                 std::unordered_map<uint32_t, uint32_t> counts;
                 counts.reserve(std::min<size_t>(win, kMaxPenaltyTokens));
                 for (size_t i = start; i < rec.size(); ++i) ++counts[rec[i]];
@@ -1776,25 +1900,25 @@ private:
                 }
                 if (n_unique > 0) any_pen = true;
             }
-            host_pen_lens_[row] = n_unique;
-            if (n_unique == 0) host_sample_cfgs_[row].softcap = kSoftcap;
+            h_pen_lens_[row] = n_unique;
+            if (n_unique == 0) h_sample_cfgs_[row].softcap = kSoftcap;
         }
-        hip_check(hipMemcpyAsync(device_sample_cfgs_, host_sample_cfgs_.data(),
+        hip_check(hipMemcpyAsync(device_sample_cfgs_, h_sample_cfgs_,
                                  nrows * sizeof(gpu::SampleConfig), hipMemcpyHostToDevice, stream_));
-        hip_check(hipMemcpyAsync(device_pen_lens_, host_pen_lens_.data(),
+        hip_check(hipMemcpyAsync(device_pen_lens_, h_pen_lens_,
                                  nrows * sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
         if (any_pen) {
-            hip_check(hipMemcpyAsync(device_pen_ids_, host_pen_ids_.data(),
+            hip_check(hipMemcpyAsync(device_pen_ids_, h_pen_ids_,
                                      nrows * kMaxPenaltyTokens * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
-            hip_check(hipMemcpyAsync(device_pen_counts_, host_pen_counts_.data(),
+            hip_check(hipMemcpyAsync(device_pen_counts_, h_pen_counts_,
                                      nrows * kMaxPenaltyTokens * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
-            hip_check(hipMemcpyAsync(device_pen_rp_, host_pen_rp_.data(),
+            hip_check(hipMemcpyAsync(device_pen_rp_, h_pen_rp_,
                                      nrows * sizeof(float), hipMemcpyHostToDevice, stream_));
-            hip_check(hipMemcpyAsync(device_pen_pp_, host_pen_pp_.data(),
+            hip_check(hipMemcpyAsync(device_pen_pp_, h_pen_pp_,
                                      nrows * sizeof(float), hipMemcpyHostToDevice, stream_));
-            hip_check(hipMemcpyAsync(device_pen_fp_, host_pen_fp_.data(),
+            hip_check(hipMemcpyAsync(device_pen_fp_, h_pen_fp_,
                                      nrows * sizeof(float), hipMemcpyHostToDevice, stream_));
         }
         return true;
@@ -1842,10 +1966,8 @@ private:
         if (!file) throw std::runtime_error("failed diagnostic tensor dump");
     }
 
-    void check_prefill_status() {
+    void check_prefill_status_host(uint32_t status) {
         if (!pf_status_) return;
-        uint32_t status = 0;
-        hip_check(hipMemcpy(&status, pf_status_, sizeof(uint32_t), hipMemcpyDeviceToHost));
         // Bit 2: nonfinite activation/weight; Bit 4: FP16 activation overflow.
         // Bit 8 flags expected 1-ULP FP16 rounding of Q4_0 scale*nibble weights.
         if (status & ~8u) {
@@ -1862,6 +1984,10 @@ private:
         const int B = int(inputs.size());
         const bool multi_sess = (B > 1);
         const uint32_t s0 = inputs[0].session;
+        const gpu::m31b::Verify31BOptions vopts{
+            verify_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
+                              : gpu::m31b::WmmaPrecision31B::two_pass,
+            nullptr};
 
         gpu::embed_lookup_scaled_31b(embedding_, d_tokens_, d_x_, B, int(kVocab), int(kH),
                                      std::sqrt(float(kH)), stream_);
@@ -1898,7 +2024,6 @@ private:
                 qkv.rows_q = q_cols;
                 qkv.rows_k = kv_cols;
                 qkv.rows_v = full ? 0 : kv_cols;
-                const gpu::m31b::Verify31BOptions vopts{gpu::m31b::WmmaPrecision31B::two_pass, nullptr};
                 gpu::m31b::q4_verify_qkv_31b(qkv, d_norm_, int(kH), B, vopts, stream_);
             } else if (!full) {
                 const gpu::Q4Proj31B projs[3] = {
@@ -1989,7 +2114,6 @@ private:
             if (B == 1) {
                 gpu::m31b::q4_gemv_b1_31b(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols, stream_);
             } else if (use_verify_wmma_) {
-                const gpu::m31b::Verify31BOptions vopts{gpu::m31b::WmmaPrecision31B::two_pass, nullptr};
                 gpu::m31b::q4_verify_gemm_31b(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols, B, vopts, stream_);
             } else {
                 gpu::q4_matvec_batch_31b(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols, B, stream_);
@@ -2001,7 +2125,6 @@ private:
                                                  int(kFfn), int(kH), stream_);
                 gpu::m31b::q4_gemv_b1_31b(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn), stream_);
             } else if (use_verify_wmma_) {
-                const gpu::m31b::Verify31BOptions vopts{gpu::m31b::WmmaPrecision31B::two_pass, nullptr};
                 gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
                                                      int(kFfn), int(kH), B, vopts, stream_);
                 gpu::m31b::q4_verify_gemm_31b(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn), B, vopts, stream_);
@@ -2019,7 +2142,6 @@ private:
             if (B == 1) {
                 gpu::m31b::q4_gemv_b1_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), stream_);
             } else if (use_verify_wmma_) {
-                const gpu::m31b::Verify31BOptions vopts{gpu::m31b::WmmaPrecision31B::two_pass, nullptr};
                 gpu::m31b::q4_verify_gemm_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), B, vopts, stream_);
             } else {
                 gpu::q4_matvec_batch_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), B, stream_);
@@ -2252,30 +2374,31 @@ private:
         ensure_global_pages_batch(std::span(page_reqs).first(inputs.size()));
 
         std::vector<uint32_t> result(inputs.size());
-        std::array<int32_t, kMaxSessions> chosen{};
         valid_logits_ = false;
         batch_rows_ = 0;
         for (size_t row = 0; row < inputs.size(); ++row) {
+            h_tokens_[row] = tokens[row];
+            h_positions_[row] = starts[row];
             record_recent_tokens(inputs[row].session, std::span<const uint32_t>(&inputs[row].token, 1));
         }
         try {
             (void)prepare_sampling_rows(std::span(row_sessions).first(inputs.size()));
-            hip_check(hipMemcpyAsync(d_tokens_, tokens.data(), inputs.size() * sizeof(uint32_t),
+            hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, inputs.size() * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
-            hip_check(hipMemcpyAsync(d_positions_, starts.data(), inputs.size() * sizeof(uint32_t),
+            hip_check(hipMemcpyAsync(d_positions_, h_positions_, inputs.size() * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
             run_decode_graph_or_eager(inputs);
             for (size_t row = 0; row < inputs.size(); ++row) {
                 save_pending_hidden_from_row(inputs[row].session, d_norm_ + row * kH);
             }
-            hip_check(hipMemcpyAsync(chosen.data(), d_next_, inputs.size() * sizeof(int32_t),
+            hip_check(hipMemcpyAsync(h_chosen_, d_next_, inputs.size() * sizeof(int32_t),
                                      hipMemcpyDeviceToHost, stream_));
             hip_check(hipStreamSynchronize(stream_));
             for (size_t row = 0; row < inputs.size(); ++row) {
-                if (chosen[row] < 0 || chosen[row] >= int32_t(kVocab)) {
+                if (h_chosen_[row] < 0 || h_chosen_[row] >= int32_t(kVocab)) {
                     throw std::runtime_error("nonfinite model logits");
                 }
-                result[row] = uint32_t(chosen[row]);
+                result[row] = uint32_t(h_chosen_[row]);
             }
             for (size_t row = 0; row < inputs.size(); ++row) {
                 const uint32_t np = starts[row] + 1u;
@@ -2306,7 +2429,108 @@ private:
         }
     }
 
-    // Runs one chunked prefill tile (1 <= N <= pf_layout_.row_capacity <= 512), with optional
+    void enqueue_local_attn_subtiled(gpu::BlasLocalAttn31B* attn,
+                                     const float* q, const void* cache_k, const void* cache_v,
+                                     float* out, const gpu::PrefillAttn31BParams& base_pap) {
+        const size_t q_stride = size_t(base_pap.query_heads) * size_t(base_pap.head_dim);
+        const int max_q = int(kPrefillAttnMaxQueries);
+        for (int n0 = 0; n0 < base_pap.N; n0 += max_q) {
+            const int n_cur = std::min(max_q, base_pap.N - n0);
+            gpu::PrefillAttn31BParams sub = base_pap;
+            sub.start_position = base_pap.start_position + uint32_t(n0);
+            sub.N = n_cur;
+            sub.kv_begin = std::max(base_pap.kv_begin, local_attention_begin_31b(sub.start_position));
+            attn->enqueue(q + size_t(n0) * q_stride, cache_k, cache_v,
+                          out + size_t(n0) * q_stride, sub, stream_);
+        }
+    }
+
+    void enqueue_global_attn_subtiled(gpu::BlasGlobalAttn31B* attn,
+                                      const float* q, const void* cache_s,
+                                      const float* w_k_norm, const float* rope_freqs,
+                                      float* out, const gpu::PrefillAttn31BParams& base_pap,
+                                      const void* cache_v_dual) {
+        const size_t q_stride = size_t(base_pap.query_heads) * size_t(base_pap.head_dim);
+        const int max_q = int(kPrefillAttnMaxQueries);
+        for (int n0 = 0; n0 < base_pap.N; n0 += max_q) {
+            const int n_cur = std::min(max_q, base_pap.N - n0);
+            gpu::PrefillAttn31BParams sub = base_pap;
+            sub.start_position = base_pap.start_position + uint32_t(n0);
+            sub.N = n_cur;
+            attn->enqueue(q + size_t(n0) * q_stride, cache_s, w_k_norm, rope_freqs,
+                          out + size_t(n0) * q_stride, sub, stream_, cache_v_dual);
+        }
+    }
+
+    void run_q4blas_gate_up_gelu_fallback(const LayerWeights31B& lw,
+                                          const float* in_x, float* out_gate, int rows) {
+        if (pf_up_alias_ && pf_up_alias_rows_ > 0u) {
+            const int step = int(pf_up_alias_rows_);
+            for (int r0 = 0; r0 < rows; r0 += step) {
+                const int rc = std::min(step, rows - r0);
+                const float* x_sub = in_x + size_t(r0) * kH;
+                float* g_sub = out_gate + size_t(r0) * kFfn;
+                blas_->enqueue(lw.ffn_gate, x_sub, g_sub, size_t(rc), size_t(kFfn), size_t(kH), pf_status_, stream_);
+                blas_->enqueue(lw.ffn_up, x_sub, pf_up_alias_, size_t(rc), size_t(kFfn), size_t(kH), pf_status_, stream_);
+                gpu::gelu_gate_31b(g_sub, pf_up_alias_, g_sub, size_t(rc) * kFfn, stream_);
+            }
+        } else {
+            gpu::q4_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, in_x, out_gate, int(kFfn), int(kH), rows, stream_);
+        }
+    }
+
+    // Runs layer 59 (last global layer) for the single final token row (B = 1) after all N
+    // rows' K have already been written into kv_[session][59]. Writes post-output_norm hidden
+    // state directly into d_norm_.
+    void run_l59_final_row_b1(uint32_t session, uint32_t last_pos,
+                              const float* norm_last, const float* x_last,
+                              void* base_k, void* base_v) {
+        const auto& lw = layers_[kLayers - 1u];
+        constexpr int dim = int(kGlobalDim);
+        constexpr int kvh = int(kGlobalKvh);
+        constexpr int q_cols = int(kQH) * dim;
+
+        *h_prefill_last_pos_ = last_pos;
+        hip_check(hipMemcpyAsync(d_positions_, h_prefill_last_pos_, sizeof(uint32_t),
+                                 hipMemcpyHostToDevice, stream_));
+
+        gpu::m31b::q4_gemv_b1_31b(lw.attn_q, norm_last, d_q_, q_cols, int(kH), stream_);
+        gpu::q_norm_rope_mtp_31b(d_q_, lw.attn_q_norm, rope_freqs_, d_positions_,
+                                 1, int(kQH), dim, kRmsEps, kRopeBaseGlobal, stream_);
+
+        gpu::Attn31BParams ap{};
+        ap.batch = 1;
+        ap.query_heads = int(kQH);
+        ap.kv_heads = kvh;
+        ap.head_dim = dim;
+        ap.capacity = use_paged_kv_ ? global_pool_tokens_ : options_.context;
+        ap.position_upper_bound = last_pos + 1u;
+        ap.window = 0u;
+        ap.ring = false;
+        ap.separate_caches = false;
+        ap.exclusive_kv_end = false;
+        ap.keqv = keqv_;
+        ap.rope_base = kRopeBaseGlobal;
+        if (use_paged_kv_) {
+            ap.page_table = d_page_table_;
+            ap.page_table_stride = max_logical_pages_;
+            ap.sessions[0] = session;
+        }
+        gpu::decode_attn_global_keqv_31b(d_q_, base_k, lw.attn_k_norm, kv_k_fmt_,
+                                         d_positions_, d_att_, d_attn_ws_, d_attn_ws_bytes_,
+                                         ap, stream_, base_v, kv_v_fmt_);
+
+        gpu::m31b::q4_gemv_b1_31b(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols, stream_);
+        gpu::post_attn_norm_dense_31b(d_tmp_, lw.post_attn_norm, x_last, lw.ffn_norm,
+                                      d_x_, d_tmp_, 1, int(kH), kRmsEps, stream_);
+        gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
+                                         int(kFfn), int(kH), stream_);
+        gpu::m31b::q4_gemv_b1_31b(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn), stream_);
+        gpu::ffn_finish_dense_31b(d_tmp_, lw.post_ffw_norm, d_x_, lw.layer_output_scale,
+                                  output_norm_, d_x_, d_norm_, 1, int(kH), kRmsEps, stream_);
+    }
+
+    // Runs one chunked prefill tile (1 <= N <= pf_layout_.row_capacity <= 1024), with optional
     // intra-image bidirectional spans. Stages local KV into pf_stage_k_/pf_stage_v_ so the
     // permanent local ring stays at 1056 slots without any live-history overwrite!
     void run_chunked_prefill_tile(uint32_t session, uint32_t abs_start,
@@ -2348,6 +2572,7 @@ private:
             }
         };
 
+        bool last_row_in_d_norm = false;
         for (uint32_t l = 0; l < kLayers; ++l) {
             const auto& lw = layers_[l];
             const bool full = is_global_layer(l);
@@ -2356,14 +2581,55 @@ private:
             const int q_cols = int(kQH) * dim;
             const int kv_cols = kvh * dim;
 
+            void* base_k = kv_[session][l].first;
+            void* base_v = kv_[session][l].second;
+
+            // [P4] L59 prefill tail skip (gated on dump_dir.empty()):
+            // Non-final chunks only populate kv_[session][59] (needed by future chunks & MTP).
+            // Final chunk populates kv_[session][59] for all N rows, then runs Q/Attn/O/FFN
+            // ONLY on the final row N-1 (B=1).
+            if (l + 1u == kLayers && options_.dump_dir.empty()) {
+                pf_gemm(lw.attn_k, pf_norm_, pf_k_, kv_cols, int(kH));
+                gpu::KvStore31BParams kp{};
+                kp.batch = N;
+                kp.query_heads = 0;
+                kp.kv_heads = kvh;
+                kp.head_dim = dim;
+                kp.capacity = use_paged_kv_ ? global_pool_tokens_ : options_.context;
+                kp.start_position = abs_start;
+                kp.ring = false;
+                kp.stage_write = false;
+                kp.separate_caches = false;
+                kp.keqv = keqv_;
+                kp.k_fmt = kv_k_fmt_;
+                kp.v_fmt = kv_v_fmt_;
+                kp.eps = kRmsEps;
+                kp.rope_base = kRopeBaseGlobal;
+                if (use_paged_kv_) {
+                    kp.page_table = d_page_table_;
+                    kp.page_table_stride = max_logical_pages_;
+                    kp.sessions[0] = session;
+                }
+                gpu::qkv_norm_rope_kvstore_global_keqv_31b(nullptr, pf_k_,
+                                                           lw.attn_q_norm, lw.attn_k_norm,
+                                                           rope_freqs_, base_k, base_v,
+                                                           nullptr, kp, stream_);
+                if (!compute_logits) {
+                    break;
+                }
+                const float* norm_last = pf_norm_ + size_t(N - 1) * kH;
+                const float* x_last = pf_x_ + size_t(N - 1) * kH;
+                const uint32_t last_pos = abs_start + uint32_t(N - 1);
+                run_l59_final_row_b1(session, last_pos, norm_last, x_last, base_k, base_v);
+                last_row_in_d_norm = true;
+                break;
+            }
+
             pf_gemm(lw.attn_q, pf_norm_, pf_q_, q_cols, int(kH));
             pf_gemm(lw.attn_k, pf_norm_, pf_k_, kv_cols, int(kH));
             if (!full) {
                 pf_gemm(lw.attn_v, pf_norm_, pf_v_, kv_cols, int(kH));
             }
-
-            void* base_k = kv_[session][l].first;
-            void* base_v = kv_[session][l].second;
 
             gpu::KvStore31BParams kp{};
             kp.batch = N;
@@ -2412,7 +2678,7 @@ private:
                     const uint32_t s_abs = abs_start + (spans[si].token_offset - spans_base_offset);
                     pap.bidir_spans[si] = {s_abs, s_abs + spans[si].token_count};
                 }
-                blas_local_attn_->enqueue(pf_q_, base_k, base_v, pf_att_, pap, stream_);
+                enqueue_local_attn_subtiled(blas_local_attn_.get(), pf_q_, base_k, base_v, pf_att_, pap);
                 gpu::kv_commit_staged_to_cache(pf_stage_k_, pf_stage_v_, base_k, base_v,
                                                kv_k_fmt_, kv_v_fmt_, int(kLocalKvh), int(kLocalDim),
                                                0u, abs_start, uint32_t(N), local_cap_, true, stream_);
@@ -2439,8 +2705,8 @@ private:
                 pap.keqv = keqv_;
                 pap.rope_base = kRopeBaseGlobal;
                 pap.page_table = sess_page_table;
-                blas_global_attn_->enqueue(pf_q_, base_k, lw.attn_k_norm, rope_freqs_,
-                                           pf_att_, pap, stream_, base_v);
+                enqueue_global_attn_subtiled(blas_global_attn_.get(), pf_q_, base_k,
+                                             lw.attn_k_norm, rope_freqs_, pf_att_, pap, base_v);
             }
 
             pf_gemm(lw.attn_output, pf_att_, pf_tmp_, int(kH), q_cols);
@@ -2454,9 +2720,7 @@ private:
                 gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, pf_tmp_, pf_gate_,
                                                      int(kFfn), int(kH), N, vopts, stream_);
             } else {
-                blas_->enqueue(lw.ffn_gate, pf_tmp_, pf_gate_, size_t(N), size_t(kFfn), size_t(kH), pf_status_, stream_);
-                blas_->enqueue(lw.ffn_up, pf_tmp_, pf_up_, size_t(N), size_t(kFfn), size_t(kH), pf_status_, stream_);
-                gpu::gelu_gate_31b(pf_gate_, pf_up_, pf_gate_, size_t(N) * kFfn, stream_);
+                run_q4blas_gate_up_gelu_fallback(lw, pf_tmp_, pf_gate_, N);
             }
             pf_gemm(lw.ffn_down, pf_gate_, pf_tmp_, int(kH), int(kFfn));
 
@@ -2466,9 +2730,11 @@ private:
         }
 
         if (compute_logits) {
-            const float* h_last = pf_norm_ + size_t(N - 1) * kH;
-            hip_check(hipMemcpyAsync(d_norm_, h_last, kH * sizeof(float), hipMemcpyDeviceToDevice, stream_));
-            save_pending_hidden_from_row(session, h_last);
+            if (!last_row_in_d_norm) {
+                const float* h_last = pf_norm_ + size_t(N - 1) * kH;
+                hip_check(hipMemcpyAsync(d_norm_, h_last, kH * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+            }
+            save_pending_hidden_from_row(session, d_norm_);
             gpu::m31b::q4_gemv_b1_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), stream_);
             const uint32_t last_pos = abs_start + uint32_t(N - 1);
             if (!options_.dump_dir.empty()) {
@@ -2536,9 +2802,9 @@ private:
         float* work_att = chunked ? pf_att_ : d_att_;
         float* work_tmp = chunked ? pf_tmp_ : d_tmp_;
         float* work_gate = chunked ? pf_gate_ : d_ffn_gate_;
-        float* work_up = chunked ? pf_up_ : d_ffn_up_;
         gpu::BlasLocalAttn31B* local_attn = chunked ? blas_local_attn_.get() : mm_seq_local_attn_.get();
 
+        bool last_row_in_d_norm = false;
         for (uint32_t l = 0; l < kLayers; ++l) {
             const auto& lw = layers_[l];
             const bool full = is_global_layer(l);
@@ -2612,7 +2878,7 @@ private:
                         const uint32_t s_abs = abs_start + (spans[si].token_offset - spans_base_offset);
                         pap.bidir_spans[si] = {s_abs, s_abs + spans[si].token_count};
                     }
-                    local_attn->enqueue(work_q, base_k, base_v, work_att, pap, stream_);
+                    enqueue_local_attn_subtiled(local_attn, work_q, base_k, base_v, work_att, pap);
 
                     proj(lw.attn_output, work_att, work_tmp, c, int(kH), q_cols);
                     gpu::post_attn_norm_dense_31b(work_tmp, lw.post_attn_norm, x_sub, lw.ffn_norm,
@@ -2624,9 +2890,7 @@ private:
                         gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
                                                              int(kFfn), int(kH), c, vopts, stream_);
                     } else if (chunked) {
-                        proj(lw.ffn_gate, work_tmp, work_gate, c, int(kFfn), int(kH));
-                        proj(lw.ffn_up, work_tmp, work_up, c, int(kFfn), int(kH));
-                        gpu::gelu_gate_31b(work_gate, work_up, work_gate, size_t(c) * kFfn, stream_);
+                        run_q4blas_gate_up_gelu_fallback(lw, work_tmp, work_gate, c);
                     } else if (c == 1) {
                         gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
                                                          int(kFfn), int(kH), stream_);
@@ -2644,6 +2908,47 @@ private:
                 gpu::kv_commit_staged_to_cache(mm_stage_k_, mm_stage_v_, base_k, base_v,
                                                kv_k_fmt_, kv_v_fmt_, int(kLocalKvh), int(kLocalDim),
                                                src_off, abs_start + src_off, keep, local_cap_, true, stream_);
+            } else if (l + 1u == kLayers && options_.dump_dir.empty()) {
+                // [P4] L59 tail skip for atomic multimodal span: populate kv_[session][59] for all L rows,
+                // and run Q/Attn/O/FFN ONLY on the final row L-1 when compute_logits == true.
+                for (uint32_t b = 0; b < L; b += subtile) {
+                    const int c = int(std::min<uint32_t>(subtile, L - b));
+                    const uint32_t sub_pos = abs_start + b;
+                    float* x_sub = mm_x_ + size_t(b) * kH;
+                    gpu::rms_norm_31b(x_sub, lw.attn_norm, work_norm, c, int(kH), kRmsEps, stream_);
+                    proj(lw.attn_k, work_norm, work_k, c, kv_cols, int(kH));
+                    gpu::KvStore31BParams kp{};
+                    kp.batch = c;
+                    kp.query_heads = 0;
+                    kp.kv_heads = kvh;
+                    kp.head_dim = dim;
+                    kp.capacity = use_paged_kv_ ? global_pool_tokens_ : options_.context;
+                    kp.start_position = sub_pos;
+                    kp.ring = false;
+                    kp.stage_write = false;
+                    kp.separate_caches = false;
+                    kp.keqv = keqv_;
+                    kp.k_fmt = kv_k_fmt_;
+                    kp.v_fmt = kv_v_fmt_;
+                    kp.eps = kRmsEps;
+                    kp.rope_base = kRopeBaseGlobal;
+                    if (use_paged_kv_) {
+                        kp.page_table = d_page_table_;
+                        kp.page_table_stride = max_logical_pages_;
+                        kp.sessions[0] = session;
+                    }
+                    gpu::qkv_norm_rope_kvstore_global_keqv_31b(nullptr, work_k,
+                                                               lw.attn_q_norm, lw.attn_k_norm,
+                                                               rope_freqs_, base_k, base_v,
+                                                               nullptr, kp, stream_);
+                }
+                if (compute_logits) {
+                    const float* x_last = mm_x_ + size_t(L - 1u) * kH;
+                    gpu::rms_norm_31b(x_last, lw.attn_norm, d_norm_, 1, int(kH), kRmsEps, stream_);
+                    run_l59_final_row_b1(session, abs_start + L - 1u, d_norm_, x_last, base_k, base_v);
+                    last_row_in_d_norm = true;
+                }
+                break;
             } else {
                 // Global layers are strictly causal even inside image spans.
                 for (uint32_t b = 0; b < L; b += subtile) {
@@ -2696,8 +3001,8 @@ private:
                         pap.k_fmt = kv_k_fmt_;
                         pap.v_fmt = kv_v_fmt_;
                         pap.page_table = sess_page_table;
-                        blas_global_attn_->enqueue(work_q, base_k, lw.attn_k_norm, rope_freqs_,
-                                                   work_att, pap, stream_, base_v);
+                        enqueue_global_attn_subtiled(blas_global_attn_.get(), work_q, base_k,
+                                                     lw.attn_k_norm, rope_freqs_, work_att, pap, base_v);
                     } else {
                         gpu::Attn31BParams ap{};
                         ap.batch = 1;
@@ -2729,9 +3034,7 @@ private:
                         gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
                                                              int(kFfn), int(kH), c, vopts, stream_);
                     } else if (chunked) {
-                        proj(lw.ffn_gate, work_tmp, work_gate, c, int(kFfn), int(kH));
-                        proj(lw.ffn_up, work_tmp, work_up, c, int(kFfn), int(kH));
-                        gpu::gelu_gate_31b(work_gate, work_up, work_gate, size_t(c) * kFfn, stream_);
+                        run_q4blas_gate_up_gelu_fallback(lw, work_tmp, work_gate, c);
                     } else if (c == 1) {
                         gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
                                                          int(kFfn), int(kH), stream_);
@@ -2747,8 +3050,10 @@ private:
         }
 
         if (compute_logits) {
-            const float* last_x = mm_x_ + size_t(L - 1u) * kH;
-            gpu::rms_norm_31b(last_x, output_norm_, d_norm_, 1, int(kH), kRmsEps, stream_);
+            if (!last_row_in_d_norm) {
+                const float* last_x = mm_x_ + size_t(L - 1u) * kH;
+                gpu::rms_norm_31b(last_x, output_norm_, d_norm_, 1, int(kH), kRmsEps, stream_);
+            }
             save_pending_hidden_from_row(session, d_norm_);
             gpu::m31b::q4_gemv_b1_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), stream_);
             select_logits(1, nullptr, abs_start + L - 1u, raw_logits);
@@ -2801,8 +3106,10 @@ private:
                 const uint32_t pos = start_pos + uint32_t(off);
                 const bool want = compute_final_logits && (off + 1 == tokens.size());
                 const DecodeInput in{session, tok};
-                hip_check(hipMemcpyAsync(d_tokens_, &tok, sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
-                hip_check(hipMemcpyAsync(d_positions_, &pos, sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
+                h_tokens_[0] = tok;
+                h_positions_[0] = pos;
+                hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
+                hip_check(hipMemcpyAsync(d_positions_, h_positions_, sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
                 hip_check(hipStreamSynchronize(stream_));
                 const uint32_t saved_pos = positions_[session];
                 positions_[session] = pos;
@@ -2855,10 +3162,15 @@ private:
             }
             run_text_tokens_internal(session, start, tokens, host_starts.data(), true, raw_logits);
 
-            int32_t chosen = -1;
-            hip_check(hipMemcpyAsync(&chosen, d_next_, sizeof(chosen), hipMemcpyDeviceToHost, stream_));
+            *h_chosen_ = -1;
+            *h_status_ = 0u;
+            hip_check(hipMemcpyAsync(h_chosen_, d_next_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
+            if (pf_status_) {
+                hip_check(hipMemcpyAsync(h_status_, pf_status_, sizeof(uint32_t), hipMemcpyDeviceToHost, stream_));
+            }
             hip_check(hipStreamSynchronize(stream_));
-            check_prefill_status();
+            check_prefill_status_host(*h_status_);
+            const int32_t chosen = *h_chosen_;
             if (chosen < 0 || chosen >= int32_t(kVocab)) throw std::runtime_error("nonfinite model logits");
             const uint32_t np = start + uint32_t(tokens.size());
             positions_[session] = np;
@@ -2902,7 +3214,7 @@ private:
     DecodeWorkspaceLayout31B dec_layout_{};
     DevBuffer decode_work_;
     float *d_x_ = nullptr, *d_norm_ = nullptr, *d_q_ = nullptr, *d_k_ = nullptr, *d_v_ = nullptr;
-    float *d_att_ = nullptr, *d_tmp_ = nullptr, *d_ffn_gate_ = nullptr, *d_ffn_up_ = nullptr;
+    float *d_att_ = nullptr, *d_tmp_ = nullptr, *d_ffn_gate_ = nullptr;
     float *d_logit_ = nullptr, *d_pending_h_ = nullptr;
     uint32_t *d_tokens_ = nullptr, *d_positions_ = nullptr;
     int32_t* d_next_ = nullptr;
@@ -2916,21 +3228,25 @@ private:
     uint32_t* device_pen_counts_ = nullptr;
     uint32_t* device_pen_lens_ = nullptr;
     float *device_pen_rp_ = nullptr, *device_pen_pp_ = nullptr, *device_pen_fp_ = nullptr;
-    std::array<gpu::SampleConfig, kMaxBatch> host_sample_cfgs_{};
-    std::array<uint32_t, kMaxBatch * kMaxPenaltyTokens> host_pen_ids_{};
-    std::array<uint32_t, kMaxBatch * kMaxPenaltyTokens> host_pen_counts_{};
-    std::array<uint32_t, kMaxBatch> host_pen_lens_{};
-    std::array<float, kMaxBatch> host_pen_rp_{};
-    std::array<float, kMaxBatch> host_pen_pp_{};
-    std::array<float, kMaxBatch> host_pen_fp_{};
-    std::array<uint32_t, kMaxBatch> host_verify_tokens_{};
-    std::array<uint32_t, kMaxBatch> host_verify_positions_{};
+
+    PinnedBuffer pinned_host_work_;
+    uint32_t* h_tokens_ = nullptr;
+    uint32_t* h_positions_ = nullptr;
+    int32_t* h_chosen_ = nullptr;
+    uint32_t* h_status_ = nullptr;
+    uint32_t* h_prefill_last_pos_ = nullptr;
+    gpu::SampleConfig* h_sample_cfgs_ = nullptr;
+    uint32_t* h_pen_ids_ = nullptr;
+    uint32_t* h_pen_counts_ = nullptr;
+    uint32_t* h_pen_lens_ = nullptr;
+    float *h_pen_rp_ = nullptr, *h_pen_pp_ = nullptr, *h_pen_fp_ = nullptr;
     bool active_dynamic_sampling_ = false;
 
     PrefillLaneLayout31B pf_layout_{};
     DevBuffer prefill_work_;
     float *pf_x_ = nullptr, *pf_norm_ = nullptr, *pf_q_ = nullptr, *pf_k_ = nullptr, *pf_v_ = nullptr;
-    float *pf_att_ = nullptr, *pf_tmp_ = nullptr, *pf_gate_ = nullptr, *pf_up_ = nullptr;
+    float *pf_att_ = nullptr, *pf_tmp_ = nullptr, *pf_gate_ = nullptr, *pf_up_alias_ = nullptr;
+    uint32_t pf_up_alias_rows_ = 0;
     uint32_t *pf_tokens_ = nullptr, *pf_status_ = nullptr;
     void *pf_stage_k_ = nullptr, *pf_stage_v_ = nullptr;
     std::unique_ptr<gpu::Q4Blas31B> blas_;

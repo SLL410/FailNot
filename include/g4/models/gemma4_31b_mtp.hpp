@@ -189,6 +189,7 @@ public:
 
     uint64_t weight_bytes() const noexcept;
     uint64_t scratch_bytes() const noexcept;
+    uint64_t graph_capture_count() const noexcept;
 
 private:
     struct Impl;

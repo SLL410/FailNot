@@ -5463,6 +5463,7 @@ void Model::truncate(uint32_t s,uint32_t new_pos,std::span<const uint32_t> retai
 uint32_t Model::position(uint32_t s) const{return impl_->engine->position(s);}
 bool Model::is_stop(uint32_t t) const noexcept{return impl_->engine->is_stop(t);}
 uint32_t Model::step(uint32_t s,uint32_t t){return impl_->engine->step(s,t);}
+std::vector<uint32_t> Model::step_burst(uint32_t s,uint32_t t,uint32_t max_remaining){return impl_->engine->step_burst(s,t,max_remaining);}
 std::vector<uint32_t> Model::step_batch(std::span<const DecodeInput> inputs){return impl_->engine->step_batch(inputs);}
 std::vector<uint32_t> Model::decode_fixed(uint32_t session,uint32_t token,uint32_t steps){
     return impl_->engine->decode_fixed(session,token,steps);
