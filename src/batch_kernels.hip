@@ -652,4 +652,147 @@ void argmax_batch_checked(const float *x,int v,int32_t *ids,int n,float *values,
   batch_shape(n); require(x && ids && v>0 && cap>=0 && std::isfinite(cap));
   maximum<true><<<n,T,0,s>>>(x,v,ids,values,cap); checked();
 }
+
+namespace {
+__device__ __forceinline__ float q4_0_dot_wave32(const unsigned char* __restrict__ rp,
+                                                 const float* __restrict__ xp,
+                                                 int n_blocks, int lane) {
+  float sum = 0.0f;
+  for (int b = lane; b < n_blocks; b += 32) {
+    const unsigned char* bp = rp + size_t(b) * 18u;
+    uint16_t sb = 0;
+    __builtin_memcpy(&sb, bp, 2);
+    const float d = __half2float(__ushort_as_half(sb));
+    const float* xb = xp + size_t(b) * 32u;
+    float bsum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const uint8_t q = bp[2 + j];
+      const float lo = float(int(q & 0x0Fu) - 8);
+      const float hi = float(int(q >> 4) - 8);
+      bsum = fmaf(lo, xb[j], bsum);
+      bsum = fmaf(hi, xb[j + 16], bsum);
+    }
+    sum = fmaf(bsum, d, sum);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sum += __shfl_down(sum, off, 32);
+  return sum;
+}
+
+__global__ __launch_bounds__(128)
+void expert_indexed_gate_up_gelu_kernel(const unsigned char* __restrict__ w_slots,
+                                        const void* const* __restrict__ weight_ptrs,
+                                        const float* __restrict__ x,
+                                        const int32_t* __restrict__ hot_tok_ids,
+                                        const int32_t* __restrict__ hot_slot_ids,
+                                        float* __restrict__ out_act,
+                                        int num_hot, int num_slots,
+                                        int inter_dim, int hidden_dim) {
+  const int m = int(blockIdx.y);
+  const int wave = int(threadIdx.x >> 5);
+  const int lane = int(threadIdx.x & 31);
+  const int r = int(blockIdx.x) * 4 + wave;
+  if (m >= num_hot || r >= inter_dim) return;
+  const int slot = hot_slot_ids[m];
+  if (slot < 0 || slot >= num_slots) return;
+  const int tok = hot_tok_ids[m];
+  const int n_blocks = hidden_dim / 32;
+  const size_t row_bytes = size_t(n_blocks) * 18u;
+  const size_t exp_bytes = size_t(2 * inter_dim) * row_bytes;
+  const unsigned char* exp_base = weight_ptrs
+      ? static_cast<const unsigned char*>(weight_ptrs[slot])
+      : (w_slots + size_t(slot) * exp_bytes);
+  if (!exp_base) return;
+  const float* xp = x + size_t(tok) * hidden_dim;
+  const float g = q4_0_dot_wave32(exp_base + size_t(r) * row_bytes, xp, n_blocks, lane);
+  const float u = q4_0_dot_wave32(exp_base + size_t(r + inter_dim) * row_bytes, xp, n_blocks, lane);
+  if (lane == 0) {
+    const float act = 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))) * u;
+    out_act[size_t(m) * inter_dim + r] = act;
+  }
+}
+
+__global__ __launch_bounds__(128)
+void expert_indexed_down_kernel(const unsigned char* __restrict__ w_slots,
+                                const void* const* __restrict__ weight_ptrs,
+                                const float* __restrict__ act,
+                                const int32_t* __restrict__ hot_slot_ids,
+                                const int32_t* __restrict__ hot_out_slots,
+                                float* __restrict__ exdown,
+                                int num_hot, int num_slots,
+                                int hidden_dim, int inter_dim) {
+  const int m = int(blockIdx.y);
+  const int wave = int(threadIdx.x >> 5);
+  const int lane = int(threadIdx.x & 31);
+  const int r = int(blockIdx.x) * 4 + wave;
+  if (m >= num_hot || r >= hidden_dim) return;
+  const int slot = hot_slot_ids[m];
+  if (slot < 0 || slot >= num_slots) return;
+  const int out_slot = hot_out_slots[m];
+  const int n_blocks = inter_dim / 32;
+  const size_t row_bytes = size_t(n_blocks) * 18u;
+  const size_t exp_bytes = size_t(hidden_dim) * row_bytes;
+  const unsigned char* exp_base = weight_ptrs
+      ? static_cast<const unsigned char*>(weight_ptrs[slot])
+      : (w_slots + size_t(slot) * exp_bytes);
+  if (!exp_base) return;
+  const unsigned char* rp = exp_base + size_t(r) * row_bytes;
+  const float val = q4_0_dot_wave32(rp, act + size_t(m) * inter_dim, n_blocks, lane);
+  if (lane == 0) exdown[size_t(out_slot) * hidden_dim + r] = val;
+}
+
+__global__ __launch_bounds__(256)
+void scatter_rows_f32_kernel(const float* __restrict__ src,
+                             const int32_t* __restrict__ dst_slots,
+                             float* __restrict__ dst,
+                             int count, int cols4) {
+  const int m = int(blockIdx.y);
+  if (m >= count) return;
+  const int dst_slot = dst_slots[m];
+  const float4* sp = reinterpret_cast<const float4*>(src + size_t(m) * cols4 * 4);
+  float4* dp = reinterpret_cast<float4*>(dst + size_t(dst_slot) * cols4 * 4);
+  for (int i = int(blockIdx.x) * 256 + int(threadIdx.x); i < cols4; i += int(gridDim.x) * 256) {
+    dp[i] = sp[i];
+  }
+}
+} // namespace
+
+void expert_q4_indexed_gate_up_gelu(const void *w_slots, const float *x,
+                                    const int32_t *hot_tok_ids, const int32_t *hot_slot_ids,
+                                    float *out_act, int num_hot, int num_slots,
+                                    int inter_dim, int hidden_dim, hipStream_t s,
+                                    const void *const *weight_ptrs) {
+  if (num_hot <= 0) return;
+  require((w_slots || weight_ptrs) && x && hot_tok_ids && hot_slot_ids && out_act && num_slots > 0 &&
+          inter_dim > 0 && hidden_dim > 0 && (hidden_dim % 32) == 0);
+  expert_indexed_gate_up_gelu_kernel<<<dim3((inter_dim + 3) / 4, num_hot), 128, 0, s>>>(
+      static_cast<const unsigned char*>(w_slots), weight_ptrs, x, hot_tok_ids, hot_slot_ids, out_act,
+      num_hot, num_slots, inter_dim, hidden_dim);
+  checked();
+}
+
+void expert_q4_indexed_down(const void *w_slots, const float *act,
+                            const int32_t *hot_slot_ids, const int32_t *hot_out_slots,
+                            float *exdown, int num_hot, int num_slots,
+                            int hidden_dim, int inter_dim, hipStream_t s,
+                            const void *const *weight_ptrs) {
+  if (num_hot <= 0) return;
+  require((w_slots || weight_ptrs) && act && hot_slot_ids && hot_out_slots && exdown && num_slots > 0 &&
+          hidden_dim > 0 && inter_dim > 0 && (inter_dim % 32) == 0);
+  expert_indexed_down_kernel<<<dim3((hidden_dim + 3) / 4, num_hot), 128, 0, s>>>(
+      static_cast<const unsigned char*>(w_slots), weight_ptrs, act, hot_slot_ids, hot_out_slots, exdown,
+      num_hot, num_slots, hidden_dim, inter_dim);
+  checked();
+}
+
+void scatter_rows_f32(const float *src, const int32_t *dst_slots, float *dst,
+                      int count, int cols, hipStream_t s) {
+  if (count <= 0) return;
+  require(src && dst_slots && dst && cols > 0 && (cols % 4) == 0);
+  const int cols4 = cols / 4;
+  scatter_rows_f32_kernel<<<dim3((cols4 + 255) / 256, count), 256, 0, s>>>(
+      src, dst_slots, dst, count, cols4);
+  checked();
+}
 } // namespace g4::gpu

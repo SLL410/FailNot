@@ -242,6 +242,12 @@ cp -f LICENSE "$STAGE_DIR/LICENSE"
 for doc in README.md README.ko.md README.ja.md README.zh-CN.md; do
   [[ -f "$doc" ]] && cp -f "$doc" "$STAGE_DIR/$doc"
 done
+if [[ -d docs ]]; then
+  mkdir -p "$STAGE_DIR/docs"
+  for doc in docs/*.md; do
+    [[ -f "$doc" ]] && cp -f "$doc" "$STAGE_DIR/$doc"
+  done
+fi
 [[ -f src/blas_local_pv/LICENSE ]] && cp -f src/blas_local_pv/LICENSE "$STAGE_DIR/LICENSE.blas_local_pv.txt"
 [[ -f third_party/stb/LICENSE ]] && cp -f third_party/stb/LICENSE "$STAGE_DIR/LICENSE.stb.txt"
 install -Dm644 src/blas_local_pv/LICENSE "$STAGE_DIR/src/blas_local_pv/LICENSE"

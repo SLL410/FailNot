@@ -120,7 +120,8 @@ void q4_wmma_grouped_fragments(const void* weights, const float* x, float* y,
     int rows, int cols, bool routed_input, const int32_t* ids, void* workspace,
     size_t bytes, Q4WmmaRouteShape shape, uint32_t* status = nullptr,
     hipStream_t stream = nullptr, bool skip_lo = false, bool fused_gelu_input = false,
-    bool allow_fp16_round = false);
+    bool allow_fp16_round = false, bool ignore_negative_ids = false,
+    const void* const* weight_ptrs = nullptr);
 
 // Extended fragment-grouped variants accepting up to 1280 tokens (for single-batch 1120-tier multimodal spans).
 size_t q4_wmma_routed_fragment_bytes_large(int cols, bool routed_input, Q4WmmaRouteShape shape);
@@ -128,7 +129,8 @@ void q4_wmma_grouped_fragments_large(const void* weights, const float* x, float*
     int rows, int cols, bool routed_input, const int32_t* ids, void* workspace,
     size_t bytes, Q4WmmaRouteShape shape, uint32_t* status = nullptr,
     hipStream_t stream = nullptr, bool skip_lo = false, bool fused_gelu_input = false,
-    bool allow_fp16_round = false);
+    bool allow_fp16_round = false, bool ignore_negative_ids = false,
+    const void* const* weight_ptrs = nullptr);
 
 // Opt-in 3-slice 16-K exact-flush FP16 WMMA grouped MoE GEMM (X = X0 + X1/256 + X2/65536,
 // exact FP16 Q4_0 weights, tokens 1..1024). Builds routes when ids != nullptr.

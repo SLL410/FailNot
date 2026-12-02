@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <hip/hip_runtime.h>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace g4 {
@@ -19,7 +20,10 @@ inline constexpr bool is_valid_vision_tier(uint32_t max_soft_tokens) noexcept {
 }
 
 struct VisionOptions {
-    uint32_t max_soft_tokens = 280; // Supported tiers: 70, 140, 280, 560, 1120.
+    uint32_t max_soft_tokens = 280; // Supported per-image tiers: 70, 140, 280, 560, 1120.
+    // Batch GPU scratch arena capacity in soft tokens (0 = match max_soft_tokens;
+    // when > max_soft_tokens, decouples multi-image packing capacity from per-image resize tier).
+    uint32_t max_batch_soft_tokens = 0;
     // Internal test hook: allows non-standard max_soft_tokens when testing small synthetic models.
     bool allow_custom_tier = false;
 };
@@ -43,9 +47,10 @@ struct VisionConfig {
 
 struct VisionInspection {
     uint64_t weight_bytes = 0;  // Single static GPU weight arena (all mmproj tensors).
-    uint64_t scratch_bytes = 0; // Single static GPU scratch arena sized for max_soft_tokens.
+    uint64_t scratch_bytes = 0; // Single static GPU scratch arena sized for max_batch_soft_tokens.
     uint64_t total_bytes() const noexcept { return weight_bytes + scratch_bytes; }
     uint32_t max_soft_tokens = 0;
+    uint32_t max_batch_soft_tokens = 0;
     uint32_t max_patches = 0;
     uint32_t projection_dim = 0;
     VisionConfig config{};
@@ -113,6 +118,33 @@ public:
     const float* encode_image_device(const PatchInput& input,
                                      hipStream_t stream,
                                      uint32_t& out_soft_tokens);
+
+    // Varlen packed multi-image batch encoding: encodes B patchified images in one packed
+    // forward pass where sum(patch_count) <= max_patches and sum(soft_tokens) <= max_batch_soft_tokens.
+    // All linear phases (patch embed, QKV, O, MLP, projector) run on the packed sequence;
+    // Phase 1b self-attention and Phase 3 3x3 spatial pooling run isolated per image (cu_seqlens).
+    // Returns total soft tokens across the batch and populates per-image offsets/counts if non-null.
+    uint32_t encode_images(std::span<const PatchInput> inputs,
+                           hipStream_t stream,
+                           float* out_embeddings,
+                           bool out_is_device = false,
+                           std::vector<uint32_t>* out_soft_offsets = nullptr,
+                           std::vector<uint32_t>* out_soft_counts = nullptr);
+
+    // Host convenience overload for packed multi-image batch encoding (synchronizes stream).
+    std::vector<float> encode_images_host(std::span<const PatchInput> inputs,
+                                          hipStream_t stream = nullptr,
+                                          std::vector<uint32_t>* out_soft_offsets = nullptr,
+                                          std::vector<uint32_t>* out_soft_counts = nullptr);
+
+    // Zero-copy device output helper for packed multi-image batches: writes [sum(N_soft), projection_dim]
+    // FP32 embeddings asynchronously into static proj_out_fp32_off (+0 B extra VRAM, 0 D2H, 0 host sync).
+    // Returned pointer and per-image offsets remain valid on stream until the next encode_image*() call
+    // or VisionEncoder destruction. Caller must keep all input patch buffers alive until stream completes.
+    const float* encode_images_device(std::span<const PatchInput> inputs,
+                                      hipStream_t stream,
+                                      std::vector<uint32_t>& out_soft_offsets,
+                                      std::vector<uint32_t>& out_soft_counts);
 
     // Diagnostic counter of device allocations performed inside encode_image() (always 0).
     uint64_t encode_alloc_count() const noexcept;

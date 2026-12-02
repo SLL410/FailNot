@@ -2,6 +2,7 @@
 #include "g4/gguf.hpp"
 #include "g4/kv_format.hpp"
 #include <hip/hip_runtime.h>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -62,6 +63,18 @@ struct ModelOptions {
     // image spans. Preallocates shared staging when the cap exceeds the direct
     // prefill limit, without expanding the per-session local KV rings.
     uint32_t vision_max_tokens = 0;
+    // Hybrid CPU-GPU MoE OOM-guard offload:
+    // - auto_offload=true: if worst-case static VRAM exceeds available device memory,
+    //   automatically offloads the minimum cold experts/layer to host RAM and logs a WARNING.
+    //   If worst-case fits in VRAM, stays 100% GPU-resident with 0 overhead.
+    // - offload_experts_per_layer (0..128): explicit override (>0 forces offload).
+    // - vram_budget_bytes (0 = actual free VRAM): optional cap for headroom or smaller-GPU simulation.
+    // - cpu_threads (0 = auto): thread budget for CPU MoE AVX2/AVX-512 workers.
+    bool auto_offload = true;
+    bool elastic_offload = true; // Use ROCm VMM shared KV<->Expert slabs when auto_offload triggers.
+    uint32_t offload_experts_per_layer = 0;
+    uint64_t vram_budget_bytes = 0;
+    uint32_t cpu_threads = 0;
     SamplingOptions sampling{};
 };
 struct ModelInspection {
@@ -74,6 +87,20 @@ struct ModelInspection {
     uint64_t total_bytes() const;
     uint32_t context = 0, sessions = 0;
     uint32_t global_kv_pages = 0; // Nonzero when paged_kv is enabled (64 tokens/page).
+    uint32_t offload_experts_per_layer = 0;   // 0 = 100% GPU-resident.
+    uint64_t offload_host_bytes = 0;          // Host RAM held by offloaded experts.
+    uint64_t offload_dma_workspace_bytes = 0; // Device DMA double-buffer staging bytes.
+    bool auto_offload_triggered = false;
+    bool elastic_active = false;
+    uint32_t elastic_total_slabs = 0;
+    uint32_t elastic_expert_slabs = 0;
+    uint32_t elastic_initial_evicted_slabs = 0;
+    uint32_t elastic_pages_per_slab = 0;
+    uint32_t elastic_experts_per_slab = 0;
+    uint32_t elastic_initial_kv_pages = 0;
+    std::string elastic_host_mirror_mode;
+    std::string cpu_isa;
+    uint32_t cpu_threads = 0;
 };
 // Host inspection returns the minimum admitted plan. Model::inspection() includes
 // a second prefill lane when the device can hold it in addition to the reserve.
@@ -119,6 +146,8 @@ public:
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
     const ModelInspection& inspection() const;
+    // May be queried from a health-check thread while the model is executing.
+    bool healthy() const noexcept;
     struct PagedKvStats {
         bool enabled = false;
         uint32_t page_tokens = kKvPageTokens;
@@ -127,6 +156,24 @@ public:
         std::vector<uint32_t> session_pages;
     };
     PagedKvStats paged_kv_stats() const;
+    struct ElasticStats {
+        bool active = false;
+        bool pre_mirrored = false;
+        uint32_t total_slabs = 0;
+        uint32_t expert_slabs = 0;
+        uint32_t evicted_slabs = 0;
+        uint32_t active_offloaded_experts = 0;
+        uint32_t mapped_kv_pages = 0;
+        uint32_t max_kv_pages = 0;
+        uint64_t evictions = 0;
+        uint64_t promotions = 0;
+    };
+    ElasticStats elastic_stats() const;
+    // Reclaims unused tail KV slabs back into GPU-resident expert slabs when safe.
+    // Returns the number of slabs promoted back to GPU.
+    uint32_t reclaim_elastic_expert_slabs(bool force = false);
+    // Earliest time to reclaim an eligible tail slab, including deadlines that already passed.
+    std::optional<std::chrono::steady_clock::time_point> elastic_reclaim_deadline() const noexcept;
     void set_sampling(const SamplingOptions& sampling);
     void set_session_sampling(uint32_t session, const SamplingOptions& sampling);
     SamplingOptions session_sampling(uint32_t session) const;
@@ -139,6 +186,10 @@ public:
     uint32_t hidden_dim() const noexcept;
     // Primary HIP execution stream used by prefill/decode (for zero-copy device handoff).
     hipStream_t execution_stream() const noexcept;
+    // Safe quiescent-point expert cache rebalance: synchronizes all streams and promotes
+    // the highest-hit experts into resident GPU slots. No-op when 100% GPU-resident.
+    // Returns the number of expert swaps performed.
+    uint32_t rebalance_expert_cache();
     // Returns true iff `position` does not fall strictly inside any [start, end)
     // image span. Used by can_truncate() and prefix-cache callers.
     static bool is_valid_image_boundary(

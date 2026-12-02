@@ -1675,4 +1675,455 @@ void decode_persistent_ffn_layer(const PersistentFfnParams& p, hipStream_t strea
         persistent_ffn_layer_kernel<1><<<persistent_ffn_resident_ctas<1>(),256,0,stream>>>(p);
     checked();
 }
+
+namespace {
+
+__global__ void offload_increment_step_kernel(uint32_t* __restrict__ d_step_seq) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        *d_step_seq = (*d_step_seq) + 1u;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void offload_mailbox_dispatch_kernel(const int32_t* __restrict__ ids,
+                                     const float* __restrict__ tmp_in,
+                                     const void* const* __restrict__ d_gu_ptrs,
+                                     uint32_t* __restrict__ d_expert_hits,
+                                     uint32_t* __restrict__ d_has_cold,
+                                     const uint32_t* __restrict__ d_step_seq,
+                                     OffloadMailboxLayer* __restrict__ mb,
+                                     int batch, int hidden_dim,
+                                     const uint32_t* __restrict__ d_timeout_flag) {
+    __shared__ uint32_t s_cold_count;
+    const int tid = int(threadIdx.x);
+    if (tid == 0) {
+        if (d_timeout_flag && __hip_atomic_load(d_timeout_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+            s_cold_count = 0u;
+            *d_has_cold = 0u;
+        } else {
+            const int total_slots = batch * 8;
+            uint32_t cold = 0;
+            for (int i = 0; i < total_slots; ++i) {
+                const int32_t eid = ids[i];
+                if (eid < 0 || eid >= 128) continue;
+                if (d_expert_hits) atomicAdd(d_expert_hits + eid, 1u);
+                if (d_gu_ptrs[eid] == nullptr) {
+                    mb->cold_tok[cold] = i >> 3;
+                    mb->cold_eid[cold] = eid;
+                    mb->cold_slot[cold] = i;
+                    ++cold;
+                }
+            }
+            s_cold_count = cold;
+            *d_has_cold = cold > 0 ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+    const uint32_t cold = s_cold_count;
+    if (cold == 0u) return;
+
+    // Coalesced float4 copy of tmp_in[0 .. batch*hidden_dim - 1] into coherent host mailbox.
+    const int total_f4 = (batch * hidden_dim) >> 2;
+    const auto* src4 = reinterpret_cast<const float4*>(tmp_in);
+    auto* dst4 = reinterpret_cast<float4*>(mb->input_buf);
+    for (int i = tid; i < total_f4; i += 256) {
+        dst4[i] = src4[i];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        mb->batch_size = uint32_t(batch);
+        mb->cold_count = cold;
+        const uint32_t seq = *d_step_seq;
+        __hip_atomic_store(&mb->req_seq, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+__global__ __launch_bounds__(32)
+void offload_mailbox_wait_kernel(const uint32_t* __restrict__ d_has_cold,
+                                 const uint32_t* __restrict__ d_step_seq,
+                                 const OffloadMailboxLayer* __restrict__ mb,
+                                 uint32_t* __restrict__ d_timeout_flag,
+                                 uint64_t max_spins) {
+    if (threadIdx.x != 0) return;
+    if (*d_has_cold == 0u) return;
+    if (d_timeout_flag && __hip_atomic_load(d_timeout_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+        return;
+    }
+    const uint32_t seq = *d_step_seq;
+    for (uint64_t s = 0; s < max_spins; ++s) {
+        const uint32_t done = __hip_atomic_load(&mb->done_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (done == seq) return;
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_s_sleep(2);
+#endif
+    }
+    if (d_timeout_flag) {
+        __hip_atomic_store(d_timeout_flag, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+template<bool PairReuse=false>
+__global__ __launch_bounds__(Threads)
+void gate_up_ptr(const void* const* __restrict__ gu_ptrs,
+                 const float* __restrict__ x, const int32_t* __restrict__ ids,
+                 float* __restrict__ y, int experts, int hidden, int cols) {
+    const int lane = threadIdx.x & 31, row = int(blockIdx.x) * 4 + threadIdx.x / 32;
+    const size_t b = size_t(blockIdx.z) * gridDim.y + blockIdx.y;
+    if (row >= hidden) return;
+    const int e = ids[b];
+    if (e < 0 || e >= experts) { if (!lane) y[size_t(b) * hidden + row] = NAN; return; }
+    const auto* exp_w = static_cast<const unsigned char*>(gu_ptrs[e]);
+    if (!exp_w) return; // Cold expert handled by CPU.
+    int peer = -1;
+    if constexpr (PairReuse) {
+        const int count = gridDim.y, selected = blockIdx.y;
+        if (blockIdx.z == 1) {
+            for (int i = 0; i < count; ++i) if (ids[i] == e) return;
+        } else {
+            bool owner = true;
+            for (int i = 0; i < selected; ++i) if (ids[i] == e) owner = false;
+            if (owner) for (int i = 0; i < count; ++i) if (ids[count + i] == e) { peer = i; break; }
+        }
+    }
+    const int blocks = cols / 32, offset = (lane & 3) * 4;
+    const size_t row_bytes = size_t(blocks) * 18;
+    const auto* gate = exp_w + size_t(row) * row_bytes;
+    const auto* up = gate + size_t(hidden) * row_bytes;
+    const auto* xx = x + size_t(blockIdx.z) * cols;
+    if constexpr (PairReuse) {
+        if (peer >= 0) {
+            const auto* px = x + cols;
+            float a[4]{}, c[4]{}, pa[4]{}, pc[4]{};
+            for (int qb = lane >> 2; qb < blocks; qb += 8) {
+                const int col = qb * 32 + offset;
+                const auto* gp = gate + size_t(qb) * 18;
+                const auto* up_p = up + size_t(qb) * 18;
+                const float dg = scale(gp); const uint32_t qg = packed4(gp + 2 + offset);
+                const float du = scale(up_p); const uint32_t qu = packed4(up_p + 2 + offset);
+                const float4 lo = input4(xx + col), hi = input4(xx + col + 16);
+                const float4 pl = input4(px + col), ph = input4(px + col + 16);
+                float wg[8], wu[8];
+                dequant8(dg, qg, wg); fma8(wg, lo, hi, a); fma8(wg, pl, ph, pa);
+                dequant8(du, qu, wu); fma8(wu, lo, hi, c); fma8(wu, pl, ph, pc);
+            }
+            const float g = reduce(a), u = reduce(c), pg = reduce(pa), pu = reduce(pc);
+            if (!lane) {
+                y[size_t(b) * hidden + row] = gelu_mul(g, u);
+                const float value = gelu_mul(pg, pu);
+                for (unsigned i = 0; i < gridDim.y; ++i)
+                    if (ids[gridDim.y + i] == e) y[(size_t(gridDim.y) + i) * hidden + row] = value;
+            }
+            return;
+        }
+    }
+    float a[4]{}, c[4]{};
+    #pragma unroll 2
+    for (int qb = lane >> 2; qb < blocks; qb += 8) {
+        const int col = qb * 32 + offset;
+        const auto* gp = gate + size_t(qb) * 18;
+        const auto* up_p = up + size_t(qb) * 18;
+        const float dg = scale(gp); const uint32_t qg = packed4(gp + 2 + offset);
+        const float du = scale(up_p); const uint32_t qu = packed4(up_p + 2 + offset);
+        const float4 lo = input4(xx + col), hi = input4(xx + col + 16);
+        float wg[8], wu[8];
+        dequant8(dg, qg, wg); fma8(wg, lo, hi, a);
+        dequant8(du, qu, wu); fma8(wu, lo, hi, c);
+    }
+    const float g = reduce(a), u = reduce(c);
+    if (!lane) y[size_t(b) * hidden + row] = gelu_mul(g, u);
+}
+
+__global__ __launch_bounds__(Threads)
+void gate_up_ptr_quad(const void* const* __restrict__ gu_ptrs,
+                      const float* __restrict__ x, const int32_t* __restrict__ ids,
+                      float* __restrict__ y, int experts, int hidden, int cols) {
+    const int lane = threadIdx.x & 31, row = int(blockIdx.x) * 4 + threadIdx.x / 32;
+    const size_t b = size_t(blockIdx.z) * 8 + blockIdx.y;
+    if (row >= hidden) return;
+    const int e = ids[b];
+    if (e < 0 || e >= experts) { if (!lane) y[b * hidden + row] = NAN; return; }
+    const auto* exp_w = static_cast<const unsigned char*>(gu_ptrs[e]);
+    if (!exp_w) return;
+    const unsigned matches = unsigned(__ballot(ids[lane] == e));
+    const int my_bit = int(b);
+    if (matches & ((1u << my_bit) - 1u)) return;
+    int peers[4]{};
+    int n_peers = 0;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t)
+        if ((matches >> (t * 8)) & 255u) peers[n_peers++] = t;
+    const int blocks = cols / 32, offset = (lane & 3) * 4;
+    const size_t row_bytes = size_t(blocks) * 18;
+    const auto* gate = exp_w + size_t(row) * row_bytes;
+    const auto* up = gate + size_t(hidden) * row_bytes;
+    if (n_peers == 1) {
+        const auto* x0 = x + size_t(peers[0]) * cols;
+        float a[4]{}, c[4]{};
+        #pragma unroll 2
+        for (int qb = lane >> 2; qb < blocks; qb += 8) {
+            const int col = qb * 32 + offset;
+            const auto* gp = gate + size_t(qb) * 18;
+            const auto* up_p = up + size_t(qb) * 18;
+            const float dg = scale(gp); const uint32_t qg = packed4(gp + 2 + offset);
+            const float du = scale(up_p); const uint32_t qu = packed4(up_p + 2 + offset);
+            const float4 lo = input4(x0 + col), hi = input4(x0 + col + 16);
+            float wg[8], wu[8];
+            dequant8(dg, qg, wg); fma8(wg, lo, hi, a);
+            dequant8(du, qu, wu); fma8(wu, lo, hi, c);
+        }
+        const float g = reduce(a), u = reduce(c);
+        if (!lane) {
+            const float value = gelu_mul(g, u);
+            unsigned slots = (matches >> (peers[0] * 8)) & 255u;
+            while (slots) {
+                const int i = __ffs(slots) - 1; slots &= slots - 1;
+                y[(size_t(peers[0]) * 8 + i) * hidden + row] = value;
+            }
+        }
+        return;
+    }
+    auto run_plane = [&](const unsigned char* plane, float out_val[4]) {
+        if (n_peers == 2) {
+            const auto* x0 = x + size_t(peers[0]) * cols;
+            const auto* x1 = x + size_t(peers[1]) * cols;
+            float a0[4]{}, a1[4]{};
+            for (int qb = lane >> 2; qb < blocks; qb += 8) {
+                const auto* p = plane + size_t(qb) * 18;
+                float wv[8]; dequant8(scale(p), packed4(p + 2 + offset), wv);
+                const int col = qb * 32 + offset;
+                fma8(wv, input4(x0 + col), input4(x0 + col + 16), a0);
+                fma8(wv, input4(x1 + col), input4(x1 + col + 16), a1);
+            }
+            out_val[0] = reduce(a0); out_val[1] = reduce(a1);
+        } else if (n_peers == 3) {
+            const auto* x0 = x + size_t(peers[0]) * cols;
+            const auto* x1 = x + size_t(peers[1]) * cols;
+            const auto* x2 = x + size_t(peers[2]) * cols;
+            float a0[4]{}, a1[4]{}, a2[4]{};
+            for (int qb = lane >> 2; qb < blocks; qb += 8) {
+                const auto* p = plane + size_t(qb) * 18;
+                float wv[8]; dequant8(scale(p), packed4(p + 2 + offset), wv);
+                const int col = qb * 32 + offset;
+                fma8(wv, input4(x0 + col), input4(x0 + col + 16), a0);
+                fma8(wv, input4(x1 + col), input4(x1 + col + 16), a1);
+                fma8(wv, input4(x2 + col), input4(x2 + col + 16), a2);
+            }
+            out_val[0] = reduce(a0); out_val[1] = reduce(a1); out_val[2] = reduce(a2);
+        } else {
+            const auto* x0 = x + size_t(peers[0]) * cols;
+            const auto* x1 = x + size_t(peers[1]) * cols;
+            const auto* x2 = x + size_t(peers[2]) * cols;
+            const auto* x3 = x + size_t(peers[3]) * cols;
+            float a0[4]{}, a1[4]{}, a2[4]{}, a3[4]{};
+            for (int qb = lane >> 2; qb < blocks; qb += 8) {
+                const auto* p = plane + size_t(qb) * 18;
+                float wv[8]; dequant8(scale(p), packed4(p + 2 + offset), wv);
+                const int col = qb * 32 + offset;
+                fma8(wv, input4(x0 + col), input4(x0 + col + 16), a0);
+                fma8(wv, input4(x1 + col), input4(x1 + col + 16), a1);
+                fma8(wv, input4(x2 + col), input4(x2 + col + 16), a2);
+                fma8(wv, input4(x3 + col), input4(x3 + col + 16), a3);
+            }
+            out_val[0] = reduce(a0); out_val[1] = reduce(a1);
+            out_val[2] = reduce(a2); out_val[3] = reduce(a3);
+        }
+    };
+    float g[4]{}, u[4]{};
+    run_plane(gate, g);
+    run_plane(up, u);
+    if (!lane) {
+        for (int p = 0; p < n_peers; ++p) {
+            const int t = peers[p];
+            const float value = gelu_mul(g[p], u[p]);
+            unsigned slots = (matches >> (t * 8)) & 255u;
+            while (slots) {
+                const int i = __ffs(slots) - 1; slots &= slots - 1;
+                y[(size_t(t) * 8 + i) * hidden + row] = value;
+            }
+        }
+    }
+}
+
+template<int Rows, bool Burst4=false>
+__global__ __launch_bounds__(256)
+void down_reduce_ptr(const void* const* __restrict__ dn_ptrs,
+                     const float* __restrict__ x, const int32_t* __restrict__ ids,
+                     const float* __restrict__ scales, const float* __restrict__ route,
+                     const float* __restrict__ cold_out_slots,
+                     float* y, int experts, int rows, int cols) {
+    #pragma clang fp contract(off)
+    __shared__ float results[8][Rows];
+    const int tid = threadIdx.x, lane = tid & 31, selected = tid >> 5;
+    const size_t token = blockIdx.x;
+    const size_t first = size_t(blockIdx.y) * Rows;
+    const auto* token_ids = ids + token * 8;
+    const auto* token_route = route + token * 8;
+    const int expert = token_ids[selected];
+    const bool valid = expert >= 0 && expert < experts;
+    const auto* exp_w = valid ? static_cast<const unsigned char*>(dn_ptrs[expert]) : nullptr;
+    const int blocks = cols / 32, offset = (lane & 3) * 4;
+    if (valid && exp_w != nullptr && blocks == 22 && first + Rows <= size_t(rows)) {
+        const size_t row_bytes = 22 * 18;
+        const auto* ww = exp_w + first * row_bytes;
+        const auto* xx = x + (token * 8 + selected) * 704;
+        const int qb0 = lane >> 2;
+        const bool has2 = (qb0 + 16) < 22;
+        const int col0 = qb0 * 32 + offset, col1 = (qb0 + 8) * 32 + offset, col2 = (qb0 + 16) * 32 + offset;
+        const float4 lo0 = input4(xx + col0), hi0 = input4(xx + col0 + 16);
+        const float4 lo1 = input4(xx + col1), hi1 = input4(xx + col1 + 16);
+        float4 lo2{}, hi2{};
+        if (has2) { lo2 = input4(xx + col2); hi2 = input4(xx + col2 + 16); }
+        if constexpr (Burst4 && Rows <= 4) {
+            Row22Raw rw[Rows];
+            load_row22_burst<Rows>(ww, qb0, offset, has2, rw);
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const float v = eval_row22_raw(rw[r], lo0, hi0, lo1, hi1, lo2, hi2, has2);
+                if (!lane) results[selected][r] = v;
+            }
+        } else {
+            Row22Weights cur = load_row22(ww, qb0, offset, has2);
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                Row22Weights nxt{};
+                if (r + 1 < Rows) nxt = load_row22(ww + size_t(r + 1) * row_bytes, qb0, offset, has2);
+                const float v = eval_row22(cur, lo0, hi0, lo1, hi1, lo2, hi2, has2);
+                if (!lane) results[selected][r] = v;
+                if (r + 1 < Rows) cur = nxt;
+            }
+        }
+    } else if (valid && exp_w != nullptr) {
+        const size_t row_bytes = size_t(blocks) * 18;
+        const auto* ww = exp_w + first * row_bytes;
+        const auto* xx = x + (token * 8 + selected) * cols;
+        float acc[Rows][4]{};
+        for (int qb = lane >> 2; qb < blocks; qb += 8) {
+            const int col = qb * 32 + offset;
+            const float4 lo = input4(xx + col), hi = input4(xx + col + 16);
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r)
+                if (first + r < size_t(rows))
+                    accumulate(ww + size_t(r) * row_bytes + size_t(qb) * 18, offset, lo, hi, acc[r]);
+        }
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const float v = reduce(acc[r]);
+            if (!lane) results[selected][r] = v;
+        }
+    } else if (valid && exp_w == nullptr) {
+        // Cold expert: read raw unscaled output directly from coherent CPU mailbox slot!
+        if (!lane) {
+            const volatile float* csrc = cold_out_slots
+                ? (cold_out_slots + (token * 8 + size_t(selected)) * size_t(rows) + first)
+                : nullptr;
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                results[selected][r] = (csrc && first + r < size_t(rows)) ? csrc[r] : NAN;
+            }
+        }
+    } else {
+        if (!lane) {
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) results[selected][r] = NAN;
+        }
+    }
+    __syncthreads();
+    if (tid < Rows && first + tid < size_t(rows)) {
+        float sum = 0.f;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int id = token_ids[e];
+            const float scaled = (id >= 0 && id < experts) ? results[e][tid] * scales[id] : NAN;
+            sum = __builtin_fmaf(token_route[e], scaled, sum);
+        }
+        y[token * rows + first + tid] = sum;
+    }
+}
+
+} // namespace
+
+void decode_offload_increment_step(uint32_t* d_step_seq, hipStream_t stream) {
+    if (!d_step_seq) throw std::invalid_argument("decode_offload_increment_step: null d_step_seq");
+    offload_increment_step_kernel<<<1, 1, 0, stream>>>(d_step_seq);
+    checked();
+}
+
+void decode_offload_mailbox_dispatch(const int32_t* ids, const float* tmp_in,
+                                     const void* const* d_gu_ptrs,
+                                     uint32_t* d_expert_hits,
+                                     uint32_t* d_has_cold,
+                                     const uint32_t* d_step_seq,
+                                     OffloadMailboxLayer* mailbox_dev,
+                                     int batch, int hidden_dim,
+                                     hipStream_t stream,
+                                     const uint32_t* d_timeout_flag) {
+    if (!ids || !tmp_in || !d_gu_ptrs || !d_has_cold || !d_step_seq || !mailbox_dev ||
+        batch < 1 || batch > 4 || hidden_dim <= 0 || (hidden_dim % 4) != 0) {
+        throw std::invalid_argument("decode_offload_mailbox_dispatch: invalid args");
+    }
+    offload_mailbox_dispatch_kernel<<<1, 256, 0, stream>>>(
+        ids, tmp_in, d_gu_ptrs, d_expert_hits, d_has_cold, d_step_seq, mailbox_dev, batch, hidden_dim, d_timeout_flag);
+    checked();
+}
+
+void decode_offload_mailbox_wait(const uint32_t* d_has_cold,
+                                 const uint32_t* d_step_seq,
+                                 const OffloadMailboxLayer* mailbox_dev,
+                                 uint32_t* d_timeout_flag,
+                                 hipStream_t stream) {
+    if (!d_has_cold || !d_step_seq || !mailbox_dev) {
+        throw std::invalid_argument("decode_offload_mailbox_wait: invalid args");
+    }
+    // ~500M spins with s_sleep(2) corresponds to several seconds timeout ceiling (never trips in normal runs).
+    offload_mailbox_wait_kernel<<<1, 32, 0, stream>>>(
+        d_has_cold, d_step_seq, mailbox_dev, d_timeout_flag, 500000000ull);
+    checked();
+}
+
+void decode_q4_expert_gate_up_ptr_batch(const void* const* d_gu_ptrs,
+                                         const float* x, const int32_t* ids,
+                                         float* out, int experts, int selected,
+                                         int hidden, int cols, int batch,
+                                         hipStream_t stream) {
+    if (!d_gu_ptrs || !x || !ids || !out || experts < 1 || selected < 1 || hidden < 1 ||
+        cols < 1 || cols % 32 || batch < 1 || batch > 4) {
+        throw std::invalid_argument("decode_q4_expert_gate_up_ptr_batch: invalid args");
+    }
+    const dim3 grid((uint64_t(hidden) + 3) / 4, selected, batch);
+    if (batch == 2)
+        gate_up_ptr<true><<<grid, Threads, 0, stream>>>(d_gu_ptrs, x, ids, out, experts, hidden, cols);
+    else if (batch == 4 && selected == 8)
+        gate_up_ptr_quad<<<grid, Threads, 0, stream>>>(d_gu_ptrs, x, ids, out, experts, hidden, cols);
+    else
+        gate_up_ptr<false><<<grid, Threads, 0, stream>>>(d_gu_ptrs, x, ids, out, experts, hidden, cols);
+    checked();
+}
+
+void decode_q4_expert_down_reduce_ptr_batch(const void* const* d_dn_ptrs,
+                                            const float* x, const int32_t* ids,
+                                            const float* scales, const float* route,
+                                            const float* cold_out_slots,
+                                            float* out, int experts, int rows, int cols,
+                                            int rows_per_cta, int batch,
+                                            hipStream_t stream) {
+    if (!d_dn_ptrs || !x || !ids || !scales || !route || !out ||
+        experts < 1 || rows < 1 || cols < 1 || cols % 32 || batch < 1 || batch > 4 ||
+        (rows_per_cta != 2 && rows_per_cta != 4 && rows_per_cta != 8)) {
+        throw std::invalid_argument("decode_q4_expert_down_reduce_ptr_batch: invalid args");
+    }
+    auto launch = [&](auto tag) {
+        constexpr int R = decltype(tag)::value;
+        const uint32_t row_tiles = uint32_t((uint64_t(rows) + R - 1) / R);
+        if (batch >= 2)
+            down_reduce_ptr<R, true><<<dim3(uint32_t(batch), row_tiles), 256, 0, stream>>>(
+                d_dn_ptrs, x, ids, scales, route, cold_out_slots, out, experts, rows, cols);
+        else
+            down_reduce_ptr<R, false><<<dim3(uint32_t(batch), row_tiles), 256, 0, stream>>>(
+                d_dn_ptrs, x, ids, scales, route, cold_out_slots, out, experts, rows, cols);
+    };
+    if (rows_per_cta == 2) launch(std::integral_constant<int, 2>{});
+    else if (rows_per_cta == 4) launch(std::integral_constant<int, 4>{});
+    else launch(std::integral_constant<int, 8>{});
+    checked();
+}
 } // namespace g4::gpu

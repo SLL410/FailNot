@@ -45,4 +45,18 @@ void reduceexpert(const float *x, const float *weights, float *out, int batch,
 void argmax_batch_checked(const float *x, int vocab, int32_t *ids, int batch,
                            float *values = nullptr, float softcap = 30.f,
                            hipStream_t stream = nullptr);
+// Hybrid offload helpers: execute ONLY resident expert slots (num_hot <= n*8) and scatter
+// directly into exact exdown[(row*8 + topk_idx) * cols] positions, preserving exact FP32 sum order.
+void expert_q4_indexed_gate_up_gelu(const void *w_slots, const float *x,
+                                    const int32_t *hot_tok_ids, const int32_t *hot_slot_ids,
+                                    float *out_act, int num_hot, int num_slots,
+                                    int inter_dim, int hidden_dim, hipStream_t stream = nullptr,
+                                    const void *const *weight_ptrs = nullptr);
+void expert_q4_indexed_down(const void *w_slots, const float *act,
+                            const int32_t *hot_slot_ids, const int32_t *hot_out_slots,
+                            float *exdown, int num_hot, int num_slots,
+                            int hidden_dim, int inter_dim, hipStream_t stream = nullptr,
+                            const void *const *weight_ptrs = nullptr);
+void scatter_rows_f32(const float *src, const int32_t *dst_slots, float *dst,
+                      int count, int cols, hipStream_t stream = nullptr);
 } // namespace g4::gpu

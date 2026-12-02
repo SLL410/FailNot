@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -253,7 +256,8 @@ void run_row_workers(uint32_t rows, unsigned n_threads, const RowFunction& run) 
 void resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t src_h,
                    uint32_t dst_w, uint32_t dst_h, bool bicubic,
                    std::vector<uint8_t>& tmp, std::vector<uint8_t>& out,
-                   std::vector<int>& bounds, std::vector<int32_t>& weights) {
+                   std::vector<int>& bounds, std::vector<int32_t>& weights,
+                   uint32_t max_threads = 0) {
     if (src_w == dst_w && src_h == dst_h) {
         const size_t n = size_t(dst_w) * dst_h * 3;
         out.resize(n);
@@ -312,10 +316,12 @@ void resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t src_h,
         return max_taps;
     };
 
-    auto parallel_for_rows = [](uint32_t total_rows, size_t work_metric, auto&& fn) {
+    auto parallel_for_rows = [max_threads](uint32_t total_rows, size_t work_metric, auto&& fn) {
         const unsigned hw = std::thread::hardware_concurrency();
-        const unsigned n_threads = (work_metric >= 262144u && hw > 1u && total_rows >= 32u)
-                                       ? std::min<unsigned>(std::min<unsigned>(hw, 8u), total_rows / 16u)
+        const unsigned cap = (max_threads > 0u) ? std::min<unsigned>(max_threads, std::max<unsigned>(hw, 1u))
+                                                : std::min<unsigned>(std::max<unsigned>(hw, 1u), 8u);
+        const unsigned n_threads = (work_metric >= 262144u && cap > 1u && total_rows >= 32u)
+                                       ? std::min<unsigned>(cap, total_rows / 16u)
                                        : 1u;
         run_row_workers(total_rows, n_threads, fn);
     };
@@ -373,20 +379,15 @@ void resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t src_h,
     });
 }
 
-void patchify_resized_u8(const std::vector<uint8_t>& resized,
-                         const ImageGeometry& geom,
-                         const ImageHash& hash,
-                         const ImagePreprocessOptions& opts,
-                         ImagePreprocessScratch& out) {
+void patchify_resized_u8_into(const std::vector<uint8_t>& resized,
+                              const ImageGeometry& geom,
+                              const ImagePreprocessOptions& opts,
+                              float* dst_patches,
+                              int32_t* dst_pos_x,
+                              int32_t* dst_pos_y) {
     const uint32_t P = opts.patch_size;
     const uint32_t plane_elems = P * P;
     const uint32_t patch_dim = 3 * plane_elems;
-    out.geometry = geom;
-    out.content_hash = hash;
-    out.patch_size = P;
-    out.patches.resize(size_t(geom.patch_count) * patch_dim);
-    out.pos_x.resize(geom.patch_count);
-    out.pos_y.resize(geom.patch_count);
 
     const float inv_std[3] = {
         1.0f / opts.std_dev[0],
@@ -398,9 +399,9 @@ void patchify_resized_u8(const std::vector<uint8_t>& resized,
         for (uint32_t gy = gy_beg; gy < gy_end; ++gy) {
             for (uint32_t gx = 0; gx < geom.grid_w; ++gx) {
                 const size_t patch_idx = size_t(gy) * geom.grid_w + gx;
-                out.pos_x[patch_idx] = static_cast<int32_t>(gx);
-                out.pos_y[patch_idx] = static_cast<int32_t>(gy);
-                float* dst_r = out.patches.data() + patch_idx * patch_dim;
+                dst_pos_x[patch_idx] = static_cast<int32_t>(gx);
+                dst_pos_y[patch_idx] = static_cast<int32_t>(gy);
+                float* dst_r = dst_patches + patch_idx * patch_dim;
                 float* dst_g = dst_r + plane_elems;
                 float* dst_b = dst_g + plane_elems;
                 for (uint32_t py = 0; py < P; ++py) {
@@ -421,10 +422,28 @@ void patchify_resized_u8(const std::vector<uint8_t>& resized,
         }
     };
     const unsigned hw = std::thread::hardware_concurrency();
-    const unsigned n_threads = (geom.patch_count >= 1024u && hw > 1u && geom.grid_h >= 16u)
-                                   ? std::min<unsigned>(std::min<unsigned>(hw, 8u), geom.grid_h / 4u)
+    const unsigned cap = (opts.max_threads > 0u) ? std::min<unsigned>(opts.max_threads, std::max<unsigned>(hw, 1u))
+                                                 : std::min<unsigned>(std::max<unsigned>(hw, 1u), 8u);
+    const unsigned n_threads = (geom.patch_count >= 1024u && cap > 1u && geom.grid_h >= 16u)
+                                   ? std::min<unsigned>(cap, geom.grid_h / 4u)
                                    : 1u;
     run_row_workers(geom.grid_h, n_threads, run_patch_rows);
+}
+
+void patchify_resized_u8(const std::vector<uint8_t>& resized,
+                         const ImageGeometry& geom,
+                         const ImageHash& hash,
+                         const ImagePreprocessOptions& opts,
+                         ImagePreprocessScratch& out) {
+    const uint32_t P = opts.patch_size;
+    const uint32_t patch_dim = 3u * P * P;
+    out.geometry = geom;
+    out.content_hash = hash;
+    out.patch_size = P;
+    out.patches.resize(size_t(geom.patch_count) * patch_dim);
+    out.pos_x.resize(geom.patch_count);
+    out.pos_y.resize(geom.patch_count);
+    patchify_resized_u8_into(resized, geom, opts, out.patches.data(), out.pos_x.data(), out.pos_y.data());
 }
 
 } // namespace
@@ -636,7 +655,8 @@ void preprocess_gemma4_image(std::span<const uint8_t> encoded_bytes,
     resize_rgb_u8(
         pixels.get(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
         geom.resized_width, geom.resized_height, opts.bicubic,
-        scratch->resize_tmp, scratch->resized_rgb, scratch->tap_bounds, scratch->tap_weights);
+        scratch->resize_tmp, scratch->resized_rgb, scratch->tap_bounds, scratch->tap_weights,
+        opts.max_threads);
     pixels.reset(); // Release CPU pixel buffer immediately.
 
     patchify_resized_u8(scratch->resized_rgb, geom, info.content_hash, opts, *scratch);
@@ -678,7 +698,8 @@ void preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
         width, height, opts.max_soft_tokens, opts.patch_size, opts.pooling_kernel);
     resize_rgb_u8(
         rgb_pixels.data(), width, height, geom.resized_width, geom.resized_height, opts.bicubic,
-        scratch->resize_tmp, scratch->resized_rgb, scratch->tap_bounds, scratch->tap_weights);
+        scratch->resize_tmp, scratch->resized_rgb, scratch->tap_bounds, scratch->tap_weights,
+        opts.max_threads);
     patchify_resized_u8(scratch->resized_rgb, geom, hash, opts, *scratch);
 }
 
@@ -696,6 +717,185 @@ PreprocessedImage preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
     out.pos_x = std::move(local.pos_x);
     out.pos_y = std::move(local.pos_y);
     return out;
+}
+
+void preprocess_gemma4_images_parallel(std::span<const std::span<const uint8_t>> encoded_images,
+                                       const ImagePreprocessOptions& opts,
+                                       const ImageLimits& limits,
+                                       PackedImageBatch& out,
+                                       size_t max_in_flight_decode_bytes) {
+    const size_t B = encoded_images.size();
+    out.geometries.resize(B);
+    out.hashes.resize(B);
+    out.patch_offsets.resize(B);
+    out.patch_size = opts.patch_size;
+    if (B == 0) {
+        out.patches.clear();
+        out.pos_x.clear();
+        out.pos_y.clear();
+        return;
+    }
+
+    std::vector<size_t> decode_bytes(B, 0);
+    uint64_t total_patches = 0;
+    for (size_t i = 0; i < B; ++i) {
+        const ImageInfo info = probe_image_bytes(encoded_images[i], limits);
+        const ImageGeometry geom = compute_gemma4_image_geometry(
+            info.width, info.height, opts.max_soft_tokens, opts.patch_size, opts.pooling_kernel);
+        out.geometries[i] = geom;
+        out.hashes[i] = info.content_hash;
+        out.patch_offsets[i] = static_cast<uint32_t>(total_patches);
+        total_patches += geom.patch_count;
+        decode_bytes[i] = size_t(info.width) * size_t(info.height) * 3u;
+    }
+
+    const uint32_t patch_dim = 3u * opts.patch_size * opts.patch_size;
+    out.patches.resize(size_t(total_patches) * patch_dim);
+    out.pos_x.resize(size_t(total_patches));
+    out.pos_y.resize(size_t(total_patches));
+
+    struct StbiDeleter {
+        void operator()(stbi_uc* p) const noexcept {
+            if (p) stbi_image_free(p);
+        }
+    };
+
+    const unsigned hw = std::max<unsigned>(1u, std::thread::hardware_concurrency());
+    const unsigned thread_cap = (opts.max_threads > 0u)
+        ? std::min<unsigned>(opts.max_threads, hw)
+        : std::min<unsigned>(hw, 8u);
+    const unsigned workers = static_cast<unsigned>(std::min<size_t>(B, thread_cap));
+
+    if (workers <= 1u) {
+        out.peak_inflight_rgb_bytes = 0;
+        std::vector<uint8_t> resize_tmp, resized_rgb;
+        std::vector<int> tap_bounds;
+        std::vector<int32_t> tap_weights;
+        for (size_t i = 0; i < B; ++i) {
+            out.peak_inflight_rgb_bytes = std::max<uint64_t>(out.peak_inflight_rgb_bytes, decode_bytes[i]);
+            int w = 0, h = 0, comp = 0;
+            std::unique_ptr<stbi_uc, StbiDeleter> pixels(
+                stbi_load_from_memory(encoded_images[i].data(),
+                                      static_cast<int>(encoded_images[i].size()), &w, &h, &comp, 3));
+            if (!pixels || w <= 0 || h <= 0) {
+                const char* reason = stbi_failure_reason();
+                throw std::invalid_argument(std::string("image: failed to decode PNG/JPEG/BMP: ") +
+                                            (reason ? reason : "unknown error"));
+            }
+            const auto& geom = out.geometries[i];
+            resize_rgb_u8(pixels.get(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                          geom.resized_width, geom.resized_height, opts.bicubic,
+                          resize_tmp, resized_rgb, tap_bounds, tap_weights, opts.max_threads);
+            pixels.reset();
+            const uint32_t off = out.patch_offsets[i];
+            patchify_resized_u8_into(resized_rgb, geom, opts,
+                                     out.patches.data() + size_t(off) * patch_dim,
+                                     out.pos_x.data() + off, out.pos_y.data() + off);
+        }
+        return;
+    }
+
+    // Multi-image parallel decode: disable inner nested threading and enforce an in-flight RGB
+    // byte semaphore so large (e.g. 64 MP = ~183 MiB) images serialize instead of spiking RSS.
+    ImagePreprocessOptions inner_opts = opts;
+    inner_opts.max_threads = 1;
+
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+
+    std::mutex mem_mu;
+    std::condition_variable mem_cv;
+    size_t in_flight_bytes = 0;
+    size_t peak_in_flight_bytes = 0;
+    const size_t byte_budget = std::max<size_t>(max_in_flight_decode_bytes, size_t(1));
+
+    auto worker_fn = [&]() {
+        std::vector<uint8_t> resize_tmp, resized_rgb;
+        std::vector<int> tap_bounds;
+        std::vector<int32_t> tap_weights;
+        while (true) {
+            if (failed.load(std::memory_order_relaxed)) return;
+            const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (i >= B) return;
+            try {
+                const size_t need = decode_bytes[i];
+                {
+                    std::unique_lock<std::mutex> lk(mem_mu);
+                    mem_cv.wait(lk, [&]() {
+                        return failed.load(std::memory_order_relaxed) ||
+                               in_flight_bytes == 0 ||
+                               in_flight_bytes + need <= byte_budget;
+                    });
+                    if (failed.load(std::memory_order_relaxed)) return;
+                    in_flight_bytes += need;
+                    if (in_flight_bytes > peak_in_flight_bytes) peak_in_flight_bytes = in_flight_bytes;
+                }
+                struct ByteReleaser {
+                    std::mutex& mu;
+                    std::condition_variable& cv;
+                    size_t& cur;
+                    size_t amount;
+                    bool active = true;
+                    void release() noexcept {
+                        if (!active) return;
+                        active = false;
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            cur -= amount;
+                        }
+                        cv.notify_all();
+                    }
+                    ~ByteReleaser() { release(); }
+                } byte_guard{mem_mu, mem_cv, in_flight_bytes, need};
+
+                int w = 0, h = 0, comp = 0;
+                std::unique_ptr<stbi_uc, StbiDeleter> pixels(
+                    stbi_load_from_memory(encoded_images[i].data(),
+                                          static_cast<int>(encoded_images[i].size()), &w, &h, &comp, 3));
+                if (!pixels || w <= 0 || h <= 0) {
+                    const char* reason = stbi_failure_reason();
+                    throw std::invalid_argument(std::string("image: failed to decode PNG/JPEG/BMP: ") +
+                                                (reason ? reason : "unknown error"));
+                }
+                const auto& geom = out.geometries[i];
+                resize_rgb_u8(pixels.get(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                              geom.resized_width, geom.resized_height, inner_opts.bicubic,
+                              resize_tmp, resized_rgb, tap_bounds, tap_weights, 1u);
+                pixels.reset();
+                byte_guard.release();
+
+                const uint32_t off = out.patch_offsets[i];
+                patchify_resized_u8_into(resized_rgb, geom, inner_opts,
+                                         out.patches.data() + size_t(off) * patch_dim,
+                                         out.pos_x.data() + off, out.pos_y.data() + off);
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                }
+                mem_cv.notify_all();
+                return;
+            }
+        }
+    };
+
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(workers - 1u);
+        for (unsigned t = 1u; t < workers; ++t) {
+            try {
+                pool.emplace_back(worker_fn);
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+        worker_fn();
+    }
+    out.peak_inflight_rgb_bytes = peak_in_flight_bytes;
+    if (first_err) std::rethrow_exception(first_err);
 }
 
 } // namespace g4

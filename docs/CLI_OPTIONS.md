@@ -1,0 +1,170 @@
+# FailNot CLI Options & Environment Variables
+
+[← Back to README](../README.md) · [Benchmarks →](./BENCHMARKS.md)
+
+Complete reference for command-line flags (`failnot-server`, `g4_infer`), HTTP endpoints, and runtime environment variables (`G4_*`).
+
+---
+
+## 1. `failnot-server` Options
+
+Usage:
+```bash
+failnot-server --model /path/to/model.gguf [options]
+```
+
+### Server & Networking
+
+| Flag | Default | Description |
+|---|---|---|
+| `--model`, `-m <PATH>` | *(required)* | Path to the Gemma 4 26B-A4B `Q4_0` GGUF checkpoint. |
+| `--model-name <NAME>` | GGUF filename | Model ID returned by `/v1/models` and response objects. |
+| `--host <ADDR>` | `127.0.0.1` | Bind address for the HTTP/SSE server. |
+| `--port <PORT>` | `8080` | TCP listen port (`1..65535`). |
+| `--help`, `-h` | — | Print help summary and exit. |
+
+### Context, Batching & KV Cache
+
+| Flag | Default | Description |
+|---|---|---|
+| `--sessions`, `--parallel <1..4>` | `4` | Concurrent continuous-batching slots. |
+| `--context`, `--ctx-size <N>` | `32768` | Maximum context length per session (`1..262144`). |
+| `--kv-format <FMT>` | `f16` | KV cache storage format for both K and V: `f16`, `q8_0`, `q4_0`, `f32`. |
+| `--kv-k-format <FMT>` | `--kv-format` | Independent Key KV format (`f16`, `q8_0`, `q4_0`, `f32`). |
+| `--kv-v-format <FMT>` | `--kv-format` | Independent Value KV format (`f16`, `q8_0`, `q4_0`, `f32`). |
+| `--paged-kv` | off | Enable 64-token shared paged global KV pool across sessions. |
+| `--kv-pool-tokens <N\|auto>` | — | Total shared global KV pool tokens (`auto` sizes to fit free VRAM); implies `--paged-kv`. |
+| `--prefix-cache` | on | Reuse warm idle-slot KV prefixes across requests (isolated per `Authorization` scope). |
+| `--no-prefix-cache` | off | Disable prefix cache reuse and immediately free slot KV after each request. |
+| `--shared-prefix-cache` | off | Allow anonymous prefix sharing across requests (**trusted single-tenant clients only**). |
+
+### VRAM Admission, Elastic VMM & Hybrid CPU-GPU Offload
+
+| Flag | Default | Description |
+|---|---|---|
+| `--auto-offload` | on | Automatically enable Elastic VMM or hybrid CPU-GPU MoE offload when worst-case VRAM exceeds available VRAM. |
+| `--no-auto-offload` | off | Fail strictly at admission instead of enabling offload when VRAM is insufficient. |
+| `--elastic-offload` | on | Use ROCm hardware VMM shared `32 MiB` KV↔Expert slabs when auto-offload triggers (keeps `0/128` offloaded until KV demand grows, then reclaims idle slabs). |
+| `--no-elastic-offload` | off | Fall back to static CPU-GPU MoE expert offload instead of dynamic VMM slabs. |
+| `--offload-experts-per-layer <0..128>` | `0` | Manually pin `128-N` experts on GPU and offload `N/128` experts per layer to pinned host RAM (disables automatic Elastic VMM selection). |
+| `--vram-budget-mib <N>` | `0` (full GPU) | Hard cap on usable VRAM in MiB for admission, `--kv-pool-tokens auto`, and auto-offload (`0` = query actual free VRAM). |
+| `--vram-reserve-mib <N>` | `256` | Extra free VRAM headroom in MiB reserved for desktop compositor, displays, and driver internals (recommended `2048`–`4096` when sharing a display GPU). |
+| `--cpu-threads <N>` | `0` (auto) | CPU thread budget shared by parallel image decoding and CPU MoE execution (`0` = physical core count, clamped to `1..16`). |
+
+### Vision / Multimodal (Opt-in)
+
+| Flag | Default | Description |
+|---|---|---|
+| `--mmproj <PATH>` | *(omitted)* | Enable native 27-layer Gemma 4 Vision Encoder (`+0 B` VRAM when omitted). |
+| `--vision-max-tokens <N>` | `280` | Per-image soft token budget: `70`, `140`, `280`, `560`, or `1120`. |
+| `--vision-batch-tokens <auto\|N>` | `auto` | Packed multi-image ViT batch scratch capacity (`auto` expands up to `1120` soft tokens when free VRAM comfortably allows, otherwise stays at `--vision-max-tokens`; explicit `N` in `[--vision-max-tokens, 4096]`). |
+
+### Thinking, Generation & Sampling Defaults
+
+Request-level JSON parameters override these server defaults per call.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--thinking` | off | Enable Gemma 4 reasoning channel (`<thought>`) by default (`reasoning_content` separated in API responses). |
+| `--no-thinking` | on | Disable thinking channel by default. |
+| `--thinking-budget <N>` | `0` (unlimited) | Maximum thinking tokens before force-closing `<channel\|>` (`N > 0` implies `--thinking`). |
+| `--max-tokens <N>` | `32768` | Default `max_tokens` when omitted by the client. |
+| `--greedy` | off | Deterministic argmax decoding (equivalent to `--temp 0`). |
+| `--temp`, `--temperature <F>` | `1.0` | Sampling temperature (official Gemma 4 default `1.0`; `<= 0` selects greedy). |
+| `--top-k <N>` | `64` | Top-K candidate cutoff (`1..128`; `1` selects greedy). |
+| `--top-p <F>` | `0.95` | Nucleus sampling threshold in `(0, 1]`. |
+| `--min-p <F>` | `0.0` | Min-P relative probability floor in `[0, 1]`. |
+| `--repeat-penalty <F>` | `1.0` | Multiplicative repeat penalty (`> 0`). |
+| `--presence-penalty <F>` | `0.0` | Additive presence penalty in `[-2, 2]`. |
+| `--frequency-penalty <F>` | `0.0` | Frequency penalty in `[-2, 2]`. |
+| `--repeat-last-n <N>` | `64` | Penalty lookback window in tokens. |
+| `--seed <N>` | `42` | Base RNG seed (incremented per request). |
+
+### Execution & Kernel Backends
+
+| Flag | Default | Description |
+|---|---|---|
+| `--decode-graph` / `--no-decode-graph` | on | Enable/disable HIP Graph capture for decode (also supported during offload via coherent mailbox). |
+| `--prefill-backend <BACKEND>` | `wmma` | Prefill engine: `wmma`, `rocblas`, `sequential`. |
+| `--prefill-chunk <N>` | `1024` | Prefill chunk size (`1..1024` for `wmma`, `1..128` for `rocblas`). |
+| `--backend <BACKEND>` | `packed4` | Linear decode kernel backend: `packed4`, `wave32`, `reference`. |
+| `--fast-attention` | on | Enable RDNA3 fast split-KV attention kernels. |
+| `--tiled-prefill-attention` | on | Enable tiled flash/WMMA prefill attention. |
+
+---
+
+## 2. `g4_infer` Additional CLI Flags
+
+`g4_infer` shares the model, KV, offload, vision, sampling, and backend flags above (note: `g4_infer` defaults `--context` to `200000`, `--sessions` to `4`, `--prefill-backend` to `sequential`, `--decode-graph` to off, and `--fast-attention` to off unless passed explicitly; `--context != 200000` requires `--diagnostic <NAME>`).
+
+| Flag | Default | Description |
+|---|---|---|
+| `--text <TEXT>` | — | UTF-8 prompt string. |
+| `--tokens <ID,ID,...>` | — | Comma-separated raw token IDs (mutually exclusive with `--text` / `--image`). |
+| `--chat`, `--chat-user` | off | Wrap `--text` in the Gemma 4 chat template. |
+| `--system <TEXT>` | — | System prompt (implies `--chat`). |
+| `--image <PATH>` | — | Input image file (repeatable, requires `--mmproj`, implies `--chat`). |
+| `--tools-json <PATH>` | — | JSON file with OpenAI-format tool declarations (implies `--chat`). |
+| `--stop <STR>` | — | Stop string (repeatable). |
+| `--max-output <N>` | `16` | Maximum tokens to generate. |
+| `--inspect` | off | Print JSON memory/plan inspection and exit without loading weights. |
+| `--diagnostic <NAME>` | `""` | Named diagnostic tag (required when overriding `--context` away from `200000` or using `f32` KV). |
+| `--prefill-backend ggml` | — | Optional GGML prefill backend (when compiled with `G4_HAS_GGML_PREFILL`). |
+| `--prefill-passes <1..3>` | `1` | Multi-pass prefill verification setting. |
+| `--local-attention-splits <2..128>` | `32` | Local attention split-K count. |
+| `--global-attention-splits <2..128>` | `32` | Global attention split-K count. |
+| `--parallel-ffn` | off | Run dense FFN and MoE on parallel streams (mutually exclusive with `--fused-ffn-dag`). |
+| `--fused-ffn-dag` | off | Use fused FFN DAG schedule (100% GPU-resident mode only). |
+| `--repack-global-output` | off | Repack global attention output projection weights at load time. |
+| `--dump-dir <DIR>` | — | Dump per-layer tensors for single-session diagnostics. |
+| `--dump-prefix <PATH>` | — | Dump prefix logits/activations to a file path. |
+
+---
+
+## 3. HTTP API Endpoints (`failnot-server`)
+
+| Method & Path | Description |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI-compatible chat completions with SSE streaming (`stream: true`), `chat_template_kwargs.enable_thinking`, `tools`/`tool_calls`, and multimodal `image_url` (base64 data URI). |
+| `POST /v1/completions` | OpenAI-compatible text completions (streaming and non-streaming). |
+| `GET /v1/models` | Lists the loaded model ID. |
+| `GET /health` (or `GET /`) | Returns live JSON telemetry (active/queued requests, paged KV usage, Elastic VMM slab/eviction/promotion counters, prefix cache stats). Returns **HTTP `200 OK`** (`"status": "ok"`) when healthy, or **HTTP `503 Service Unavailable`** (`"status": "unavailable"`) if a fatal device VMM mapping corruption occurred. |
+
+---
+
+## 4. Runtime Environment Variables (`G4_*`)
+
+### Prefill Precision & Speed
+
+| Variable | Default | Description |
+|---|---|---|
+| `G4_FP16_PREFILL_FAST_WMMA` | `1` | `0` = 0-bit-exact FP32 reference prefill; `1` = lossless 2-pass (`hi + lo/256`) FP16 WMMA prefill; `2` = fast WMMA + fixed-token RMSNorm. |
+| `G4_ULTRA_FAST` | `0` | Shorthand for `G4_FAST_WMMA_SKIP_LO=3` (~1.5× faster prefill by skipping both Dense & MoE low-byte correction passes). |
+| `G4_FAST_WMMA_SKIP_LO` | `0` (`3` if `G4_ULTRA_FAST=1`) | Bitmask (`0..3`) when `G4_FP16_PREFILL_FAST_WMMA > 0`: bit 0 skips Dense lo-pass, bit 1 skips MoE lo-pass. |
+| `G4_FAST_WMMA_ONLINE_ATTN` | `1` | `1` = 1-pass FlashAttention online softmax during fast WMMA prefill. |
+| `G4_PREFILL_PARALLEL_DENSE` | `1` | Overlap Dense FFN and MoE during WMMA prefill when VRAM headroom permits. |
+| `G4_SECOND_LANE` / `G4_SECOND_LANE_EAGER` | `1` / `0` | Enable overlapped dual-lane chunk prefill (`EAGER=1` allocates at startup instead of lazily). |
+
+### Hybrid Offload & Elastic VMM
+
+| Variable | Default | Description |
+|---|---|---|
+| `G4_ELASTIC_OFFLOAD` | `1` | Global kill-switch for ROCm VMM Elastic KV↔Expert slabs (`0` forces static offload). |
+| `G4_ELASTIC_LAZY_D2H` | `0` | `1` = force `lazy-d2h` host mirroring (0 B startup mirror RAM, D2H copy on eviction, freed on reclamation) instead of auto `pre-mirrored`. |
+| `G4_CPU_Q8_ACT` | `0` | `0` = **lossless FP32** CPU MoE activation path (exact greedy parity with GPU); `1` = opt-in `Q8_0` AVX-512 VNNI / AVX2 integer dot path for slightly higher throughput at heavy offload (`k >= 64` / `B=4`). |
+| `G4_CPU_ISA` | *(auto)* | Override detected CPU SIMD path for CPU MoE: `avx512_vnni`, `avx512`, `avx2`, or `scalar`. |
+| `G4_OFFLOAD_MAILBOX` | `1` | Use zero-copy ROCm coherent GPU↔CPU mailbox for overlapped offload decode and `--decode-graph` capture (`0` forces DMA fallback). |
+| `G4_OFFLOAD_PCIE_THRESHOLD` | `4` | Minimum cold tokens routed to an offloaded expert during prefill before streaming weights over PCIe DMA instead of computing on CPU (`1..128`). |
+
+### Vision & Low-Level Kernel Tuning (Advanced)
+
+| Variable | Default | Description |
+|---|---|---|
+| `G4_VISION_PROFILE` | `0` | `1` = print per-stage ViT GPU timings to stderr. |
+| `G4_GLOBAL_ATTN_WMMA` / `G4_LOCAL_ATTN_WMMA` | `1` / `1` | Toggle RDNA3 WMMA kernels for global/local prefill attention. |
+| `G4_WAVE_GLOBAL_ATTN` / `G4_WAVE_LOCAL_ATTN` | `1` / `0` | Toggle wave-cooperative decode attention kernels. |
+| `G4_GLOBAL_WAVE_SPLITS` / `G4_LOCAL_WAVE_SPLITS` | `96` / `16` | Wave-cooperative decode split counts (`1..128` / `1..32`). |
+| `G4_SINGLE_PASS_ATTN` | `0` | Toggle experimental single-pass decode attention (`G4_LOCAL_SINGLE_SPLITS`, `G4_GLOBAL_SINGLE_SPLITS`). |
+| `G4_FUSED_QKV` / `G4_FUSED_QKV_GLOBAL` / `G4_FUSED_QKV_LOCAL` | auto (`1`/`0`) | Override fused QKV projection dispatch. |
+| `G4_PERSISTENT_ATTN` / `G4_PERSISTENT_FFN` / `G4_PERSISTENT_CTAS` | `0` / `0` / auto | Opt-in persistent-CTA decode scheduling controls. |
+| `G4_MOE_WMMA_3SLICE` | `0` | Experimental 3-slice MoE WMMA mode (`0..2`). |

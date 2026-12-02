@@ -1,4 +1,5 @@
 #include "g4/vision.hpp"
+#include "g4/image.hpp"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -1206,7 +1207,7 @@ void test_real_mmproj(const std::filesystem::path& mmproj_path) {
     // Inspect all 5 official Gemma 4 tiers and verify O(S) scratch bounds (never O(S^2)!)
     const uint32_t tiers[] = {70, 140, 280, 560, 1120};
     for (uint32_t tier : tiers) {
-        auto insp = g4::inspect_vision(mmproj_path, g4::VisionOptions{tier, false});
+        auto insp = g4::inspect_vision(mmproj_path, g4::VisionOptions{tier, 0, false});
         const double w_mib = double(insp.weight_bytes) / (1024.0 * 1024.0);
         const double s_mib = double(insp.scratch_bytes) / (1024.0 * 1024.0);
         const double t_mib = double(insp.total_bytes()) / (1024.0 * 1024.0);
@@ -1225,7 +1226,7 @@ void test_real_mmproj(const std::filesystem::path& mmproj_path) {
     }
 
     // Load at default 280 tier, verify immediate mmap release
-    g4::VisionEncoder enc(mmproj_path, g4::VisionOptions{280, false});
+    g4::VisionEncoder enc(mmproj_path, g4::VisionOptions{280, 0, false});
     require(!proc_maps_contains(mmproj_path.filename().string()),
             "real mmproj GGUF mmap was not released after VisionEncoder construction!");
 
@@ -1290,10 +1291,110 @@ void test_real_mmproj(const std::filesystem::path& mmproj_path) {
     require(free_after == free_before, "VRAM delta detected during real mmproj encode");
 
     std::cout << "[pass] Real mmproj GGUF test passed (0 B VRAM delta, mmap released).\n";
+
+    // Packed varlen multi-image batch test: decoupled tier=70, max_batch_soft_tokens=1120.
+    // Verifies mixed-resolution (2x 70 + 1x 280) and 10-image 70-tier packed vs sequential parity
+    // plus zero-copy encode_images_device exact match and 0 B VRAM delta.
+    {
+        g4::VisionOptions bopts{};
+        bopts.max_soft_tokens = 70;
+        bopts.max_batch_soft_tokens = 1120;
+        g4::VisionEncoder benc(mmproj_path, bopts);
+        require(benc.inspection().max_soft_tokens == 70u &&
+                benc.inspection().max_batch_soft_tokens == 1120u &&
+                benc.inspection().max_patches == 1120u * 9u,
+                "decoupled vision batch inspection mismatch");
+
+        const uint32_t P_b = 3u * 16u * 16u;
+        const uint32_t D_proj = benc.inspection().projection_dim;
+        // Mixed resolutions: img0 = 24x24 (576 patches, 64 soft), img1 = 48x48 (2304 patches, 256 soft), img2 = 24x24 (576 patches, 64 soft)
+        struct Spec { uint32_t gw, gh, seed; };
+        const Spec specs[3] = {{24u, 24u, 11u}, {48u, 48u, 73u}, {24u, 24u, 137u}};
+        std::vector<std::vector<float>> seq_embs(3);
+        std::vector<float> packed_patches;
+        std::vector<uint32_t> patch_offs(3);
+        for (size_t i = 0; i < 3; ++i) {
+            const uint32_t Si = specs[i].gw * specs[i].gh;
+            patch_offs[i] = static_cast<uint32_t>(packed_patches.size() / P_b);
+            const size_t base = packed_patches.size();
+            packed_patches.resize(base + size_t(Si) * P_b);
+            for (size_t k = 0; k < size_t(Si) * P_b; ++k) {
+                packed_patches[base + k] = det_val(k + specs[i].seed * 97u, 1.0f);
+            }
+            g4::PatchInput p{packed_patches.data() + base, nullptr, nullptr, specs[i].gw, specs[i].gh, Si};
+            seq_embs[i] = benc.encode_image_host(p, nullptr);
+        }
+        std::vector<g4::PatchInput> batch_in(3);
+        for (size_t i = 0; i < 3; ++i) {
+            const uint32_t Si = specs[i].gw * specs[i].gh;
+            batch_in[i] = {packed_patches.data() + size_t(patch_offs[i]) * P_b, nullptr, nullptr, specs[i].gw, specs[i].gh, Si};
+        }
+        std::vector<uint32_t> soffs, scnts;
+        auto batch_host = benc.encode_images_host(batch_in, nullptr, &soffs, &scnts);
+        require(soffs.size() == 3 && scnts.size() == 3 &&
+                scnts[0] == 64u && scnts[1] == 256u && scnts[2] == 64u &&
+                soffs[0] == 0u && soffs[1] == 64u && soffs[2] == 320u,
+                "packed batch soft offsets/counts mismatch");
+
+        size_t fb = 0, fa = 0, tm = 0;
+        hip_ok(hipMemGetInfo(&fb, &tm), "hipMemGetInfo before packed device");
+        std::vector<uint32_t> dev_offs, dev_cnts;
+        const float* dev_ptr = benc.encode_images_device(batch_in, nullptr, dev_offs, dev_cnts);
+        std::vector<float> batch_dev(batch_host.size());
+        hip_ok(hipMemcpy(batch_dev.data(), dev_ptr, batch_dev.size() * sizeof(float), hipMemcpyDeviceToHost),
+               "download packed encode_images_device");
+        hip_ok(hipMemGetInfo(&fa, &tm), "hipMemGetInfo after packed device");
+        require(fa == fb && benc.encode_alloc_count() == 0, "VRAM delta during packed encode_images_device");
+        require(max_abs_diff(batch_dev, batch_host) == 0.0f, "packed device vs host mismatch");
+
+        for (size_t i = 0; i < 3; ++i) {
+            std::vector<float> slice(
+                batch_host.begin() + size_t(soffs[i]) * D_proj,
+                batch_host.begin() + size_t(soffs[i] + scnts[i]) * D_proj);
+            const float ma = max_abs_diff(slice, seq_embs[i]);
+            const double cs = cosine_similarity(slice, seq_embs[i]);
+            std::cout << "  packed vs sequential img[" << i << "] (" << specs[i].gw << "x" << specs[i].gh
+                      << "): max_abs=" << std::fixed << std::setprecision(6) << ma
+                      << " cos=" << std::setprecision(8) << cs << "\n";
+            // Different hipBLASLt split-K / tile algorithms across chunk remainders (e.g. N=768 vs 1536)
+            // can shift 1-ULP BF16 boundaries over 27 layers (~cos 0.99996, matching WMMA-vs-scalar oracle).
+            require(cs >= 0.99995 && ma <= 0.35f,
+                    "packed multi-image parity drift on img " + std::to_string(i));
+        }
+        // Also verify cross-image attention isolation: perturbing img[1] patches MUST leave img[0]
+        // and img[2] outputs 0-bit identical in packed mode!
+        {
+            std::vector<float> mod_patches = packed_patches;
+            const size_t img1_base = size_t(patch_offs[1]) * P_b;
+            for (size_t k = 0; k < size_t(specs[1].gw * specs[1].gh) * P_b; ++k) {
+                mod_patches[img1_base + k] = -mod_patches[img1_base + k] * 0.5f + 0.25f;
+            }
+            std::vector<g4::PatchInput> mod_in(3);
+            for (size_t i = 0; i < 3; ++i) {
+                const uint32_t Si = specs[i].gw * specs[i].gh;
+                mod_in[i] = {mod_patches.data() + size_t(patch_offs[i]) * P_b, nullptr, nullptr, specs[i].gw, specs[i].gh, Si};
+            }
+            auto mod_host = benc.encode_images_host(mod_in, nullptr);
+            std::vector<float> s0_orig(batch_host.begin() + size_t(soffs[0]) * D_proj,
+                                       batch_host.begin() + size_t(soffs[0] + scnts[0]) * D_proj);
+            std::vector<float> s0_mod(mod_host.begin() + size_t(soffs[0]) * D_proj,
+                                      mod_host.begin() + size_t(soffs[0] + scnts[0]) * D_proj);
+            std::vector<float> s2_orig(batch_host.begin() + size_t(soffs[2]) * D_proj,
+                                       batch_host.begin() + size_t(soffs[2] + scnts[2]) * D_proj);
+            std::vector<float> s2_mod(mod_host.begin() + size_t(soffs[2]) * D_proj,
+                                      mod_host.begin() + size_t(soffs[2] + scnts[2]) * D_proj);
+            const float iso0 = max_abs_diff(s0_orig, s0_mod);
+            const float iso2 = max_abs_diff(s2_orig, s2_mod);
+            std::cout << "  cross-image isolation (perturb img[1]): img[0] diff=" << iso0
+                      << " img[2] diff=" << iso2 << "\n";
+            require(iso0 == 0.0f && iso2 == 0.0f, "cross-image leakage detected in packed batch!");
+        }
+        std::cout << "[pass] Packed varlen multi-image batch parity & zero-copy device handoff passed.\n";
+    }
 }
 
 void bench_real_mmproj(const std::filesystem::path& mmproj_path) {
-    std::cout << "\n[bench] 5-trial median VisionEncoder benchmark (280 / 560 / 1120 tiers)...\n";
+    std::cout << "\n[bench] 5-trial median VisionEncoder benchmark (280 / 560 / 1120 tiers + 10-img 70 packed)...\n";
     struct TierCfg { uint32_t tier, gw, gh; };
     const TierCfg cfgs[] = {
         {280u, 48u, 48u},  // S=2304, N_soft=256 (1024x1024 -> 768x768)
@@ -1307,7 +1408,7 @@ void bench_real_mmproj(const std::filesystem::path& mmproj_path) {
         for (size_t i = 0; i < patches.size(); ++i) patches[i] = det_val(i + 42 + tc.tier, 1.0f);
         g4::PatchInput pin{patches.data(), nullptr, nullptr, tc.gw, tc.gh, S};
 
-        g4::VisionEncoder enc(mmproj_path, g4::VisionOptions{tc.tier, false});
+        g4::VisionEncoder enc(mmproj_path, g4::VisionOptions{tc.tier, 0, false});
         const auto& insp = enc.inspection();
         // Warmup
         auto emb_opt = enc.encode_image_host(pin, nullptr);
@@ -1327,6 +1428,97 @@ void bench_real_mmproj(const std::filesystem::path& mmproj_path) {
         for (double x : ms) std::cout << " " << x;
         std::cout << ")\n";
     }
+
+    // 10-image 70-tier (10 x 576 = 5,760 patches, 640 soft tokens) sequential vs packed on SAME arena (1120)
+    {
+        constexpr size_t B = 10;
+        constexpr uint32_t gw = 24u, gh = 24u, S1 = gw * gh;
+        std::vector<float> packed(B * size_t(S1) * P);
+        std::vector<g4::PatchInput> inputs(B);
+        for (size_t b = 0; b < B; ++b) {
+            const size_t base = b * size_t(S1) * P;
+            for (size_t i = 0; i < size_t(S1) * P; ++i) packed[base + i] = det_val(i + b * 31u, 1.0f);
+            inputs[b] = {packed.data() + base, nullptr, nullptr, gw, gh, S1};
+        }
+        g4::VisionEncoder enc(mmproj_path, g4::VisionOptions{70u, 1120u, false});
+        // Warmup both
+        for (size_t b = 0; b < B; ++b) (void)enc.encode_image_host(inputs[b], nullptr);
+        (void)enc.encode_images_host(inputs, nullptr);
+
+        std::vector<double> seq_ms, pack_ms;
+        for (int t = 0; t < 5; ++t) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (size_t b = 0; b < B; ++b) (void)enc.encode_image_host(inputs[b], nullptr);
+            const auto t1 = std::chrono::steady_clock::now();
+            seq_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        for (int t = 0; t < 5; ++t) {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)enc.encode_images_host(inputs, nullptr);
+            const auto t1 = std::chrono::steady_clock::now();
+            pack_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        auto s_seq = seq_ms, s_pack = pack_ms;
+        std::sort(s_seq.begin(), s_seq.end());
+        std::sort(s_pack.begin(), s_pack.end());
+        std::cout << "  [10-img 70 S=5760 same-arena=1120] sequential=" << std::setprecision(3) << s_seq[2]
+                  << " ms vs packed=" << s_pack[2] << " ms (speedup="
+                  << std::setprecision(2) << (s_seq[2] / s_pack[2]) << "x)\n";
+    }
+}
+
+void test_parallel_rgb_byte_cap() {
+    auto make_solid_bmp = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b) {
+        const uint32_t stride = (w * 3u + 3u) & ~3u;
+        const uint32_t pix_bytes = stride * h;
+        const uint32_t file_size = 54u + pix_bytes;
+        std::vector<uint8_t> out(file_size, 0);
+        out[0] = 'B'; out[1] = 'M';
+        auto put32 = [&](size_t off, uint32_t v) {
+            out[off + 0] = uint8_t(v & 0xFFu);
+            out[off + 1] = uint8_t((v >> 8) & 0xFFu);
+            out[off + 2] = uint8_t((v >> 16) & 0xFFu);
+            out[off + 3] = uint8_t((v >> 24) & 0xFFu);
+        };
+        put32(2, file_size);
+        put32(10, 54u);
+        put32(14, 40u);
+        put32(18, w);
+        put32(22, h);
+        out[26] = 1;
+        out[28] = 24;
+        put32(34, pix_bytes);
+        std::vector<uint8_t> row(stride, 0);
+        for (uint32_t x = 0; x < w; ++x) {
+            row[x * 3 + 0] = b;
+            row[x * 3 + 1] = g;
+            row[x * 3 + 2] = r;
+        }
+        for (uint32_t y = 0; y < h; ++y) {
+            std::memcpy(out.data() + 54u + size_t(y) * stride, row.data(), stride);
+        }
+        return out;
+    };
+    // 4 x 2048x2048 (12 MiB RGB each = 48 MiB total) under an explicit 18 MiB semaphore cap
+    // must serialize so peak_inflight_rgb_bytes <= 18 MiB.
+    auto bmp_a = make_solid_bmp(2048, 2048, 220, 20, 20);
+    auto bmp_b = make_solid_bmp(2048, 2048, 20, 220, 20);
+    auto bmp_c = make_solid_bmp(2048, 2048, 20, 20, 220);
+    auto bmp_d = make_solid_bmp(2048, 2048, 220, 220, 20);
+    std::vector<std::span<const uint8_t>> spans = {bmp_a, bmp_b, bmp_c, bmp_d};
+    g4::ImagePreprocessOptions popts{};
+    popts.max_soft_tokens = 70;
+    popts.max_threads = 4;
+    g4::ImageLimits lim{};
+    lim.max_encoded_bytes = 32ull << 20;
+    g4::PackedImageBatch batch;
+    constexpr size_t kCap18 = 18ull << 20;
+    g4::preprocess_gemma4_images_parallel(spans, popts, lim, batch, kCap18);
+    require(batch.geometries.size() == 4, "parallel byte-cap batch count mismatch");
+    require(batch.peak_inflight_rgb_bytes <= kCap18,
+            "RGB byte semaphore exceeded 18 MiB cap: " + std::to_string(batch.peak_inflight_rgb_bytes));
+    std::cout << "[pass] Parallel RGB byte-semaphore cap verified (4x 12 MiB under 18 MiB cap -> peak="
+              << (batch.peak_inflight_rgb_bytes >> 20) << " MiB).\n";
 }
 
 } // namespace
@@ -1347,6 +1539,7 @@ int main(int argc, char** argv) {
             bench_real_mmproj(mmproj_path);
             return 0;
         }
+        test_parallel_rgb_byte_cap();
         test_kernels_parity();
         test_attention_large_finite_scores();
         test_attention_scales_q_before_dot();

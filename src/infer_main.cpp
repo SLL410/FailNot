@@ -58,6 +58,9 @@ int main(int argc, char** argv) {
         std::string path, mmproj_path, text, system_text, tools_json_path, dump_prefix;
         std::vector<std::string> image_paths;
         uint32_t vision_max_tokens = 280;
+        uint32_t vision_batch_tokens = 0;
+        bool vision_batch_auto = true;
+        uint32_t cpu_threads = 0;
         g4::ImageLimits image_limits{};
         bool text_given = false, chat = false, kv_pool_auto = false;
         bool enable_thinking = false;
@@ -88,7 +91,33 @@ int main(int argc, char** argv) {
                 vision_max_tokens = number(value());
                 if (!g4::is_valid_vision_max_tokens(vision_max_tokens))
                     throw std::invalid_argument("--vision-max-tokens must be one of 70, 140, 280, 560, 1120");
-            } else if (a == "--context") options.context = number(value());
+            } else if (a == "--vision-batch-tokens") {
+                auto v = value();
+                if (v == "auto") { vision_batch_auto = true; vision_batch_tokens = 0; }
+                else { vision_batch_auto = false; vision_batch_tokens = number(v); }
+            } else if (a == "--cpu-threads") {
+                cpu_threads = number(value());
+                options.cpu_threads = cpu_threads;
+            } else if (a == "--auto-offload") options.auto_offload = true;
+            else if (a == "--no-auto-offload") options.auto_offload = false;
+            else if (a == "--elastic-offload") options.elastic_offload = true;
+            else if (a == "--no-elastic-offload") options.elastic_offload = false;
+            else if (a == "--offload-experts-per-layer") {
+                const uint32_t k = number(value());
+                if (k > 128u) throw std::invalid_argument("--offload-experts-per-layer must be 0..128");
+                options.offload_experts_per_layer = k;
+            } else if (a == "--vram-budget-mib") {
+                const uint64_t mib = number64(value());
+                if (mib > (std::numeric_limits<uint64_t>::max() >> 20))
+                    throw std::invalid_argument("--vram-budget-mib value out of range");
+                options.vram_budget_bytes = mib << 20;
+            } else if (a == "--vram-reserve-mib") {
+                const uint64_t mib = number64(value());
+                if (mib > (std::numeric_limits<uint64_t>::max() >> 20))
+                    throw std::invalid_argument("--vram-reserve-mib value out of range");
+                options.reserve_bytes = mib << 20;
+            }
+            else if (a == "--context") options.context = number(value());
             else if (a == "--sessions") options.sessions = number(value());
             else if (a == "--diagnostic") options.diagnostic_name = value();
             else if (a == "--text") { text = value(); text_given = true; }
@@ -168,7 +197,8 @@ int main(int argc, char** argv) {
                 std::string v;
                 while (in >> v) tokens.push_back(number(v));
             } else if (a == "--help") {
-                std::cout << "--model PATH [--mmproj PATH] [--image PATH ...] [--vision-max-tokens 70|140|280|560|1120]\n"
+                std::cout << "--model PATH [--mmproj PATH] [--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
+                          << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..128] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"
                           << "[--thinking | --no-thinking] [--thinking-budget N] [--tools-json PATH] [--stop STR]\n"
                           << "[--temp 0.3] [--top-k 64] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--presence-penalty 0.0] [--frequency-penalty 0.0] [--repeat-last-n 64] [--seed 42] [--greedy]\n"
@@ -216,10 +246,37 @@ int main(int argc, char** argv) {
         std::optional<g4::VisionInspection> vision_plan;
         g4::VisionOptions vision_options;
         vision_options.max_soft_tokens = vision_max_tokens;
+        auto reader = std::make_unique<g4::GgufReader>(path);
+        const auto device_free_bytes = [] {
+            size_t free_bytes = 0, total_bytes = 0;
+            const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
+            if (err != hipSuccess) throw std::runtime_error(std::string("hipMemGetInfo failed: ") + hipGetErrorString(err));
+            return static_cast<uint64_t>(free_bytes);
+        };
         if (!mmproj_path.empty()) {
+            if (!vision_batch_auto) {
+                if (vision_batch_tokens < vision_max_tokens || vision_batch_tokens > 4096u)
+                    throw std::invalid_argument("--vision-batch-tokens must be >= --vision-max-tokens and <= 4096");
+                vision_options.max_batch_soft_tokens = vision_batch_tokens;
+            } else {
+                vision_options.max_batch_soft_tokens = vision_max_tokens;
+                const uint32_t target_batch = std::max<uint32_t>(vision_max_tokens, 1120u);
+                if (target_batch > vision_max_tokens && image_paths.size() > 1) {
+                    g4::VisionOptions cand_vopts = vision_options;
+                    cand_vopts.max_batch_soft_tokens = target_batch;
+                    const auto vplan_cand = g4::inspect_vision(std::filesystem::path(mmproj_path), cand_vopts);
+                    g4::ModelOptions probe_opts = options;
+                    if (kv_pool_auto) probe_opts.kv_pool_tokens = g4::kKvPageTokens;
+                    const auto llm_plan = g4::inspect_model(*reader, probe_opts);
+                    uint64_t free_b = device_free_bytes();
+                    if (options.vram_budget_bytes > 0) free_b = std::min(free_b, options.vram_budget_bytes);
+                    if (free_b > llm_plan.total_bytes() + vplan_cand.total_bytes() + (512ull << 20)) {
+                        vision_options.max_batch_soft_tokens = target_batch;
+                    }
+                }
+            }
             vision_plan = g4::inspect_vision(std::filesystem::path(mmproj_path), vision_options);
         }
-        auto reader = std::make_unique<g4::GgufReader>(path);
         if (vision_plan) {
             if (const auto emb_len = reader->get_uint("gemma4.embedding_length");
                 emb_len && *emb_len != vision_plan->projection_dim) {
@@ -229,21 +286,17 @@ int main(int argc, char** argv) {
             }
         }
         const uint64_t vision_bytes = vision_plan ? vision_plan->total_bytes() : 0;
-        const auto device_free_bytes = [] {
-            size_t free_bytes = 0, total_bytes = 0;
-            const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
-            if (err != hipSuccess) throw std::runtime_error(std::string("hipMemGetInfo failed: ") + hipGetErrorString(err));
-            return static_cast<uint64_t>(free_bytes);
-        };
         const auto size_kv_pool = [&](bool estimate_vision_memory) {
             if (!kv_pool_auto) return;
-            const uint64_t free_bytes = device_free_bytes();
+            uint64_t free_bytes = device_free_bytes();
+            if (options.vram_budget_bytes > 0) free_bytes = std::min(free_bytes, options.vram_budget_bytes);
             const uint64_t avail_for_llm = estimate_vision_memory
                 ? free_bytes - std::min(free_bytes, vision_bytes) : free_bytes;
             options.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(*reader, options, avail_for_llm);
         };
-        const auto report_inspection = [&](bool estimated_vision_memory) {
-            const auto plan = g4::inspect_model(*reader, options);
+        const auto report_inspection = [&](bool estimated_vision_memory, const g4::ModelInspection* actual_plan = nullptr) {
+            const auto computed_plan = actual_plan ? g4::ModelInspection{} : g4::inspect_model(*reader, options);
+            const auto& plan = actual_plan ? *actual_plan : computed_plan;
             const uint64_t llm_required = plan.total_bytes();
             const uint64_t combined_required =
                 (vision_bytes > std::numeric_limits<uint64_t>::max() - llm_required)
@@ -252,12 +305,19 @@ int main(int argc, char** argv) {
             std::cout << "{\"kind\":\"inspection\",\"weight_bytes\":" << plan.weight_bytes
                       << ",\"kv_bytes\":" << plan.kv_bytes << ",\"workspace_bytes\":" << plan.workspace_bytes
                       << ",\"second_lane_bytes\":" << plan.second_lane_bytes
-                      << ",\"required_bytes\":" << combined_required;
+                      << ",\"required_bytes\":" << combined_required
+                      << ",\"offload_experts_per_layer\":" << plan.offload_experts_per_layer
+                      << ",\"auto_offload_triggered\":" << (plan.auto_offload_triggered ? "true" : "false")
+                      << ",\"offload_host_bytes\":" << plan.offload_host_bytes
+                      << ",\"offload_dma_workspace_bytes\":" << plan.offload_dma_workspace_bytes
+                      << ",\"cpu_isa\":" << json_string(plan.cpu_isa)
+                      << ",\"cpu_threads\":" << plan.cpu_threads;
             if (vision_plan) {
                 std::cout << ",\"vision_weight_bytes\":" << vision_plan->weight_bytes
                           << ",\"vision_scratch_bytes\":" << vision_plan->scratch_bytes
                           << ",\"vision_bytes\":" << vision_bytes
-                          << ",\"vision_max_tokens\":" << vision_max_tokens;
+                          << ",\"vision_max_tokens\":" << vision_max_tokens
+                          << ",\"vision_batch_tokens\":" << vision_plan->max_batch_soft_tokens;
             }
             if (estimated_vision_memory) std::cout << ",\"kv_pool_auto_estimated\":true";
             std::cout << ",\"context\":" << options.context
@@ -276,12 +336,18 @@ int main(int argc, char** argv) {
         if (chat && !text_given) throw std::invalid_argument("--chat requires --text");
         if (text_given && !tokens.empty()) throw std::invalid_argument("choose --tokens or --text");
         if (vision_plan) {
-            if (!kv_pool_auto) {
+            if (!kv_pool_auto && (!options.auto_offload || options.offload_experts_per_layer > 0)) {
                 auto combined = g4::inspect_model(*reader, options);
                 combined.workspace_bytes += vision_bytes;
-                g4::require_memory(combined, device_free_bytes());
+                uint64_t avail = device_free_bytes();
+                if (options.vram_budget_bytes > 0) avail = std::min(avail, options.vram_budget_bytes);
+                g4::require_memory(combined, avail);
             }
             vision = std::make_unique<g4::VisionEncoder>(std::filesystem::path(mmproj_path), vision_options);
+            if (options.vram_budget_bytes > 0) {
+                options.vram_budget_bytes = (options.vram_budget_bytes > vision_bytes)
+                    ? (options.vram_budget_bytes - vision_bytes) : 1ull;
+            }
         }
         struct PendingCliImage {
             g4::ChatImageSpan span{};
@@ -350,9 +416,10 @@ int main(int argc, char** argv) {
         g4::validate_request(options.context, tokens, (!options.dump_dir.empty() || !dump_prefix.empty()) ? 0 : output);
         // Include vision initialization and image encoding in the measured device memory use.
         size_kv_pool(false);
-        report_inspection(false);
         g4::gpu::set_linear_backend(backend);
         g4::Model model(*reader, options);
+        const auto resolved_plan = model.inspection();
+        report_inspection(false, &resolved_plan);
         // Release the GGUF file mapping immediately after Tokenizer and Model
         // construction so mapped pages do not remain pinned in host RAM.
         reader.reset();
@@ -361,7 +428,7 @@ int main(int argc, char** argv) {
                 "mmproj projection_dim (" + std::to_string(vision->inspection().projection_dim) +
                 ") does not match model hidden_dim (" + std::to_string(model.hidden_dim()) + ")");
         }
-        std::array<g4::ImagePreprocessScratch, 2> prep_scratch;
+        g4::PackedImageBatch packed_batch;
         bool device_encode_pending = false;
         struct AsyncEncodeGuard {
             hipStream_t stream = nullptr;
@@ -380,89 +447,104 @@ int main(int argc, char** argv) {
             popts.pooling_kernel = vision->config().pooling_kernel_size;
             popts.mean = vision->config().image_mean;
             popts.std_dev = vision->config().image_std;
+            popts.max_threads = cpu_threads;
             const hipStream_t exec_stream = model.execution_stream();
+            const auto& vinsp = vision->inspection();
+            const uint32_t pool_area = popts.pooling_kernel * popts.pooling_kernel;
+            const uint32_t patch_dim = 3u * popts.patch_size * popts.patch_size;
 
-            auto preprocess_into = [&](size_t idx, g4::ImagePreprocessScratch& sc) {
-                auto& pimg = pending_images[idx];
-                g4::preprocess_gemma4_image(pimg.encoded_bytes, popts, image_limits, &sc);
-                std::vector<uint8_t>().swap(pimg.encoded_bytes);
-                if (sc.geometry.soft_token_count != pimg.span.soft_token_count) {
-                    throw std::runtime_error("vision preprocess soft token count mismatch");
+            std::vector<std::pair<size_t, size_t>> batches;
+            for (size_t start = 0; start < pending_images.size(); ) {
+                uint64_t sum_patches = 0;
+                uint64_t sum_soft = 0;
+                size_t end = start;
+                while (end < pending_images.size()) {
+                    const uint32_t soft_i = pending_images[end].span.soft_token_count;
+                    const uint64_t patches_i = uint64_t(soft_i) * pool_area;
+                    if (end > start &&
+                        (sum_patches + patches_i > vinsp.max_patches ||
+                         sum_soft + soft_i > vinsp.max_batch_soft_tokens)) {
+                        break;
+                    }
+                    sum_patches += patches_i;
+                    sum_soft += soft_i;
+                    ++end;
                 }
-            };
+                batches.emplace_back(start, end);
+                start = end;
+            }
 
             vision_embedding_spans.reserve(pending_images.size());
-            if (pending_images.size() == 1) {
-                auto& sc = prep_scratch[0];
-                preprocess_into(0, sc);
-                const auto& pimg = pending_images[0];
-                g4::PatchInput pin;
-                pin.patches = sc.patches.data();
-                pin.pos_x = sc.pos_x.data();
-                pin.pos_y = sc.pos_y.data();
-                pin.grid_w = sc.geometry.grid_w;
-                pin.grid_h = sc.geometry.grid_h;
-                pin.patch_count = sc.geometry.patch_count;
-                uint32_t encoded_soft = 0;
-                const float* dev_ptr = vision->encode_image_device(pin, exec_stream, encoded_soft);
-                device_encode_pending = true;
-                if (encoded_soft != pimg.span.soft_token_count) {
-                    throw std::runtime_error("vision encode soft token count mismatch");
-                }
-                g4::ImageEmbeddingSpan espan;
-                espan.token_offset = pimg.span.soft_token_offset;
-                espan.token_count = pimg.span.soft_token_count;
-                espan.embedding_dim = vision->inspection().projection_dim;
-                espan.host_embeddings = nullptr;
-                espan.device_embeddings = dev_ptr;
-                vision_embedding_spans.push_back(espan);
-            } else {
-                vision_embeddings_storage.reserve(pending_images.size());
-                preprocess_into(0, prep_scratch[0]);
-                for (size_t i = 0; i < pending_images.size(); ++i) {
-                    const auto& cur_sc = prep_scratch[i & 1u];
-                    const auto& cur_pimg = pending_images[i];
+            if (batches.size() > 1) vision_embeddings_storage.reserve(batches.size() - 1);
 
-                    std::exception_ptr next_err;
-                    std::thread next_worker;
-                    if (i + 1 < pending_images.size()) {
-                        auto& next_sc = prep_scratch[(i + 1) & 1u];
-                        next_worker = std::thread([&, next_i = i + 1]() {
-                            try {
-                                preprocess_into(next_i, next_sc);
-                            } catch (...) {
-                                next_err = std::current_exception();
-                            }
-                        });
+            for (size_t bi = 0; bi < batches.size(); ++bi) {
+                const size_t b_start = batches[bi].first;
+                const size_t b_end = batches[bi].second;
+                const size_t b_cnt = b_end - b_start;
+                const bool is_last_batch = (bi + 1 == batches.size());
+
+                std::vector<std::span<const uint8_t>> batch_encoded;
+                batch_encoded.reserve(b_cnt);
+                for (size_t i = b_start; i < b_end; ++i) {
+                    batch_encoded.emplace_back(pending_images[i].encoded_bytes);
+                }
+
+                g4::preprocess_gemma4_images_parallel(batch_encoded, popts, image_limits, packed_batch);
+                for (size_t i = b_start; i < b_end; ++i) {
+                    std::vector<uint8_t>().swap(pending_images[i].encoded_bytes);
+                }
+
+                std::vector<g4::PatchInput> patch_inputs(b_cnt);
+                for (size_t k = 0; k < b_cnt; ++k) {
+                    const auto& pimg = pending_images[b_start + k];
+                    const auto& geom = packed_batch.geometries[k];
+                    if (geom.soft_token_count != pimg.span.soft_token_count) {
+                        throw std::runtime_error("vision preprocess soft token count mismatch");
                     }
-                    struct ThreadJoiner {
-                        std::thread& t;
-                        ~ThreadJoiner() {
-                            if (t.joinable()) t.join();
-                        }
-                    } joiner{next_worker};
-
-                    g4::PatchInput pin;
-                    pin.patches = cur_sc.patches.data();
-                    pin.pos_x = cur_sc.pos_x.data();
-                    pin.pos_y = cur_sc.pos_y.data();
-                    pin.grid_w = cur_sc.geometry.grid_w;
-                    pin.grid_h = cur_sc.geometry.grid_h;
-                    pin.patch_count = cur_sc.geometry.patch_count;
-                    vision_embeddings_storage.push_back(vision->encode_image_host(pin, exec_stream));
-
-                    g4::ImageEmbeddingSpan espan;
-                    espan.token_offset = cur_pimg.span.soft_token_offset;
-                    espan.token_count = cur_pimg.span.soft_token_count;
-                    espan.embedding_dim = vision->inspection().projection_dim;
-                    espan.host_embeddings = vision_embeddings_storage.back().data();
-                    vision_embedding_spans.push_back(espan);
-
-                    if (next_worker.joinable()) next_worker.join();
-                    if (next_err) std::rethrow_exception(next_err);
+                    const uint32_t poff = packed_batch.patch_offsets[k];
+                    patch_inputs[k].patches = packed_batch.patches.data() + size_t(poff) * patch_dim;
+                    patch_inputs[k].pos_x = packed_batch.pos_x.data() + poff;
+                    patch_inputs[k].pos_y = packed_batch.pos_y.data() + poff;
+                    patch_inputs[k].grid_w = geom.grid_w;
+                    patch_inputs[k].grid_h = geom.grid_h;
+                    patch_inputs[k].patch_count = geom.patch_count;
                 }
-                prep_scratch[0].release();
-                prep_scratch[1].release();
+
+                std::vector<uint32_t> soft_offs, soft_cnts;
+                if (is_last_batch) {
+                    const float* dev_base = vision->encode_images_device(
+                        patch_inputs, exec_stream, soft_offs, soft_cnts);
+                    device_encode_pending = true;
+                    for (size_t k = 0; k < b_cnt; ++k) {
+                        const auto& pimg = pending_images[b_start + k];
+                        if (soft_cnts[k] != pimg.span.soft_token_count) {
+                            throw std::runtime_error("vision encode soft token count mismatch");
+                        }
+                        g4::ImageEmbeddingSpan espan;
+                        espan.token_offset = pimg.span.soft_token_offset;
+                        espan.token_count = pimg.span.soft_token_count;
+                        espan.embedding_dim = vinsp.projection_dim;
+                        espan.host_embeddings = nullptr;
+                        espan.device_embeddings = dev_base + size_t(soft_offs[k]) * vinsp.projection_dim;
+                        vision_embedding_spans.push_back(espan);
+                    }
+                } else {
+                    vision_embeddings_storage.push_back(vision->encode_images_host(
+                        patch_inputs, exec_stream, &soft_offs, &soft_cnts));
+                    const float* host_base = vision_embeddings_storage.back().data();
+                    for (size_t k = 0; k < b_cnt; ++k) {
+                        const auto& pimg = pending_images[b_start + k];
+                        if (soft_cnts[k] != pimg.span.soft_token_count) {
+                            throw std::runtime_error("vision encode soft token count mismatch");
+                        }
+                        g4::ImageEmbeddingSpan espan;
+                        espan.token_offset = pimg.span.soft_token_offset;
+                        espan.token_count = pimg.span.soft_token_count;
+                        espan.embedding_dim = vinsp.projection_dim;
+                        espan.host_embeddings = host_base + size_t(soft_offs[k]) * vinsp.projection_dim;
+                        vision_embedding_spans.push_back(espan);
+                    }
+                }
             }
             std::vector<PendingCliImage>().swap(pending_images);
         }
@@ -490,7 +572,7 @@ int main(int argc, char** argv) {
             if (multimodal) {
                 model.prefill_multimodal(0, tokens, vision_embedding_spans);
                 device_encode_pending = false;
-                prep_scratch[0].release();
+                packed_batch.release();
                 std::vector<std::vector<float>>().swap(vision_embeddings_storage);
             } else if (options.prefill_backend != g4::PrefillBackend::sequential) model.prefill(0, tokens);
             else for (auto token : tokens) model.step(0, token);
@@ -537,7 +619,7 @@ int main(int argc, char** argv) {
                 if (hipStreamSynchronize(model.execution_stream()) != hipSuccess)
                     throw std::runtime_error("vision encode stream synchronize failed");
                 device_encode_pending = false;
-                prep_scratch[0].release();
+                packed_batch.release();
             }
             for (uint32_t s = 0; s < options.sessions; ++s) {
                 auto t0 = std::chrono::steady_clock::now();
@@ -582,8 +664,7 @@ int main(int argc, char** argv) {
                 results[s].decode_seconds = std::chrono::duration<double>(d1 - d0).count();
             }
             std::vector<std::vector<float>>().swap(vision_embeddings_storage);
-            prep_scratch[0].release();
-            prep_scratch[1].release();
+            packed_batch.release();
         }
 
         const char* execution = options.sessions == 1 ? "single_session"

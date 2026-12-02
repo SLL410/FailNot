@@ -14,23 +14,34 @@
 #include "g4/decode_gqa.hpp"
 #include "g4/decode_wmma.hpp"
 #include "g4/kv_quant.hpp"
+#include "g4/cpu_moe_q4.hpp"
+#include "g4/gemma4_expert_prior.hpp"
 #include "g4/ggml_prefill.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <bit>
 #include <fstream>
 #include <filesystem>
 #include <type_traits>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 // Original native execution plan. Equation/storage cross-check (not a runtime dependency):
 // ggml-org/llama.cpp 9214bdb554544c35e4a9e2c2e8b75d8cfee330ab,
@@ -39,6 +50,187 @@ namespace g4 {
 namespace {
 constexpr uint32_t H=2816, V=262144;
 constexpr uint32_t kLocalAttentionWindow=1024;
+constexpr uint64_t kExpertGateUpBytes=1408ull*(H/32u)*18ull; // 2,230,272 B
+constexpr uint64_t kExpertDownBytes=uint64_t(H)*(704u/32u)*18ull; // 1,115,136 B
+constexpr uint64_t kExpertTotalBytes=kExpertGateUpBytes+kExpertDownBytes; // 3,345,408 B (~3.190 MiB)
+constexpr uint32_t kOffloadDmaBatch=8u;
+constexpr uint32_t kOffloadCpuScatterChunk=128u;
+constexpr int16_t kElasticResidentSlot=30000;
+constexpr int16_t kElasticEvictedSlot=-30000;
+constexpr auto kElasticReclaimCooldown=std::chrono::seconds(2);
+struct ElasticSlabGeometry {
+    uint32_t pages_per_slab=0;
+    uint32_t experts_per_slab=0;
+    uint64_t plane_k_bytes=0;
+    uint64_t plane_v_bytes=0;
+    uint64_t slab_bytes=0;
+    size_t vmm_gran=0;
+};
+bool query_vmm_granularity(int& dev_out,size_t& gran_out){
+    int dev=0;
+    if(hipGetDevice(&dev)!=hipSuccess)return false;
+    int supported=0;
+    if(hipDeviceGetAttribute(&supported,hipDeviceAttributeVirtualMemoryManagementSupported,dev)!=hipSuccess || !supported)
+        return false;
+    hipMemAllocationProp prop{};
+    prop.type=hipMemAllocationTypePinned;
+    prop.location.type=hipMemLocationTypeDevice;
+    prop.location.id=dev;
+    size_t gran=0;
+    if(hipMemGetAllocationGranularity(&gran,&prop,hipMemAllocationGranularityMinimum)!=hipSuccess || gran==0)
+        return false;
+    dev_out=dev;
+    gran_out=gran;
+    return true;
+}
+ElasticSlabGeometry compute_elastic_slab_geometry(KvFormat kv_k_fmt,KvFormat kv_v_fmt,size_t vmm_gran){
+    ElasticSlabGeometry g{};
+    g.vmm_gran=vmm_gran;
+    const uint64_t k_pg=uint64_t(kKvPageTokens)*kv_token_bytes(kv_k_fmt,2u,512u);
+    const uint64_t v_pg=uint64_t(kKvPageTokens)*kv_token_bytes(kv_v_fmt,2u,512u);
+    const uint64_t per_page_all5=5ull*(k_pg+v_pg);
+    uint64_t step_p=1;
+    while(((step_p*k_pg)%vmm_gran)!=0 || ((step_p*v_pg)%vmm_gran)!=0){
+        ++step_p;
+        if(step_p>4096)return g;
+    }
+    const uint64_t target_bytes=32ull<<20; // >=32 MiB/slab => >=9 experts/slab, >=90% packing efficiency
+    const uint64_t step_bytes=step_p*per_page_all5;
+    const uint64_t mult=std::max<uint64_t>(1ull,(target_bytes+step_bytes-1ull)/step_bytes);
+    const uint64_t pages=mult*step_p;
+    g.pages_per_slab=uint32_t(pages);
+    g.plane_k_bytes=pages*k_pg;
+    g.plane_v_bytes=pages*v_pg;
+    g.slab_bytes=5ull*(g.plane_k_bytes+g.plane_v_bytes);
+    g.experts_per_slab=uint32_t(g.slab_bytes/kExpertTotalBytes);
+    return g;
+}
+uint64_t offload_device_workspace_bytes(const ModelOptions& o,uint32_t k_off){
+    if(k_off==0)return 0;
+    const uint64_t max_rows=std::max<uint64_t>(o.sessions,o.prefill_backend!=PrefillBackend::sequential?1280ull:4ull);
+    uint64_t meta=0;
+    // hot_tok, hot_slot, hot_out, wmma_ids[2], cold_out_slots (each int32[max_rows*8])
+    meta+=6ull*((max_rows*8ull*4ull+255ull)&~255ull);
+    // cold_out scatter staging [128, H] FP32 (~1.375 MiB)
+    meta+=((uint64_t(kOffloadCpuScatterChunk)*H*4ull+255ull)&~255ull);
+    // Pointer tables d_gu_ptrs[30][128], d_dn_ptrs[30][128], d_expert_hits[30][128],
+    // d_has_cold[30], d_step_seq[1], d_timeout_flag[1] (~77 KiB)
+    meta+=((30ull*128ull*sizeof(void*)+255ull)&~255ull)*2ull;
+    meta+=((30ull*128ull*sizeof(uint32_t)+255ull)&~255ull);
+    meta+=((64ull*sizeof(uint32_t)+255ull)&~255ull);
+    if(o.prefill_backend!=PrefillBackend::sequential){
+        // Double-buffered DMA staging: 2 * kOffloadDmaBatch experts (~51.05 MiB)
+        meta+=2ull*((uint64_t(kOffloadDmaBatch)*kExpertGateUpBytes+255ull)&~255ull);
+        meta+=2ull*((uint64_t(kOffloadDmaBatch)*kExpertDownBytes+255ull)&~255ull);
+    }
+    return meta;
+}
+// Computes globally optimal per-layer non-uniform offload placement from Gemma 4's
+// empirical expert frequency prior (total offloaded experts == 30 * k_off_avg).
+// Gives flatter layers (e.g. L0/L29) more GPU slots and offloads more from ultra-skewed layers.
+void compute_offload_placement(uint32_t k_off_avg,
+                               std::array<uint32_t,30>& k_off_layer,
+                               std::array<std::array<bool,128>,30>& is_off){
+    k_off_layer.fill(0);
+    for(auto& row:is_off)row.fill(false);
+    if(k_off_avg==0)return;
+    if(k_off_avg>=128){
+        k_off_layer.fill(128);
+        for(auto& row:is_off)row.fill(true);
+        return;
+    }
+    struct Entry { uint16_t freq; uint8_t l; uint8_t e; };
+    std::array<Entry,30*128> all{};
+    size_t idx=0;
+    for(uint8_t l=0;l<30;++l){
+        for(uint8_t e=0;e<128;++e){
+            all[idx++]={kGemma4ExpertPrior[l][e],l,e};
+        }
+    }
+    std::stable_sort(all.begin(),all.end(),[](const Entry& a,const Entry& b){
+        return a.freq<b.freq;
+    });
+    const size_t total_off=size_t(k_off_avg)*30u;
+    for(size_t i=0;i<total_off;++i){
+        is_off[all[i].l][all[i].e]=true;
+        ++k_off_layer[all[i].l];
+    }
+}
+struct CoherentMailboxBuf {
+    gpu::OffloadMailboxLayer* host=nullptr;
+    gpu::OffloadMailboxLayer* dev=nullptr;
+    CoherentMailboxBuf()=default;
+    explicit CoherentMailboxBuf(size_t count){
+        if(!count)return;
+        const size_t bytes=count*sizeof(gpu::OffloadMailboxLayer);
+        const auto err=hipHostMalloc(reinterpret_cast<void**>(&host),bytes,
+                                     hipHostMallocCoherent|hipHostMallocMapped);
+        if(err!=hipSuccess)throw std::runtime_error(std::string("hipHostMalloc(Coherent) failed: ")+hipGetErrorString(err));
+        std::memset(host,0,bytes);
+        const auto err2=hipHostGetDevicePointer(reinterpret_cast<void**>(&dev),host,0);
+        if(err2!=hipSuccess){
+            (void)hipHostFree(host);host=nullptr;
+            throw std::runtime_error(std::string("hipHostGetDevicePointer failed: ")+hipGetErrorString(err2));
+        }
+    }
+    ~CoherentMailboxBuf(){if(host)(void)hipHostFree(host);}
+    CoherentMailboxBuf(const CoherentMailboxBuf&)=delete;
+    CoherentMailboxBuf& operator=(const CoherentMailboxBuf&)=delete;
+    CoherentMailboxBuf(CoherentMailboxBuf&& o) noexcept : host(o.host),dev(o.dev){o.host=nullptr;o.dev=nullptr;}
+    CoherentMailboxBuf& operator=(CoherentMailboxBuf&& o) noexcept {
+        if(this!=&o){if(host)(void)hipHostFree(host);host=o.host;dev=o.dev;o.host=nullptr;o.dev=nullptr;}
+        return *this;
+    }
+};
+struct PinnedHostBuf {
+    void* p=nullptr;
+    size_t bytes=0;
+    bool hip_pinned=false;
+    PinnedHostBuf()=default;
+    explicit PinnedHostBuf(size_t n):bytes(n){
+        if(!n)return;
+        if(hipHostMalloc(&p,n,hipHostMallocDefault)==hipSuccess){
+            hip_pinned=true;
+        }else{
+            (void)hipGetLastError();
+            const size_t aligned_n=(n+63u)&~size_t(63u);
+            p=std::aligned_alloc(64,aligned_n);
+            if(!p)throw std::bad_alloc();
+            hip_pinned=false;
+        }
+    }
+    ~PinnedHostBuf(){reset();}
+    PinnedHostBuf(const PinnedHostBuf&)=delete;
+    PinnedHostBuf& operator=(const PinnedHostBuf&)=delete;
+    PinnedHostBuf(PinnedHostBuf&& o) noexcept:p(o.p),bytes(o.bytes),hip_pinned(o.hip_pinned){
+        o.p=nullptr;o.bytes=0;o.hip_pinned=false;
+    }
+    PinnedHostBuf& operator=(PinnedHostBuf&& o) noexcept{
+        if(this!=&o){reset();p=o.p;bytes=o.bytes;hip_pinned=o.hip_pinned;o.p=nullptr;o.bytes=0;o.hip_pinned=false;}
+        return *this;
+    }
+    void reset() noexcept{
+        if(!p)return;
+        if(hip_pinned)(void)hipHostFree(p);
+        else std::free(p);
+        p=nullptr;bytes=0;hip_pinned=false;
+    }
+};
+bool parse_expert_tensor_name(std::string_view name,int& layer_out,bool& is_gate_up_out){
+    if(name.rfind("blk.",0)!=0)return false;
+    const size_t dot=name.find('.',4);
+    if(dot==std::string_view::npos)return false;
+    int l=0;
+    for(size_t i=4;i<dot;++i){
+        if(name[i]<'0' || name[i]>'9')return false;
+        l=l*10+(name[i]-'0');
+    }
+    if(l<0 || l>=30)return false;
+    const std::string_view tail=name.substr(dot+1);
+    if(tail=="ffn_gate_up_exps.weight"){layer_out=l;is_gate_up_out=true;return true;}
+    if(tail=="ffn_down_exps.weight"){layer_out=l;is_gate_up_out=false;return true;}
+    return false;
+}
 uint32_t local_attention_begin(uint32_t position) {
     return position>=kLocalAttentionWindow ? position-(kLocalAttentionWindow-1) : 0;
 }
@@ -440,6 +632,12 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
     }
     if(expected.size()!=r.tensors().size())throw std::runtime_error("unsupported tensor count");
     ModelInspection out;out.context=o.context;out.sessions=o.sessions;out.reserve_bytes=o.reserve_bytes;
+    if(o.offload_experts_per_layer>128)
+        throw std::invalid_argument("offload_experts_per_layer must be in 0..128");
+    const uint32_t k_off=o.offload_experts_per_layer;
+    std::array<uint32_t,30> k_off_layer{};
+    std::array<std::array<bool,128>,30> is_off{};
+    if(k_off>0)compute_offload_placement(k_off,k_off_layer,is_off);
     for(const auto& t:r.tensors()){
         auto it=expected.find(std::string(t.name));
         if(it==expected.end() || it->second.first!=t.dimensions || it->second.second!=t.dtype)
@@ -447,7 +645,25 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
         uint64_t elements=1;for(auto d:t.dimensions)elements=times(elements,d);
         uint64_t bytes=t.dtype==0?times(elements,4):times(elements/32,18);
         if(bytes!=t.byte_size)throw std::runtime_error("invalid packed tensor byte size");
-        out.weight_bytes=plus(out.weight_bytes,aligned(bytes));
+        int el=0;bool is_gu=false;
+        if(k_off>0 && parse_expert_tensor_name(t.name,el,is_gu)){
+            const uint64_t per_exp=is_gu?kExpertGateUpBytes:kExpertDownBytes;
+            const uint32_t l_off=k_off_layer[el];
+            const uint32_t l_res=128u-l_off;
+            const uint64_t gpu_b=times(uint64_t(l_res),per_exp);
+            const uint64_t host_b=times(uint64_t(l_off),per_exp);
+            if(gpu_b>0)out.weight_bytes=plus(out.weight_bytes,aligned(gpu_b));
+            out.offload_host_bytes=plus(out.offload_host_bytes,host_b);
+        }else{
+            out.weight_bytes=plus(out.weight_bytes,aligned(bytes));
+        }
+    }
+    out.offload_experts_per_layer=k_off;
+    if(k_off>0){
+        out.offload_host_bytes=plus(out.offload_host_bytes,30ull*sizeof(gpu::OffloadMailboxLayer));
+        out.offload_dma_workspace_bytes=offload_device_workspace_bytes(o,k_off);
+        out.cpu_isa=cpu_moe_isa_name(detect_cpu_moe_isa());
+        out.cpu_threads=o.cpu_threads>0?o.cpu_threads:default_cpu_moe_threads();
     }
     auto factors=r.tensor_data("rope_freqs.weight");
     for(size_t j=0;j<256;++j){float factor;std::memcpy(&factor,factors.data()+j*4,4);
@@ -488,6 +704,9 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
     }
     if(const uint32_t mm_stage=mm_staging_needed_tokens(o); mm_stage>0)
         out.workspace_bytes=plus(out.workspace_bytes,mm_staging_bytes(o,mm_stage));
+    if(out.offload_dma_workspace_bytes>0)
+        out.workspace_bytes=plus(out.workspace_bytes,out.offload_dma_workspace_bytes);
+    if(k_off>0)out.second_lane_bytes=0;
     (void)out.total_bytes();return out;
 }
 uint32_t recommend_paged_kv_pool_tokens(const GgufReader& r,const ModelOptions& o,uint64_t available) {
@@ -545,10 +764,327 @@ struct Model::Impl {
     float *dense_pf_gate=nullptr,*dense_pf_up=nullptr;
     std::unique_ptr<gpu::Q4Blas> dense_blas;
     std::map<uint64_t,hipGraphExec_t> decode_graphs;
+
+    // Hybrid CPU-GPU MoE offload state (allocated ONLY when offload_experts_per_layer > 0; 0 B when 100% GPU).
+    struct OffloadState {
+        bool active=false;
+        bool mailbox_enabled=false;
+        uint32_t k_off=0;
+        uint32_t active_cold_count=0;
+        std::array<uint32_t,30> k_off_layer{};
+        std::array<uint32_t,30> k_res_layer{};
+        int pcie_threshold=4;
+        uint32_t max_rows=0;
+        std::array<std::array<int16_t,128>,30> slot_map{};
+        std::array<std::array<uint64_t,128>,30> expert_hits{};
+        std::array<std::array<const void*,128>,30> dev_gu_ptrs_host{};
+        std::array<std::array<const void*,128>,30> dev_dn_ptrs_host{};
+        std::array<std::array<const void*,128>,30> host_gu_ptrs{};
+        std::array<std::array<const void*,128>,30> host_dn_ptrs{};
+        std::array<PinnedHostBuf,30> host_gu;
+        std::array<PinnedHostBuf,30> host_dn;
+        bool has_any_cold() const noexcept { return active && active_cold_count>0u; }
+        Buffer dev_work;
+        int32_t* d_hot_tok=nullptr;
+        int32_t* d_hot_slot=nullptr;
+        int32_t* d_hot_out=nullptr;
+        int32_t* d_cold_slots=nullptr;
+        int32_t* d_wmma_ids[2]={nullptr,nullptr};
+        float* d_cold_out=nullptr;
+        const void** d_gu_ptrs=nullptr;   // [30 * 128] device pointer table (nullptr = cold)
+        const void** d_dn_ptrs=nullptr;   // [30 * 128] device pointer table (nullptr = cold)
+        uint32_t* d_expert_hits=nullptr;  // [30 * 128] GPU routing counters
+        uint32_t* d_has_cold=nullptr;     // [30] per-layer cold flag
+        uint32_t* d_step_seq=nullptr;     // [1] monotonic step sequence
+        uint32_t* d_timeout_flag=nullptr; // [1] bounded-spin timeout status
+        void* d_stage_gu[2]={nullptr,nullptr};
+        void* d_stage_dn[2]={nullptr,nullptr};
+        PinnedHostBuf h_ids_buf,h_tmp_buf,h_cold_out_buf;
+        PinnedHostBuf h_hot_tok_buf,h_hot_slot_buf,h_hot_out_buf,h_cold_slots_buf;
+        PinnedHostBuf h_wmma_ids_buf[2];
+        CoherentMailboxBuf mailbox;
+        hipStream_t dma_stream=nullptr;
+        hipEvent_t ids_ready_ev=nullptr;
+        hipEvent_t buf_ready_ev[2]={nullptr,nullptr};
+        hipEvent_t buf_free_ev[2]={nullptr,nullptr};
+        std::unique_ptr<CpuMoePool> cpu_pool;
+
+        // Coherent mailbox CPU poller thread (hot-spins during active decode, sleeps 0% CPU when idle).
+        alignas(64) std::atomic<bool> mb_stop{false};
+        alignas(64) std::atomic<bool> mb_active{false};
+        alignas(64) std::atomic<bool> mb_busy{false};
+        alignas(64) std::atomic<uint32_t> mb_sleeping{0};
+        std::mutex mb_mu;
+        std::condition_variable mb_cv;
+        std::thread mb_thread;
+
+        ~OffloadState(){ teardown(); }
+
+        // Ensures the CPU mailbox poller has finished processing any pending or timed-out
+        // request across all 30 layers before reusing mailbox slots or mutating host pointers.
+        void wait_mailbox_quiescent() noexcept {
+            if(!active || !mailbox_enabled || !mailbox.host || !mb_thread.joinable()) return;
+            WakeGuard wake(*this,true);
+            while(!mb_stop.load(std::memory_order_acquire)){
+                bool pending=mb_busy.load(std::memory_order_seq_cst);
+                if(!pending){
+                    for(int l=0;l<30;++l){
+                        const uint32_t req=reinterpret_cast<std::atomic<uint32_t>*>(&mailbox.host[l].req_seq)->load(std::memory_order_seq_cst);
+                        const uint32_t done=reinterpret_cast<std::atomic<uint32_t>*>(&mailbox.host[l].done_seq)->load(std::memory_order_seq_cst);
+                        if(req!=done){ pending=true; break; }
+                    }
+                }
+                if(!pending && !mb_busy.load(std::memory_order_seq_cst)) break;
+                std::this_thread::yield();
+            }
+        }
+
+        struct WakeGuard {
+            OffloadState& s;
+            bool armed;
+            explicit WakeGuard(OffloadState& st,bool force=false)
+                : s(st), armed(st.active && st.mailbox_enabled && (force || st.active_cold_count>0u)) {
+                if(armed){
+                    s.mb_active.store(true,std::memory_order_seq_cst);
+                    if(s.mb_sleeping.load(std::memory_order_seq_cst)>0u){
+                        std::lock_guard<std::mutex> lk(s.mb_mu);
+                        s.mb_cv.notify_all();
+                    }
+                }
+            }
+            ~WakeGuard(){
+                if(armed) s.mb_active.store(false,std::memory_order_seq_cst);
+            }
+        };
+
+        void start_mailbox_thread(){
+            mb_stop.store(false,std::memory_order_seq_cst);
+            mb_active.store(false,std::memory_order_seq_cst);
+            mb_sleeping.store(0u,std::memory_order_seq_cst);
+            mb_thread=std::thread([this](){
+                uint32_t seen[30]{};
+                int idle_spins=0;
+                while(!mb_stop.load(std::memory_order_acquire)){
+                    bool any=false;
+                    for(int l=0;l<30;++l){
+                        auto* req_p=reinterpret_cast<std::atomic<uint32_t>*>(&mailbox.host[l].req_seq);
+                        const uint32_t seq=req_p->load(std::memory_order_acquire);
+                        if(seq!=seen[l]){
+                            mb_busy.store(true,std::memory_order_seq_cst);
+                            seen[l]=seq;
+                            any=true;
+                            idle_spins=0;
+                            const uint32_t cnt=std::min<uint32_t>(mailbox.host[l].cold_count,32u);
+                            if(cnt>0u){
+                                std::array<CpuMoeTask,32> tasks{};
+                                for(uint32_t m=0;m<cnt;++m){
+                                    const int tok=mailbox.host[l].cold_tok[m];
+                                    const int eid=mailbox.host[l].cold_eid[m];
+                                    const int slot=mailbox.host[l].cold_slot[m];
+                                    tasks[m].gate_up_q4=host_gu_ptrs[l][eid];
+                                    tasks[m].down_q4=host_dn_ptrs[l][eid];
+                                    tasks[m].input=mailbox.host[l].input_buf+size_t(tok)*H;
+                                    tasks[m].output=mailbox.host[l].cold_out+size_t(slot)*H;
+                                }
+                                cpu_pool->run_experts({tasks.data(),cnt},int(H),704);
+                            }
+                            auto* done_p=reinterpret_cast<std::atomic<uint32_t>*>(&mailbox.host[l].done_seq);
+                            done_p->store(seq,std::memory_order_release);
+                            mb_busy.store(false,std::memory_order_seq_cst);
+                        }
+                    }
+                    if(!any){
+                        if(mb_active.load(std::memory_order_acquire)){
+                            idle_spins=0;
+                        }else if(++idle_spins>80000){
+                            std::unique_lock<std::mutex> lk(mb_mu);
+                            mb_sleeping.store(1u,std::memory_order_seq_cst);
+                            mb_cv.wait(lk,[this](){
+                                return mb_stop.load(std::memory_order_seq_cst) ||
+                                       mb_active.load(std::memory_order_seq_cst);
+                            });
+                            mb_sleeping.store(0u,std::memory_order_seq_cst);
+                            idle_spins=0;
+                            continue;
+                        }
+#if defined(__x86_64__)
+                        _mm_pause();
+#else
+                        std::this_thread::yield();
+#endif
+                    }
+                }
+            });
+        }
+
+        void teardown() noexcept{
+            mb_stop.store(true,std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(mb_mu);
+                mb_active.store(true,std::memory_order_release);
+            }
+            mb_cv.notify_all();
+            if(mb_thread.joinable())mb_thread.join();
+            if(dma_stream)(void)hipStreamSynchronize(dma_stream);
+            cpu_pool.reset();
+            if(ids_ready_ev){(void)hipEventDestroy(ids_ready_ev);ids_ready_ev=nullptr;}
+            for(int i=0;i<2;++i){
+                if(buf_ready_ev[i]){(void)hipEventDestroy(buf_ready_ev[i]);buf_ready_ev[i]=nullptr;}
+                if(buf_free_ev[i]){(void)hipEventDestroy(buf_free_ev[i]);buf_free_ev[i]=nullptr;}
+            }
+            if(dma_stream){(void)hipStreamDestroy(dma_stream);dma_stream=nullptr;}
+        }
+    } offload;
+
+    // ROCm 10.2 Hardware VMM Elastic KV <-> Expert shared VRAM pool (10 whole handles per slab:
+    // 5 global K planes + 5 global V planes, mapped with offset == 0 either contiguously into va_exp
+    // or individually into va_kv_k[0..4]/va_kv_v[0..4]). Zero runtime hipMalloc fragmentation.
+    struct ElasticState {
+        bool active=false;
+        bool pre_mirrored=false;
+        int dev=0;
+        ElasticSlabGeometry geom{};
+        uint32_t total_phys_slabs=0;
+        uint32_t max_kv_slabs=0;
+        uint32_t min_kv_slabs=1;
+        uint32_t mapped_kv_slabs=0;
+        uint32_t evicted_slabs=0;
+        uint64_t evictions=0;
+        uint64_t promotions=0;
+        std::chrono::steady_clock::time_point last_evict_time{};
+
+        std::array<void*,5> va_kv_k{};
+        std::array<void*,5> va_kv_v{};
+        void* va_exp=nullptr;
+        size_t va_kv_k_size=0,va_kv_v_size=0,va_exp_size=0;
+
+        struct VmmSlab {
+            std::array<hipMemGenericAllocationHandle_t,5> k_h{};
+            std::array<hipMemGenericAllocationHandle_t,5> v_h{};
+            std::array<bool,5> k_valid{};
+            std::array<bool,5> v_valid{};
+            std::array<void*,5> k_mapped{};
+            std::array<void*,5> v_mapped{};
+        };
+        std::vector<VmmSlab> phys_slabs;
+        std::vector<int32_t> kv_slab_phys;       // [max_kv_slabs]: phys slab idx or -1
+        std::vector<uint32_t> kv_slab_used_pages; // [max_kv_slabs]: live pages in each KV slab
+
+        struct ExpEntry {
+            uint8_t layer=0;
+            uint8_t expert=0;
+            uint32_t offset=0; // byte offset inside va_exp slab and host_buf
+        };
+        struct ExpSlab {
+            std::vector<ExpEntry> experts;
+            int32_t phys_slab=-1; // >=0 if mapped in va_exp; -1 if evicted to CPU
+            PinnedHostBuf host_buf;
+            bool host_valid=false;
+        };
+        std::vector<ExpSlab> exp_slabs;
+        // Maps (layer, expert) -> -1 if pinned in weights, else (slab_idx << 8) | entry_idx.
+        std::array<std::array<int32_t,128>,30> expert_to_slab{};
+
+        ~ElasticState(){ teardown(); }
+
+        void* exp_slab_va(uint32_t exp_slot) const noexcept {
+            return static_cast<std::byte*>(va_exp)+size_t(exp_slot)*size_t(geom.slab_bytes);
+        }
+
+        void map_slab_to_expert(int32_t phys_idx,uint32_t exp_slot){
+            auto& sl=phys_slabs.at(size_t(phys_idx));
+            hipMemAccessDesc access{};
+            access.location.type=hipMemLocationTypeDevice;
+            access.location.id=dev;
+            access.flags=hipMemAccessFlagsProtReadWrite;
+            auto* base=static_cast<std::byte*>(exp_slab_va(exp_slot));
+            size_t off=0;
+            for(int gl=0;gl<5;++gl){
+                check(hipMemMap(base+off,size_t(geom.plane_k_bytes),0,sl.k_h[gl],0));
+                sl.k_mapped[gl]=base+off;
+                off+=size_t(geom.plane_k_bytes);
+            }
+            for(int gl=0;gl<5;++gl){
+                check(hipMemMap(base+off,size_t(geom.plane_v_bytes),0,sl.v_h[gl],0));
+                sl.v_mapped[gl]=base+off;
+                off+=size_t(geom.plane_v_bytes);
+            }
+            check(hipMemSetAccess(base,size_t(geom.slab_bytes),&access,1));
+        }
+
+        void map_slab_to_kv(int32_t phys_idx,uint32_t kv_slot){
+            auto& sl=phys_slabs.at(size_t(phys_idx));
+            hipMemAccessDesc access{};
+            access.location.type=hipMemLocationTypeDevice;
+            access.location.id=dev;
+            access.flags=hipMemAccessFlagsProtReadWrite;
+            for(int gl=0;gl<5;++gl){
+                auto* kva=static_cast<std::byte*>(va_kv_k[gl])+size_t(kv_slot)*size_t(geom.plane_k_bytes);
+                check(hipMemMap(kva,size_t(geom.plane_k_bytes),0,sl.k_h[gl],0));
+                sl.k_mapped[gl]=kva;
+                check(hipMemSetAccess(kva,size_t(geom.plane_k_bytes),&access,1));
+                auto* vva=static_cast<std::byte*>(va_kv_v[gl])+size_t(kv_slot)*size_t(geom.plane_v_bytes);
+                check(hipMemMap(vva,size_t(geom.plane_v_bytes),0,sl.v_h[gl],0));
+                sl.v_mapped[gl]=vva;
+                check(hipMemSetAccess(vva,size_t(geom.plane_v_bytes),&access,1));
+            }
+        }
+
+        hipError_t unmap_slab(int32_t phys_idx) noexcept {
+            auto& sl=phys_slabs[size_t(phys_idx)];
+            hipError_t first_error=hipSuccess;
+            auto unmap_plane=[&](void*& address,size_t bytes){
+                if(!address)return;
+                const auto status=hipMemUnmap(address,bytes);
+                if(status==hipSuccess)address=nullptr;
+                else if(first_error==hipSuccess)first_error=status;
+            };
+            for(int gl=0;gl<5;++gl){
+                unmap_plane(sl.k_mapped[gl],size_t(geom.plane_k_bytes));
+                unmap_plane(sl.v_mapped[gl],size_t(geom.plane_v_bytes));
+            }
+            return first_error;
+        }
+
+        uint32_t evictable_slabs_remaining() const noexcept {
+            if(!active)return 0;
+            const uint32_t exp_cnt=uint32_t(exp_slabs.size());
+            const uint32_t res_exp=(exp_cnt>evicted_slabs)?(exp_cnt-evicted_slabs):0u;
+            const uint32_t kv_room=(max_kv_slabs>mapped_kv_slabs)?(max_kv_slabs-mapped_kv_slabs):0u;
+            return std::min(res_exp,kv_room);
+        }
+
+        void teardown() noexcept {
+            for(size_t i=0;i<phys_slabs.size();++i){
+                (void)unmap_slab(int32_t(i));
+                for(int gl=0;gl<5;++gl){
+                    if(phys_slabs[i].k_valid[gl]){
+                        (void)hipMemRelease(phys_slabs[i].k_h[gl]);
+                        phys_slabs[i].k_valid[gl]=false;
+                    }
+                    if(phys_slabs[i].v_valid[gl]){
+                        (void)hipMemRelease(phys_slabs[i].v_h[gl]);
+                        phys_slabs[i].v_valid[gl]=false;
+                    }
+                }
+            }
+            phys_slabs.clear();
+            exp_slabs.clear();
+            if(va_exp){(void)hipMemAddressFree(va_exp,va_exp_size);va_exp=nullptr;va_exp_size=0;}
+            for(int gl=0;gl<5;++gl){
+                if(va_kv_k[gl]){(void)hipMemAddressFree(va_kv_k[gl],va_kv_k_size);va_kv_k[gl]=nullptr;}
+                if(va_kv_v[gl]){(void)hipMemAddressFree(va_kv_v[gl],va_kv_v_size);va_kv_v[gl]=nullptr;}
+            }
+            va_kv_k_size=va_kv_v_size=0;
+            active=false;
+        }
+    } elastic;
     ~Impl(){
         if(execution_stream)(void)hipStreamSynchronize(execution_stream);
         if(dense_stream)(void)hipStreamSynchronize(dense_stream);
+        offload.teardown();
         for(auto [key,graph]:decode_graphs){(void)key;(void)hipGraphExecDestroy(graph);}
+        elastic.teardown();
 #ifdef G4_HAS_GGML_PREFILL
         // The adapter borrows execution_stream and must release it before destruction.
         ggml_prefill.reset();
@@ -639,6 +1175,18 @@ struct Model::Impl {
     std::map<std::string,void*> tensors;
     std::vector<uint32_t> positions;
     std::vector<bool> failed_sessions;
+    std::atomic<const char*> model_corrupted_reason{nullptr};
+    void mark_model_corrupted(const char* reason) noexcept {
+        const char* previous=nullptr;
+        model_corrupted_reason.compare_exchange_strong(previous,reason,std::memory_order_release);
+        std::fill(failed_sessions.begin(),failed_sessions.end(),true);
+    }
+    void require_model_healthy() const {
+        if(const char* reason=model_corrupted_reason.load(std::memory_order_acquire)){
+            throw std::runtime_error(
+                std::string("model device memory mapping is corrupted and unusable (restart required): ")+reason);
+        }
+    }
     std::vector<std::array<std::pair<void*,void*>,30>> kv;
     bool use_paged_kv=false;
     uint32_t global_pool_pages=0;
@@ -728,9 +1276,163 @@ struct Model::Impl {
         for(uint32_t i=0;i<V;++i)if(auto t=std::get_if<std::string_view>(&arr->values[i]);t && (*t=="<turn|>" || *t=="<|tool_response>"))stop_ids.push_back(i);
         if(!options.dump_dir.empty() && (options.diagnostic_name.empty() || options.sessions!=1))
             throw std::invalid_argument("tensor dump requires named single-session diagnostic");
-        size_t free=0,total=0;check(hipMemGetInfo(&free,&total));require_memory(plan,free);
-        const uint64_t extra=can_overlap_chunks(options)?prefill_lane_bytes(options,true)-256:0;
-        const bool use_second_lane=env_flag("G4_SECOND_LANE_EAGER",false) && env_flag("G4_SECOND_LANE",true) && extra && extra<=free-plan.total_bytes();
+        size_t free=0,total=0;check(hipMemGetInfo(&free,&total));
+        const uint64_t avail_vram=options.vram_budget_bytes>0
+            ? std::min<uint64_t>(uint64_t(free),options.vram_budget_bytes) : uint64_t(free);
+        uint32_t elastic_k_el=0;
+        uint64_t elastic_cache_buf_bytes=0;
+        std::array<uint32_t,30> elastic_pinned_layer{};
+        std::array<std::array<bool,128>,30> elastic_is_el{};
+        if(options.offload_experts_per_layer==0 && plan.total_bytes()>avail_vram && options.auto_offload){
+            const uint64_t full_req=plan.total_bytes();
+            bool elastic_selected=false;
+            int vmm_dev=0;
+            size_t vmm_gran=0;
+            if(options.elastic_offload && env_flag("G4_ELASTIC_OFFLOAD",true) &&
+               query_vmm_granularity(vmm_dev,vmm_gran)){
+                const auto kv_k_fmt=options.effective_kv_k_format();
+                const auto kv_v_fmt=options.effective_kv_v_format();
+                const auto geom=compute_elastic_slab_geometry(kv_k_fmt,kv_v_fmt,vmm_gran);
+                if(geom.pages_per_slab>0 && geom.experts_per_slab>0){
+                    const uint64_t max_toks=options.kv_pool_tokens>0
+                        ? uint64_t(options.kv_pool_tokens)
+                        : times(uint64_t(options.sessions),uint64_t(options.context));
+                    const uint32_t max_kv_pages_raw=uint32_t((max_toks+kKvPageMask)>>kKvPageShift);
+                    const uint32_t n_kv_max_slabs=(max_kv_pages_raw+geom.pages_per_slab-1u)/geom.pages_per_slab;
+                    const uint32_t max_kv_pages=n_kv_max_slabs*geom.pages_per_slab;
+                    const uint64_t elastic_pool_bytes=times(uint64_t(n_kv_max_slabs),geom.slab_bytes);
+                    const uint64_t local_k_b=times(local_capacity(options),times(25ull,kv_token_bytes(kv_k_fmt,8,256)));
+                    const uint64_t local_v_b=times(local_capacity(options),times(25ull,kv_token_bytes(kv_v_fmt,8,256)));
+                    const uint64_t local_total=times(uint64_t(options.sessions),plus(local_k_b,local_v_b));
+                    const uint64_t pt_bytes=aligned(times(times(uint64_t(options.sessions),
+                        uint64_t(kv_pages_for_tokens(options.context))),4ull));
+                    const uint64_t local_and_pt=plus(local_total,pt_bytes);
+                    const uint64_t total_kv_and_pool=plus(local_and_pt,elastic_pool_bytes);
+
+                    uint32_t chosen_el=0;
+                    ModelInspection chosen_tp{};
+                    for(uint32_t k=1;k<=128;++k){
+                        ModelOptions trial=options;
+                        trial.paged_kv=true;
+                        trial.kv_pool_tokens=uint32_t(std::min<uint64_t>(
+                            times(uint64_t(options.sessions),uint64_t(options.context)),kKvPageTokens));
+                        trial.offload_experts_per_layer=k;
+                        auto tp=inspect_model(r,trial);
+                        tp.kv_bytes=total_kv_and_pool;
+                        tp.global_kv_pages=max_kv_pages;
+                        if(tp.total_bytes()<=avail_vram){
+                            chosen_el=k;
+                            chosen_tp=std::move(tp);
+                            break;
+                        }
+                    }
+                    if(chosen_el>0 && n_kv_max_slabs>=2u){
+                        elastic_selected=true;
+                        elastic_k_el=chosen_el;
+                        elastic_cache_buf_bytes=local_and_pt;
+                        options.paged_kv=true;
+                        options.kv_pool_tokens=uint32_t(std::min<uint64_t>(
+                            times(uint64_t(options.sessions),uint64_t(options.context)),
+                            times(uint64_t(max_kv_pages),uint64_t(kKvPageTokens))));
+                        const uint32_t total_el_experts=30u*chosen_el;
+                        const uint32_t m_elastic=(total_el_experts+geom.experts_per_slab-1u)/geom.experts_per_slab;
+                        const uint32_t init_exp_slabs=std::min<uint32_t>(m_elastic,n_kv_max_slabs-1u);
+                        const uint32_t init_kv_slabs=n_kv_max_slabs-init_exp_slabs;
+                        const uint32_t init_evicted=m_elastic-init_exp_slabs;
+                        const uint64_t pre_mirror_b=uint64_t(total_el_experts)*kExpertTotalBytes;
+                        const uint64_t avail_host=query_available_host_ram_bytes();
+                        const bool force_lazy=env_flag("G4_ELASTIC_LAZY_D2H",false);
+                        const bool use_pre_mirror=!force_lazy && (avail_host>=pre_mirror_b+(2ull<<30));
+
+                        elastic.active=true;
+                        elastic.pre_mirrored=use_pre_mirror;
+                        elastic.dev=vmm_dev;
+                        elastic.geom=geom;
+                        elastic.total_phys_slabs=n_kv_max_slabs;
+                        elastic.max_kv_slabs=n_kv_max_slabs;
+                        elastic.min_kv_slabs=1u;
+                        elastic.mapped_kv_slabs=init_kv_slabs;
+                        elastic.evicted_slabs=init_evicted;
+
+                        plan=std::move(chosen_tp);
+                        plan.auto_offload_triggered=true;
+                        plan.elastic_active=true;
+                        plan.elastic_total_slabs=n_kv_max_slabs;
+                        plan.elastic_expert_slabs=m_elastic;
+                        plan.elastic_initial_evicted_slabs=init_evicted;
+                        plan.elastic_pages_per_slab=geom.pages_per_slab;
+                        plan.elastic_experts_per_slab=geom.experts_per_slab;
+                        plan.elastic_initial_kv_pages=init_kv_slabs*geom.pages_per_slab;
+                        plan.elastic_host_mirror_mode=use_pre_mirror?"pre-mirrored":"lazy-d2h";
+                        plan.offload_experts_per_layer=(init_evicted==0u)?0u:
+                            ((init_evicted*geom.experts_per_slab+29u)/30u);
+                        plan.offload_host_bytes=plus(
+                            use_pre_mirror?pre_mirror_b:(uint64_t(init_evicted)*geom.experts_per_slab*kExpertTotalBytes),
+                            30ull*sizeof(gpu::OffloadMailboxLayer));
+
+                        std::cerr
+                            << "WARNING: [FailNot] Worst-case VRAM requirement (" << (full_req>>20)
+                            << " MiB) exceeds available VRAM (" << (avail_vram>>20) << " MiB).\n"
+                            << "WARNING: [FailNot] Automatically enabling ROCm VMM Elastic KV<->Expert VRAM Pool:\n"
+                            << "WARNING: [FailNot]   shared_slabs=" << n_kv_max_slabs
+                            << " (" << (geom.slab_bytes>>20) << " MiB/slab, " << geom.pages_per_slab
+                            << " KV pages or " << geom.experts_per_slab << " experts/slab), pinned_experts="
+                            << (3840u-total_el_experts) << "/3840, elastic_experts=" << total_el_experts << "/3840\n"
+                            << "WARNING: [FailNot]   initial_state: " << init_evicted << "/" << m_elastic
+                            << " expert slabs evicted (offload=" << plan.offload_experts_per_layer
+                            << "/128), initial_kv=" << (uint64_t(plan.elastic_initial_kv_pages)*kKvPageTokens)
+                            << " tokens before first eviction, max_kv="
+                            << (uint64_t(max_kv_pages)*kKvPageTokens) << " tokens\n"
+                            << "WARNING: [FailNot]   host_mirror=" << plan.elastic_host_mirror_mode
+                            << " (host_ram=" << (plan.offload_host_bytes>>20) << " MiB, avail_host="
+                            << (avail_host>>20) << " MiB, CPU ISA=" << plan.cpu_isa
+                            << ", cpu_threads=" << plan.cpu_threads << ").\n";
+                    }
+                }
+            }
+            if(!elastic_selected){
+                uint32_t chosen_k=0;
+                ModelInspection chosen_plan{};
+                for(uint32_t k=1;k<=128;++k){
+                    ModelOptions trial=options;
+                    trial.offload_experts_per_layer=k;
+                    auto tp=inspect_model(r,trial);
+                    if(tp.total_bytes()<=avail_vram){
+                        chosen_k=k;
+                        chosen_plan=std::move(tp);
+                        break;
+                    }
+                }
+                if(chosen_k==0){
+                    ModelOptions max_trial=options;
+                    max_trial.offload_experts_per_layer=128;
+                    require_memory(inspect_model(r,max_trial),avail_vram);
+                }
+                options.offload_experts_per_layer=chosen_k;
+                plan=std::move(chosen_plan);
+                plan.auto_offload_triggered=true;
+                const uint64_t freed_vram=full_req>plan.total_bytes()?(full_req-plan.total_bytes()):0;
+                std::cerr
+                    << "WARNING: [FailNot] Worst-case VRAM requirement (" << (full_req>>20)
+                    << " MiB) exceeds available VRAM (" << (avail_vram>>20) << " MiB).\n"
+                    << "WARNING: [FailNot] Automatically enabling hybrid CPU-GPU MoE offload: offloading "
+                    << chosen_k << "/128 experts/layer (net VRAM saved=" << (freed_vram>>20)
+                    << " MiB, host RAM=" << (plan.offload_host_bytes>>20)
+                    << " MiB, DMA staging=" << (plan.offload_dma_workspace_bytes>>20)
+                    << " MiB, CPU ISA=" << plan.cpu_isa << ", cpu_threads=" << plan.cpu_threads << ").\n"
+                    << "WARNING: [FailNot] To stay 100% GPU-resident, use --kv-format q8_0 / --kv-v-format q4_0"
+                    << " or smaller --context/--sessions, or pass --no-auto-offload to fail strictly on OOM.\n";
+            }
+        }
+        require_memory(plan,avail_vram);
+        if(plan.offload_experts_per_layer>0 || elastic.active){
+            offload.active=true;
+            offload.k_off=elastic.active?elastic_k_el:plan.offload_experts_per_layer;
+            offload.pcie_threshold=env_int("G4_OFFLOAD_PCIE_THRESHOLD",4,1,128);
+            options.fused_ffn_dag=false;
+        }
+        const uint64_t extra=(!offload.active && can_overlap_chunks(options))?prefill_lane_bytes(options,true)-256:0;
+        const bool use_second_lane=!offload.active && env_flag("G4_SECOND_LANE_EAGER",false) && env_flag("G4_SECOND_LANE",true) && extra && extra<=avail_vram-plan.total_bytes();
         if(use_second_lane)plan.workspace_bytes=plus(plan.workspace_bytes,extra);
         const bool want_prefill_parallel_dense=env_flag("G4_PREFILL_PARALLEL_DENSE",true) &&
             options.prefill_backend==PrefillBackend::wmma && options.dump_dir.empty();
@@ -741,10 +1443,13 @@ struct Model::Impl {
         const uint64_t dense_pf_total_bytes=want_prefill_parallel_dense
             ? plus(dense_pf_buf_bytes,gpu::Q4Blas::pair_queue_reserve_bytes) : 0;
         const bool use_prefill_parallel_dense=want_prefill_parallel_dense &&
-            dense_pf_total_bytes<=free-plan.total_bytes();
+            dense_pf_total_bytes<=avail_vram-plan.total_bytes();
         if(use_prefill_parallel_dense)plan.workspace_bytes=plus(plan.workspace_bytes,dense_pf_total_bytes);
         // Admission precedes every device allocation, including the packed weight arena.
-        weights=Buffer(plan.weight_bytes);work=Buffer(decode_workspace_bytes(options));cache=Buffer(plan.kv_bytes);
+        weights=Buffer(plan.weight_bytes);
+        work=Buffer(decode_workspace_bytes(options));
+        const uint64_t cache_buf_bytes=elastic.active?elastic_cache_buf_bytes:plan.kv_bytes;
+        cache=Buffer(cache_buf_bytes);
         {
             const SamplingDeviceLayout layout;
             sample_state_buf=Buffer(layout.bytes());
@@ -776,12 +1481,12 @@ struct Model::Impl {
         fused_qkv_local=env_flag("G4_FUSED_QKV_LOCAL",qkv_all<0?false:(qkv_all!=0));
         fused_down_top8_mode=env_tristate("G4_FUSED_DOWN_TOP8");
         fused_attn_out=env_flag("G4_FUSED_ATTN_OUT",false);
-        fused_down_finish=env_flag("G4_FUSED_DOWN_FINISH",false);
+        fused_down_finish=offload.active?false:env_flag("G4_FUSED_DOWN_FINISH",false);
         parallel_dense_mode=env_tristate("G4_PARALLEL_DENSE");
         persistent_attn_mode=env_flag("G4_PERSISTENT_ATTN",false)?1:0;
         persistent_attn_max_batch=env_int("G4_PERSISTENT_ATTN_MAX_BATCH",-1,0,4);
         persistent_attn_global=env_flag("G4_PERSISTENT_ATTN_GLOBAL",true);
-        persistent_ffn_mode=env_flag("G4_PERSISTENT_FFN",false)?1:0;
+        persistent_ffn_mode=offload.active?0:(env_flag("G4_PERSISTENT_FFN",false)?1:0);
         moe_wmma_3slice_mode=env_int("G4_MOE_WMMA_3SLICE",0,0,2);
         // Default: fast WMMA prefill in skip0 (full 2-pass hi+lo/256 Dense+MoE +
         // FP16 WMMA attention). Set G4_FAST_WMMA_SKIP_LO=3 or G4_ULTRA_FAST=1 for
@@ -789,11 +1494,268 @@ struct Model::Impl {
         fp16_prefill_fast_wmma=env_int("G4_FP16_PREFILL_FAST_WMMA",1,0,2);
         fast_wmma_skip_lo=env_int("G4_FAST_WMMA_SKIP_LO",env_flag("G4_ULTRA_FAST",false)?3:0,0,3);
         fast_wmma_online_attn=env_flag("G4_FAST_WMMA_ONLINE_ATTN",true);
+        std::array<std::array<bool,128>,30> offload_is_off{};
+        if(offload.active){
+            if(elastic.active){
+                std::array<uint32_t,30> k_el_layer{};
+                compute_offload_placement(elastic_k_el,k_el_layer,elastic_is_el);
+                for(auto& row:elastic.expert_to_slab)row.fill(-1);
+                struct PriorPair { uint16_t freq; uint8_t l; uint8_t e; };
+                std::vector<PriorPair> el_list;
+                el_list.reserve(size_t(elastic_k_el)*30u);
+                for(uint8_t l=0;l<30;++l){
+                    elastic_pinned_layer[l]=128u-k_el_layer[l];
+                    int g_slot=0;
+                    for(uint8_t e=0;e<128;++e){
+                        offload.expert_hits[l][e]=0;
+                        offload.dev_gu_ptrs_host[l][e]=nullptr;
+                        offload.dev_dn_ptrs_host[l][e]=nullptr;
+                        offload.host_gu_ptrs[l][e]=nullptr;
+                        offload.host_dn_ptrs[l][e]=nullptr;
+                        if(elastic_is_el[l][e]){
+                            el_list.push_back({kGemma4ExpertPrior[l][e],l,e});
+                        }else{
+                            offload.slot_map[l][e]=int16_t(g_slot++);
+                        }
+                    }
+                }
+                // Sort elastic experts hottest-first so slab 0 holds hottest elastic experts
+                // and slab M_elastic-1 holds the coldest (evicted first).
+                std::stable_sort(el_list.begin(),el_list.end(),[](const PriorPair& a,const PriorPair& b){
+                    return a.freq>b.freq;
+                });
+                const uint32_t m_elastic=plan.elastic_expert_slabs;
+                const uint32_t e_per_slab=elastic.geom.experts_per_slab;
+                elastic.exp_slabs.resize(m_elastic);
+                for(size_t idx=0;idx<el_list.size();++idx){
+                    const uint32_t s_idx=uint32_t(idx/e_per_slab);
+                    const uint32_t in_idx=uint32_t(idx%e_per_slab);
+                    auto& es=elastic.exp_slabs[s_idx];
+                    es.experts.push_back({el_list[idx].l,el_list[idx].e,
+                                          uint32_t(size_t(in_idx)*kExpertTotalBytes)});
+                    elastic.expert_to_slab[el_list[idx].l][el_list[idx].e]=int32_t((s_idx<<8)|in_idx);
+                }
+                // Reserve virtual address ranges (0 B physical VRAM until mapped).
+                elastic.va_kv_k_size=size_t(elastic.max_kv_slabs)*size_t(elastic.geom.plane_k_bytes);
+                elastic.va_kv_v_size=size_t(elastic.max_kv_slabs)*size_t(elastic.geom.plane_v_bytes);
+                elastic.va_exp_size=size_t(m_elastic)*size_t(elastic.geom.slab_bytes);
+                for(int gl=0;gl<5;++gl){
+                    check(hipMemAddressReserve(&elastic.va_kv_k[gl],elastic.va_kv_k_size,elastic.geom.vmm_gran,nullptr,0));
+                    check(hipMemAddressReserve(&elastic.va_kv_v[gl],elastic.va_kv_v_size,elastic.geom.vmm_gran,nullptr,0));
+                }
+                check(hipMemAddressReserve(&elastic.va_exp,elastic.va_exp_size,elastic.geom.vmm_gran,nullptr,0));
+                // Upfront physical VMM slab creation (10 whole handles per slab, OOM-proof).
+                hipMemAllocationProp prop{};
+                prop.type=hipMemAllocationTypePinned;
+                prop.location.type=hipMemLocationTypeDevice;
+                prop.location.id=elastic.dev;
+                elastic.phys_slabs.resize(elastic.total_phys_slabs);
+                for(uint32_t ps=0;ps<elastic.total_phys_slabs;++ps){
+                    auto& sl=elastic.phys_slabs[ps];
+                    for(int gl=0;gl<5;++gl){
+                        check(hipMemCreate(&sl.k_h[gl],size_t(elastic.geom.plane_k_bytes),&prop,0));
+                        sl.k_valid[gl]=true;
+                        check(hipMemCreate(&sl.v_h[gl],size_t(elastic.geom.plane_v_bytes),&prop,0));
+                        sl.v_valid[gl]=true;
+                    }
+                }
+                elastic.kv_slab_phys.assign(elastic.max_kv_slabs,-1);
+                elastic.kv_slab_used_pages.assign(elastic.max_kv_slabs,0u);
+                const uint32_t init_exp_slabs=m_elastic-elastic.evicted_slabs;
+                uint32_t next_phys=0;
+                for(uint32_t s=0;s<init_exp_slabs;++s){
+                    elastic.map_slab_to_expert(int32_t(next_phys),s);
+                    elastic.exp_slabs[s].phys_slab=int32_t(next_phys);
+                    ++next_phys;
+                }
+                for(uint32_t ks=0;ks<elastic.mapped_kv_slabs;++ks){
+                    elastic.map_slab_to_kv(int32_t(next_phys),ks);
+                    elastic.kv_slab_phys[ks]=int32_t(next_phys);
+                    ++next_phys;
+                }
+                // Allocate pinned host mirror buffers for pre-mirrored mode OR initially-evicted slabs.
+                offload.k_off_layer.fill(0u);
+                offload.k_res_layer.fill(128u);
+                offload.active_cold_count=0u;
+                for(uint32_t s=0;s<m_elastic;++s){
+                    auto& es=elastic.exp_slabs[s];
+                    const bool is_res=(es.phys_slab>=0);
+                    if(elastic.pre_mirrored || !is_res){
+                        es.host_buf=PinnedHostBuf(es.experts.size()*kExpertTotalBytes);
+                        es.host_valid=true;
+                    }
+                    auto* gpu_base=is_res?static_cast<std::byte*>(elastic.exp_slab_va(s)):nullptr;
+                    auto* host_base=es.host_valid?static_cast<std::byte*>(es.host_buf.p):nullptr;
+                    for(const auto& loc:es.experts){
+                        if(is_res){
+                            offload.slot_map[loc.layer][loc.expert]=kElasticResidentSlot;
+                            offload.dev_gu_ptrs_host[loc.layer][loc.expert]=gpu_base+loc.offset;
+                            offload.dev_dn_ptrs_host[loc.layer][loc.expert]=gpu_base+loc.offset+kExpertGateUpBytes;
+                        }else{
+                            offload.slot_map[loc.layer][loc.expert]=kElasticEvictedSlot;
+                            ++offload.k_off_layer[loc.layer];
+                            --offload.k_res_layer[loc.layer];
+                            ++offload.active_cold_count;
+                        }
+                        if(es.host_valid){
+                            offload.host_gu_ptrs[loc.layer][loc.expert]=host_base+loc.offset;
+                            offload.host_dn_ptrs[loc.layer][loc.expert]=host_base+loc.offset+kExpertGateUpBytes;
+                        }
+                    }
+                }
+            }else{
+                compute_offload_placement(offload.k_off,offload.k_off_layer,offload_is_off);
+                offload.active_cold_count=0u;
+                for(int l=0;l<30;++l){
+                    offload.k_res_layer[l]=128u-offload.k_off_layer[l];
+                    offload.active_cold_count+=offload.k_off_layer[l];
+                    if(offload.k_off_layer[l]>0){
+                        offload.host_gu[l]=PinnedHostBuf(size_t(offload.k_off_layer[l])*kExpertGateUpBytes);
+                        offload.host_dn[l]=PinnedHostBuf(size_t(offload.k_off_layer[l])*kExpertDownBytes);
+                    }
+                    int g_slot=0,h_slot=0;
+                    for(uint32_t e=0;e<128;++e){
+                        offload.expert_hits[l][e]=0;
+                        offload.dev_gu_ptrs_host[l][e]=nullptr;
+                        offload.dev_dn_ptrs_host[l][e]=nullptr;
+                        if(offload_is_off[l][e]){
+                            offload.slot_map[l][e]=int16_t(-h_slot-1);
+                            offload.host_gu_ptrs[l][e]=static_cast<const std::byte*>(offload.host_gu[l].p)+size_t(h_slot)*kExpertGateUpBytes;
+                            offload.host_dn_ptrs[l][e]=static_cast<const std::byte*>(offload.host_dn[l].p)+size_t(h_slot)*kExpertDownBytes;
+                            ++h_slot;
+                        }else{
+                            offload.slot_map[l][e]=int16_t(g_slot);
+                            offload.host_gu_ptrs[l][e]=nullptr;
+                            offload.host_dn_ptrs[l][e]=nullptr;
+                            ++g_slot;
+                        }
+                    }
+                }
+            }
+            offload.max_rows=std::max<uint32_t>(options.sessions,
+                options.prefill_backend!=PrefillBackend::sequential?1280u:4u);
+            const size_t id_bytes=aligned(size_t(offload.max_rows)*8u*4u);
+            const size_t cold_out_b=aligned(size_t(kOffloadCpuScatterChunk)*H*4u);
+            const size_t ptr_tbl_b=aligned(30ull*128ull*sizeof(void*));
+            const size_t hits_b=aligned(30ull*128ull*sizeof(uint32_t));
+            const size_t flags_b=aligned(64ull*sizeof(uint32_t));
+            offload.dev_work=Buffer(plan.offload_dma_workspace_bytes);
+            auto* dp=static_cast<std::byte*>(offload.dev_work.p);
+            auto take=[&](size_t b){void* rptr=dp;dp+=b;return rptr;};
+            offload.d_hot_tok=static_cast<int32_t*>(take(id_bytes));
+            offload.d_hot_slot=static_cast<int32_t*>(take(id_bytes));
+            offload.d_hot_out=static_cast<int32_t*>(take(id_bytes));
+            offload.d_cold_slots=static_cast<int32_t*>(take(id_bytes));
+            offload.d_wmma_ids[0]=static_cast<int32_t*>(take(id_bytes));
+            offload.d_wmma_ids[1]=static_cast<int32_t*>(take(id_bytes));
+            offload.d_cold_out=static_cast<float*>(take(cold_out_b));
+            offload.d_gu_ptrs=static_cast<const void**>(take(ptr_tbl_b));
+            offload.d_dn_ptrs=static_cast<const void**>(take(ptr_tbl_b));
+            offload.d_expert_hits=static_cast<uint32_t*>(take(hits_b));
+            auto* d_flags=static_cast<uint32_t*>(take(flags_b));
+            offload.d_has_cold=d_flags;
+            offload.d_step_seq=d_flags+32;
+            offload.d_timeout_flag=d_flags+33;
+            check(hipMemset(offload.d_expert_hits,0,hits_b));
+            check(hipMemset(d_flags,0,flags_b));
+            if(options.prefill_backend!=PrefillBackend::sequential){
+                const size_t sgu_b=aligned(size_t(kOffloadDmaBatch)*kExpertGateUpBytes);
+                const size_t sdn_b=aligned(size_t(kOffloadDmaBatch)*kExpertDownBytes);
+                for(int b=0;b<2;++b){
+                    offload.d_stage_gu[b]=take(sgu_b);
+                    offload.d_stage_dn[b]=take(sdn_b);
+                }
+            }
+            offload.h_ids_buf=PinnedHostBuf(id_bytes);
+            offload.h_tmp_buf=PinnedHostBuf(size_t(offload.max_rows)*H*4u);
+            offload.h_cold_out_buf=PinnedHostBuf(cold_out_b);
+            offload.h_hot_tok_buf=PinnedHostBuf(id_bytes);
+            offload.h_hot_slot_buf=PinnedHostBuf(id_bytes);
+            offload.h_hot_out_buf=PinnedHostBuf(id_bytes);
+            offload.h_cold_slots_buf=PinnedHostBuf(id_bytes);
+            offload.h_wmma_ids_buf[0]=PinnedHostBuf(id_bytes);
+            offload.h_wmma_ids_buf[1]=PinnedHostBuf(id_bytes);
+            if(env_flag("G4_OFFLOAD_MAILBOX",true)){
+                try{
+                    offload.mailbox=CoherentMailboxBuf(30);
+                }catch(const std::exception& e){
+                    std::cerr << "WARNING: [FailNot] Coherent mailbox allocation failed (" << e.what()
+                              << "); falling back to DMA offload path.\n";
+                    offload.mailbox={};
+                }
+            }
+            check(hipStreamCreateWithFlags(&offload.dma_stream,hipStreamNonBlocking));
+            check(hipEventCreateWithFlags(&offload.ids_ready_ev,hipEventDisableTiming));
+            for(int b=0;b<2;++b){
+                check(hipEventCreateWithFlags(&offload.buf_ready_ev[b],hipEventDisableTiming));
+                check(hipEventCreateWithFlags(&offload.buf_free_ev[b],hipEventDisableTiming));
+            }
+            const auto detected_isa=detect_cpu_moe_isa();
+            offload.cpu_pool=std::make_unique<CpuMoePool>(
+                options.cpu_threads,detected_isa,detect_cpu_moe_precision(detected_isa));
+        }
         uint64_t offset=0;
         for(const auto& t:r.tensors()) {
-            auto p=static_cast<std::byte*>(weights.p)+offset;tensors.emplace(t.name,p);
-            auto source=r.tensor_data(t.name);check(hipMemcpy(p,source.data(),source.size(),hipMemcpyHostToDevice));
-            offset+=aligned(t.byte_size);
+            auto source=r.tensor_data(t.name);
+            int el=0;bool is_gu=false;
+            if(offload.active && parse_expert_tensor_name(t.name,el,is_gu)){
+                const uint64_t per_exp=is_gu?kExpertGateUpBytes:kExpertDownBytes;
+                const uint32_t l_pin=elastic.active?elastic_pinned_layer[el]:offload.k_res_layer[el];
+                const uint64_t gpu_b=uint64_t(l_pin)*per_exp;
+                std::byte* gbase=nullptr;
+                if(gpu_b>0){
+                    gbase=static_cast<std::byte*>(weights.p)+offset;
+                    tensors.emplace(t.name,gbase);
+                    offset+=aligned(gpu_b);
+                }else{
+                    tensors.emplace(t.name,nullptr);
+                }
+                if(elastic.active){
+                    const size_t part_off=is_gu?0u:size_t(kExpertGateUpBytes);
+                    for(uint32_t e=0;e<128;++e){
+                        const std::byte* src=source.data()+size_t(e)*per_exp;
+                        const int32_t code=elastic.expert_to_slab[el][e];
+                        if(code<0){
+                            const int16_t sm=offload.slot_map[el][e];
+                            std::byte* dst=gbase+size_t(sm)*per_exp;
+                            check(hipMemcpy(dst,src,per_exp,hipMemcpyHostToDevice));
+                            if(is_gu)offload.dev_gu_ptrs_host[el][e]=dst;
+                            else offload.dev_dn_ptrs_host[el][e]=dst;
+                        }else{
+                            const uint32_t s_idx=uint32_t(code>>8);
+                            const uint32_t in_idx=uint32_t(code&0xFF);
+                            auto& es=elastic.exp_slabs[s_idx];
+                            const size_t sub_off=size_t(es.experts[in_idx].offset)+part_off;
+                            if(es.host_valid){
+                                std::memcpy(static_cast<std::byte*>(es.host_buf.p)+sub_off,src,per_exp);
+                            }
+                            if(es.phys_slab>=0){
+                                check(hipMemcpy(static_cast<std::byte*>(elastic.exp_slab_va(s_idx))+sub_off,
+                                                src,per_exp,hipMemcpyHostToDevice));
+                            }
+                        }
+                    }
+                }else{
+                    auto* hbase=static_cast<std::byte*>(is_gu?offload.host_gu[el].p:offload.host_dn[el].p);
+                    for(uint32_t e=0;e<128;++e){
+                        const int16_t sm=offload.slot_map[el][e];
+                        const std::byte* src=source.data()+size_t(e)*per_exp;
+                        if(sm>=0){
+                            std::byte* dst=gbase+size_t(sm)*per_exp;
+                            check(hipMemcpy(dst,src,per_exp,hipMemcpyHostToDevice));
+                            if(is_gu)offload.dev_gu_ptrs_host[el][e]=dst;
+                            else offload.dev_dn_ptrs_host[el][e]=dst;
+                        }else{
+                            const size_t hidx=size_t(-int(sm)-1);
+                            std::memcpy(hbase+hidx*per_exp,src,per_exp);
+                        }
+                    }
+                }
+            }else{
+                auto p=static_cast<std::byte*>(weights.p)+offset;tensors.emplace(t.name,p);
+                check(hipMemcpy(p,source.data(),source.size(),hipMemcpyHostToDevice));
+                offset+=aligned(t.byte_size);
+            }
         }
         embedding=w("token_embd.weight");output_norm=f("output_norm.weight");rope_factors=f("rope_freqs.weight");
         for(int l=0;l<30;++l){auto p="blk."+std::to_string(l)+".";auto& lw=layers[l];
@@ -847,6 +1809,12 @@ struct Model::Impl {
             if(blas && fp16_prefill_fast_wmma>0) blas->set_fast_mode(true,(fast_wmma_skip_lo&1)!=0);
         }
         check(hipStreamCreateWithFlags(&execution_stream,hipStreamNonBlocking));
+        if(offload.active){
+            sync_offload_ptr_tables();
+            offload.mailbox_enabled=offload.mailbox.host && probe_offload_mailbox();
+            if(offload.mailbox_enabled)offload.start_mailbox_thread();
+            else if(!elastic.active)options.decode_graph=false;
+        }
         auto attn_cfg=blas_attention_config(options);
         if(options.tiled_prefill_attention)
             tiled_prefill=std::make_unique<gpu::BlasAttention>(attn_cfg,pf.attention,pf.attention_bytes,execution_stream,blas?blas->lt_handle():nullptr);
@@ -897,18 +1865,30 @@ struct Model::Impl {
                 const auto vbytes=times(cap,kv_token_bytes(kv_v_fmt,8u,256u));
                 auto kp=c;c+=kbytes;auto vp=c;c+=vbytes;kv[s][l]={kp,vp};
             }
-            for(int gl=0;gl<5;++gl){
-                const auto kbytes=times(uint64_t(global_pool_tokens),kv_token_bytes(kv_k_fmt,2u,512u));
-                const auto vbytes=times(uint64_t(global_pool_tokens),kv_token_bytes(kv_v_fmt,2u,512u));
-                auto kp=c;c+=kbytes;auto vp=c;c+=vbytes;
-                global_pool_kv[gl]={kp,vp};
-                for(uint32_t s=0;s<options.sessions;++s)kv[s][gl*6+5]={kp,vp};
+            if(elastic.active){
+                for(int gl=0;gl<5;++gl){
+                    global_pool_kv[gl]={elastic.va_kv_k[gl],elastic.va_kv_v[gl]};
+                    for(uint32_t s=0;s<options.sessions;++s)kv[s][gl*6+5]=global_pool_kv[gl];
+                }
+            }else{
+                for(int gl=0;gl<5;++gl){
+                    const auto kbytes=times(uint64_t(global_pool_tokens),kv_token_bytes(kv_k_fmt,2u,512u));
+                    const auto vbytes=times(uint64_t(global_pool_tokens),kv_token_bytes(kv_v_fmt,2u,512u));
+                    auto kp=c;c+=kbytes;auto vp=c;c+=vbytes;
+                    global_pool_kv[gl]={kp,vp};
+                    for(uint32_t s=0;s<options.sessions;++s)kv[s][gl*6+5]={kp,vp};
+                }
             }
             const uint64_t pt_bytes=aligned(times(times(uint64_t(options.sessions),uint64_t(max_logical_pages)),4ull));
             d_page_table=reinterpret_cast<int32_t*>(c);c+=pt_bytes;
             check(hipMemset(d_page_table,0,pt_bytes));
-            free_global_pages.resize(global_pool_pages);
-            for(uint32_t p=0;p<global_pool_pages;++p)free_global_pages[p]=int32_t(global_pool_pages-1u-p);
+            const uint32_t init_mapped_pages=elastic.active
+                ? (elastic.mapped_kv_slabs*elastic.geom.pages_per_slab)
+                : global_pool_pages;
+            free_global_pages.reserve(global_pool_pages);
+            free_global_pages.resize(init_mapped_pages);
+            for(uint32_t p=0;p<init_mapped_pages;++p)free_global_pages[p]=int32_t(p);
+            std::make_heap(free_global_pages.begin(),free_global_pages.end(),std::greater<int32_t>{});
             session_global_pages.resize(options.sessions);
             for(auto& sp:session_global_pages)sp.reserve(max_logical_pages);
         }else{
@@ -921,8 +1901,248 @@ struct Model::Impl {
                 auto kp=c;c+=kbytes;auto vp=c;c+=vbytes;kv[s][l]={kp,vp};
             }
         }
-        if(uint64_t(c-static_cast<std::byte*>(cache.p))!=plan.kv_bytes)
+        if(uint64_t(c-static_cast<std::byte*>(cache.p))!=cache_buf_bytes)
             throw std::logic_error("KV layout does not match plan");
+    }
+    int32_t pop_free_global_page(){
+        std::pop_heap(free_global_pages.begin(),free_global_pages.end(),std::greater<int32_t>{});
+        const int32_t p=free_global_pages.back();
+        free_global_pages.pop_back();
+        if(elastic.active){
+            const uint32_t ks=uint32_t(p)/elastic.geom.pages_per_slab;
+            ++elastic.kv_slab_used_pages[ks];
+        }
+        return p;
+    }
+    void push_free_global_page(int32_t p){
+        if(elastic.active){
+            const uint32_t ks=uint32_t(p)/elastic.geom.pages_per_slab;
+            if(elastic.kv_slab_used_pages[ks]>0)--elastic.kv_slab_used_pages[ks];
+        }
+        free_global_pages.push_back(p);
+        std::push_heap(free_global_pages.begin(),free_global_pages.end(),std::greater<int32_t>{});
+    }
+    void unmap_elastic_slab(int32_t phys){
+        const auto status=elastic.unmap_slab(phys);
+        if(status!=hipSuccess){
+            mark_model_corrupted("elastic VMM slab unmap failed");
+            check(status);
+        }
+    }
+    // Evicts the coldest GPU-resident elastic expert slab to CPU host RAM and remaps
+    // its 10 physical VMM handles into the next contiguous global KV slab (~230 us when pre-mirrored).
+    bool elastic_evict_one_slab(){
+        require_model_healthy();
+        if(!elastic.active || elastic.evictable_slabs_remaining()==0u)return false;
+        if(execution_stream)check(hipStreamSynchronize(execution_stream));
+        if(dense_stream)check(hipStreamSynchronize(dense_stream));
+        if(offload.dma_stream)check(hipStreamSynchronize(offload.dma_stream));
+        offload.wait_mailbox_quiescent();
+
+        // Pick coldest GPU-resident elastic slab (lowest aggregate hit score; tie-break: highest index = coldest prior).
+        int victim_slot=-1;
+        uint64_t best_hits=UINT64_MAX;
+        for(int s=int(elastic.exp_slabs.size())-1;s>=0;--s){
+            const auto& es=elastic.exp_slabs[size_t(s)];
+            if(es.phys_slab<0)continue;
+            uint64_t sh=0;
+            for(const auto& loc:es.experts)sh+=offload.expert_hits[loc.layer][loc.expert];
+            if(victim_slot<0 || sh<best_hits){
+                best_hits=sh;
+                victim_slot=s;
+            }
+        }
+        if(victim_slot<0)return false;
+
+        auto& victim=elastic.exp_slabs[size_t(victim_slot)];
+        // Ensure host copy exists BEFORE mutating any GPU mapping (transactional safety).
+        if(!victim.host_valid){
+            PinnedHostBuf lazy_buf(victim.experts.size()*kExpertTotalBytes);
+            check(hipMemcpy(lazy_buf.p,elastic.exp_slab_va(uint32_t(victim_slot)),
+                            victim.experts.size()*kExpertTotalBytes,hipMemcpyDeviceToHost));
+            victim.host_buf=std::move(lazy_buf);
+            victim.host_valid=true;
+        }
+
+        const int32_t phys=victim.phys_slab;
+        const uint32_t new_kv_slot=elastic.mapped_kv_slabs;
+        // Remap physical slab: va_exp[victim_slot] -> va_kv[new_kv_slot].
+        unmap_elastic_slab(phys);
+        try{
+            elastic.map_slab_to_kv(phys,new_kv_slot);
+        }catch(...){
+            // Best-effort rollback back into va_exp. If rollback fails, va_exp[victim_slot]
+            // stays unmapped while d_gu_ptrs still references it -> permanently poison model.
+            try{
+                check(elastic.unmap_slab(phys));
+                elastic.map_slab_to_expert(phys,uint32_t(victim_slot));
+                check(hipMemcpy(elastic.exp_slab_va(uint32_t(victim_slot)),victim.host_buf.p,
+                                victim.experts.size()*kExpertTotalBytes,hipMemcpyHostToDevice));
+            }catch(...){
+                mark_model_corrupted("elastic VMM eviction rollback failed");
+            }
+            throw;
+        }
+
+        victim.phys_slab=-1;
+        elastic.kv_slab_phys[new_kv_slot]=phys;
+        ++elastic.mapped_kv_slabs;
+        ++elastic.evicted_slabs;
+        ++elastic.evictions;
+        elastic.last_evict_time=std::chrono::steady_clock::now();
+
+        auto* hbase=static_cast<const std::byte*>(victim.host_buf.p);
+        for(const auto& loc:victim.experts){
+            offload.slot_map[loc.layer][loc.expert]=kElasticEvictedSlot;
+            offload.dev_gu_ptrs_host[loc.layer][loc.expert]=nullptr;
+            offload.dev_dn_ptrs_host[loc.layer][loc.expert]=nullptr;
+            offload.host_gu_ptrs[loc.layer][loc.expert]=hbase+loc.offset;
+            offload.host_dn_ptrs[loc.layer][loc.expert]=hbase+loc.offset+kExpertGateUpBytes;
+            ++offload.k_off_layer[loc.layer];
+            if(offload.k_res_layer[loc.layer]>0)--offload.k_res_layer[loc.layer];
+            ++offload.active_cold_count;
+        }
+        try{ sync_offload_ptr_tables(); }
+        catch(...){
+            mark_model_corrupted("elastic VMM eviction pointer-table sync failed");
+            throw;
+        }
+
+        const uint32_t p_begin=new_kv_slot*elastic.geom.pages_per_slab;
+        for(uint32_t i=0;i<elastic.geom.pages_per_slab;++i){
+            free_global_pages.push_back(int32_t(p_begin+i));
+            std::push_heap(free_global_pages.begin(),free_global_pages.end(),std::greater<int32_t>{});
+        }
+        std::cerr << "[FailNot Elastic] Evicted expert slab #" << victim_slot
+                  << " (" << victim.experts.size() << " experts -> CPU, "
+                  << (elastic.pre_mirrored?"0-copy pre-mirrored":"lazy-d2h")
+                  << ") -> +" << elastic.geom.pages_per_slab << " KV pages (mapped_kv="
+                  << (elastic.mapped_kv_slabs*elastic.geom.pages_per_slab) << "/" << global_pool_pages
+                  << " pages, active_offloaded=" << offload.active_cold_count << "/3840 experts)\n";
+        return true;
+    }
+    std::optional<std::chrono::steady_clock::time_point> elastic_reclaim_deadline() const noexcept {
+        if(!elastic.active || elastic.evicted_slabs==0u || model_corrupted_reason.load(std::memory_order_acquire))
+            return std::nullopt;
+        if(elastic.mapped_kv_slabs<=elastic.min_kv_slabs)return std::nullopt;
+        const uint32_t top_kv=elastic.mapped_kv_slabs-1u;
+        if(elastic.kv_slab_used_pages[top_kv]!=0u)return std::nullopt;
+        const bool live_pages=std::any_of(session_global_pages.begin(),session_global_pages.end(),
+                                          [](const auto& pages){return !pages.empty();});
+        if(live_pages && free_global_pages.size()<2u*size_t(elastic.geom.pages_per_slab))return std::nullopt;
+        return elastic.evictions>0 ? elastic.last_evict_time+kElasticReclaimCooldown
+                                   : std::chrono::steady_clock::time_point::min();
+    }
+    // Reclaims unused tail KV slabs back into GPU-resident expert slabs when safe.
+    uint32_t reclaim_elastic_expert_slabs(bool force=false){
+        require_model_healthy();
+        if(!elastic.active || elastic.evicted_slabs==0u)return 0u;
+        if(!force && elastic.evictions>0){
+            const auto elapsed=std::chrono::steady_clock::now()-elastic.last_evict_time;
+            if(elapsed<kElasticReclaimCooldown)return 0u;
+        }
+        uint32_t total_used_pages=0u;
+        for(const auto& sp:session_global_pages)total_used_pages+=uint32_t(sp.size());
+
+        auto can_reclaim_top=[&]() -> bool {
+            if(elastic.evicted_slabs==0u || elastic.mapped_kv_slabs<=elastic.min_kv_slabs)return false;
+            const uint32_t top_kv=elastic.mapped_kv_slabs-1u;
+            if(elastic.kv_slab_used_pages[top_kv]!=0u)return false;
+            if(!force && total_used_pages>0u && free_global_pages.size()<2u*size_t(elastic.geom.pages_per_slab))
+                return false;
+            return true;
+        };
+        if(!can_reclaim_top())return 0u;
+
+        if(execution_stream)check(hipStreamSynchronize(execution_stream));
+        if(dense_stream)check(hipStreamSynchronize(dense_stream));
+        if(offload.dma_stream)check(hipStreamSynchronize(offload.dma_stream));
+        offload.wait_mailbox_quiescent();
+
+        uint32_t promoted=0u;
+        while(can_reclaim_top()){
+            // Pick hottest evicted elastic slab (highest hit score; tie-break: lowest index = hottest prior).
+            int target_slot=-1;
+            uint64_t best_hits=0;
+            for(size_t s=0;s<elastic.exp_slabs.size();++s){
+                const auto& es=elastic.exp_slabs[s];
+                if(es.phys_slab>=0)continue;
+                uint64_t sh=0;
+                for(const auto& loc:es.experts)sh+=offload.expert_hits[loc.layer][loc.expert];
+                if(target_slot<0 || sh>best_hits){
+                    best_hits=sh;
+                    target_slot=int(s);
+                }
+            }
+            if(target_slot<0)break;
+
+            const uint32_t top_kv=elastic.mapped_kv_slabs-1u;
+            const int32_t phys=elastic.kv_slab_phys[top_kv];
+            const int32_t p_lo=int32_t(top_kv*elastic.geom.pages_per_slab);
+            const int32_t p_hi=int32_t((top_kv+1u)*elastic.geom.pages_per_slab);
+            auto& target=elastic.exp_slabs[size_t(target_slot)];
+
+            // Unmap top KV slab and map back into va_exp[target_slot].
+            unmap_elastic_slab(phys);
+            try{
+                elastic.map_slab_to_expert(phys,uint32_t(target_slot));
+                check(hipMemcpy(elastic.exp_slab_va(uint32_t(target_slot)),target.host_buf.p,
+                                target.experts.size()*kExpertTotalBytes,hipMemcpyHostToDevice));
+            }catch(...){
+                try{
+                    check(elastic.unmap_slab(phys));
+                    elastic.map_slab_to_kv(phys,top_kv);
+                }catch(...){
+                    mark_model_corrupted("elastic VMM reclamation rollback failed");
+                }
+                if(promoted>0){
+                    try{ sync_offload_ptr_tables(); }
+                    catch(...){ mark_model_corrupted("elastic VMM reclamation pointer-table sync failed"); }
+                }
+                throw;
+            }
+
+            // Remove top_kv page IDs from free_global_pages min-heap.
+            free_global_pages.erase(
+                std::remove_if(free_global_pages.begin(),free_global_pages.end(),
+                               [p_lo,p_hi](int32_t p){ return p>=p_lo && p<p_hi; }),
+                free_global_pages.end());
+            std::make_heap(free_global_pages.begin(),free_global_pages.end(),std::greater<int32_t>{});
+
+            target.phys_slab=phys;
+            elastic.kv_slab_phys[top_kv]=-1;
+            --elastic.mapped_kv_slabs;
+            --elastic.evicted_slabs;
+            ++elastic.promotions;
+
+            auto* gbase=static_cast<const std::byte*>(elastic.exp_slab_va(uint32_t(target_slot)));
+            for(const auto& loc:target.experts){
+                offload.slot_map[loc.layer][loc.expert]=kElasticResidentSlot;
+                offload.dev_gu_ptrs_host[loc.layer][loc.expert]=gbase+loc.offset;
+                offload.dev_dn_ptrs_host[loc.layer][loc.expert]=gbase+loc.offset+kExpertGateUpBytes;
+                if(!elastic.pre_mirrored){
+                    offload.host_gu_ptrs[loc.layer][loc.expert]=nullptr;
+                    offload.host_dn_ptrs[loc.layer][loc.expert]=nullptr;
+                }
+                if(offload.k_off_layer[loc.layer]>0)--offload.k_off_layer[loc.layer];
+                ++offload.k_res_layer[loc.layer];
+                if(offload.active_cold_count>0)--offload.active_cold_count;
+            }
+            if(!elastic.pre_mirrored){
+                target.host_buf=PinnedHostBuf{};
+                target.host_valid=false;
+            }
+            ++promoted;
+        }
+        if(promoted>0){
+            try{ sync_offload_ptr_tables(); }
+            catch(...){ mark_model_corrupted("elastic VMM reclamation pointer-table sync failed"); throw; }
+            std::cerr << "[FailNot Elastic] Reclaimed " << promoted
+                      << " expert slab(s) back to GPU (mapped_kv="
+                      << (elastic.mapped_kv_slabs*elastic.geom.pages_per_slab) << "/" << global_pool_pages
+                      << " pages, active_offloaded=" << offload.active_cold_count << "/3840 experts)\n";
+        }
+        return promoted;
     }
     void ensure_global_pages_batch(std::span<const std::pair<uint32_t,uint32_t>> reqs){
         if(!use_paged_kv)return;
@@ -931,6 +2151,9 @@ struct Model::Impl {
             const uint32_t need=kv_pages_for_tokens(needed_tokens);
             if(need>max_logical_pages)throw std::invalid_argument("paged KV request exceeds context");
             if(need>session_global_pages[s].size())extra_needed+=need-session_global_pages[s].size();
+        }
+        while(extra_needed>free_global_pages.size() && elastic.active){
+            if(!elastic_evict_one_slab())break;
         }
         if(extra_needed>free_global_pages.size())
             throw std::runtime_error("paged global KV pool exhausted: needed="+std::to_string(extra_needed)+
@@ -942,8 +2165,7 @@ struct Model::Impl {
             if(need<=sp.size())continue;
             const size_t old_sz=sp.size();
             while(sp.size()<need){
-                sp.push_back(free_global_pages.back());
-                free_global_pages.pop_back();
+                sp.push_back(pop_free_global_page());
             }
             check(hipMemcpyAsync(d_page_table+size_t(s)*max_logical_pages+old_sz,
                 sp.data()+old_sz,(need-old_sz)*sizeof(int32_t),hipMemcpyHostToDevice,execution_stream));
@@ -952,7 +2174,7 @@ struct Model::Impl {
     void release_global_pages(uint32_t session){
         if(!use_paged_kv)return;
         auto& sp=session_global_pages[session];
-        for(auto it=sp.rbegin();it!=sp.rend();++it)free_global_pages.push_back(*it);
+        for(auto it=sp.rbegin();it!=sp.rend();++it)push_free_global_page(*it);
         sp.clear();
     }
     const void* w(const std::string& n) const{return tensors.at(n);}
@@ -1019,6 +2241,482 @@ struct Model::Impl {
             // Select after softcap to preserve the earliest-token tie break.
             gpu::argmax_batch_fast_checked(logit,V,next,rows,attention_work,attention_bytes,nullptr,30.f,execution_stream);
         }
+    }
+
+    // Hybrid CPU-GPU MoE execution for offload.active == true.
+    // Writes all n*8 raw unscaled expert down outputs directly into exdown[(row*8 + k)*H]
+    // so downstream fast_scale_reduce_experts preserves exact k=0..7 FP32 summation order,
+    // ffn_down_exps_scale rounding boundary, and final norms.
+    void run_offloaded_moe(int l,const LayerWeights& lw,int n,
+                           const float* tmp_in,const int32_t* ids_dev,
+                           float* exgu_buf,float* exact_buf,float* exdown_buf,
+                           bool use_wmma_prefill,bool moe_skip_lo,bool allow_fp16_round){
+        (void)lw;
+        const bool can_wmma_path=use_wmma_prefill && (n>=16 || offload.k_off_layer[l]==0u) &&
+            pf.wmma_routes && offload.d_stage_gu[0]!=nullptr;
+        auto launch_wmma_pair=[&](const void* w_gu,const void* w_dn,const int32_t* d_ids,int n_exp,
+                                  const void* const* gu_ptrs,const void* const* dn_ptrs){
+            if(n>1024){
+                gpu::q4_wmma_grouped_fragments_large(w_gu,tmp_in,exgu_buf,1408,int(H),false,
+                    d_ids,pf.wmma_routes,wmma_route_bytes,{n,n_exp,8},
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                    moe_skip_lo,false,allow_fp16_round,true,gu_ptrs);
+                gpu::q4_wmma_grouped_fragments_large(w_dn,exgu_buf,exdown_buf,int(H),704,true,
+                    nullptr,pf.wmma_routes,wmma_route_bytes,{n,n_exp,8},
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                    moe_skip_lo,true,allow_fp16_round,true,dn_ptrs);
+            }else{
+                gpu::q4_wmma_grouped_fragments(w_gu,tmp_in,exgu_buf,1408,int(H),false,
+                    d_ids,pf.wmma_routes,wmma_route_bytes,{n,n_exp,8},
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                    moe_skip_lo,false,allow_fp16_round,true,gu_ptrs);
+                gpu::q4_wmma_grouped_fragments(w_dn,exgu_buf,exdown_buf,int(H),704,true,
+                    nullptr,pf.wmma_routes,wmma_route_bytes,{n,n_exp,8},
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                    moe_skip_lo,true,allow_fp16_round,true,dn_ptrs);
+            }
+        };
+
+        // Zero-sync full-GPU WMMA fast path when layer l has 0 cold experts (e.g. Elastic 0/128 offloaded!).
+        if(can_wmma_path && offload.k_off_layer[l]==0u){
+            launch_wmma_pair(nullptr,nullptr,ids_dev,128,
+                             offload.d_gu_ptrs+size_t(l)*128u,offload.d_dn_ptrs+size_t(l)*128u);
+            return;
+        }
+
+        const int total_slots=n*8;
+        auto* h_ids=static_cast<int32_t*>(offload.h_ids_buf.p);
+        check(hipMemcpyAsync(h_ids,ids_dev,size_t(total_slots)*sizeof(int32_t),
+                             hipMemcpyDeviceToHost,execution_stream));
+        check(hipEventRecord(offload.ids_ready_ev,execution_stream));
+        check(hipEventSynchronize(offload.ids_ready_ev));
+
+        const auto& smap=offload.slot_map[l];
+        auto& hits=offload.expert_hits[l];
+
+        if(!can_wmma_path){
+            // Decode fallback (n=1..4) and small prefill (n=1..15) path:
+            // Resident hot experts run on GPU via pointer-table indexed kernels; cold experts run in
+            // parallel on CpuMoePool (AVX-512 / AVX2 / Scalar) directly from pinned host RAM.
+            auto* h_hot_tok=static_cast<int32_t*>(offload.h_hot_tok_buf.p);
+            auto* h_hot_slot=static_cast<int32_t*>(offload.h_hot_slot_buf.p);
+            auto* h_hot_out=static_cast<int32_t*>(offload.h_hot_out_buf.p);
+            int num_hot=0;
+            struct ColdEntry { int tok, out_slot, eid; };
+            std::vector<ColdEntry> cold_entries;
+            cold_entries.reserve(size_t(total_slots));
+            for(int i=0;i<total_slots;++i){
+                const int32_t eid=h_ids[i];
+                if(eid<0 || eid>=128)continue;
+                ++hits[eid];
+                if(smap[eid]>=0){
+                    h_hot_tok[num_hot]=i/8;
+                    h_hot_slot[num_hot]=eid;
+                    h_hot_out[num_hot]=i;
+                    ++num_hot;
+                }else{
+                    cold_entries.push_back({i/8,i,eid});
+                }
+            }
+            if(!cold_entries.empty()){
+                check(hipStreamWaitEvent(offload.dma_stream,offload.ids_ready_ev,0));
+                check(hipMemcpyAsync(offload.h_tmp_buf.p,tmp_in,size_t(n)*H*sizeof(float),
+                                     hipMemcpyDeviceToHost,offload.dma_stream));
+            }
+            if(num_hot>0 && offload.k_res_layer[l]>0){
+                check(hipMemcpyAsync(offload.d_hot_tok,h_hot_tok,size_t(num_hot)*4u,
+                                     hipMemcpyHostToDevice,execution_stream));
+                check(hipMemcpyAsync(offload.d_hot_slot,h_hot_slot,size_t(num_hot)*4u,
+                                     hipMemcpyHostToDevice,execution_stream));
+                check(hipMemcpyAsync(offload.d_hot_out,h_hot_out,size_t(num_hot)*4u,
+                                     hipMemcpyHostToDevice,execution_stream));
+                gpu::expert_q4_indexed_gate_up_gelu(
+                    nullptr,tmp_in,offload.d_hot_tok,offload.d_hot_slot,
+                    exact_buf,num_hot,128,704,int(H),execution_stream,
+                    offload.d_gu_ptrs+size_t(l)*128u);
+                gpu::expert_q4_indexed_down(
+                    nullptr,exact_buf,offload.d_hot_slot,offload.d_hot_out,
+                    exdown_buf,num_hot,128,int(H),704,execution_stream,
+                    offload.d_dn_ptrs+size_t(l)*128u);
+            }
+            if(!cold_entries.empty()){
+                check(hipStreamSynchronize(offload.dma_stream));
+                const auto* h_tmp=static_cast<const float*>(offload.h_tmp_buf.p);
+                auto* h_cold_out=static_cast<float*>(offload.h_cold_out_buf.p);
+                auto* h_cold_slots=static_cast<int32_t*>(offload.h_cold_slots_buf.p);
+                std::vector<CpuMoeTask> tasks;
+                for(size_t off=0;off<cold_entries.size();off+=kOffloadCpuScatterChunk){
+                    if(off>0)check(hipStreamSynchronize(execution_stream));
+                    const size_t cnt=std::min<size_t>(kOffloadCpuScatterChunk,cold_entries.size()-off);
+                    tasks.resize(cnt);
+                    for(size_t m=0;m<cnt;++m){
+                        const auto& ce=cold_entries[off+m];
+                        tasks[m].gate_up_q4=offload.host_gu_ptrs[l][ce.eid];
+                        tasks[m].down_q4=offload.host_dn_ptrs[l][ce.eid];
+                        tasks[m].input=h_tmp+size_t(ce.tok)*H;
+                        tasks[m].output=h_cold_out+m*H;
+                        h_cold_slots[m]=ce.out_slot;
+                    }
+                    offload.cpu_pool->run_experts(tasks,int(H),704);
+                    check(hipMemcpyAsync(offload.d_cold_out,h_cold_out,cnt*H*sizeof(float),
+                                         hipMemcpyHostToDevice,execution_stream));
+                    check(hipMemcpyAsync(offload.d_cold_slots,h_cold_slots,cnt*sizeof(int32_t),
+                                         hipMemcpyHostToDevice,execution_stream));
+                    gpu::scatter_rows_f32(offload.d_cold_out,offload.d_cold_slots,exdown_buf,
+                                          int(cnt),int(H),execution_stream);
+                }
+            }
+            return;
+        }
+
+        // Large Prefill (n >= 16) hybrid path:
+        // 1. Hot resident experts (pinned + elastic) run via full RDNA3 WMMA pointer-table kernel.
+        // 2. Low-frequency cold experts (count < pcie_threshold) run on CPU SIMD in parallel with GPU hot WMMA.
+        // 3. High-frequency cold experts (count >= pcie_threshold) stream via CGOPipe double-buffered DMA -> GPU WMMA.
+        auto* h_hot_wmma=static_cast<int32_t*>(offload.h_wmma_ids_buf[0].p);
+        std::array<int,128> cold_cnt{};
+        int hot_total=0;
+        for(int i=0;i<total_slots;++i){
+            const int32_t eid=h_ids[i];
+            if(eid<0 || eid>=128){h_hot_wmma[i]=-1;continue;}
+            ++hits[eid];
+            if(smap[eid]>=0){
+                h_hot_wmma[i]=eid;
+                ++hot_total;
+            }else{
+                h_hot_wmma[i]=-1;
+                ++cold_cnt[eid];
+            }
+        }
+        std::vector<int> cpu_cold_exps,dma_cold_exps;
+        for(int e=0;e<128;++e){
+            if(cold_cnt[e]==0)continue;
+            if(cold_cnt[e]<offload.pcie_threshold)cpu_cold_exps.push_back(e);
+            else dma_cold_exps.push_back(e);
+        }
+        std::array<bool,128> is_cpu_cold{};
+        for(int e:cpu_cold_exps)is_cpu_cold[e]=true;
+
+        // Start D2H of tmp_in on dma_stream immediately if any cold experts will run on CPU.
+        if(!cpu_cold_exps.empty()){
+            check(hipStreamWaitEvent(offload.dma_stream,offload.ids_ready_ev,0));
+            check(hipMemcpyAsync(offload.h_tmp_buf.p,tmp_in,size_t(n)*H*sizeof(float),
+                                 hipMemcpyDeviceToHost,offload.dma_stream));
+        }
+
+        // Launch GPU hot resident WMMA immediately on execution_stream.
+        if(hot_total>0 && offload.k_res_layer[l]>0){
+            check(hipMemcpyAsync(offload.d_wmma_ids[0],h_hot_wmma,size_t(total_slots)*4u,
+                                 hipMemcpyHostToDevice,execution_stream));
+            launch_wmma_pair(nullptr,nullptr,offload.d_wmma_ids[0],128,
+                             offload.d_gu_ptrs+size_t(l)*128u,offload.d_dn_ptrs+size_t(l)*128u);
+            // Record buf_free_ev[0] so DMA batch 0 waits before reusing d_wmma_ids[0]/h_wmma_ids_buf[0].
+            check(hipEventRecord(offload.buf_free_ev[0],execution_stream));
+        }
+
+        // Compute low-count cold experts on CPU concurrently while GPU runs hot WMMA.
+        if(!cpu_cold_exps.empty()){
+            struct CpuEntry { int tok, out_slot, eid; };
+            std::vector<CpuEntry> cpu_entries;
+            for(int i=0;i<total_slots;++i){
+                const int32_t eid=h_ids[i];
+                if(eid>=0 && eid<128 && is_cpu_cold[eid]){
+                    cpu_entries.push_back({i/8,i,eid});
+                }
+            }
+            check(hipStreamSynchronize(offload.dma_stream));
+            const auto* h_tmp=static_cast<const float*>(offload.h_tmp_buf.p);
+            auto* h_cold_out=static_cast<float*>(offload.h_cold_out_buf.p);
+            auto* h_cold_slots=static_cast<int32_t*>(offload.h_cold_slots_buf.p);
+            std::vector<CpuMoeTask> tasks;
+            for(size_t off=0;off<cpu_entries.size();off+=kOffloadCpuScatterChunk){
+                if(off>0)check(hipStreamSynchronize(execution_stream));
+                const size_t cnt=std::min<size_t>(kOffloadCpuScatterChunk,cpu_entries.size()-off);
+                tasks.resize(cnt);
+                for(size_t m=0;m<cnt;++m){
+                    const auto& ce=cpu_entries[off+m];
+                    tasks[m].gate_up_q4=offload.host_gu_ptrs[l][ce.eid];
+                    tasks[m].down_q4=offload.host_dn_ptrs[l][ce.eid];
+                    tasks[m].input=h_tmp+size_t(ce.tok)*H;
+                    tasks[m].output=h_cold_out+m*H;
+                    h_cold_slots[m]=ce.out_slot;
+                }
+                offload.cpu_pool->run_experts(tasks,int(H),704);
+                check(hipMemcpyAsync(offload.d_cold_out,h_cold_out,cnt*H*sizeof(float),
+                                     hipMemcpyHostToDevice,execution_stream));
+                check(hipMemcpyAsync(offload.d_cold_slots,h_cold_slots,cnt*sizeof(int32_t),
+                                     hipMemcpyHostToDevice,execution_stream));
+                gpu::scatter_rows_f32(offload.d_cold_out,offload.d_cold_slots,exdown_buf,
+                                      int(cnt),int(H),execution_stream);
+            }
+        }
+
+        // Stream high-count cold experts via CGOPipe double-buffered DMA -> GPU WMMA.
+        if(!dma_cold_exps.empty()){
+            const size_t n_batches=(dma_cold_exps.size()+kOffloadDmaBatch-1u)/kOffloadDmaBatch;
+            std::array<int32_t,128> local_map{};
+            for(size_t bi=0;bi<n_batches;++bi){
+                const int buf=int(bi&1u);
+                const size_t e_beg=bi*kOffloadDmaBatch;
+                const size_t e_cnt=std::min<size_t>(kOffloadDmaBatch,dma_cold_exps.size()-e_beg);
+                if(bi>=2 || (bi==0 && hot_total>0 && offload.k_res_layer[l]>0)){
+                    check(hipEventSynchronize(offload.buf_free_ev[buf]));
+                }
+                local_map.fill(-1);
+                auto* dst_gu=static_cast<std::byte*>(offload.d_stage_gu[buf]);
+                auto* dst_dn=static_cast<std::byte*>(offload.d_stage_dn[buf]);
+                for(size_t k=0;k<e_cnt;++k){
+                    const int eid=dma_cold_exps[e_beg+k];
+                    local_map[eid]=int32_t(k);
+                    check(hipMemcpyAsync(dst_gu+k*kExpertGateUpBytes,
+                                         offload.host_gu_ptrs[l][eid],
+                                         kExpertGateUpBytes,hipMemcpyHostToDevice,offload.dma_stream));
+                    check(hipMemcpyAsync(dst_dn+k*kExpertDownBytes,
+                                         offload.host_dn_ptrs[l][eid],
+                                         kExpertDownBytes,hipMemcpyHostToDevice,offload.dma_stream));
+                }
+                check(hipEventRecord(offload.buf_ready_ev[buf],offload.dma_stream));
+                auto* h_b_ids=static_cast<int32_t*>(offload.h_wmma_ids_buf[buf].p);
+                for(int i=0;i<total_slots;++i){
+                    const int32_t eid=h_ids[i];
+                    h_b_ids[i]=(eid>=0 && eid<128)?local_map[eid]:-1;
+                }
+                check(hipMemcpyAsync(offload.d_wmma_ids[buf],h_b_ids,size_t(total_slots)*4u,
+                                     hipMemcpyHostToDevice,execution_stream));
+                check(hipStreamWaitEvent(execution_stream,offload.buf_ready_ev[buf],0));
+                launch_wmma_pair(offload.d_stage_gu[buf],offload.d_stage_dn[buf],
+                                 offload.d_wmma_ids[buf],int(e_cnt),nullptr,nullptr);
+                check(hipEventRecord(offload.buf_free_ev[buf],execution_stream));
+            }
+            // Wait for final DMA batch's id/weight reads to clear before next layer overwrites h_wmma_ids_buf.
+            check(hipEventSynchronize(offload.buf_free_ev[(n_batches-1u)&1u]));
+        }
+    }
+
+    // Uploads per-layer [128] device pointer tables (nullptr = offloaded to CPU).
+    // Because decode HIP graphs read d_gu_ptrs/d_dn_ptrs indirectly, rebalancing or
+    // elastic slab eviction requires ZERO HIP graph invalidation or recapture!
+    void sync_offload_ptr_tables(){
+        if(!offload.active)return;
+        check(hipMemcpy(offload.d_gu_ptrs,&offload.dev_gu_ptrs_host[0][0],
+                        30u*128u*sizeof(void*),hipMemcpyHostToDevice));
+        check(hipMemcpy(offload.d_dn_ptrs,&offload.dev_dn_ptrs_host[0][0],
+                        30u*128u*sizeof(void*),hipMemcpyHostToDevice));
+    }
+
+    // Exercise the same system-scope handshake with isolated GPU and CPU storage.
+    bool probe_offload_mailbox(){
+        struct ProbeDevice {
+            const void* gate_up[128];
+            int32_t ids[8];
+            alignas(16) float input[H];
+            uint32_t has_cold,step,timeout;
+        };
+        try{
+            CoherentMailboxBuf mailbox(1);
+            Buffer device_buffer(sizeof(ProbeDevice));
+            auto* device=static_cast<ProbeDevice*>(device_buffer.p);
+            ProbeDevice input{};
+            std::fill_n(input.input,H,1.f);
+            input.step=1;
+            bool received=false;
+            std::jthread responder([&](std::stop_token stop){
+                auto& slot=*mailbox.host;
+                std::atomic_ref<uint32_t> request(slot.req_seq);
+                while(!stop.stop_requested()){
+                    if(request.load(std::memory_order_acquire)==input.step){
+                        received=slot.batch_size==1 && slot.cold_count==8 &&
+                            std::all_of(slot.input_buf,slot.input_buf+H,[](float value){return value==1.f;});
+                        std::atomic_ref<uint32_t>(slot.done_seq).store(input.step,std::memory_order_release);
+                        return;
+                    }
+                    std::this_thread::yield();
+                }
+            });
+            uint32_t timeout=1;
+            try{
+                check(hipMemcpyAsync(device,&input,sizeof(input),hipMemcpyHostToDevice,execution_stream));
+                gpu::decode_offload_mailbox_dispatch(device->ids,device->input,device->gate_up,nullptr,
+                    &device->has_cold,&device->step,mailbox.dev,1,int(H),execution_stream);
+                gpu::decode_offload_mailbox_wait(&device->has_cold,&device->step,mailbox.dev,
+                    &device->timeout,execution_stream);
+                check(hipMemcpyAsync(&timeout,&device->timeout,sizeof(timeout),hipMemcpyDeviceToHost,execution_stream));
+                check(hipStreamSynchronize(execution_stream));
+            }catch(...){
+                (void)hipStreamSynchronize(execution_stream);
+                return false;
+            }
+            responder.request_stop();
+            responder.join();
+            return received && timeout==0;
+        }catch(...){
+            return false;
+        }
+    }
+
+    // Safe global quiescent-point expert cache rebalance: synchronizes ALL streams so no session
+    // kernel is reading any slot, pulls GPU live hit counters, promotes highest-hit experts into
+    // GPU slots using a single 3.19 MiB bounce buffer, updates d_gu_ptrs/d_dn_ptrs in place,
+    // and applies W-TinyLFU exponential aging (hits >>= 1) for smooth workload adaptation.
+    uint32_t rebalance_expert_cache(){
+        require_model_healthy();
+        if(!offload.active)return 0;
+        if(execution_stream)check(hipStreamSynchronize(execution_stream));
+        if(dense_stream)check(hipStreamSynchronize(dense_stream));
+        if(offload.dma_stream)check(hipStreamSynchronize(offload.dma_stream));
+        offload.wait_mailbox_quiescent();
+
+        // Fold GPU-side routing counters from coherent mailbox decode steps into expert_hits.
+        if(offload.d_expert_hits){
+            std::vector<uint32_t> gpu_hits(30u*128u,0u);
+            check(hipMemcpy(gpu_hits.data(),offload.d_expert_hits,gpu_hits.size()*sizeof(uint32_t),hipMemcpyDeviceToHost));
+            check(hipMemset(offload.d_expert_hits,0,gpu_hits.size()*sizeof(uint32_t)));
+            for(int l=0;l<30;++l){
+                for(int e=0;e<128;++e){
+                    offload.expert_hits[l][e]+=gpu_hits[size_t(l)*128u+size_t(e)];
+                }
+            }
+        }
+
+        uint32_t swaps=0;
+        if(offload.has_any_cold()){
+            std::vector<unsigned char> bounce_gu(kExpertGateUpBytes);
+            std::vector<unsigned char> bounce_dn(kExpertDownBytes);
+            std::array<int,128> order{};
+            for(int l=0;l<30;++l){
+                const uint32_t l_res=offload.k_res_layer[l];
+                const uint32_t l_off=offload.k_off_layer[l];
+                if(l_res==0 || l_off==0)continue;
+                std::iota(order.begin(),order.end(),0);
+                const auto& hits=offload.expert_hits[l];
+                std::stable_sort(order.begin(),order.end(),[&](int a,int b){
+                    if(hits[a]!=hits[b])return hits[a]>hits[b];
+                    return kGemma4ExpertPrior[l][a]>kGemma4ExpertPrior[l][b];
+                });
+                std::array<bool,128> want_gpu{};
+                for(uint32_t i=0;i<l_res;++i)want_gpu[order[i]]=true;
+                std::vector<int> promote,demote;
+                for(int e=0;e<128;++e){
+                    const bool on_gpu=(offload.slot_map[l][e]>=0);
+                    if(want_gpu[e] && !on_gpu)promote.push_back(e);
+                    else if(!want_gpu[e] && on_gpu)demote.push_back(e);
+                }
+                const size_t n_sw=std::min(promote.size(),demote.size());
+                for(size_t i=0;i<n_sw;++i){
+                    const int e_hot=promote[i];
+                    const int e_cold=demote[i];
+                    auto* dst_g_gu=const_cast<std::byte*>(static_cast<const std::byte*>(offload.dev_gu_ptrs_host[l][e_cold]));
+                    auto* dst_g_dn=const_cast<std::byte*>(static_cast<const std::byte*>(offload.dev_dn_ptrs_host[l][e_cold]));
+                    auto* src_h_gu=const_cast<unsigned char*>(static_cast<const unsigned char*>(offload.host_gu_ptrs[l][e_hot]));
+                    auto* src_h_dn=const_cast<unsigned char*>(static_cast<const unsigned char*>(offload.host_dn_ptrs[l][e_hot]));
+                    if(!dst_g_gu || !dst_g_dn || !src_h_gu || !src_h_dn)continue;
+                    try{
+                        // Stage 1: read resident e_cold into bounce buffers (no mutation yet).
+                        check(hipMemcpy(bounce_gu.data(),dst_g_gu,kExpertGateUpBytes,hipMemcpyDeviceToHost));
+                        check(hipMemcpy(bounce_dn.data(),dst_g_dn,kExpertDownBytes,hipMemcpyDeviceToHost));
+                        // Stage 2: write promoted e_hot to GPU slot; roll back on partial failure so
+                        // GPU gate_up and down always stay paired with the same expert.
+                        const hipError_t e1=hipMemcpy(dst_g_gu,src_h_gu,kExpertGateUpBytes,hipMemcpyHostToDevice);
+                        if(e1!=hipSuccess){
+                            if(hipMemcpy(dst_g_gu,bounce_gu.data(),kExpertGateUpBytes,hipMemcpyHostToDevice)!=hipSuccess)
+                                mark_model_corrupted("expert rebalance gate_up rollback failed");
+                            check(e1);
+                        }
+                        const hipError_t e2=hipMemcpy(dst_g_dn,src_h_dn,kExpertDownBytes,hipMemcpyHostToDevice);
+                        if(e2!=hipSuccess){
+                            const hipError_t rb1=hipMemcpy(dst_g_gu,bounce_gu.data(),kExpertGateUpBytes,hipMemcpyHostToDevice);
+                            const hipError_t rb2=hipMemcpy(dst_g_dn,bounce_dn.data(),kExpertDownBytes,hipMemcpyHostToDevice);
+                            if(rb1!=hipSuccess || rb2!=hipSuccess)
+                                mark_model_corrupted("expert rebalance down rollback failed");
+                            check(e2);
+                        }
+                    }catch(...){
+                        if(swaps>0){
+                            try{ sync_offload_ptr_tables(); }
+                            catch(...){ mark_model_corrupted("expert rebalance pointer-table sync failed"); }
+                        }
+                        throw;
+                    }
+                    // Stage 3: commit host copy & metadata (all noexcept).
+                    if(elastic.active){
+                        const int32_t code_hot=elastic.expert_to_slab[l][e_hot];
+                        const int32_t code_cold=elastic.expert_to_slab[l][e_cold];
+                        // If e_cold resided in a pre-mirrored elastic slab, copy e_hot into that slab's
+                        // host mirror too so 0-copy eviction invariant stays intact!
+                        if(code_cold>=0){
+                            auto& es_cold=elastic.exp_slabs[size_t(code_cold>>8)];
+                            const uint32_t in_cold=uint32_t(code_cold&0xFF);
+                            if(es_cold.host_valid){
+                                auto* m_base=static_cast<unsigned char*>(es_cold.host_buf.p)+es_cold.experts[in_cold].offset;
+                                std::memcpy(m_base,src_h_gu,kExpertGateUpBytes);
+                                std::memcpy(m_base+kExpertGateUpBytes,src_h_dn,kExpertDownBytes);
+                            }
+                            es_cold.experts[in_cold].layer=uint8_t(l);
+                            es_cold.experts[in_cold].expert=uint8_t(e_hot);
+                        }
+                        if(code_hot>=0){
+                            auto& es_hot=elastic.exp_slabs[size_t(code_hot>>8)];
+                            const uint32_t in_hot=uint32_t(code_hot&0xFF);
+                            es_hot.experts[in_hot].layer=uint8_t(l);
+                            es_hot.experts[in_hot].expert=uint8_t(e_cold);
+                        }
+                        elastic.expert_to_slab[l][e_hot]=code_cold;
+                        elastic.expert_to_slab[l][e_cold]=code_hot;
+                    }
+                    std::memcpy(src_h_gu,bounce_gu.data(),kExpertGateUpBytes);
+                    std::memcpy(src_h_dn,bounce_dn.data(),kExpertDownBytes);
+                    const int16_t old_cold_slot=offload.slot_map[l][e_cold];
+                    const int16_t old_hot_slot=offload.slot_map[l][e_hot];
+                    offload.slot_map[l][e_hot]=old_cold_slot;
+                    offload.slot_map[l][e_cold]=old_hot_slot;
+                    offload.dev_gu_ptrs_host[l][e_hot]=dst_g_gu;
+                    offload.dev_dn_ptrs_host[l][e_hot]=dst_g_dn;
+                    offload.dev_gu_ptrs_host[l][e_cold]=nullptr;
+                    offload.dev_dn_ptrs_host[l][e_cold]=nullptr;
+                    const void* cold_mirror_gu=offload.host_gu_ptrs[l][e_cold];
+                    const void* cold_mirror_dn=offload.host_dn_ptrs[l][e_cold];
+                    offload.host_gu_ptrs[l][e_hot]=cold_mirror_gu;
+                    offload.host_dn_ptrs[l][e_hot]=cold_mirror_dn;
+                    offload.host_gu_ptrs[l][e_cold]=src_h_gu;
+                    offload.host_dn_ptrs[l][e_cold]=src_h_dn;
+                    ++swaps;
+                }
+            }
+            if(swaps>0){
+                try{ sync_offload_ptr_tables(); }
+                catch(...){ mark_model_corrupted("expert rebalance pointer-table sync failed"); throw; }
+            }
+        }
+        // W-TinyLFU exponential aging: halve all hit counters after each rebalance epoch
+        // so long-running servers adapt smoothly to workload shifts without stale bias.
+        for(int l=0;l<30;++l){
+            for(int e=0;e<128;++e){
+                offload.expert_hits[l][e]>>=1;
+            }
+        }
+        return swaps;
+    }
+    bool decode_is_ordered() const{
+        const bool pure_f16_kv=(options.effective_kv_k_format()==KvFormat::f16 && options.effective_kv_v_format()==KvFormat::f16);
+        return pure_f16_kv && !options.fast_attention && gpu::linear_backend()==gpu::LinearBackend::reference;
+    }
+    bool can_use_offload_ptr_decode(int n,bool ordered) const{
+        return !ordered && options.dump_dir.empty() && offload.active && n>=1 && n<=4 &&
+            (!offload.has_any_cold() || offload.mailbox_enabled);
+    }
+    bool can_use_offload_mailbox_decode(int n,bool ordered) const{
+        return can_use_offload_ptr_decode(n,ordered) && offload.has_any_cold();
+    }
+    bool can_capture_decode_graph(int n) const{
+        if(!options.decode_graph || !options.dump_dir.empty())return false;
+        if(offload.active && !can_use_offload_ptr_decode(n,decode_is_ordered()))return false;
+        return true;
+    }
+    void check_offload_mailbox_timeout(){
+        if(!offload.has_any_cold() || !offload.mailbox_enabled || !offload.d_timeout_flag)return;
+        uint32_t to_flag=0u;
+        check(hipMemcpy(&to_flag,offload.d_timeout_flag,sizeof(uint32_t),hipMemcpyDeviceToHost));
+        if(to_flag)throw std::runtime_error("offload coherent mailbox timed out waiting for CPU worker");
     }
     template<bool Batched,bool Prefill=false>
     void run_model_plan(std::span<const DecodeInput> inputs,uint32_t serial_pos,bool compute_logits,uint32_t graph_bucket=0,int first_layer=0,int last_layer=30,bool signal_kv=false,
@@ -1121,7 +2819,11 @@ struct Model::Impl {
         };
 #endif
         float* rope_table=Prefill?pf.rope_table:decode_rope_table;
+        const bool offload_ptr_decode=!Prefill && can_use_offload_ptr_decode(n,ordered);
+        const bool offload_mailbox_decode=offload_ptr_decode && offload.has_any_cold();
         if(first_layer==0){
+            if(offload_mailbox_decode)
+                gpu::decode_offload_increment_step(offload.d_step_seq,execution_stream);
             const bool pure_image_chunk = Prefill && chunk_images.size()==1 &&
                 chunk_images[0].token_offset==0 && chunk_images[0].token_count==uint32_t(n);
             if(!pure_image_chunk){
@@ -1629,6 +3331,83 @@ struct Model::Impl {
                     static_cast<const float*>(lw.ffn_norm_weight),static_cast<const float*>(lw.pre_ffw_norm_2_weight),
                     static_cast<const float*>(lw.ffn_gate_inp_scale),x,norm,tmp,att,n,1e-6f,1/std::sqrt(float(H)),1,execution_stream);
             }
+            if(offload_ptr_decode){
+                if(offload_mailbox_decode){
+                    // Reordered zero-stall hybrid CPU-GPU FFN (HIP Graph safe!):
+                    // 1. Router + Top-8 runs first (~8 us) since att is already ready.
+                    // 2. Mailbox dispatch rings CPU doorbell ONLY on cold misses (0 us bypass on 0-miss layers!).
+                    // 3. GPU executes Dense FFN + Hot MoE gate_up (~83 us shadow) while CPU runs cold experts in parallel.
+                    // 4. Mailbox wait (0.3 us bypass if 0-miss, ~0.5 us if CPU already finished during shadow).
+                    // 5. Fused pointer-table Hot+Cold down_reduce preserves exact k=0..7 FP32 scale*route order.
+                    gpu::fast_f32_router_top8(
+                        static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,ids,route_weights,
+                        static_cast<uint32_t*>(decode_counters.p),128,H,n,H,execution_stream);
+                    gpu::decode_offload_mailbox_dispatch(
+                        ids,tmp,offload.d_gu_ptrs+size_t(l)*128u,offload.d_expert_hits+size_t(l)*128u,
+                        offload.d_has_cold+l,offload.d_step_seq,offload.mailbox.dev+l,n,int(H),execution_stream,
+                        offload.d_timeout_flag);
+                    gpu::fast_q4_gate_up(lw.ffn_gate_weight,lw.ffn_up_weight,norm,gate,2112,H,n,H,execution_stream);
+                    gpu::q4_matvec_batch(lw.ffn_down_weight,gate,dense,H,2112,n,execution_stream);
+                    gpu::decode_q4_expert_gate_up_ptr_batch(
+                        offload.d_gu_ptrs+size_t(l)*128u,tmp,ids,exact,128,8,704,H,n,execution_stream);
+                    gpu::decode_offload_mailbox_wait(
+                        offload.d_has_cold+l,offload.d_step_seq,offload.mailbox.dev+l,
+                        offload.d_timeout_flag,execution_stream);
+                    gpu::decode_q4_expert_down_reduce_ptr_batch(
+                        offload.d_dn_ptrs+size_t(l)*128u,exact,ids,
+                        static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,
+                        offload.mailbox.dev[l].cold_out,moe,128,H,704,4,n,execution_stream);
+                    gpu::fast_ffn_finish_next_norm_candidate(dense,moe,x,
+                        static_cast<const float*>(lw.post_ffw_norm_1_weight),
+                        static_cast<const float*>(lw.post_ffw_norm_2_weight),
+                        static_cast<const float*>(lw.post_ffw_norm_weight),
+                        static_cast<const float*>(lw.layer_output_scale_weight),
+                        l==29?output_norm:static_cast<const float*>(layers[l+1].attn_norm_weight),
+                        x,norm,n,H,1e-6f,1,execution_stream);
+                }else{
+                    // Elastic 0/128 offloaded fast path: ALL 128 experts reside in VRAM (pinned + va_exp).
+                    // Zero mailbox kernels, zero CPU spinning -> full ~240 tok/s GPU-resident decode speed!
+                    const bool want_parallel_dense=options.parallel_ffn ||
+                        (parallel_dense_mode<0?(n>=4):(parallel_dense_mode!=0));
+                    const bool parallel_dense=want_parallel_dense && dense_stream;
+                    if(parallel_dense){
+                        check(hipEventRecord(dense_ready,execution_stream));
+                        check(hipStreamWaitEvent(dense_stream,dense_ready,0));
+                        gpu::fast_q4_gate_up(lw.ffn_gate_weight,lw.ffn_up_weight,norm,gate,2112,H,n,H,dense_stream);
+                        gpu::q4_matvec_batch(lw.ffn_down_weight,gate,dense,H,2112,n,dense_stream);
+                        check(hipEventRecord(dense_done,dense_stream));
+                        gpu::fast_f32_router_top8(static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,ids,route_weights,
+                            static_cast<uint32_t*>(decode_counters.p),128,H,n,H,execution_stream);
+                    }else{
+                        gpu::fast_q4_gate_up(lw.ffn_gate_weight,lw.ffn_up_weight,norm,gate,2112,H,n,H,execution_stream);
+                        const bool want_down_top8=fused_down_top8_mode<0?(n<=2):(fused_down_top8_mode!=0);
+                        if(want_down_top8){
+                            gpu::fast_q4_down_router_top8(lw.ffn_down_weight,gate,dense,H,2112,
+                                static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,ids,route_weights,
+                                static_cast<uint32_t*>(decode_counters.p),128,H,n,2112,H,execution_stream);
+                        }else{
+                            gpu::fast_q4_down_router_ordered(lw.ffn_down_weight,gate,dense,H,2112,
+                                static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,128,H,n,2112,H,execution_stream);
+                            gpu::top8_batch_sort_candidate(router,128,ids,route_weights,n,1,execution_stream);
+                        }
+                    }
+                    gpu::decode_q4_expert_gate_up_ptr_batch(
+                        offload.d_gu_ptrs+size_t(l)*128u,tmp,ids,exact,128,8,704,H,n,execution_stream);
+                    gpu::decode_q4_expert_down_reduce_ptr_batch(
+                        offload.d_dn_ptrs+size_t(l)*128u,exact,ids,
+                        static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,
+                        nullptr,moe,128,H,704,4,n,execution_stream);
+                    if(parallel_dense)check(hipStreamWaitEvent(execution_stream,dense_done,0));
+                    gpu::fast_ffn_finish_next_norm_candidate(dense,moe,x,
+                        static_cast<const float*>(lw.post_ffw_norm_1_weight),
+                        static_cast<const float*>(lw.post_ffw_norm_2_weight),
+                        static_cast<const float*>(lw.post_ffw_norm_weight),
+                        static_cast<const float*>(lw.layer_output_scale_weight),
+                        l==29?output_norm:static_cast<const float*>(layers[l+1].attn_norm_weight),
+                        x,norm,n,H,1e-6f,1,execution_stream);
+                }
+                continue;
+            }
             const bool want_parallel_dense=options.parallel_ffn ||
                 (parallel_dense_mode<0?(n>=4):(parallel_dense_mode!=0));
             const bool parallel_dense=fused_projection && !options.fused_ffn_dag &&
@@ -1713,14 +3492,23 @@ struct Model::Impl {
             const bool fragments=grouped &&
                 wmma_route_bytes>=gpu::q4_wmma_routed_fragment_bytes(704,true,{n,128,8}) &&
                 (n>=257 || (fp16_prefill_fast_wmma>0 && n>=1));
-            const bool fused_moe_gelu=fragments && !ordered && options.dump_dir.empty();
+            const bool offload_wmma_path=offload.active && fragments && !ordered && options.dump_dir.empty() &&
+                (n>=16 || !offload.has_any_cold()) && pf.wmma_routes!=nullptr && offload.d_stage_gu[0]!=nullptr;
+            const bool fused_moe_gelu=offload.active?offload_wmma_path:(fragments && !ordered && options.dump_dir.empty());
             float* exdown=Prefill?(fused_moe_gelu?pf.exdown_fused:pf.exdown_unfused):this->exdown;
             const bool ggml_grouped=Prefill && options.prefill_backend==PrefillBackend::ggml;
-            const bool fused_expert=!Prefill && gpu::linear_backend()==gpu::LinearBackend::packed4 && options.decode_rows_per_wave==1;
-            const bool wmma_ordered_experts=ordered && grouped && pf.wmma_routes &&
+            const bool fused_expert=!offload.active && !Prefill && gpu::linear_backend()==gpu::LinearBackend::packed4 && options.decode_rows_per_wave==1;
+            const bool wmma_ordered_experts=!offload.active && ordered && grouped && pf.wmma_routes &&
                 wmma_route_bytes>=gpu::reference_fp16::experts_route_workspace_bytes(n);
             const bool wmma_moe_3slice=wmma_ordered_experts && moe_wmma_3slice_mode==1;
             const bool wmma_moe_2slice=wmma_ordered_experts && moe_wmma_3slice_mode==2 && n>=257;
+            const bool fused_expert_down=fused_expert && fused_finish;
+            const bool ggml_reduce=!offload.active && ggml_grouped && fused_finish && options.prefill_passes==3;
+            const bool ggml_reduce_ordered=!offload.active && ordered && ggml_grouped && options.dump_dir.empty();
+            if(offload.active){
+                run_offloaded_moe(l,lw,n,tmp,ids,exgu,exact,exdown,
+                                  offload_wmma_path,moe_skip_lo,allow_fp16_round);
+            }else{
             if(wmma_moe_3slice){
                 gpu::q4_wmma_grouped_3slice(lw.ffn_gate_up_exps_weight,tmp,exgu,1408,H,false,
                     ids,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
@@ -1763,7 +3551,6 @@ struct Model::Impl {
             else if(fused_expert || fused_moe_gelu){}
             else if constexpr(Batched)gpu::gelu_expert(exgu,exact,n,704,execution_stream);
             else for(int e=0;e<8;++e)gpu::gelu_gate(exgu+e*1408,exgu+e*1408+704,exact+e*704,704,execution_stream);
-            const bool fused_expert_down=fused_expert && fused_finish;
             const bool down_finish_fused=fused_down_finish && fused_expert_down && !parallel_dense && n>=1 && n<=4;
             if(down_finish_fused){
                 gpu::decode_q4_expert_down_reduce_finish(
@@ -1779,8 +3566,6 @@ struct Model::Impl {
                     128,H,704,4,n,1e-6f,execution_stream);
                 continue;
             }
-            const bool ggml_reduce=ggml_grouped && fused_finish && options.prefill_passes==3;
-            const bool ggml_reduce_ordered=ordered && ggml_grouped && options.dump_dir.empty();
             if(wmma_moe_3slice)
                 gpu::q4_wmma_grouped_3slice(lw.ffn_down_exps_weight,exact,exdown,H,704,true,
                     nullptr,pf.wmma_routes,wmma_route_bytes,{n,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
@@ -1816,6 +3601,7 @@ struct Model::Impl {
                      n==512?gpu::Q4WmmaExpertTile::register64_k32:gpu::Q4WmmaExpertTile::validated32},execution_stream);
             else if constexpr(Batched)gpu::expert_batch_q4(lw.ffn_down_exps_weight,exact,ids,exdown,128,H,704,n,true,execution_stream);
             else gpu::expert_q4(lw.ffn_down_exps_weight,exact,ids,exdown,128,8,H,704,true,execution_stream);
+            }
             // Preserve the reference's rounding boundary: scale the expert down
             // projection output first, then multiply by its routing probability.
             // Google Gemma revision 9e1f741, gemma4/_moe.py lines 173-197.
@@ -1951,11 +3737,12 @@ struct Model::Impl {
     void run_model_batch(std::span<const DecodeInput> inputs){
         if(!options.decode_graph){run_model_plan<true>(inputs,0,true);return;}
         if(!options.dump_dir.empty())throw std::invalid_argument("graph execution cannot emit intermediate tensor dumps");
+        if(!can_capture_decode_graph(int(inputs.size()))){run_model_plan<true>(inputs,0,true);return;}
         uint32_t maximum=0,bucket=256;
         uint64_t signature=inputs.size();
         for(auto input:inputs){maximum=std::max(maximum,positions[input.session]+1);signature=(signature<<3)|(input.session+1);}
         while(bucket<maximum)bucket*=2;
-        const uint64_t key=(signature<<33)|(uint64_t(bucket)<<3)|(uint64_t(active_dynamic_sampling?1:0)<<2)|uint64_t(gpu::linear_backend());
+        const uint64_t key=(signature<<33)|(uint64_t(offload.has_any_cold()?1u:0u)<<31)|(uint64_t(bucket)<<3)|(uint64_t(active_dynamic_sampling?1:0)<<2)|uint64_t(gpu::linear_backend());
         auto found=decode_graphs.find(key);
         if(found==decode_graphs.end()){
             hipGraph_t graph=nullptr;
@@ -1971,6 +3758,7 @@ struct Model::Impl {
         check(hipGraphLaunch(found->second,execution_stream));
     }
     std::vector<uint32_t> append_batch(std::span<const DecodeInput> inputs){
+        require_model_healthy();
         if(inputs.empty() || inputs.size()>options.sessions)
             throw std::invalid_argument("batch size must be 1..configured sessions");
         std::array<bool,4> seen{};
@@ -1997,12 +3785,14 @@ struct Model::Impl {
             record_recent_tokens(inputs[row].session,std::span<const uint32_t>(&inputs[row].token,1));
         }
         try {
+            OffloadState::WakeGuard mb_guard(offload);
             (void)prepare_sampling_rows(std::span(row_sessions).first(inputs.size()));
             check(hipMemcpyAsync(batch_tokens,tokens.data(),inputs.size()*4,hipMemcpyHostToDevice,execution_stream));
             check(hipMemcpyAsync(batch_positions,starts.data(),inputs.size()*4,hipMemcpyHostToDevice,execution_stream));
             run_model_batch(inputs);
             // The only completion/readback in the production batch path.
             check(hipMemcpyAsync(chosen.data(),next,inputs.size()*4,hipMemcpyDeviceToHost,execution_stream));check(hipStreamSynchronize(execution_stream));
+            check_offload_mailbox_timeout();
             for(size_t row=0;row<inputs.size();++row){
                 if(chosen[row]<0 || chosen[row]>=int32_t(V))throw std::runtime_error("nonfinite model logits");
                 result[row]=uint32_t(chosen[row]);
@@ -2053,6 +3843,7 @@ struct Model::Impl {
     }
     uint32_t append(uint32_t session,std::span<const uint32_t> tokens,bool use_prefill=false,
                     std::span<float> raw_logits={}){
+        require_model_healthy();
         if(!raw_logits.empty() && raw_logits.size()!=V)throw std::invalid_argument("prefill logits must match vocabulary size");
         if((options.decode_graph || options.fast_attention) && !use_prefill && tokens.size()==1){
             const DecodeInput input{session,tokens[0]};return append_batch(std::span(&input,1))[0];
@@ -2071,12 +3862,13 @@ struct Model::Impl {
         valid_logits=false;batch_rows=0;
         record_recent_tokens(session,tokens);
         try {
+            OffloadState::WakeGuard mb_guard(offload);
             const uint32_t one_session=session;
             (void)prepare_sampling_rows(std::span<const uint32_t>(&one_session,1));
             if(chunked){
                 if(wmma_status.p)check(hipMemsetAsync(wmma_status.p,0,4,execution_stream));
                 size_t i=0;
-                if(!second_lane_checked && tokens.size()>=2*options.prefill_chunk &&
+                if(!offload.active && !second_lane_checked && tokens.size()>=2*options.prefill_chunk &&
                    can_overlap_chunks(options) && env_flag("G4_SECOND_LANE",true)){
                     second_lane_checked=true;
                     size_t free_now=0,total_now=0;
@@ -2103,6 +3895,7 @@ struct Model::Impl {
                 run_model(session,tokens[i],start+uint32_t(i),i+1==tokens.size(),raw_logits);
             // This single synchronous readback completes all tokens in the chunk.
             int32_t chosen=-1;check(hipMemcpyAsync(&chosen,next,sizeof(chosen),hipMemcpyDeviceToHost,execution_stream));check(hipStreamSynchronize(execution_stream));
+            check_offload_mailbox_timeout();
             if(chunked && wmma_status.p){
                 uint32_t status=0;check(hipMemcpy(&status,wmma_status.p,4,hipMemcpyDeviceToHost));
                 if(status)throw std::runtime_error("WMMA numerical status="+std::to_string(status));
@@ -2609,12 +4402,20 @@ struct Model::Impl {
                 : gpu::q4_wmma_routed_fragment_bytes(704,true,{c,128,8});
             const bool fragments=grouped && wmma_route_bytes>=frag_need &&
                 (c>=257 || (fp16_prefill_fast_wmma>0 && c>=1));
-            const bool fused_moe_gelu=fragments && !ordered && options.dump_dir.empty();
+            const bool offload_wmma_path=offload.active && fragments && !ordered && options.dump_dir.empty() &&
+                (c>=16 || !offload.has_any_cold()) && pf.wmma_routes!=nullptr && offload.d_stage_gu[0]!=nullptr;
+            const bool fused_moe_gelu=offload.active?offload_wmma_path:(fragments && !ordered && options.dump_dir.empty());
             float* exdown_buf=use_pf?(fused_moe_gelu?pf.exdown_fused:pf.exdown_unfused):this->exdown;
             const bool ggml_grouped=use_pf && options.prefill_backend==PrefillBackend::ggml;
-            const bool wmma_ordered_experts=ordered && grouped && pf.wmma_routes &&
+            const bool wmma_ordered_experts=!offload.active && ordered && grouped && pf.wmma_routes &&
                 wmma_route_bytes>=gpu::reference_fp16::experts_route_workspace_bytes(c);
+            const bool ggml_reduce=!offload.active && ggml_grouped && fused_finish && options.prefill_passes==3;
+            const bool ggml_reduce_ordered=!offload.active && ordered && ggml_grouped && options.dump_dir.empty();
 
+            if(offload.active){
+                run_offloaded_moe(l,lw,c,tmp_buf,ids_buf,exgu_buf,exact_buf,exdown_buf,
+                                  offload_wmma_path,moe_skip_lo,allow_fp16_round);
+            }else{
             if(wmma_ordered_experts){
                 gpu::reference_fp16::experts_build_routes(ids_buf,pf.wmma_routes,wmma_route_bytes,c,
                     static_cast<uint32_t*>(wmma_status.p),execution_stream);
@@ -2653,8 +4454,6 @@ struct Model::Impl {
                 }
             }else for(int e=0;e<8;++e)gpu::gelu_gate(exgu_buf+e*1408,exgu_buf+e*1408+704,exact_buf+e*704,704,execution_stream);
 
-            const bool ggml_reduce=ggml_grouped && fused_finish && options.prefill_passes==3;
-            const bool ggml_reduce_ordered=ordered && ggml_grouped && options.dump_dir.empty();
             if(wmma_ordered_experts)
                 gpu::reference_fp16::experts_grouped(lw.ffn_down_exps_weight,exact_buf,exdown_buf,H,704,c,true,
                     pf.wmma_routes,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
@@ -2686,6 +4485,7 @@ struct Model::Impl {
                  c==512?gpu::Q4WmmaExpertTile::register64_k32:gpu::Q4WmmaExpertTile::validated32},execution_stream);
             else if(use_pf)gpu::expert_batch_q4(lw.ffn_down_exps_weight,exact_buf,ids_buf,exdown_buf,128,H,704,c,true,execution_stream);
             else gpu::expert_q4(lw.ffn_down_exps_weight,exact_buf,ids_buf,exdown_buf,128,8,H,704,true,execution_stream);
+            }
 
             if(fused_finish){
                 if(!ggml_reduce){
@@ -2996,6 +4796,7 @@ struct Model::Impl {
     uint32_t append_multimodal(uint32_t session,std::span<const uint32_t> tokens,
                                std::span<const ImageEmbeddingSpan> image_spans,
                                std::span<float> raw_logits={}){
+        require_model_healthy();
         if(image_spans.empty())return append(session,tokens,true,raw_logits);
         if(!raw_logits.empty() && raw_logits.size()!=V)throw std::invalid_argument("prefill logits must match vocabulary size");
         if(session>=positions.size())throw std::out_of_range("session ID");
@@ -3034,6 +4835,7 @@ struct Model::Impl {
         valid_logits=false;batch_rows=0;
         record_recent_tokens(session,tokens);
         try{
+            OffloadState::WakeGuard mb_guard(offload);
             const uint32_t one_session=session;
             (void)prepare_sampling_rows(std::span<const uint32_t>(&one_session,1));
             if(chunked && wmma_status.p)check(hipMemsetAsync(wmma_status.p,0,4,execution_stream));
@@ -3046,7 +4848,7 @@ struct Model::Impl {
                 const uint32_t seg_pos=start+uint32_t(seg_begin);
                 if(chunked){
                     size_t off=0;
-                    if(!second_lane_checked && seg_len>=2*options.prefill_chunk &&
+                    if(!offload.active && !second_lane_checked && seg_len>=2*options.prefill_chunk &&
                        can_overlap_chunks(options) && env_flag("G4_SECOND_LANE",true)){
                         second_lane_checked=true;
                         size_t free_now=0,total_now=0;
@@ -3185,6 +4987,7 @@ struct Model::Impl {
             int32_t chosen=-1;
             check(hipMemcpyAsync(&chosen,next,sizeof(chosen),hipMemcpyDeviceToHost,execution_stream));
             check(hipStreamSynchronize(execution_stream));
+            check_offload_mailbox_timeout();
             if(chunked && wmma_status.p){
                 uint32_t status=0;check(hipMemcpy(&status,wmma_status.p,4,hipMemcpyDeviceToHost));
                 if(status)throw std::runtime_error("WMMA numerical status="+std::to_string(status));
@@ -3207,6 +5010,7 @@ struct Model::Impl {
         }
     }
     uint32_t sample_prefill_logits(uint32_t session,std::span<const float> raw_logits){
+        require_model_healthy();
         const auto position=positions.at(session);
         if(!position || failed_sessions[session])throw std::logic_error("no committed prompt for sampling");
         if(raw_logits.size()!=V)throw std::invalid_argument("prefill logits must match vocabulary size");
@@ -3226,6 +5030,7 @@ struct Model::Impl {
         }
     }
     std::vector<uint32_t> decode_fixed(uint32_t session,uint32_t token,uint32_t steps){
+        require_model_healthy();
         if(!options.decode_graph || options.sessions!=1 || session!=0 || options.diagnostic_name.empty() || steps==0)
             throw std::invalid_argument("fixed GPU decode requires a named single-session graph diagnostic");
         if(failed_sessions[session])throw std::logic_error("reset failed session before decode");
@@ -3240,6 +5045,7 @@ struct Model::Impl {
         check(hipMemcpyAsync(batch_positions,&start,4,hipMemcpyHostToDevice,execution_stream));
         valid_logits=false;batch_rows=0;
         try{
+            OffloadState::WakeGuard mb_guard(offload);
             for(uint32_t i=0;i<steps;++i){
                 const DecodeInput input{session,token};positions[session]=start+i;
                 run_model_batch(std::span(&input,1));
@@ -3247,6 +5053,7 @@ struct Model::Impl {
             }
             check(hipMemcpyAsync(result.data(),outputs.p,size_t(steps)*4,hipMemcpyDeviceToHost,execution_stream));
             check(hipStreamSynchronize(execution_stream));
+            check_offload_mailbox_timeout();
             for(auto value:result)if(value>=V)throw std::runtime_error("nonfinite fixed decode output");
             const uint32_t np=start+steps;
             positions[session]=np;
@@ -3260,10 +5067,13 @@ struct Model::Impl {
             local_ring_valid_from[session]=std::max(local_ring_valid_from[session],new_pos-local_cap);
     }
     void reset(uint32_t session){
+        require_model_healthy();
         if(session>=positions.size())throw std::out_of_range("session ID");
         if(failed_sessions[session]){
             check(hipStreamSynchronize(execution_stream));
+            offload.wait_mailbox_quiescent();
             if(decode_counters.p)check(hipMemset(decode_counters.p,0,256));
+            if(offload.d_timeout_flag)check(hipMemset(offload.d_timeout_flag,0,sizeof(uint32_t)));
         }
         release_global_pages(session);
         session_recent_tokens[session].clear();
@@ -3272,7 +5082,7 @@ struct Model::Impl {
         positions[session]=0;failed_sessions[session]=false;valid_logits=false;batch_rows=0;
     }
     bool can_truncate(uint32_t session,uint32_t new_position) const{
-        if(session>=positions.size() || failed_sessions[session])return false;
+        if(model_corrupted_reason.load(std::memory_order_acquire) || session>=positions.size() || failed_sessions[session])return false;
         const uint32_t cur=positions[session];
         if(new_position>cur)return false;
         if(new_position==0)return true;
@@ -3280,6 +5090,7 @@ struct Model::Impl {
         return local_ring_valid_from[session]<=local_attention_begin(new_position);
     }
     void truncate(uint32_t session,uint32_t new_position,std::span<const uint32_t> retained_prefix_tail){
+        require_model_healthy();
         if(session>=positions.size())throw std::out_of_range("session ID");
         if(new_position==0){reset(session);return;}
         if(failed_sessions[session])throw std::logic_error("reset failed session before truncate");
@@ -3290,7 +5101,7 @@ struct Model::Impl {
             const uint32_t need=kv_pages_for_tokens(new_position);
             auto& sp=session_global_pages[session];
             while(sp.size()>need){
-                free_global_pages.push_back(sp.back());
+                push_free_global_page(sp.back());
                 sp.pop_back();
             }
         }
@@ -3320,10 +5131,37 @@ Model::PagedKvStats Model::paged_kv_stats() const{
     st.page_tokens=kKvPageTokens;
     st.total_pages=impl_->global_pool_pages;
     st.free_pages=uint32_t(impl_->free_global_pages.size());
+    if(impl_->elastic.active){
+        st.free_pages+=impl_->elastic.evictable_slabs_remaining()*impl_->elastic.geom.pages_per_slab;
+    }
     st.session_pages.resize(impl_->options.sessions,0);
     if(st.enabled)for(uint32_t s=0;s<impl_->options.sessions;++s)
         st.session_pages[s]=uint32_t(impl_->session_global_pages[s].size());
     return st;
+}
+Model::ElasticStats Model::elastic_stats() const{
+    ElasticStats st{};
+    st.active=impl_->elastic.active;
+    if(!st.active)return st;
+    st.pre_mirrored=impl_->elastic.pre_mirrored;
+    st.total_slabs=impl_->elastic.total_phys_slabs;
+    st.expert_slabs=uint32_t(impl_->elastic.exp_slabs.size());
+    st.evicted_slabs=impl_->elastic.evicted_slabs;
+    st.active_offloaded_experts=impl_->offload.active_cold_count;
+    st.mapped_kv_pages=impl_->elastic.mapped_kv_slabs*impl_->elastic.geom.pages_per_slab;
+    st.max_kv_pages=impl_->global_pool_pages;
+    st.evictions=impl_->elastic.evictions;
+    st.promotions=impl_->elastic.promotions;
+    return st;
+}
+uint32_t Model::reclaim_elastic_expert_slabs(bool force){
+    return impl_->reclaim_elastic_expert_slabs(force);
+}
+std::optional<std::chrono::steady_clock::time_point> Model::elastic_reclaim_deadline() const noexcept{
+    return impl_->elastic_reclaim_deadline();
+}
+bool Model::healthy() const noexcept{
+    return impl_->model_corrupted_reason.load(std::memory_order_acquire)==nullptr;
 }
 void Model::set_sampling(const SamplingOptions& s){
     validate_sampling_options(s);
@@ -3343,6 +5181,7 @@ uint32_t Model::local_cache_capacity() const{return local_capacity(impl_->option
 uint32_t Model::multimodal_staging_capacity() const noexcept{return impl_->mm_staging_tokens;}
 uint32_t Model::hidden_dim() const noexcept{return H;}
 hipStream_t Model::execution_stream() const noexcept{return impl_->execution_stream;}
+uint32_t Model::rebalance_expert_cache(){return impl_->rebalance_expert_cache();}
 bool Model::is_valid_image_boundary(uint32_t position,std::span<const std::pair<uint32_t,uint32_t>> image_spans) noexcept{
     for(const auto& [s,e]:image_spans)
         if(s<position && position<e)return false;

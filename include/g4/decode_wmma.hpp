@@ -134,4 +134,68 @@ struct PersistentFfnParams {
 };
 void decode_persistent_ffn_layer(const PersistentFfnParams& params,
                                  hipStream_t stream=nullptr);
+
+// --- Hybrid CPU-GPU Offload Pointer-Table & Coherent Mailbox Decode Kernels ---
+// Fixed Gemma 4 26B-A4B decode mailbox slot (allocated in hipHostMallocCoherent | hipHostMallocMapped).
+// Supports B = 1..4 batched decode inside HIP Graph replay without per-layer host sync!
+struct alignas(64) OffloadMailboxLayer {
+    // Written by GPU (release, system scope), polled by CPU (acquire).
+    uint32_t req_seq;
+    uint32_t batch_size;      // 1..4
+    uint32_t cold_count;      // 0..32
+    uint32_t _pad0[13];
+    int32_t  cold_tok[32];    // token index 0..3
+    int32_t  cold_eid[32];    // original expert ID 0..127
+    int32_t  cold_slot[32];   // output slot = tok*8 + k (0..31)
+    // Written by CPU (release), polled by GPU (acquire, system scope).
+    alignas(64) uint32_t done_seq;
+    uint32_t _pad1[15];
+    // Coherent activation & cold-output payload (only written/read when cold_count > 0).
+    alignas(64) float input_buf[4 * 2816];
+    alignas(64) float cold_out[32 * 2816];
+};
+
+// Monotonic step counter increment (captured once at top of HIP decode graph).
+void decode_offload_increment_step(uint32_t* d_step_seq, hipStream_t stream=nullptr);
+
+// Inspects ids[batch*8] against d_gu_ptrs[128] (nullptr = cold), increments d_expert_hits[128].
+// Zero-miss fast path: writes *d_has_cold = 0 and exits immediately (< 1 us, zero CPU wakeup).
+// Cold path: writes *d_has_cold = 1, copies tmp_in[batch*H] + cold descriptors to coherent mailbox,
+// and publishes req_seq at system scope WITHOUT waiting so GPU immediately overlaps Dense+Hot work.
+void decode_offload_mailbox_dispatch(const int32_t* ids, const float* tmp_in,
+                                     const void* const* d_gu_ptrs,
+                                     uint32_t* d_expert_hits,
+                                     uint32_t* d_has_cold,
+                                     const uint32_t* d_step_seq,
+                                     OffloadMailboxLayer* mailbox_dev,
+                                     int batch, int hidden_dim,
+                                     hipStream_t stream=nullptr,
+                                     const uint32_t* d_timeout_flag=nullptr);
+
+// Waits for CPU cold expert completion only if *d_has_cold != 0 (0.3 us bypass if 0).
+// Sets *d_timeout_flag = 1 on bounded spin timeout to prevent permanent GPU hangs.
+void decode_offload_mailbox_wait(const uint32_t* d_has_cold,
+                                 const uint32_t* d_step_seq,
+                                 const OffloadMailboxLayer* mailbox_dev,
+                                 uint32_t* d_timeout_flag,
+                                 hipStream_t stream=nullptr);
+
+// Pointer-table variant of decode_q4_expert_gate_up_batch: skips any expert whose
+// d_gu_ptrs[e] == nullptr (cold). Uses identical packed4 FP32 arithmetic & B=1/2/4 dedup.
+void decode_q4_expert_gate_up_ptr_batch(const void* const* d_gu_ptrs,
+                                         const float* x, const int32_t* ids,
+                                         float* out, int experts, int selected,
+                                         int hidden, int cols, int batch,
+                                         hipStream_t stream=nullptr);
+
+// Pointer-table variant of decode_q4_expert_down_reduce_batch: computes hot experts
+// (d_dn_ptrs[e] != nullptr) via packed4 Row22 and reads cold experts (nullptr) from
+// cold_out_slots[(token*8 + k)*rows + r], preserving exact k=0..7 scale*route FP32 order.
+void decode_q4_expert_down_reduce_ptr_batch(const void* const* d_dn_ptrs,
+                                            const float* x, const int32_t* ids,
+                                            const float* scales, const float* route,
+                                            const float* cold_out_slots,
+                                            float* out, int experts, int rows, int cols,
+                                            int rows_per_cta, int batch,
+                                            hipStream_t stream=nullptr);
 } // namespace g4::gpu

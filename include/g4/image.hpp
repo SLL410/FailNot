@@ -55,6 +55,7 @@ struct ImagePreprocessOptions {
     std::array<float, 3> mean = {0.0f, 0.0f, 0.0f};
     std::array<float, 3> std_dev = {1.0f, 1.0f, 1.0f};
     bool bicubic = true; // Gemma 4 uses bicubic antialias-compatible resizing
+    uint32_t max_threads = 0; // 0 = auto (capped at 8); 1 = single-threaded
 };
 
 // Patchified image ready for VisionEncoder::encode_image().
@@ -105,6 +106,31 @@ struct ImagePreprocessScratch {
     }
 };
 
+// Reusable packed multi-image patch staging buffer. All images in a batch are stored contiguously
+// in `patches`, `pos_x`, `pos_y` so VisionEncoder::encode_images() can coalesce H2D into one async
+// copy. Caller must keep this buffer alive until the consuming GPU stream finishes H2D / encode.
+struct PackedImageBatch {
+    std::vector<ImageGeometry> geometries;
+    std::vector<ImageHash> hashes;
+    std::vector<uint32_t> patch_offsets;
+    std::vector<float> patches;
+    std::vector<int32_t> pos_x;
+    std::vector<int32_t> pos_y;
+    uint32_t patch_size = 16;
+    uint64_t peak_inflight_rgb_bytes = 0;
+
+    void release() noexcept {
+        std::vector<ImageGeometry>().swap(geometries);
+        std::vector<ImageHash>().swap(hashes);
+        std::vector<uint32_t>().swap(patch_offsets);
+        std::vector<float>().swap(patches);
+        std::vector<int32_t>().swap(pos_x);
+        std::vector<int32_t>().swap(pos_y);
+        patch_size = 16;
+        peak_inflight_rgb_bytes = 0;
+    }
+};
+
 // Returns true iff n is one of the supported Gemma 4 vision token budgets: 70, 140, 280, 560, 1120.
 bool is_valid_vision_max_tokens(uint32_t n) noexcept;
 
@@ -152,5 +178,14 @@ void preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
                            const ImagePreprocessOptions& opts,
                            const ImageLimits& limits,
                            ImagePreprocessScratch* scratch);
+
+// Parallel batch preprocessing: decodes and resizes multiple images concurrently up to
+// opts.max_threads while bounding in-flight decoded RGB memory to max_in_flight_decode_bytes
+// (preventing multi-GB spikes on 64 MP images), writing packed contiguous patches into `out`.
+void preprocess_gemma4_images_parallel(std::span<const std::span<const uint8_t>> encoded_images,
+                                       const ImagePreprocessOptions& opts,
+                                       const ImageLimits& limits,
+                                       PackedImageBatch& out,
+                                       size_t max_in_flight_decode_bytes = 256ull << 20);
 
 } // namespace g4

@@ -534,10 +534,17 @@ VisionPlan build_plan(const GgufReader& gguf, const VisionOptions& options) {
                                lp.ffn_up.offset == lp.ffn_gate.offset + lp.ffn_gate.bytes);
     }
 
-    plan.scratch = compute_scratch_layout(cfg, options.max_soft_tokens, plan.has_dequant_weights);
+    const uint32_t batch_soft = (options.max_batch_soft_tokens > 0)
+        ? options.max_batch_soft_tokens
+        : options.max_soft_tokens;
+    if (batch_soft < options.max_soft_tokens || batch_soft > 4096u) {
+        fail("max_batch_soft_tokens must be in [max_soft_tokens, 4096]");
+    }
+    plan.scratch = compute_scratch_layout(cfg, batch_soft, plan.has_dequant_weights);
     plan.inspection.weight_bytes = weight_cursor;
     plan.inspection.scratch_bytes = plan.scratch.total_bytes;
     plan.inspection.max_soft_tokens = options.max_soft_tokens;
+    plan.inspection.max_batch_soft_tokens = batch_soft;
     plan.inspection.max_patches = plan.scratch.max_patches;
     plan.inspection.projection_dim = cfg.projection_dim;
     plan.inspection.config = cfg;
@@ -823,7 +830,7 @@ struct VisionEncoder::Impl {
         const int C_qkv = static_cast<int>(sc.qkv_chunk_size);
         const int C_mlp = static_cast<int>(sc.mlp_chunk_size);
         const int S_max = static_cast<int>(sc.max_patches);
-        const int N_soft_max = static_cast<int>(plan_.inspection.max_soft_tokens);
+        const int N_soft_max = static_cast<int>(plan_.inspection.max_batch_soft_tokens);
         const int D_proj = static_cast<int>(cfg.projection_dim);
 
         hip_check(hipMemset(scratch_arena_ + sc.union_base, 0,
@@ -1106,63 +1113,105 @@ struct VisionEncoder::Impl {
         }
     }
 
-    uint32_t encode_image(const PatchInput& input,
-                          hipStream_t stream,
-                          float* out_embeddings,
-                          bool out_is_device) {
+    uint32_t encode_images(std::span<const PatchInput> inputs,
+                           hipStream_t stream,
+                           float* out_embeddings,
+                           bool out_is_device,
+                           std::vector<uint32_t>* out_soft_offsets,
+                           std::vector<uint32_t>* out_soft_counts) {
         const auto& cfg = plan_.cfg;
         const auto& sc = plan_.scratch;
 
-        if (!input.patches || !out_embeddings) {
-            fail("null input.patches or out_embeddings");
+        if (inputs.empty() || !out_embeddings) {
+            fail("empty inputs or null out_embeddings");
         }
-        if (input.grid_w == 0 || input.grid_h == 0) {
-            fail("grid_w and grid_h must be positive");
-        }
-        if ((input.grid_w % cfg.pooling_kernel_size) != 0 ||
-            (input.grid_h % cfg.pooling_kernel_size) != 0) {
-            fail("grid_w and grid_h must be divisible by pooling_kernel_size");
-        }
-        const uint64_t expected_patches = uint64_t(input.grid_w) * input.grid_h;
-        if (expected_patches != input.patch_count || input.patch_count == 0) {
-            fail("patch_count must equal grid_w * grid_h");
-        }
-        if (input.patch_count > sc.max_patches) {
-            fail("patch_count " + std::to_string(input.patch_count) +
-                 " exceeds static arena max_patches " + std::to_string(sc.max_patches));
-        }
-        if ((input.pos_x == nullptr) != (input.pos_y == nullptr)) {
-            fail("pos_x and pos_y must either both be provided or both be null");
+        const size_t B = inputs.size();
+        std::vector<uint32_t> patch_offsets(B);
+        std::vector<uint32_t> soft_offsets(B);
+        std::vector<uint32_t> soft_counts(B);
+        uint32_t total_patches = 0;
+        uint32_t total_soft = 0;
+        for (size_t b = 0; b < B; ++b) {
+            const auto& input = inputs[b];
+            if (!input.patches) {
+                fail("null input.patches in batch");
+            }
+            if (input.grid_w == 0 || input.grid_h == 0) {
+                fail("grid_w and grid_h must be positive");
+            }
+            if ((input.grid_w % cfg.pooling_kernel_size) != 0 ||
+                (input.grid_h % cfg.pooling_kernel_size) != 0) {
+                fail("grid_w and grid_h must be divisible by pooling_kernel_size");
+            }
+            const uint64_t expected_patches = uint64_t(input.grid_w) * input.grid_h;
+            if (expected_patches != input.patch_count || input.patch_count == 0) {
+                fail("patch_count must equal grid_w * grid_h");
+            }
+            if ((input.pos_x == nullptr) != (input.pos_y == nullptr)) {
+                fail("pos_x and pos_y must either both be provided or both be null");
+            }
+            const uint32_t n_soft_b = (input.grid_w / cfg.pooling_kernel_size) *
+                                      (input.grid_h / cfg.pooling_kernel_size);
+            if (uint64_t(total_patches) + input.patch_count > sc.max_patches) {
+                fail("batch patch_count " + std::to_string(uint64_t(total_patches) + input.patch_count) +
+                     " exceeds static arena max_patches " + std::to_string(sc.max_patches));
+            }
+            if (uint64_t(total_soft) + n_soft_b > plan_.inspection.max_batch_soft_tokens) {
+                fail("batch soft_tokens " + std::to_string(uint64_t(total_soft) + n_soft_b) +
+                     " exceeds static arena max_batch_soft_tokens " +
+                     std::to_string(plan_.inspection.max_batch_soft_tokens));
+            }
+            patch_offsets[b] = total_patches;
+            soft_offsets[b] = total_soft;
+            soft_counts[b] = n_soft_b;
+            total_patches += input.patch_count;
+            total_soft += n_soft_b;
         }
 
         // All canonical BF16 GEMM shapes are pre-tuned in the constructor; never time or sync
-        // inside encode_image() (neither for out_is_device=true nor out_is_device=false).
+        // inside encode_images() (neither for out_is_device=true nor out_is_device=false).
         constexpr bool allow_timing = false;
-        const uint32_t S = input.patch_count;
-        const int32_t* h_px = input.pos_x;
-        const int32_t* h_py = input.pos_y;
-        if (h_px) {
-            for (uint32_t i = 0; i < S; ++i) {
-                if (h_px[i] < 0 || h_py[i] < 0 ||
-                    uint32_t(h_px[i]) >= cfg.position_embedding_size ||
-                    uint32_t(h_py[i]) >= cfg.position_embedding_size) {
-                    fail("patch coordinate out of position embedding range");
+        const uint32_t S = total_patches;
+        const uint32_t P = 3u * cfg.patch_size * cfg.patch_size;
+
+        bool patches_contiguous = true;
+        bool pos_contiguous = (inputs[0].pos_x != nullptr);
+        for (size_t b = 0; b < B; ++b) {
+            const auto& input = inputs[b];
+            const uint32_t off = patch_offsets[b];
+            if (b > 0) {
+                if (input.patches != inputs[0].patches + size_t(off) * P) {
+                    patches_contiguous = false;
+                }
+                if (pos_contiguous) {
+                    if (!input.pos_x ||
+                        input.pos_x != inputs[0].pos_x + off ||
+                        input.pos_y != inputs[0].pos_y + off) {
+                        pos_contiguous = false;
+                    }
                 }
             }
-        } else {
-            if (input.grid_w > cfg.position_embedding_size ||
-                input.grid_h > cfg.position_embedding_size) {
-                fail("grid dimensions exceed position_embedding_size");
-            }
-            for (uint32_t r = 0; r < input.grid_h; ++r) {
-                for (uint32_t c = 0; c < input.grid_w; ++c) {
-                    const uint32_t idx = r * input.grid_w + c;
-                    host_pos_x_[idx] = static_cast<int32_t>(c);
-                    host_pos_y_[idx] = static_cast<int32_t>(r);
+            if (input.pos_x) {
+                for (uint32_t i = 0; i < input.patch_count; ++i) {
+                    if (input.pos_x[i] < 0 || input.pos_y[i] < 0 ||
+                        uint32_t(input.pos_x[i]) >= cfg.position_embedding_size ||
+                        uint32_t(input.pos_y[i]) >= cfg.position_embedding_size) {
+                        fail("patch coordinate out of position embedding range");
+                    }
+                }
+            } else {
+                if (input.grid_w > cfg.position_embedding_size ||
+                    input.grid_h > cfg.position_embedding_size) {
+                    fail("grid dimensions exceed position_embedding_size");
+                }
+                for (uint32_t r = 0; r < input.grid_h; ++r) {
+                    for (uint32_t c = 0; c < input.grid_w; ++c) {
+                        const uint32_t idx = off + r * input.grid_w + c;
+                        host_pos_x_[idx] = static_cast<int32_t>(c);
+                        host_pos_y_[idx] = static_cast<int32_t>(r);
+                    }
                 }
             }
-            h_px = host_pos_x_.data();
-            h_py = host_pos_y_.data();
         }
 
         int cur_dev = -1;
@@ -1173,7 +1222,6 @@ struct VisionEncoder::Impl {
 
         const uint32_t H = cfg.hidden_size;
         const uint32_t I = cfg.intermediate_size;
-        const uint32_t P = 3u * cfg.patch_size * cfg.patch_size;
         const uint32_t C_qkv = sc.qkv_chunk_size;
         const uint32_t C_mlp = sc.mlp_chunk_size;
 
@@ -1191,12 +1239,33 @@ struct VisionEncoder::Impl {
         mark_ev(); // 0: start
 
         float* patch_in = scratch_ptr<float>(sc.patch_in_fp32_off);
-        hip_check(hipMemcpyAsync(patch_in, input.patches, size_t(S) * P * sizeof(float),
-                                 hipMemcpyHostToDevice, stream), "hipMemcpyAsync patches");
-        hip_check(hipMemcpyAsync(d_pos_x, h_px, size_t(S) * sizeof(int32_t),
-                                 hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_x");
-        hip_check(hipMemcpyAsync(d_pos_y, h_py, size_t(S) * sizeof(int32_t),
-                                 hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_y");
+        if (patches_contiguous) {
+            hip_check(hipMemcpyAsync(patch_in, inputs[0].patches, size_t(S) * P * sizeof(float),
+                                     hipMemcpyHostToDevice, stream), "hipMemcpyAsync patches");
+        } else {
+            for (size_t b = 0; b < B; ++b) {
+                hip_check(hipMemcpyAsync(patch_in + size_t(patch_offsets[b]) * P,
+                                         inputs[b].patches,
+                                         size_t(inputs[b].patch_count) * P * sizeof(float),
+                                         hipMemcpyHostToDevice, stream), "hipMemcpyAsync patches[b]");
+            }
+        }
+        if (pos_contiguous) {
+            hip_check(hipMemcpyAsync(d_pos_x, inputs[0].pos_x, size_t(S) * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_x");
+            hip_check(hipMemcpyAsync(d_pos_y, inputs[0].pos_y, size_t(S) * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_y");
+        } else {
+            for (size_t b = 0; b < B; ++b) {
+                const uint32_t off = patch_offsets[b];
+                const int32_t* px = inputs[b].pos_x ? inputs[b].pos_x : (host_pos_x_.data() + off);
+                const int32_t* py = inputs[b].pos_y ? inputs[b].pos_y : (host_pos_y_.data() + off);
+                hip_check(hipMemcpyAsync(d_pos_x + off, px, size_t(inputs[b].patch_count) * sizeof(int32_t),
+                                         hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_x[b]");
+                hip_check(hipMemcpyAsync(d_pos_y + off, py, size_t(inputs[b].patch_count) * sizeof(int32_t),
+                                         hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_y[b]");
+            }
+        }
 
         // Patch embedding: if BF16 weight, convert patch_in in chunks into unused tail or use FP32.
         if (plan_.patch_embd.dtype == kGgmlBF16) {
@@ -1332,10 +1401,13 @@ struct VisionEncoder::Impl {
             }
             mark_ev(); // after Phase 1a
 
-            // --- Phase 1b: Tiled Online Bidirectional Self-Attention (scale = 1.0f, O(S) VRAM) ---
-            vision_gpu::vit_tiled_attention_bf16(
-                q_bf16, k_bf16, v_bf16, attn_ctx_bf16, nullptr,
-                S, cfg.num_heads, cfg.head_dim, 1.0f, stream);
+            // --- Phase 1b: Tiled Online Bidirectional Self-Attention (per-image cu_seqlens isolation, scale = 1.0f) ---
+            for (size_t b = 0; b < B; ++b) {
+                const size_t off_el = size_t(patch_offsets[b]) * H;
+                vision_gpu::vit_tiled_attention_bf16(
+                    q_bf16 + off_el, k_bf16 + off_el, v_bf16 + off_el, attn_ctx_bf16 + off_el, nullptr,
+                    inputs[b].patch_count, cfg.num_heads, cfg.head_dim, 1.0f, stream);
+            }
             mark_ev(); // after Phase 1b
 
             // --- Phase 1c: Attention Output Projection + Post-RMSNorm + FP32 Residual ---
@@ -1426,22 +1498,22 @@ struct VisionEncoder::Impl {
             mark_ev(); // after Phase 2
         }
 
-        // Phase 3: 3x3 Spatial Pooling -> * sqrt(H) -> optional (h - std_bias) * std_scale
-        //          -> scale-free RMSNorm -> Multimodal Projector [N_soft, projection_dim] FP32
-        const uint32_t out_h = input.grid_h / cfg.pooling_kernel_size;
-        const uint32_t out_w = input.grid_w / cfg.pooling_kernel_size;
-        const uint32_t n_soft = out_h * out_w;
+        // Phase 3: Per-image 3x3 Spatial Pooling -> * sqrt(H) -> optional (h - std_bias) * std_scale
+        //          -> scale-free RMSNorm -> Packed Multimodal Projector [total_soft, projection_dim] FP32
+        const uint32_t n_soft = total_soft;
 
         float* pooled_fp32 = scratch_ptr<float>(sc.pooled_fp32_off);
         uint16_t* pooled_bf16 = scratch_ptr<uint16_t>(sc.pooled_bf16_off);
         float* proj_dst = out_is_device ? out_embeddings : scratch_ptr<float>(sc.proj_out_fp32_off);
 
-        vision_gpu::spatial_pool_and_std(
-            x_fp32,
-            weight_ptr<float>(plan_.std_bias),
-            weight_ptr<float>(plan_.std_scale),
-            pooled_fp32,
-            input.grid_h, input.grid_w, H, cfg.pooling_kernel_size, stream);
+        for (size_t b = 0; b < B; ++b) {
+            vision_gpu::spatial_pool_and_std(
+                x_fp32 + size_t(patch_offsets[b]) * H,
+                weight_ptr<float>(plan_.std_bias),
+                weight_ptr<float>(plan_.std_scale),
+                pooled_fp32 + size_t(soft_offsets[b]) * H,
+                inputs[b].grid_h, inputs[b].grid_w, H, cfg.pooling_kernel_size, stream);
+        }
 
         if (plan_.mm_proj.dtype == kGgmlBF16) {
             vision_gpu::rms_norm_fp32_to_bf16(
@@ -1498,6 +1570,8 @@ struct VisionEncoder::Impl {
                       << " p3_proj=" << p3 << "ms"
                       << " d2h=" << d2h << "ms\n";
         }
+        if (out_soft_offsets) *out_soft_offsets = std::move(soft_offsets);
+        if (out_soft_counts) *out_soft_counts = std::move(soft_counts);
         return n_soft;
     }
 };
@@ -1528,28 +1602,62 @@ uint32_t VisionEncoder::encode_image(const PatchInput& input,
                                      hipStream_t stream,
                                      float* out_embeddings,
                                      bool out_is_device) {
-    return impl_->encode_image(input, stream, out_embeddings, out_is_device);
+    return impl_->encode_images(std::span<const PatchInput>(&input, 1), stream, out_embeddings,
+                                out_is_device, nullptr, nullptr);
 }
 
 std::vector<float> VisionEncoder::encode_image_host(const PatchInput& input, hipStream_t stream) {
-    const auto& cfg = impl_->plan_.cfg;
-    if (input.grid_w == 0 || input.grid_h == 0 ||
-        (input.grid_w % cfg.pooling_kernel_size) != 0 ||
-        (input.grid_h % cfg.pooling_kernel_size) != 0) {
-        fail("invalid grid dimensions in encode_image_host");
-    }
-    const uint32_t n_soft = (input.grid_w / cfg.pooling_kernel_size) *
-                            (input.grid_h / cfg.pooling_kernel_size);
-    std::vector<float> out(size_t(n_soft) * cfg.projection_dim);
-    (void)impl_->encode_image(input, stream, out.data(), false);
-    return out;
+    return encode_images_host(std::span<const PatchInput>(&input, 1), stream, nullptr, nullptr);
 }
 
 const float* VisionEncoder::encode_image_device(const PatchInput& input,
                                                 hipStream_t stream,
                                                 uint32_t& out_soft_tokens) {
     float* dst = impl_->scratch_ptr<float>(impl_->plan_.scratch.proj_out_fp32_off);
-    out_soft_tokens = impl_->encode_image(input, stream, dst, /*out_is_device=*/true);
+    out_soft_tokens = impl_->encode_images(std::span<const PatchInput>(&input, 1), stream, dst,
+                                           /*out_is_device=*/true, nullptr, nullptr);
+    return dst;
+}
+
+uint32_t VisionEncoder::encode_images(std::span<const PatchInput> inputs,
+                                      hipStream_t stream,
+                                      float* out_embeddings,
+                                      bool out_is_device,
+                                      std::vector<uint32_t>* out_soft_offsets,
+                                      std::vector<uint32_t>* out_soft_counts) {
+    return impl_->encode_images(inputs, stream, out_embeddings, out_is_device,
+                                out_soft_offsets, out_soft_counts);
+}
+
+std::vector<float> VisionEncoder::encode_images_host(std::span<const PatchInput> inputs,
+                                                     hipStream_t stream,
+                                                     std::vector<uint32_t>* out_soft_offsets,
+                                                     std::vector<uint32_t>* out_soft_counts) {
+    const auto& cfg = impl_->plan_.cfg;
+    if (inputs.empty()) fail("empty inputs in encode_images_host");
+    uint64_t total_soft = 0;
+    for (const auto& input : inputs) {
+        if (input.grid_w == 0 || input.grid_h == 0 ||
+            (input.grid_w % cfg.pooling_kernel_size) != 0 ||
+            (input.grid_h % cfg.pooling_kernel_size) != 0) {
+            fail("invalid grid dimensions in encode_images_host");
+        }
+        total_soft += uint64_t(input.grid_w / cfg.pooling_kernel_size) *
+                      uint64_t(input.grid_h / cfg.pooling_kernel_size);
+    }
+    std::vector<float> out(size_t(total_soft) * cfg.projection_dim);
+    (void)impl_->encode_images(inputs, stream, out.data(), /*out_is_device=*/false,
+                               out_soft_offsets, out_soft_counts);
+    return out;
+}
+
+const float* VisionEncoder::encode_images_device(std::span<const PatchInput> inputs,
+                                                 hipStream_t stream,
+                                                 std::vector<uint32_t>& out_soft_offsets,
+                                                 std::vector<uint32_t>& out_soft_counts) {
+    float* dst = impl_->scratch_ptr<float>(impl_->plan_.scratch.proj_out_fp32_off);
+    (void)impl_->encode_images(inputs, stream, dst, /*out_is_device=*/true,
+                               &out_soft_offsets, &out_soft_counts);
     return dst;
 }
 
