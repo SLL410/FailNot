@@ -34,7 +34,8 @@ struct SamplingOptions {
 struct MtpOptions {
     uint32_t draft_tokens = 6;     // K drafted tokens per verification round (1..7 default; B_verify = K + 1).
     float min_prob = 0.0f;         // Early-stop drafting when max draft probability < min_prob (0 = disabled).
-    bool use_graph = true;         // Capture 1-step MTP draft forward pass into a HIP Graph.
+    bool use_graph = true;         // Capture 1-step / K-step MTP draft forward pass into a HIP Graph.
+    bool use_tree = false;         // Use batch=2 depth-parallel Top-2 speculative tree drafting (B_verify <= 8).
 };
 struct MtpStats {
     bool attached = false;

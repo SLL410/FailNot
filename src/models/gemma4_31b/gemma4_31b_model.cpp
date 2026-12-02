@@ -1,6 +1,7 @@
 #include "g4/models/gemma4_31b.hpp"
 #include "g4/models/gemma4_31b_blas.hpp"
 #include "g4/models/gemma4_31b_kernels.hpp"
+#include "g4/models/gemma4_31b_wmma.hpp"
 #include "g4/decode_control.hpp"
 #include "g4/fast_misc.hpp"
 #include "g4/prefill_kernels.hpp"
@@ -25,6 +26,10 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace g4 {
 namespace {
@@ -169,7 +174,7 @@ struct SamplingDeviceLayout31B {
 struct DecodeWorkspaceLayout31B {
     uint64_t x = 0, norm = 0, q = 0, k = 0, v = 0, att = 0, tmp = 0;
     uint64_t ffn_gate = 0, ffn_up = 0, logit = 0, pending_h = 0;
-    uint64_t tokens = 0, positions = 0, next = 0;
+    uint64_t tokens = 0, positions = 0, next = 0, kv_ptrs = 0;
     uint64_t attn_ws = 0, attn_ws_bytes = 0;
     uint64_t total_bytes = 0;
 };
@@ -199,6 +204,9 @@ DecodeWorkspaceLayout31B make_decode_layout_31b(const ModelOptions& o) {
     L.tokens = take(uint64_t(kMaxBatch) * sizeof(uint32_t));
     L.positions = take(uint64_t(kMaxBatch) * sizeof(uint32_t));
     L.next = take(uint64_t(kMaxBatch) * sizeof(int32_t));
+    // Per-session device pointer tables for O(1) tree KV compaction:
+    // [50 local K, 50 local V, 10 global K/S, 10 global V] = 120 void* per session.
+    L.kv_ptrs = take(times64(times64(uint64_t(o.sessions), uint64_t(2 * kLayers)), sizeof(void*)));
 
     gpu::Attn31BParams ap_local{};
     ap_local.batch = int(kMaxBatch);
@@ -395,17 +403,46 @@ public:
 
         hip_check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
 
-        // 1. Upload all 833 tensors into one contiguous 256B-aligned device arena.
+        // 1. Upload all 833 tensors into one contiguous 256B-aligned device arena using a
+        //    reusable 64 MiB pinned host staging buffer so ROCm never locks 17+ GiB of unpinned
+        //    mmap pages simultaneously and finished file pages are promptly released.
         weights_ = DevBuffer(plan_.weight_bytes);
         auto* w_base = static_cast<unsigned char*>(weights_.p);
         uint64_t w_off = 0;
         std::map<std::string, const void*> tensor_map;
-        for (const auto& t : r.tensors()) {
-            const auto bytes = r.tensor_data(t.name);
-            hip_check(hipMemcpyAsync(w_base + w_off, bytes.data(), bytes.size(),
-                                     hipMemcpyHostToDevice, stream_));
-            tensor_map.emplace(std::string(t.name), w_base + w_off);
-            w_off = plus64(w_off, aligned256(t.byte_size));
+        {
+            constexpr size_t kStageBytes = 64ull << 20;
+            void* stage_ptr = nullptr;
+            hip_check(hipHostMalloc(&stage_ptr, kStageBytes));
+            struct StageGuard {
+                void* p;
+                ~StageGuard() { if (p) (void)hipHostFree(p); }
+            } stage_guard{stage_ptr};
+#ifdef __linux__
+            const size_t page_sz = static_cast<size_t>(std::max<long>(4096L, sysconf(_SC_PAGESIZE)));
+#endif
+            for (const auto& t : r.tensors()) {
+                const auto bytes = r.tensor_data(t.name);
+                const auto* src = reinterpret_cast<const unsigned char*>(bytes.data());
+                size_t copied = 0;
+                while (copied < bytes.size()) {
+                    const size_t n = std::min(kStageBytes, bytes.size() - copied);
+                    std::memcpy(stage_ptr, src + copied, n);
+                    hip_check(hipMemcpyAsync(w_base + w_off + copied, stage_ptr, n,
+                                             hipMemcpyHostToDevice, stream_));
+                    hip_check(hipStreamSynchronize(stream_));
+#ifdef __linux__
+                    const uintptr_t p0 = (reinterpret_cast<uintptr_t>(src + copied) + page_sz - 1u) & ~(page_sz - 1u);
+                    const uintptr_t p1 = reinterpret_cast<uintptr_t>(src + copied + n) & ~(page_sz - 1u);
+                    if (p1 > p0) {
+                        (void)madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_DONTNEED);
+                    }
+#endif
+                    copied += n;
+                }
+                tensor_map.emplace(std::string(t.name), w_base + w_off);
+                w_off = plus64(w_off, aligned256(t.byte_size));
+            }
         }
         embedding_ = tensor_map.at("token_embd.weight");
         output_norm_ = static_cast<const float*>(tensor_map.at("output_norm.weight"));
@@ -519,8 +556,36 @@ public:
         d_tokens_ = reinterpret_cast<uint32_t*>(d_base + dec_layout_.tokens);
         d_positions_ = reinterpret_cast<uint32_t*>(d_base + dec_layout_.positions);
         d_next_ = reinterpret_cast<int32_t*>(d_base + dec_layout_.next);
+        d_kv_ptrs_ = reinterpret_cast<void**>(d_base + dec_layout_.kv_ptrs);
         d_attn_ws_ = d_base + dec_layout_.attn_ws;
         d_attn_ws_bytes_ = size_t(dec_layout_.attn_ws_bytes);
+
+        // Upload per-session KV buffer pointer tables once for O(1) tree KV compaction.
+        {
+            std::vector<void*> host_kv_ptrs(size_t(options_.sessions) * (2 * kLayers), nullptr);
+            for (uint32_t s = 0; s < options_.sessions; ++s) {
+                void** sp = host_kv_ptrs.data() + size_t(s) * (2 * kLayers);
+                void** loc_k = sp;
+                void** loc_v = sp + kLocalLayers;
+                void** glob_k = sp + 2 * kLocalLayers;
+                void** glob_v = sp + 2 * kLocalLayers + kGlobalLayers;
+                uint32_t li = 0, gi = 0;
+                for (uint32_t l = 0; l < kLayers; ++l) {
+                    if (!is_global_layer(l)) {
+                        loc_k[li] = kv_[s][l].first;
+                        loc_v[li] = kv_[s][l].second;
+                        ++li;
+                    } else {
+                        glob_k[gi] = kv_[s][l].first;
+                        glob_v[gi] = kv_[s][l].second;
+                        ++gi;
+                    }
+                }
+            }
+            hip_check(hipMemcpy(d_kv_ptrs_, host_kv_ptrs.data(),
+                                host_kv_ptrs.size() * sizeof(void*),
+                                hipMemcpyHostToDevice));
+        }
 
         // 4. Allocate sampling/penalty device state.
         const SamplingDeviceLayout31B sl{};
@@ -536,6 +601,15 @@ public:
         device_pen_fp_ = reinterpret_cast<float*>(sb + so);
 
         // 5. Allocate chunked prefill lane + Q4Blas31B + BlasLocalAttn31B + BlasGlobalAttn31B.
+        has_wmma_arch_ = gpu::m31b::is_gfx11_device() || gpu::m31b::is_gfx12_device();
+        prefill_fast_fp16_ = (options_.prefill_passes == 1) ||
+                             env_flag_31b("G4_31B_SKIP_LO", false) ||
+                             (env_int_31b("G4_FAST_WMMA_SKIP_LO",
+                                          env_flag_31b("G4_ULTRA_FAST", false) ? 3 : 0, 0, 3) > 0);
+        use_prefill_wmma_ = has_wmma_arch_ && env_flag_31b("G4_31B_PREFILL_WMMA", true);
+        use_verify_wmma_ = has_wmma_arch_ && env_flag_31b("G4_31B_VERIFY_WMMA", true);
+        verify_fast_fp16_ = env_flag_31b("G4_31B_VERIFY_FAST", false);
+
         pf_layout_ = make_prefill_layout_31b(options_);
         if (pf_layout_.row_capacity > 0) {
             prefill_work_ = DevBuffer(pf_layout_.total_bytes);
@@ -559,11 +633,7 @@ public:
 
             blas_ = std::make_unique<gpu::Q4Blas31B>(shared_ws, gpu::Q4Blas31B::workspace_bytes,
                                                      nullptr, false);
-            const bool skip_lo = (options_.prefill_passes == 1) ||
-                                 env_flag_31b("G4_31B_SKIP_LO", false) ||
-                                 (env_int_31b("G4_FAST_WMMA_SKIP_LO",
-                                              env_flag_31b("G4_ULTRA_FAST", false) ? 3 : 0, 0, 3) > 0);
-            blas_->set_fast_mode(skip_lo);
+            blas_->set_fast_mode(prefill_fast_fp16_);
             blas_local_attn_ = std::make_unique<gpu::BlasLocalAttn31B>(
                 int(pf_layout_.row_capacity), 1024, shared_ws, shared_ws_b, blas_->lt_handle());
             blas_global_attn_ = std::make_unique<gpu::BlasGlobalAttn31B>(
@@ -574,10 +644,6 @@ public:
         if (const uint32_t mm_need = mm_staging_needed_tokens_31b(options_); mm_need > 0) {
             alloc_mm_staging(mm_need);
         }
-
-        // Verify WMMA mode: 0 = single-weight-read packed_pair<2..8> (default; measured faster on gfx1100),
-        // 1 = q4_wmma_small_n_31b for B >= 4, 2 = for B >= 2.
-        verify_wmma_mode_ = env_int_31b("G4_31B_VERIFY_WMMA", 0, 0, 2);
 
         hip_check(hipStreamSynchronize(stream_));
     }
@@ -1330,20 +1396,22 @@ public:
             hip_check(hipMemcpyAsync(d_positions_, host_verify_positions_.data(), B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
 
-            const bool use_wmma = (verify_wmma_mode_ == 2 && B >= 2) ||
-                                  (verify_wmma_mode_ == 1 && B >= 4);
+            const bool use_wmma = use_verify_wmma_ && (B >= 2u);
+            const auto vprec = verify_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
+                                                 : gpu::m31b::WmmaPrecision31B::two_pass;
             if (options_.decode_graph && options_.dump_dir.empty()) {
                 uint32_t bucket = 256;
                 while (bucket < pos0 + B) bucket *= 2u;
-                const uint64_t key = (uint64_t(session) << 40) | (uint64_t(B) << 32) |
-                                     (uint64_t(bucket) << 3) | (uint64_t(use_wmma ? 1u : 0u) << 2) |
+                const uint64_t key = (uint64_t(session) << 41) | (uint64_t(B) << 33) |
+                                     (uint64_t(bucket) << 4) | (uint64_t(verify_fast_fp16_ ? 1u : 0u) << 3) |
+                                     (uint64_t(use_wmma ? 1u : 0u) << 2) |
                                      (uint64_t(use_paged_kv_ ? 1u : 0u) << 1) | uint64_t(keqv_ ? 1u : 0u);
                 auto it = verify_graphs_.find(key);
                 if (it == verify_graphs_.end()) {
                     hipGraph_t graph = nullptr;
                     hip_check(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
                     try {
-                        run_verify_layers(session, int(B), bucket, use_wmma);
+                        run_verify_layers(session, int(B), bucket, use_wmma, vprec);
                     } catch (...) {
                         (void)hipStreamEndCapture(stream_, &graph);
                         if (graph) (void)hipGraphDestroy(graph);
@@ -1358,7 +1426,7 @@ public:
                 }
                 hip_check(hipGraphLaunch(it->second, stream_));
             } else {
-                run_verify_layers(session, int(B), pos0 + B, use_wmma);
+                run_verify_layers(session, int(B), pos0 + B, use_wmma, vprec);
             }
 
             // Advance KV position and physical local ring overwrite watermark (high-water mark).
@@ -1376,6 +1444,135 @@ public:
             (void)hipStreamSynchronize(stream_);
             throw;
         }
+    }
+
+    VerifyResult31B step_verify_tree(uint32_t session, const TreeVerifyBatch31B& batch) override {
+        require_healthy();
+        if (session >= positions_.size()) throw std::out_of_range("session ID");
+        if (failed_sessions_[session]) throw std::logic_error("session execution failed; reset required");
+        if (batch.count == 0 || batch.count > kMaxBatch) {
+            throw std::invalid_argument("step_verify_tree count must be in 1..8");
+        }
+        const uint32_t pos0 = positions_[session];
+        const uint32_t B = batch.count;
+        if (B > options_.context - pos0) {
+            throw std::invalid_argument("step_verify_tree exceeds context capacity");
+        }
+        if (batch.positions[0] != pos0 || (batch.attention_mask[0] & 1u) == 0u) {
+            throw std::invalid_argument("step_verify_tree node 0 must be root at pos0 with bit 0 set");
+        }
+        uint32_t max_pos = pos0;
+        for (uint32_t i = 0; i < B; ++i) {
+            if (batch.tokens[i] >= kVocab) {
+                throw std::invalid_argument("step_verify_tree token out of range");
+            }
+            if (batch.positions[i] < pos0 || batch.positions[i] >= options_.context) {
+                throw std::invalid_argument("step_verify_tree position out of range");
+            }
+            if (batch.positions[i] > max_pos) max_pos = batch.positions[i];
+            host_verify_tokens_[i] = batch.tokens[i];
+            host_verify_positions_[i] = batch.positions[i];
+        }
+        const uint32_t needed_slots = std::max(pos0 + B, max_pos + 1u);
+        const std::pair<uint32_t, uint32_t> page_req{session, needed_slots};
+        ensure_global_pages_batch(std::span(&page_req, 1));
+
+        valid_logits_ = false;
+        batch_rows_ = 0;
+        try {
+            hip_check(hipMemcpyAsync(d_tokens_, host_verify_tokens_.data(), B * sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_));
+            hip_check(hipMemcpyAsync(d_positions_, host_verify_positions_.data(), B * sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_));
+
+            const bool use_wmma = use_verify_wmma_ && (B >= 2u);
+            const auto vprec = verify_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
+                                                 : gpu::m31b::WmmaPrecision31B::two_pass;
+            run_verify_layers(session, int(B), needed_slots, use_wmma, vprec, true, &batch, pos0);
+
+            positions_[session] = pos0 + B;
+            advance_local_ring_watermark(session, pos0 + B);
+
+            VerifyResult31B out{};
+            out.d_logits = d_logit_;
+            out.d_hidden = d_norm_;
+            out.batch = B;
+            out.start_pos = pos0;
+            return out;
+        } catch (...) {
+            failed_sessions_[session] = true;
+            (void)hipStreamSynchronize(stream_);
+            throw;
+        }
+    }
+
+    void compact_tree_kv(uint32_t session,
+                         uint32_t pos0,
+                         std::span<const uint32_t> accepted_node_indices) override {
+        require_healthy();
+        if (session >= positions_.size()) throw std::out_of_range("session ID");
+        if (accepted_node_indices.empty() || accepted_node_indices.size() > kMaxBatch) {
+            throw std::invalid_argument("compact_tree_kv accepted_node_indices must have 1..8 elements");
+        }
+        if (accepted_node_indices[0] != 0u) {
+            throw std::invalid_argument("compact_tree_kv must begin with root node 0");
+        }
+        const uint32_t cur_pos = positions_[session];
+        for (size_t k = 0; k < accepted_node_indices.size(); ++k) {
+            if (k > 0 && accepted_node_indices[k] <= accepted_node_indices[k - 1]) {
+                throw std::invalid_argument("compact_tree_kv node indices must be strictly increasing");
+            }
+            if (accepted_node_indices[k] >= kMaxBatch || pos0 + accepted_node_indices[k] >= cur_pos) {
+                throw std::invalid_argument("compact_tree_kv node index out of range");
+            }
+        }
+
+        std::array<gpu::KvCompactMove31B, 7> local_moves{};
+        std::array<gpu::KvCompactMove31B, 7> global_moves{};
+        int num_moves = 0;
+        for (uint32_t k = 0; k < uint32_t(accepted_node_indices.size()); ++k) {
+            const uint32_t node_idx = accepted_node_indices[k];
+            if (node_idx == k) continue;
+            const uint32_t src_log = pos0 + node_idx;
+            const uint32_t dst_log = pos0 + k;
+            local_moves[num_moves] = {src_log % local_cap_, dst_log % local_cap_};
+            if (use_paged_kv_) {
+                const auto& sp = session_global_pages_[session];
+                const uint32_t src_phys = uint32_t(sp[src_log >> kKvPageShift]) * kKvPageTokens +
+                                          (src_log & kKvPageMask);
+                const uint32_t dst_phys = uint32_t(sp[dst_log >> kKvPageShift]) * kKvPageTokens +
+                                          (dst_log & kKvPageMask);
+                global_moves[num_moves] = {src_phys, dst_phys};
+            } else {
+                global_moves[num_moves] = {src_log, dst_log};
+            }
+            ++num_moves;
+        }
+
+        if (num_moves > 0) {
+            void* const* sp = d_kv_ptrs_ + size_t(session) * (2 * kLayers);
+            void* const* loc_k = sp;
+            void* const* loc_v = sp + kLocalLayers;
+            void* const* glob_k = sp + 2 * kLocalLayers;
+            void* const* glob_v = sp + 2 * kLocalLayers + kGlobalLayers;
+
+            const size_t loc_k_b = kv_token_bytes(kv_k_fmt_, kLocalKvh, kLocalDim);
+            const size_t loc_v_b = kv_token_bytes(kv_v_fmt_, kLocalKvh, kLocalDim);
+            const size_t glob_k_b = kv_token_bytes(kv_k_fmt_, kGlobalKvh, kGlobalDim);
+            gpu::compact_kv_slots_31b(loc_k, int(kLocalLayers), loc_k_b,
+                                      local_moves.data(), num_moves, stream_);
+            gpu::compact_kv_slots_31b(loc_v, int(kLocalLayers), loc_v_b,
+                                      local_moves.data(), num_moves, stream_);
+            gpu::compact_kv_slots_31b(glob_k, int(kGlobalLayers), glob_k_b,
+                                      global_moves.data(), num_moves, stream_);
+            if (!keqv_) {
+                const size_t glob_v_b = kv_token_bytes(kv_v_fmt_, kGlobalKvh, kGlobalDim);
+                gpu::compact_kv_slots_31b(glob_v, int(kGlobalLayers), glob_v_b,
+                                          global_moves.data(), num_moves, stream_);
+            }
+        }
+
+        rollback_kv(session, pos0 + uint32_t(accepted_node_indices.size()));
     }
 
     void rollback_kv(uint32_t session, uint32_t new_pos) override {
@@ -1678,7 +1875,32 @@ private:
             const int q_cols = int(kQH) * dim;
             const int kv_cols = kvh * dim;
 
-            if (!full) {
+            if (B == 1) {
+                gpu::m31b::QkvProj31B qkv{};
+                qkv.w_q = lw.attn_q;
+                qkv.w_k = lw.attn_k;
+                qkv.w_v = full ? nullptr : lw.attn_v;
+                qkv.y_q = d_q_;
+                qkv.y_k = d_k_;
+                qkv.y_v = full ? nullptr : d_v_;
+                qkv.rows_q = q_cols;
+                qkv.rows_k = kv_cols;
+                qkv.rows_v = full ? 0 : kv_cols;
+                gpu::m31b::q4_qkv_b1_31b(qkv, d_norm_, int(kH), stream_);
+            } else if (use_verify_wmma_) {
+                gpu::m31b::QkvProj31B qkv{};
+                qkv.w_q = lw.attn_q;
+                qkv.w_k = lw.attn_k;
+                qkv.w_v = full ? nullptr : lw.attn_v;
+                qkv.y_q = d_q_;
+                qkv.y_k = d_k_;
+                qkv.y_v = full ? nullptr : d_v_;
+                qkv.rows_q = q_cols;
+                qkv.rows_k = kv_cols;
+                qkv.rows_v = full ? 0 : kv_cols;
+                const gpu::m31b::Verify31BOptions vopts{gpu::m31b::WmmaPrecision31B::two_pass, nullptr};
+                gpu::m31b::q4_verify_qkv_31b(qkv, d_norm_, int(kH), B, vopts, stream_);
+            } else if (!full) {
                 const gpu::Q4Proj31B projs[3] = {
                     {lw.attn_q, d_q_, q_cols},
                     {lw.attn_k, d_k_, kv_cols},
@@ -1764,19 +1986,44 @@ private:
                                                  ap, stream_, base_v, kv_v_fmt_);
             }
 
-            gpu::q4_matvec_batch_31b(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols, B, stream_);
+            if (B == 1) {
+                gpu::m31b::q4_gemv_b1_31b(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols, stream_);
+            } else if (use_verify_wmma_) {
+                const gpu::m31b::Verify31BOptions vopts{gpu::m31b::WmmaPrecision31B::two_pass, nullptr};
+                gpu::m31b::q4_verify_gemm_31b(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols, B, vopts, stream_);
+            } else {
+                gpu::q4_matvec_batch_31b(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols, B, stream_);
+            }
             gpu::post_attn_norm_dense_31b(d_tmp_, lw.post_attn_norm, d_x_, lw.ffn_norm,
                                           d_x_, d_tmp_, B, int(kH), kRmsEps, stream_);
-            gpu::q4_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
-                                     int(kFfn), int(kH), B, stream_);
-            gpu::q4_matvec_batch_31b(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn), B, stream_);
+            if (B == 1) {
+                gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
+                                                 int(kFfn), int(kH), stream_);
+                gpu::m31b::q4_gemv_b1_31b(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn), stream_);
+            } else if (use_verify_wmma_) {
+                const gpu::m31b::Verify31BOptions vopts{gpu::m31b::WmmaPrecision31B::two_pass, nullptr};
+                gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
+                                                     int(kFfn), int(kH), B, vopts, stream_);
+                gpu::m31b::q4_verify_gemm_31b(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn), B, vopts, stream_);
+            } else {
+                gpu::q4_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
+                                         int(kFfn), int(kH), B, stream_);
+                gpu::q4_matvec_batch_31b(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn), B, stream_);
+            }
             const float* next_norm_w = (l + 1u < kLayers) ? layers_[l + 1u].attn_norm : output_norm_;
             gpu::ffn_finish_dense_31b(d_tmp_, lw.post_ffw_norm, d_x_, lw.layer_output_scale,
                                       next_norm_w, d_x_, d_norm_, B, int(kH), kRmsEps, stream_);
         }
 
         if (compute_logits) {
-            gpu::q4_matvec_batch_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), B, stream_);
+            if (B == 1) {
+                gpu::m31b::q4_gemv_b1_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), stream_);
+            } else if (use_verify_wmma_) {
+                const gpu::m31b::Verify31BOptions vopts{gpu::m31b::WmmaPrecision31B::two_pass, nullptr};
+                gpu::m31b::q4_verify_gemm_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), B, vopts, stream_);
+            } else {
+                gpu::q4_matvec_batch_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), B, stream_);
+            }
             if (!options_.dump_dir.empty() && B == 1) {
                 dump_tensor(positions_[s0], "final_hidden.f32", d_norm_, kH);
                 dump_tensor(positions_[s0], "raw_logits.f32", d_logit_, kVocab);
@@ -1786,14 +2033,20 @@ private:
         }
     }
 
-    // Single-session causal verify pass for B = 1..8 tokens (MTP verifier or short prefill).
+    // Single-session causal or tree verify pass for B = 1..8 tokens (MTP verifier or short prefill).
     // When compute_all_logits == true, leaves raw logits in d_logit_[0..B-1] and
     // post-output_norm hidden states in d_norm_[0..B-1].
     void run_verify_layers(uint32_t session, int B, uint32_t pos_upper_bound, bool use_wmma,
-                           bool compute_all_logits = true) {
+                           gpu::m31b::WmmaPrecision31B wmma_prec = gpu::m31b::WmmaPrecision31B::two_pass,
+                           bool compute_all_logits = true,
+                           const TreeVerifyBatch31B* tree_batch = nullptr,
+                           uint32_t tree_pos0 = 0u) {
+        const gpu::m31b::Verify31BOptions vopts{wmma_prec, nullptr};
         auto proj = [&](const void* w, const float* x, float* y, int rows, int cols) {
-            if (use_wmma && B >= 2) {
-                gpu::q4_wmma_small_n_31b(w, x, y, rows, cols, B, stream_);
+            if (B == 1) {
+                gpu::m31b::q4_gemv_b1_31b(w, x, y, rows, cols, stream_);
+            } else if (use_wmma) {
+                gpu::m31b::q4_verify_gemm_31b(w, x, y, rows, cols, B, vopts, stream_);
             } else {
                 gpu::q4_matvec_batch_31b(w, x, y, rows, cols, B, stream_);
             }
@@ -1811,25 +2064,35 @@ private:
             const int q_cols = int(kQH) * dim;
             const int kv_cols = kvh * dim;
 
-            if (!use_wmma) {
-                if (!full) {
-                    const gpu::Q4Proj31B projs[3] = {
-                        {lw.attn_q, d_q_, q_cols},
-                        {lw.attn_k, d_k_, kv_cols},
-                        {lw.attn_v, d_v_, kv_cols},
-                    };
-                    gpu::q4_multi_proj_31b(projs, 3, d_norm_, int(kH), B, stream_);
+            if (B == 1 || use_wmma) {
+                gpu::m31b::QkvProj31B qkv{};
+                qkv.w_q = lw.attn_q;
+                qkv.w_k = lw.attn_k;
+                qkv.w_v = full ? nullptr : lw.attn_v;
+                qkv.y_q = d_q_;
+                qkv.y_k = d_k_;
+                qkv.y_v = full ? nullptr : d_v_;
+                qkv.rows_q = q_cols;
+                qkv.rows_k = kv_cols;
+                qkv.rows_v = full ? 0 : kv_cols;
+                if (B == 1) {
+                    gpu::m31b::q4_qkv_b1_31b(qkv, d_norm_, int(kH), stream_);
                 } else {
-                    const gpu::Q4Proj31B projs[2] = {
-                        {lw.attn_q, d_q_, q_cols},
-                        {lw.attn_k, d_k_, kv_cols},
-                    };
-                    gpu::q4_multi_proj_31b(projs, 2, d_norm_, int(kH), B, stream_);
+                    gpu::m31b::q4_verify_qkv_31b(qkv, d_norm_, int(kH), B, vopts, stream_);
                 }
+            } else if (!full) {
+                const gpu::Q4Proj31B projs[3] = {
+                    {lw.attn_q, d_q_, q_cols},
+                    {lw.attn_k, d_k_, kv_cols},
+                    {lw.attn_v, d_v_, kv_cols},
+                };
+                gpu::q4_multi_proj_31b(projs, 3, d_norm_, int(kH), B, stream_);
             } else {
-                proj(lw.attn_q, d_norm_, d_q_, q_cols, int(kH));
-                proj(lw.attn_k, d_norm_, d_k_, kv_cols, int(kH));
-                if (!full) proj(lw.attn_v, d_norm_, d_v_, kv_cols, int(kH));
+                const gpu::Q4Proj31B projs[2] = {
+                    {lw.attn_q, d_q_, q_cols},
+                    {lw.attn_k, d_k_, kv_cols},
+                };
+                gpu::q4_multi_proj_31b(projs, 2, d_norm_, int(kH), B, stream_);
             }
 
             void* base_k = kv_[session][l].first;
@@ -1842,12 +2105,16 @@ private:
             kp.head_dim = dim;
             kp.capacity = full ? (use_paged_kv_ ? global_pool_tokens_ : options_.context) : local_cap_;
             kp.ring = !full;
-            kp.separate_caches = false; // Single-session causal verify!
+            kp.separate_caches = false; // Single-session causal/tree verify!
             kp.keqv = full && keqv_;
             kp.k_fmt = kv_k_fmt_;
             kp.v_fmt = kv_v_fmt_;
             kp.eps = kRmsEps;
             kp.rope_base = full ? kRopeBaseGlobal : kRopeBaseLocal;
+            if (tree_batch) {
+                kp.separate_kv_slot_pos = true;
+                kp.kv_slot_base = tree_pos0;
+            }
             if (full && use_paged_kv_) {
                 kp.page_table = d_page_table_;
                 kp.page_table_stride = max_logical_pages_;
@@ -1863,14 +2130,19 @@ private:
             ap.position_upper_bound = pos_upper_bound;
             ap.window = full ? 0u : kWindow;
             ap.ring = !full;
-            ap.separate_caches = false; // Single-session causal verify!
+            ap.separate_caches = false; // Single-session causal/tree verify!
             ap.exclusive_kv_end = false;
             ap.keqv = kp.keqv;
             ap.rope_base = kp.rope_base;
             ap.page_table = kp.page_table;
             ap.page_table_stride = kp.page_table_stride;
             for (int r = 0; r < B; ++r) ap.sessions[r] = session;
-            if (options_.decode_graph) {
+            if (tree_batch) {
+                ap.use_tree_mask = true;
+                ap.tree_kv_base = tree_pos0;
+                for (int r = 0; r < B; ++r) ap.tree_mask[r] = tree_batch->attention_mask[r];
+            }
+            if (options_.decode_graph && !tree_batch) {
                 ap.splits = gpu::decode_attn_31b_splits(ap);
             }
 
@@ -1893,13 +2165,15 @@ private:
             gpu::post_attn_norm_dense_31b(d_tmp_, lw.post_attn_norm, d_x_, lw.ffn_norm,
                                           d_x_, d_tmp_, B, int(kH), kRmsEps, stream_);
 
-            if (!use_wmma) {
+            if (B == 1) {
+                gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
+                                                 int(kFfn), int(kH), stream_);
+            } else if (use_wmma) {
+                gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
+                                                     int(kFfn), int(kH), B, vopts, stream_);
+            } else {
                 gpu::q4_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
                                          int(kFfn), int(kH), B, stream_);
-            } else {
-                proj(lw.ffn_gate, d_tmp_, d_ffn_gate_, int(kFfn), int(kH));
-                proj(lw.ffn_up, d_tmp_, d_ffn_up_, int(kFfn), int(kH));
-                gpu::gelu_gate_31b(d_ffn_gate_, d_ffn_up_, d_ffn_gate_, size_t(B) * kFfn, stream_);
             }
             proj(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn));
             const float* next_norm_w = (l + 1u < kLayers) ? layers_[l + 1u].attn_norm : output_norm_;
@@ -2060,6 +2334,20 @@ private:
         const int32_t* sess_page_table = use_paged_kv_
             ? (d_page_table_ + size_t(session) * max_logical_pages_) : nullptr;
 
+        const auto pf_prec = prefill_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
+                                                : gpu::m31b::WmmaPrecision31B::two_pass;
+        const gpu::m31b::Prefill31BOptions popts{pf_prec, pf_status_};
+        const gpu::m31b::Verify31BOptions vopts{pf_prec, pf_status_};
+        auto pf_gemm = [&](const void* w, const float* x, float* y, int out_m, int in_k) {
+            if (use_prefill_wmma_ && N >= 16) {
+                gpu::m31b::q4_prefill_gemm_31b(w, x, y, out_m, N, in_k, popts, stream_);
+            } else if (use_prefill_wmma_) {
+                gpu::m31b::q4_verify_gemm_31b(w, x, y, out_m, in_k, N, vopts, stream_);
+            } else {
+                blas_->enqueue(w, x, y, size_t(N), size_t(out_m), size_t(in_k), pf_status_, stream_);
+            }
+        };
+
         for (uint32_t l = 0; l < kLayers; ++l) {
             const auto& lw = layers_[l];
             const bool full = is_global_layer(l);
@@ -2068,10 +2356,10 @@ private:
             const int q_cols = int(kQH) * dim;
             const int kv_cols = kvh * dim;
 
-            blas_->enqueue(lw.attn_q, pf_norm_, pf_q_, size_t(N), size_t(q_cols), size_t(kH), pf_status_, stream_);
-            blas_->enqueue(lw.attn_k, pf_norm_, pf_k_, size_t(N), size_t(kv_cols), size_t(kH), pf_status_, stream_);
+            pf_gemm(lw.attn_q, pf_norm_, pf_q_, q_cols, int(kH));
+            pf_gemm(lw.attn_k, pf_norm_, pf_k_, kv_cols, int(kH));
             if (!full) {
-                blas_->enqueue(lw.attn_v, pf_norm_, pf_v_, size_t(N), size_t(kv_cols), size_t(kH), pf_status_, stream_);
+                pf_gemm(lw.attn_v, pf_norm_, pf_v_, kv_cols, int(kH));
             }
 
             void* base_k = kv_[session][l].first;
@@ -2155,14 +2443,22 @@ private:
                                            pf_att_, pap, stream_, base_v);
             }
 
-            blas_->enqueue(lw.attn_output, pf_att_, pf_tmp_, size_t(N), size_t(kH), size_t(q_cols), pf_status_, stream_);
+            pf_gemm(lw.attn_output, pf_att_, pf_tmp_, int(kH), q_cols);
             gpu::post_attn_norm_dense_31b(pf_tmp_, lw.post_attn_norm, pf_x_, lw.ffn_norm,
                                           pf_x_, pf_tmp_, N, int(kH), kRmsEps, stream_);
 
-            blas_->enqueue(lw.ffn_gate, pf_tmp_, pf_gate_, size_t(N), size_t(kFfn), size_t(kH), pf_status_, stream_);
-            blas_->enqueue(lw.ffn_up, pf_tmp_, pf_up_, size_t(N), size_t(kFfn), size_t(kH), pf_status_, stream_);
-            gpu::gelu_gate_31b(pf_gate_, pf_up_, pf_gate_, size_t(N) * kFfn, stream_);
-            blas_->enqueue(lw.ffn_down, pf_gate_, pf_tmp_, size_t(N), size_t(kH), size_t(kFfn), pf_status_, stream_);
+            if (use_prefill_wmma_ && N >= 16) {
+                gpu::m31b::q4_prefill_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, pf_tmp_, pf_gate_,
+                                                       int(kFfn), N, int(kH), popts, stream_);
+            } else if (use_prefill_wmma_) {
+                gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, pf_tmp_, pf_gate_,
+                                                     int(kFfn), int(kH), N, vopts, stream_);
+            } else {
+                blas_->enqueue(lw.ffn_gate, pf_tmp_, pf_gate_, size_t(N), size_t(kFfn), size_t(kH), pf_status_, stream_);
+                blas_->enqueue(lw.ffn_up, pf_tmp_, pf_up_, size_t(N), size_t(kFfn), size_t(kH), pf_status_, stream_);
+                gpu::gelu_gate_31b(pf_gate_, pf_up_, pf_gate_, size_t(N) * kFfn, stream_);
+            }
+            pf_gemm(lw.ffn_down, pf_gate_, pf_tmp_, int(kH), int(kFfn));
 
             const float* next_norm_w = (l + 1u < kLayers) ? layers_[l + 1u].attn_norm : output_norm_;
             gpu::ffn_finish_dense_31b(pf_tmp_, lw.post_ffw_norm, pf_x_, lw.layer_output_scale,
@@ -2173,7 +2469,7 @@ private:
             const float* h_last = pf_norm_ + size_t(N - 1) * kH;
             hip_check(hipMemcpyAsync(d_norm_, h_last, kH * sizeof(float), hipMemcpyDeviceToDevice, stream_));
             save_pending_hidden_from_row(session, h_last);
-            gpu::q4_matvec_batch_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), 1, stream_);
+            gpu::m31b::q4_gemv_b1_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), stream_);
             const uint32_t last_pos = abs_start + uint32_t(N - 1);
             if (!options_.dump_dir.empty()) {
                 dump_tensor(last_pos, "final_hidden.f32", d_norm_, kH);
@@ -2215,9 +2511,19 @@ private:
         const int32_t* sess_page_table = use_paged_kv_
             ? (d_page_table_ + size_t(session) * max_logical_pages_) : nullptr;
 
+        const auto pf_prec = prefill_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
+                                                : gpu::m31b::WmmaPrecision31B::two_pass;
+        const gpu::m31b::Prefill31BOptions popts{pf_prec, pf_status_};
+        const gpu::m31b::Verify31BOptions vopts{pf_prec, pf_status_};
         auto proj = [&](const void* w, const float* x, float* y, int rows, int out_rows, int in_cols) {
-            if (chunked) {
+            if (chunked && use_prefill_wmma_ && rows >= 16) {
+                gpu::m31b::q4_prefill_gemm_31b(w, x, y, out_rows, rows, in_cols, popts, stream_);
+            } else if (chunked && use_prefill_wmma_) {
+                gpu::m31b::q4_verify_gemm_31b(w, x, y, out_rows, in_cols, rows, vopts, stream_);
+            } else if (chunked) {
                 blas_->enqueue(w, x, y, size_t(rows), size_t(out_rows), size_t(in_cols), pf_status_, stream_);
+            } else if (rows == 1) {
+                gpu::m31b::q4_gemv_b1_31b(w, x, y, out_rows, in_cols, stream_);
             } else {
                 gpu::q4_matvec_batch_31b(w, x, y, out_rows, in_cols, rows, stream_);
             }
@@ -2311,10 +2617,19 @@ private:
                     proj(lw.attn_output, work_att, work_tmp, c, int(kH), q_cols);
                     gpu::post_attn_norm_dense_31b(work_tmp, lw.post_attn_norm, x_sub, lw.ffn_norm,
                                                   x_sub, work_tmp, c, int(kH), kRmsEps, stream_);
-                    if (chunked) {
+                    if (chunked && use_prefill_wmma_ && c >= 16) {
+                        gpu::m31b::q4_prefill_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
+                                                               int(kFfn), c, int(kH), popts, stream_);
+                    } else if (chunked && use_prefill_wmma_) {
+                        gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
+                                                             int(kFfn), int(kH), c, vopts, stream_);
+                    } else if (chunked) {
                         proj(lw.ffn_gate, work_tmp, work_gate, c, int(kFfn), int(kH));
                         proj(lw.ffn_up, work_tmp, work_up, c, int(kFfn), int(kH));
                         gpu::gelu_gate_31b(work_gate, work_up, work_gate, size_t(c) * kFfn, stream_);
+                    } else if (c == 1) {
+                        gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
+                                                         int(kFfn), int(kH), stream_);
                     } else {
                         gpu::q4_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
                                                  int(kFfn), int(kH), c, stream_);
@@ -2407,10 +2722,19 @@ private:
                     proj(lw.attn_output, work_att, work_tmp, c, int(kH), q_cols);
                     gpu::post_attn_norm_dense_31b(work_tmp, lw.post_attn_norm, x_sub, lw.ffn_norm,
                                                   x_sub, work_tmp, c, int(kH), kRmsEps, stream_);
-                    if (chunked) {
+                    if (chunked && use_prefill_wmma_ && c >= 16) {
+                        gpu::m31b::q4_prefill_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
+                                                               int(kFfn), c, int(kH), popts, stream_);
+                    } else if (chunked && use_prefill_wmma_) {
+                        gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
+                                                             int(kFfn), int(kH), c, vopts, stream_);
+                    } else if (chunked) {
                         proj(lw.ffn_gate, work_tmp, work_gate, c, int(kFfn), int(kH));
                         proj(lw.ffn_up, work_tmp, work_up, c, int(kFfn), int(kH));
                         gpu::gelu_gate_31b(work_gate, work_up, work_gate, size_t(c) * kFfn, stream_);
+                    } else if (c == 1) {
+                        gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
+                                                         int(kFfn), int(kH), stream_);
                     } else {
                         gpu::q4_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, work_tmp, work_gate,
                                                  int(kFfn), int(kH), c, stream_);
@@ -2426,7 +2750,7 @@ private:
             const float* last_x = mm_x_ + size_t(L - 1u) * kH;
             gpu::rms_norm_31b(last_x, output_norm_, d_norm_, 1, int(kH), kRmsEps, stream_);
             save_pending_hidden_from_row(session, d_norm_);
-            gpu::q4_matvec_batch_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), 1, stream_);
+            gpu::m31b::q4_gemv_b1_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), stream_);
             select_logits(1, nullptr, abs_start + L - 1u, raw_logits);
         }
     }
@@ -2451,7 +2775,10 @@ private:
                                              count * sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
                     hip_check(hipMemcpyAsync(d_positions_, host_positions + off,
                                              count * sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
-                    run_verify_layers(session, int(count), sub_start + uint32_t(count), false, false);
+                    const auto pf_prec = prefill_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
+                                                            : gpu::m31b::WmmaPrecision31B::two_pass;
+                    run_verify_layers(session, int(count), sub_start + uint32_t(count),
+                                      use_verify_wmma_ && (count >= 2u), pf_prec, false);
                     if (want) {
                         const float* h_last = d_norm_ + (count - 1) * kH;
                         if (count > 1) {
@@ -2459,7 +2786,7 @@ private:
                                                      hipMemcpyDeviceToDevice, stream_));
                         }
                         save_pending_hidden_from_row(session, d_norm_);
-                        gpu::q4_matvec_batch_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), 1, stream_);
+                        gpu::m31b::q4_gemv_b1_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), stream_);
                         select_logits(1, nullptr, sub_start + uint32_t(count - 1), raw_logits);
                     }
                 } else {
@@ -2579,6 +2906,7 @@ private:
     float *d_logit_ = nullptr, *d_pending_h_ = nullptr;
     uint32_t *d_tokens_ = nullptr, *d_positions_ = nullptr;
     int32_t* d_next_ = nullptr;
+    void** d_kv_ptrs_ = nullptr;
     void* d_attn_ws_ = nullptr;
     size_t d_attn_ws_bytes_ = 0;
 
@@ -2616,7 +2944,11 @@ private:
     void *mm_stage_k_ = nullptr, *mm_stage_v_ = nullptr;
     std::unique_ptr<gpu::BlasLocalAttn31B> mm_seq_local_attn_;
 
-    int verify_wmma_mode_ = 1;
+    bool has_wmma_arch_ = false;
+    bool prefill_fast_fp16_ = false;
+    bool use_prefill_wmma_ = false;
+    bool use_verify_wmma_ = false;
+    bool verify_fast_fp16_ = false;
     std::map<uint64_t, hipGraphExec_t> decode_graphs_;
     std::map<uint64_t, hipGraphExec_t> verify_graphs_;
 

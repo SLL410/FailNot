@@ -1734,7 +1734,8 @@ void print_help() {
         << "  --mtp-model PATH|NAME        Optional Gemma 4 31B MTP assistant GGUF (path or name/stem in model/)\n"
         << "  --mtp-draft-tokens 1..7      Speculative tokens drafted per MTP round (default: 6)\n"
         << "  --mtp-min-prob F             Early-stop MTP drafting below max draft prob F in [0,1] (default: 0.0)\n"
-        << "  --no-mtp-graph               Disable HIP Graph capture for 1-step MTP draft pass\n"
+        << "  --no-mtp-graph               Disable HIP Graph capture for MTP draft passes\n"
+        << "  --mtp-tree | --no-mtp-tree   Enable/disable batch=2 Top-2 speculative tree drafting (or G4_MTP_TREE=0|1)\n"
         << "  --thinking | --no-thinking   Default thinking mode (default: off)\n"
         << "  --thinking-budget N          Default max thinking tokens before force-closing (0=unlimited)\n"
         << "  --temp F                     Default temperature (default: 1.0, official Gemma 4)\n"
@@ -1765,6 +1766,9 @@ void print_help() {
 int main(int argc, char** argv) {
     try {
         ServerConfig cfg;
+        if (const char* v = std::getenv("G4_MTP_TREE"); v && *v) {
+            cfg.mtp_opts.use_tree = (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0);
+        }
         cfg.model_opts.context = 32768;
         cfg.model_opts.sessions = 4;
         cfg.model_opts.diagnostic_name = "server";
@@ -1806,6 +1810,8 @@ int main(int argc, char** argv) {
                 cfg.mtp_opts.min_prob = p;
             } else if (a == "--no-mtp-graph") cfg.mtp_opts.use_graph = false;
             else if (a == "--mtp-graph") cfg.mtp_opts.use_graph = true;
+            else if (a == "--mtp-tree") cfg.mtp_opts.use_tree = true;
+            else if (a == "--no-mtp-tree") cfg.mtp_opts.use_tree = false;
             else if (a == "--no-keqv-kv") cfg.model_opts.keqv_global_kv = false;
             else if (a == "--keqv-kv") cfg.model_opts.keqv_global_kv = true;
             else if (a == "--model-dir") cfg.model_dir = value();
@@ -1951,7 +1957,7 @@ int main(int argc, char** argv) {
         if (!cfg.mtp_model_path.empty()) {
             mtp_reader = std::make_unique<g4::GgufReader>(cfg.mtp_model_path);
             const auto mtp_plan = g4::inspect_gemma4_31b_mtp(*mtp_reader);
-            mtp_reserve_bytes = mtp_plan.weight_bytes + (4ull << 20);
+            mtp_reserve_bytes = mtp_plan.weight_bytes + (8ull << 20);
         }
 
         // Opt-in vision encoder: validate projector width BEFORE GPU upload, and load BEFORE
@@ -2052,6 +2058,7 @@ int main(int argc, char** argv) {
             const auto ms = model.mtp_stats();
             std::cerr << " mtp=on(K=" << ms.draft_tokens
                       << ",graph=" << (cfg.mtp_opts.use_graph ? "on" : "off")
+                      << ",tree=" << (cfg.mtp_opts.use_tree ? "on" : "off")
                       << ",weight_mib=" << (ms.weight_bytes >> 20)
                       << ",scratch_mib=" << (ms.scratch_bytes >> 20) << ")";
         } else {

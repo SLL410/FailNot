@@ -61,6 +61,9 @@ int main(int argc, char** argv) {
         std::string path, mtp_model_path, mmproj_path, model_dir, mmproj_dir, text, system_text, tools_json_path, dump_prefix;
         bool list_models = false;
         g4::MtpOptions mtp_opts{};
+        if (const char* v = std::getenv("G4_MTP_TREE"); v && *v) {
+            mtp_opts.use_tree = (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0);
+        }
         std::vector<std::string> image_paths;
         uint32_t vision_max_tokens = 280;
         uint32_t vision_batch_tokens = 0;
@@ -102,6 +105,8 @@ int main(int argc, char** argv) {
                 mtp_opts.min_prob = p;
             } else if (a == "--no-mtp-graph") mtp_opts.use_graph = false;
             else if (a == "--mtp-graph") mtp_opts.use_graph = true;
+            else if (a == "--mtp-tree") mtp_opts.use_tree = true;
+            else if (a == "--no-mtp-tree") mtp_opts.use_tree = false;
             else if (a == "--no-keqv-kv") options.keqv_global_kv = false;
             else if (a == "--keqv-kv") options.keqv_global_kv = true;
             else if (a == "--model-dir") model_dir = value();
@@ -220,7 +225,7 @@ int main(int argc, char** argv) {
                 while (in >> v) tokens.push_back(number(v));
             } else if (a == "--help" || a == "-h") {
                 std::cout << "[--model PATH|NAME|auto] [--model-dir DIR] [--mmproj PATH|NAME|auto] [--mmproj-dir DIR] [--list-models]\n"
-                          << "[--mtp-model PATH|NAME] [--mtp-draft-tokens 1..7] [--mtp-min-prob F] [--no-mtp-graph] [--no-keqv-kv]\n"
+                          << "[--mtp-model PATH|NAME] [--mtp-draft-tokens 1..7] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--no-keqv-kv]\n"
                           << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
                           << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..128] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"

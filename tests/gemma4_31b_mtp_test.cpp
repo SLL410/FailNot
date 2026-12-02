@@ -406,6 +406,115 @@ void test_stochastic_rejection_sampling_unbiased() {
               << " vs theory=" << expected_alpha << ")\n";
 }
 
+void test_tree_greedy_and_penalties_parity() {
+    constexpr uint32_t V = 64;
+    constexpr uint32_t kStop = 1;
+    auto is_stop = [](uint32_t t) { return t == kStop; };
+
+    // 1. Non-contiguous Top-2 alternate branch recovery:
+    // Tree: 0(root=10) -> {1(20), 2(25)}; 1 -> {3(30), 4(31)}; 2 -> {5(40), 6(41)}; 5 -> {7(45)}
+    {
+        g4::SamplingOptions greedy{};
+        greedy.greedy = true;
+        const std::vector<uint32_t> tokens{10, 20, 25, 30, 31, 40, 41, 45};
+        const std::vector<int32_t> parent{-1, 0, 0, 1, 1, 2, 2, 5};
+        std::vector<float> raw(8 * V, -5.0f);
+        raw[0 * V + 25] = 9.0f; // root picks alternate child 2 (tok 25)!
+        raw[2 * V + 40] = 9.0f; // node 2 picks child 5 (tok 40)!
+        raw[5 * V + 45] = 9.0f; // node 5 picks child 7 (tok 45)!
+        raw[7 * V + 55] = 9.0f; // leaf 7 emits bonus tok 55!
+
+        const auto dec = g4::mtp_verify_tree_greedy_cpu(raw, V, tokens, parent, greedy, {}, is_stop, 8, 30.0f);
+        const std::vector<uint32_t> exp_emit{25, 40, 45, 55};
+        const std::vector<uint32_t> exp_nodes{0, 2, 5, 7};
+        const std::vector<uint32_t> exp_commit{10, 25, 40, 45};
+        require(dec.emitted == exp_emit, "tree alt-branch emitted [25, 40, 45, 55]");
+        require(dec.accepted_nodes == exp_nodes, "tree alt-branch accepted_nodes [0, 2, 5, 7]");
+        require(dec.committed_tokens == exp_commit, "tree alt-branch committed_tokens");
+        require(dec.accepted_drafts == 3 && dec.h_row_index == 7 && !dec.stopped_eos,
+                "tree alt-branch counts and h_row_index");
+    }
+
+    // 2. EOS mid-tree stops immediately and excludes EOS node from KV compaction.
+    {
+        g4::SamplingOptions greedy{};
+        greedy.greedy = true;
+        const std::vector<uint32_t> tokens{10, 20, 25, kStop, 35};
+        const std::vector<int32_t> parent{-1, 0, 0, 2, 2};
+        std::vector<float> raw(5 * V, -5.0f);
+        raw[0 * V + 25] = 9.0f;
+        raw[2 * V + kStop] = 9.0f;
+        raw[3 * V + 44] = 9.0f;
+        const auto dec = g4::mtp_verify_tree_greedy_cpu(raw, V, tokens, parent, greedy, {}, is_stop, 8, 30.0f);
+        const std::vector<uint32_t> exp_emit{25, kStop};
+        const std::vector<uint32_t> exp_nodes{0, 2};
+        require(dec.emitted == exp_emit && dec.accepted_nodes == exp_nodes, "tree EOS mid-path");
+        require(dec.h_row_index == 2 && dec.stopped_eos, "tree EOS h_row_index excludes stop node");
+    }
+
+    // 3. 64-step incremental repeat/presence/frequency penalties tree parity vs target-only.
+    {
+        g4::SamplingOptions sampling{};
+        sampling.greedy = true;
+        sampling.repeat_penalty = 1.15f;
+        sampling.presence_penalty = 0.35f;
+        sampling.frequency_penalty = 0.20f;
+        sampling.repeat_last_n = 24;
+
+        const std::vector<uint32_t> prompt{2, 5, 9, 13, 5, 2, 19, 23};
+        auto no_stop = [](uint32_t) { return false; };
+        constexpr uint32_t kTotalSteps = 64;
+
+        std::vector<uint32_t> ref_tokens;
+        std::vector<uint32_t> ref_recent = prompt;
+        uint32_t ref_cur = 7;
+        for (uint32_t step = 0; step < kTotalSteps; ++step) {
+            ref_recent.push_back(ref_cur);
+            const auto logits = make_synthetic_logits(V, ref_cur, step);
+            const uint32_t next_tok = g4::mtp_build_distribution(logits, sampling, ref_recent, 30.0f).entries[0].id;
+            ref_tokens.push_back(next_tok);
+            ref_cur = next_tok;
+        }
+
+        std::vector<uint32_t> tree_out;
+        std::vector<uint32_t> tree_recent = prompt;
+        uint32_t cur = 7;
+        uint32_t step = 0;
+        uint64_t rng = 31337;
+        while (step < kTotalSteps) {
+            const uint32_t rem = kTotalSteps - step;
+            // Build an 8-node branching tree where alternate children sometimes contain the true token.
+            const std::vector<int32_t> parent{-1, 0, 0, 1, 1, 2, 2, 5};
+            const std::vector<uint32_t> depth{0, 1, 1, 2, 2, 2, 2, 3};
+            std::vector<uint32_t> t_toks(8, 0);
+            t_toks[0] = cur;
+            for (size_t i = 1; i < 8; ++i) {
+                const uint32_t p_tok = t_toks[size_t(parent[i])];
+                const auto l = make_synthetic_logits(V, p_tok, step + depth[size_t(parent[i])]);
+                const uint32_t guess = g4::mtp_build_distribution(l, sampling, tree_recent, 30.0f).entries[0].id;
+                t_toks[i] = (g4::mtp_next_uniform(rng) < 0.5f) ? guess : ((guess + uint32_t(i)) % V);
+            }
+            std::vector<float> batch_logits(8 * V);
+            for (size_t i = 0; i < 8; ++i) {
+                const auto row = make_synthetic_logits(V, t_toks[i], step + depth[i]);
+                std::copy(row.begin(), row.end(), batch_logits.begin() + i * V);
+            }
+            const auto dec = g4::mtp_verify_tree_greedy_cpu(
+                batch_logits, V, t_toks, parent, sampling, tree_recent, no_stop, rem, 30.0f);
+            require(!dec.emitted.empty() && dec.emitted.size() == dec.accepted_nodes.size(),
+                    "tree emitted size == accepted_nodes size");
+            tree_recent.insert(tree_recent.end(), dec.committed_tokens.begin(), dec.committed_tokens.end());
+            tree_out.insert(tree_out.end(), dec.emitted.begin(), dec.emitted.end());
+            cur = dec.emitted.back();
+            step += static_cast<uint32_t>(dec.emitted.size());
+        }
+        require(tree_out == ref_tokens, "tree greedy with penalties must be 100% identical to target-only");
+        require(tree_recent == ref_recent, "tree committed recent history matches target-only");
+    }
+
+    std::cout << "[PASS] test_tree_greedy_and_penalties_parity (alt-branch + EOS + 64/64 penalties exact)\n";
+}
+
 // ============================================================================
 // 2. Real MTP GGUF Validation & Admission Checks
 // ============================================================================
@@ -478,6 +587,12 @@ public:
     }
     g4::VerifyResult31B step_verify(uint32_t, std::span<const uint32_t>) override {
         throw std::logic_error("MockMtpHost::step_verify not expected in fallback test");
+    }
+    g4::VerifyResult31B step_verify_tree(uint32_t, const g4::TreeVerifyBatch31B&) override {
+        throw std::logic_error("MockMtpHost::step_verify_tree not expected in fallback test");
+    }
+    void compact_tree_kv(uint32_t, uint32_t pos0, std::span<const uint32_t> accepted_node_indices) override {
+        pos = pos0 + static_cast<uint32_t>(accepted_node_indices.size());
     }
     void rollback_kv(uint32_t, uint32_t new_pos) override { pos = new_pos; }
 };
@@ -640,6 +755,7 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
 
     std::cout << "Loading Gemma 4 31B Dense QAT...\n";
     g4::Model model(model_r, opts);
+    std::cout << "  [1] Loaded 31B model; running baseline short (64 tok)...\n";
     require(!model.has_mtp(), "MTP initially detached");
 
     // 1. Short prompt (64-token greedy baseline vs MTP).
@@ -651,6 +767,8 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
 
     constexpr uint32_t kGenTokens = 64;
     const auto base_short = model.generate(0, short_prompt, kGenTokens);
+    std::cout << "  [2] Baseline short done: prefill=" << base_short.prefill_seconds
+              << "s decode=" << base_short.decode_seconds << "s\n";
     require(base_short.tokens.size() == kGenTokens || base_short.stopped_eos,
             "baseline short generation succeeded");
     const double base_tok_s = (base_short.decode_seconds > 0.0 && base_short.tokens.size() > 1)
@@ -695,7 +813,10 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
     g4::SamplingOptions pure_greedy{};
     pure_greedy.greedy = true;
     model.set_sampling(pure_greedy);
+    std::cout << "  [3] Running baseline long (>1024 ring-wrap, prompt=" << long_prompt.size() << " tok)...\n";
     const auto base_long = model.generate(0, long_prompt, kGenTokens);
+    std::cout << "  [4] Baseline long done: prefill=" << base_long.prefill_seconds
+              << "s decode=" << base_long.decode_seconds << "s\n";
     require(base_long.tokens.size() == kGenTokens || base_long.stopped_eos,
             "baseline >1024 ring-wrap generation succeeded");
 
@@ -752,7 +873,45 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
     std::cout << "[PASS] real_swa_ring_wrap_rollback_parity (prompt=" << long_prompt.size()
               << " tok, " << mtp_long.tokens.size() << "/" << base_long.tokens.size() << " exact)\n";
 
-    // 3. Optional 5-trial decode tok/s & acceptance rate alpha sweep over K = 1, 3, 5, 6, 7.
+    // 2b. Lossless Speculative Tree MTP (B_verify = 8, step_verify_tree + compact_tree_kv) parity!
+    {
+        g4::MtpOptions tree_opts{};
+        tree_opts.draft_tokens = 7;
+        tree_opts.min_prob = 0.0f;
+        tree_opts.use_graph = true;
+        tree_opts.use_tree = true;
+        model.attach_mtp(mtp_r, tree_opts);
+
+        model.set_sampling(pure_greedy);
+        const auto tree_short = model.generate(0, short_prompt, kGenTokens);
+        require(tree_short.tokens == base_short.tokens,
+                "short prompt 64-tok Tree MTP greedy MUST be 100% bit-identical to target-only");
+        require(tree_short.stopped_eos == base_short.stopped_eos, "tree short stopped_eos matches");
+        const auto st_tree = model.mtp_stats();
+        const double tree_tok_s = (tree_short.decode_seconds > 0.0 && tree_short.tokens.size() > 1)
+                                      ? double(tree_short.tokens.size() - 1) / tree_short.decode_seconds
+                                      : 0.0;
+        std::cout << "[PASS] real_tree_short_64tok_greedy_parity (" << tree_short.tokens.size()
+                  << "/" << base_short.tokens.size() << " exact, tree(B=8)=" << std::fixed << std::setprecision(1)
+                  << tree_tok_s << " tok/s, avg_tok/rnd=" << std::setprecision(2)
+                  << st_tree.avg_tokens_per_round << ")\n";
+
+        model.set_sampling(pen_sampling);
+        const auto tree_pen = model.generate(0, short_prompt, 32);
+        require(tree_pen.tokens == base_pen.tokens,
+                "Tree MTP greedy with repeat/presence/frequency penalties MUST be 100% bit-identical");
+        std::cout << "[PASS] real_tree_greedy_penalties_parity (" << tree_pen.tokens.size() << "/32 exact)\n";
+
+        model.set_sampling(pure_greedy);
+        const auto tree_long = model.generate(0, long_prompt, kGenTokens);
+        require(tree_long.tokens == base_long.tokens,
+                ">1024-token SWA ring-wrap Tree MTP + compact_tree_kv MUST be 100% bit-identical");
+        require(tree_long.stopped_eos == base_long.stopped_eos, "tree ring-wrap stopped_eos matches");
+        std::cout << "[PASS] real_tree_swa_ring_wrap_compaction_parity (prompt=" << long_prompt.size()
+                  << " tok, " << tree_long.tokens.size() << "/" << base_long.tokens.size() << " exact)\n";
+    }
+
+    // 3. Optional 5-trial decode tok/s & acceptance rate alpha sweep over Linear K=1,3,5,6,7 + Tree B=8.
     if (run_bench) {
         std::cout << "\n=== 5-Trial Decode Benchmark & K-Sweep (64 output tokens, greedy) ===\n";
         std::cout << "| Config | Median Decode tok/s | Speedup | Alpha | Avg tok/round |\n";
@@ -760,11 +919,7 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
         std::cout << "| Target B=1 (no MTP) | " << std::fixed << std::setprecision(2)
                   << baseline_median << " | 1.00x | - | 1.00 |\n";
 
-        for (uint32_t K : {1u, 3u, 5u, 6u, 7u}) {
-            g4::MtpOptions ko{};
-            ko.draft_tokens = K;
-            ko.min_prob = 0.0f;
-            ko.use_graph = true;
+        auto bench_cfg = [&](const std::string& label, const g4::MtpOptions& ko) {
             model.attach_mtp(mtp_r, ko);
             (void)model.generate(0, short_prompt, kGenTokens); // 1 warmup (captures HIP graph)
 
@@ -785,10 +940,27 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
                 last_avg = d_rnd ? double(d_emit) / double(d_rnd) : 0.0;
             }
             const double med = median_of(speeds);
-            std::cout << "| MTP K=" << K << " (HIP Graph) | " << std::fixed << std::setprecision(2)
+            std::cout << "| " << label << " | " << std::fixed << std::setprecision(2)
                       << med << " | " << std::setprecision(2) << (med / baseline_median) << "x | "
                       << std::setprecision(3) << last_alpha << " | "
                       << std::setprecision(2) << last_avg << " |\n";
+        };
+
+        for (uint32_t K : {1u, 3u, 5u, 6u, 7u}) {
+            g4::MtpOptions ko{};
+            ko.draft_tokens = K;
+            ko.min_prob = 0.0f;
+            ko.use_graph = true;
+            ko.use_tree = false;
+            bench_cfg("MTP Linear K=" + std::to_string(K) + " (K-Step Graph)", ko);
+        }
+        {
+            g4::MtpOptions ko{};
+            ko.draft_tokens = 7;
+            ko.min_prob = 0.0f;
+            ko.use_graph = true;
+            ko.use_tree = true;
+            bench_cfg("MTP Tree B=8 (Batch-2 Top-2)", ko);
         }
     }
 }
@@ -796,12 +968,14 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
 } // namespace
 
 int main(int argc, char** argv) {
+    std::cout << std::unitbuf;
     try {
         // Always run CPU synthetic unit tests (greedy parity, incremental penalties, stochastic rejection).
         test_draft_greedy_min_prob();
         test_greedy_exact_parity_no_penalties();
         test_greedy_incremental_penalties_parity();
         test_stochastic_rejection_sampling_unbiased();
+        test_tree_greedy_and_penalties_parity();
 
         std::filesystem::path model_path;
         std::filesystem::path mtp_path;

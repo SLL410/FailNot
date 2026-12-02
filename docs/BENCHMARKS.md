@@ -107,48 +107,54 @@ Measured on live `failnot-server --mmproj` (`1024×1024` PNGs, `--no-prefix-cach
 
 ---
 
-## 5. Gemma 4 31B Dense QAT + Native `k_eq_v` & MTP Speculative Assistant
+## 5. Gemma 4 31B Dense QAT + Native `k_eq_v`, Fused WMMA & MTP Speculative Assistant
 
-All 31B measurements below were collected on live RX 7900 XTX (`gfx1100`, multi-arch `gfx1100;gfx1201` binary) using `gemma-4-31B-it-qat-UD-Q4_K_XL.gguf` (`16.09 GiB` `Q4_0`) and `mtp-gemma-4-31B-it-Q4_0.gguf` (`251.9 MiB` `Q4_0`, `0 B` KV — sharing target layers 58 & 59 KV). **Live Radeon AI PRO R9700 (`gfx1201`) execution is `NOT_RUN`** (offline `gfx1201`-only compilation and `llvm-objdump --mcpu=gfx1201` RDNA4 WMMA ISA verified).
+All 31B measurements below were collected on live RX 7900 XTX (`gfx1100`, multi-arch `gfx1100;gfx1201` binary) using `gemma-4-31B-it-qat-UD-Q4_K_XL.gguf` (`16.09 GiB` `Q4_0`) and `mtp-gemma-4-31B-it-Q4_0.gguf` (`251.9 MiB` `Q4_0`, `0 B` KV — sharing target layers 58 & 59 KV). **Live Radeon AI PRO R9700 (`gfx1201`) execution is `NOT_RUN`** (offline `31b`-only `gfx1201` compilation and `llvm-objdump --mcpu=gfx1201` verified `1,106` RDNA4 `v_wmma_f32_16x16x16_f16` instructions).
 
-### A. Short-Context Decode & MTP K-Sweep (`failnot-server` & `gemma4_31b_mtp_test`, 5-Trial Median)
+### A. Short-Context Decode & MTP Linear vs Tree (`failnot-server` & `gemma4_31b_mtp_test`, 5-Trial Median)
 
-Measured with `--decode-graph`, `--greedy`, `f16/f16` `k_eq_v` KV, `G4_31B_VERIFY_WMMA=0` (`packed_pair<B>` default; verified `1.35×–1.96×` faster than `G4_31B_VERIFY_WMMA=1` across `K=3..7` on real 31B weights). Every MTP row achieved **100% exact token-for-token greedy parity** with target-only 31B (including `>1024`-token SWA ring-wrap rollback and repeat/presence/frequency penalties).
+Measured with `--decode-graph`, `--fast-attention`, `--no-prefix-cache`, `--greedy`, `f16/f16` `k_eq_v` KV, fused `m31b::q4_*_b1_31b` / `q4_verify_*_31b` WMMA kernels (`G4_31B_VERIFY_WMMA=1`), fused `q4_lm_head_argmax_31b`, All-in-One K-Step GPU Draft Graph (0 inter-step CPU syncs), and optional `--mtp-tree` (`batch=2` depth-parallel Top-2 speculative tree + O(1) GPU KV compaction). Both lossless `two_pass` (`G4_31B_VERIFY_FAST=0`, default) and 1-pass `fast_fp16` (`G4_31B_VERIFY_FAST=1`) achieved **100% exact token-for-token greedy parity** against target-only 31B (including `>1024`-token SWA ring-wrap rollback & tree compaction and repeat/presence/frequency penalties).
 
-| Workload | Config | Median Decode (tok/s) | Speedup | Acceptance Rate (`α`) | Avg tok / round | Parity |
+| Workload | Config | `two_pass` Decode (tok/s) | `G4_31B_VERIFY_FAST=1` (tok/s) | Speedup (`fast_fp16` vs `B=1`) | Avg tok / round | Parity |
 |---|---|---:|---:|---:|---:|---|
-| Tech Explanation (`G=64`, `gemma4_31b_mtp_test`) | Target `B=1` (no MTP) | 36.67 | 1.00× | — | 1.00 | Reference |
-| Tech Explanation (`G=64`) | MTP `K=1` (HIP Graph) | 57.76 | 1.58× | 0.853 | 1.85 | **64/64 EXACT** |
-| Tech Explanation (`G=64`) | MTP `K=3` (HIP Graph) | **71.69** | **1.95×** | 0.689 | 3.00 | **64/64 EXACT** |
-| Tech Explanation (`G=64`) | MTP `K=5` (HIP Graph) | 61.98 | 1.69× | 0.473 | 3.32 | **64/64 EXACT** |
-| Tech Explanation (`G=64`) | MTP `K=6` (HIP Graph) | 51.05 | 1.39× | 0.469 | 3.71 | **64/64 EXACT** |
-| Tech Explanation (`G=64`) | MTP `K=7` (HIP Graph) | 46.55 | 1.27× | 0.407 | 3.71 | **64/64 EXACT** |
-| C++20 Coding (`G=128`, `failnot-server`) | Target `B=1` (no MTP) | 36.09 | 1.00× | — | 1.00 | Reference |
-| C++20 Coding (`G=128`, `failnot-server`) | MTP `K=3` | 67.68 | 1.88× | 0.652 | 2.95 | **EXACT** |
-| C++20 Coding (`G=128`, `failnot-server`) | MTP `K=5` | **72.87** | **2.02×** | 0.613 | 4.06 | **EXACT** |
-| C++20 Coding (`G=128`, `failnot-server`) | MTP `K=6` | 54.21 | 1.50× | 0.514 | 4.08 | **EXACT** |
-| C++20 Coding (`G=128`, `failnot-server`) | MTP `K=7` | 54.44 | 1.51× | 0.541 | 4.79 | **EXACT** |
-| EN→KO Translation (`G=128`, `failnot-server`) | Target `B=1` (no MTP) | 35.96 | 1.00× | — | 1.00 | Reference |
-| EN→KO Translation (`G=128`, `failnot-server`) | MTP `K=3` | **64.34** | **1.79×** | 0.619 | 2.86 | **EXACT** |
-| EN→KO Translation (`G=128`, `failnot-server`) | MTP `K=5` | 59.44 | 1.65× | 0.532 | 3.66 | **EXACT** |
-| EN→KO Translation (`G=128`, `failnot-server`) | MTP `K=6` | 45.22 | 1.26× | 0.469 | 3.82 | **EXACT** |
-| EN→KO Translation (`G=128`, `failnot-server`) | MTP `K=7` | 42.16 | 1.17× | 0.451 | 4.16 | **EXACT** |
+| Tech Explanation (`G=64`, `gemma4_31b_mtp_test`) | Target `B=1` (no MTP) | 37.38 | 38.10 | 1.00× | 1.00 | Reference |
+| Tech Explanation (`G=64`) | Linear `K=1` (GPU Graph) | 37.28 | 48.96 | 1.29× | — | **64/64 EXACT** |
+| Tech Explanation (`G=64`) | Linear `K=3` (GPU Graph) | 56.03 | 73.04 | 1.92× | — | **64/64 EXACT** |
+| Tech Explanation (`G=64`) | Linear `K=5` (GPU Graph) | 57.63 | 79.03 | 2.07× | — | **64/64 EXACT** |
+| Tech Explanation (`G=64`) | Linear `K=6` (GPU Graph) | 68.12 | 85.41 | 2.24× | — | **64/64 EXACT** |
+| Tech Explanation (`G=64`) | **Linear `K=7` (GPU Graph)** | **71.37** | **90.34** | **2.37×** | 3.94 | **64/64 EXACT** |
+| Tech Explanation (`G=64`) | Tree `B=8` (`--mtp-tree`) | 58.34 | 78.94 | 2.07× | 3.50 | **64/64 EXACT** |
+| C++20 Coding (`G=128`, `failnot-server`) | Target `B=1` (no MTP) | 37.17 | 37.67 | 1.00× | 1.00 | Reference |
+| C++20 Coding (`G=128`, `failnot-server`) | Linear `K=3` | 55.68 | 72.71 | 1.93× | 3.05 | **EXACT** |
+| C++20 Coding (`G=128`, `failnot-server`) | Linear `K=5` | 63.01 | 82.90 | 2.20× | 3.56 | **EXACT** |
+| C++20 Coding (`G=128`, `failnot-server`) | Linear `K=6` | 65.72 | 83.64 | 2.22× | 3.66 | **EXACT** |
+| C++20 Coding (`G=128`, `failnot-server`) | Linear `K=7` | 68.74 | 87.12 | 2.31× | 3.88 | **EXACT** |
+| C++20 Coding (`G=128`, `failnot-server`) | **Tree `B=8` (`--mtp-tree`)** | **80.37** | **95.75** *(peak 101.5)* | **2.54×** | **4.57** | **EXACT** |
+| EN→KO Translation (`G=128`, `failnot-server`) | Target `B=1` (no MTP) | 36.50 | 37.17 | 1.00× | 1.00 | Reference |
+| EN→KO Translation (`G=128`, `failnot-server`) | Linear `K=3` | 50.91 | 65.88 | 1.77× | 2.70 | **EXACT** |
+| EN→KO Translation (`G=128`, `failnot-server`) | Linear `K=5` | 59.00 | 76.29 | 2.05× | 3.26 | **EXACT** |
+| EN→KO Translation (`G=128`, `failnot-server`) | Linear `K=6` | 63.65 | 80.95 | 2.18× | 3.53 | **EXACT** |
+| EN→KO Translation (`G=128`, `failnot-server`) | **Linear `K=7`** | **64.22** | **84.24** | **2.27×** | **3.74** | **EXACT** |
+| EN→KO Translation (`G=128`, `failnot-server`) | Tree `B=8` (`--mtp-tree`) | 60.94 | 77.47 | 2.08× | 3.53 | **EXACT** |
 
-> **Verify Kernel A/B Note**: On `gemma4_31b_mtp_test` (`G=64`), `G4_31B_VERIFY_WMMA=1` (`q4_wmma_small_n_31b` for `B >= 4`) measured `36.54 tok/s` (`K=3`), `35.32 tok/s` (`K=5`), `37.81 tok/s` (`K=6`), and `37.24 tok/s` (`K=7`) vs `71.69 / 61.98 / 51.05 / 46.55 tok/s` for `G4_31B_VERIFY_WMMA=0` (`packed_pair<B>`) due to strided per-lane Q4 weight loads in the initial WMMA helper. Default remains `G4_31B_VERIFY_WMMA=0`.
+> **Linear vs Tree Selection**: Linear K-step GPU-chained Graph (`--no-mtp-tree`, default) wins on long-context (`15K`), EN→KO translation, and technical explanation, while confidence-adaptive Top-2 Tree drafting (`--mtp-tree`) wins decisively on structured C++20 code generation (`95.75` vs `87.12 tok/s`, `4.57` vs `3.88 tok/round`). Default verify precision stays lossless `two_pass` (`G4_31B_VERIFY_FAST=0`) with `G4_31B_VERIFY_FAST=1` opt-in for `+22–29%` higher decode speed.
 
-### B. Long-Context 31B (`14K`, `k_eq_v` FP16 & Q8_0, `failnot-server`, 5-Trial Median)
+### B. Long-Context 31B (`15K`, `k_eq_v` FP16 & Q8_0, `failnot-server`, 5-Trial Median)
 
-Measured on `failnot-server` (`B=1`, `C=16K`, `P=14,036` tokens, `G=64`, `--no-prefix-cache --greedy`, `--prefill-chunk 512`).
+Measured on `failnot-server` (`B=1`, `C=16K`, `P=15,034` tokens, `G=64`, `--no-prefix-cache --greedy`, `--prefill-chunk 512`, `--decode-graph --fast-attention`). Prior baseline (`Q4Blas31B` + legacy attention, `P=14,036`): `f16 skip0 B=1` prefill `309.6` / decode `27.94 tok/s`, best MTP `K=3` decode `53.64 tok/s`, `ULTRA_FAST` prefill `447.1–453.3 tok/s`.
 
-| Mode / KV Config | Warm Prefill (tok/s) | Warm Decode (tok/s) | Speedup | Acceptance (`α`) / Avg tok | Required VRAM | Parity |
+| Mode / KV Config | Warm Prefill (tok/s) | Warm Decode (tok/s) | Speedup (vs same-KV `B=1`) | Acceptance (`α`) / Avg tok | Required VRAM | Parity |
 |---|---:|---:|---:|---|---:|---|
-| `f16/f16` (`k_eq_v`), `skip0`, Target `B=1` | 309.6 | 27.94 | 1.00× | — | 18,511 MiB | Reference |
-| `f16/f16` (`k_eq_v`), `skip0`, MTP `K=3` | 308.2 | **53.64** | **1.92×** | `0.902` / `3.71` | 18,766 MiB | **EXACT** |
-| `f16/f16` (`k_eq_v`), `skip0`, MTP `K=6` | 307.9 | 44.08 | 1.58× | `0.708` / `5.25` | 18,766 MiB | **EXACT** |
-| `f16/f16` (`k_eq_v`), `G4_ULTRA_FAST=1`, MTP `K=3` | **447.1** | **53.66** | **1.92×** | `0.902` / `3.71` | 18,766 MiB | **EXACT** |
-| `q8_0/q8_0` (`k_eq_v`), `G4_ULTRA_FAST=1`, Target `B=1` | **453.3** | 27.76 | 1.00× | — | 17,824 MiB | Reference |
-| `q8_0/q8_0` (`k_eq_v`), `G4_ULTRA_FAST=1`, MTP `K=3` | 451.7 | **52.97** | **1.91×** | `0.902` / `3.71` | 18,080 MiB | **EXACT** |
+| `f16/f16` (`k_eq_v`), `skip0`, Target `B=1` | 418.4 | 34.56 | 1.00× | — / 1.00 | 18,511 MiB | Reference |
+| `f16/f16` (`k_eq_v`), `skip0`, Linear `K=7` (`two_pass`) | 420.5 | **75.35** | **2.18×** | `0.593` / `5.15` | 18,770 MiB | **EXACT** |
+| `f16/f16` (`k_eq_v`), `skip0`, Linear `K=7` (`G4_31B_VERIFY_FAST=1`) | 422.5 | **92.54** | **2.68×** | `0.593` / `5.15` | 18,770 MiB | **EXACT** |
+| `f16/f16` (`k_eq_v`), `skip0`, Tree `B=8` (`G4_31B_VERIFY_FAST=1`) | 419.5 | 79.79 | 2.31× | `0.495` / `4.47` | 18,770 MiB | **EXACT** |
+| `f16/f16` (`k_eq_v`), `G4_ULTRA_FAST=1`, Target `B=1` | **681.3** | 34.50 | 1.00× | — / 1.00 | 18,511 MiB | Reference |
+| `f16/f16` (`k_eq_v`), `G4_ULTRA_FAST=1`, Linear `K=7` (`fast_fp16`) | **686.0** | **92.18** | **2.67×** | `0.593` / `5.15` | 18,770 MiB | **EXACT** |
+| `q8_0/q8_0` (`k_eq_v`), `skip0`, Target `B=1` | 439.9 | 35.77 | 1.00× | — / 1.00 | 17,824 MiB | Reference |
+| `q8_0/q8_0` (`k_eq_v`), `skip0`, Linear `K=7` (`fast_fp16`) | 440.3 | **94.34** | **2.64×** | `0.593` / `5.15` | 18,083 MiB | **EXACT** |
+| `q8_0/q8_0` (`k_eq_v`), `G4_ULTRA_FAST=1`, Linear `K=7` (`fast_fp16`) | **707.7** | **93.69** | **2.62×** | `0.593` / `5.15` | 18,083 MiB | `NOT_RUN` *(no `q8_0 ULTRA_FAST B=1` ref row)* |
 
 > **Honest Hardware Prefill Roofline & Admission Scope**:
-> - **Prefill Roofline**: Gemma 4 31B Dense performs `61.39 GFLOPs/token` (`8.05×` 26B-A4B's `7.62 GFLOPs/token`). At RX 7900 XTX's theoretical `122.8 TFLOPS` FP16 WMMA silicon peak, the absolute zero-overhead physics ceiling is `2,000 tok/s` (realistic fused Q4→FP16 WMMA ceiling `~1,050–1,300 tok/s`). The current `Q4Blas31B` baseline dequantizes Q4 tiles to FP16 in VRAM before hipBLASLt GEMMs (`309.6 tok/s` lossless 2-pass `skip0`; `447.1–453.3 tok/s` 1-pass `G4_ULTRA_FAST=1` after one-shot hipBLASLt candidate discovery).
-> - **Long-Context Admission (`gemma4_31b_mtp_test`, inspected with `k_eq_v` + `252 MiB` MTP)**: `1×128K FP16` = `22.71 GiB` (fits 24 GiB RX 7900 XTX), `1×200K Q8_0` = `21.38 GiB` (fits 24 GiB RX 7900 XTX), `4×200K Q4_0` = `26.39 GiB` (fits 32 GiB R9700). Full live 128K/200K/4×200K end-to-end fill & decode on 31B is **`NOT_RUN`**; 26B-A4B multi-arch regression check (`failnot-server`, `P=13,134` FP16) verified `4,356.3 tok/s` (`skip0`) / `6,877.4 tok/s` (`G4_ULTRA_FAST=1`) prefill and `205.84 tok/s` decode (zero regression).
+> - **Prefill Roofline**: Gemma 4 31B Dense performs `61.39 GFLOPs/token` (`8.05×` 26B-A4B's `7.62 GFLOPs/token`). At RX 7900 XTX's theoretical `122.8 TFLOPS` FP16 WMMA silicon peak, the absolute zero-overhead physics ceiling is `2,000 tok/s`. Fused register-dequant `q4_prefill_gemm_31b` + `q4_prefill_gate_up_gelu_31b` raised `15K` end-to-end prefill from `309.6 → 418.4–440.3 tok/s` (`skip0`, `+35–42%`) and `447.1 → 686.0–707.7 tok/s` (`G4_ULTRA_FAST=1`, `+53–56%`), while long-context decode jumped from `27.94 → 34.56–35.77 tok/s` (`B=1`) and `53.64 → 75.35` (`two_pass`) / **`92.54–94.34 tok/s`** (`G4_31B_VERIFY_FAST=1`).
+> - **Long-Context Admission (`gemma4_31b_mtp_test`, inspected with `k_eq_v` + `252 MiB` MTP)**: `1×128K FP16` = `22.71 GiB` (fits 24 GiB RX 7900 XTX), `1×200K Q8_0` = `21.38 GiB` (fits 24 GiB RX 7900 XTX), `4×200K Q4_0` = `26.39 GiB` (fits 32 GiB R9700). Full live 128K/200K/4×200K end-to-end fill & decode on 31B is **`NOT_RUN`**; 26B-A4B regression spot-check (`failnot-server`, `P=15,728` FP16, `14,744 MiB`) verified `3,971.2 tok/s` (`skip0`) / `6,024.9 tok/s` (`G4_ULTRA_FAST=1`) prefill and `189.45 / 182.64 tok/s` decode (zero edits to any 26B kernel or math).

@@ -833,11 +833,14 @@ void embed_concat_31b_kernel(const unsigned char* __restrict__ embd_q4,
                              const float* __restrict__ d_h,
                              float* __restrict__ out_xh,
                              int vocab, int cols, float scale) {
+    const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const uint32_t tok = d_tok[0];
+    const uint32_t tok = d_tok[b];
     const bool valid = (tok < uint32_t(vocab));
     const int blocks = cols >> 5;
     const unsigned char* row_ptr = valid ? (embd_q4 + size_t(tok) * size_t(blocks) * 18) : nullptr;
+    const float* h_row = d_h + size_t(b) * size_t(cols);
+    float* xh_row = out_xh + size_t(b) * size_t(cols) * 2;
 
     for (int c = tid; c < cols; c += 256) {
         if (valid) {
@@ -847,11 +850,287 @@ void embed_concat_31b_kernel(const unsigned char* __restrict__ embd_q4,
             const float d = load_q4_scale(bp);
             const uint8_t packed = bp[2 + (rem & 15)];
             const int q = ((rem < 16) ? int(packed & 0xFu) : int(packed >> 4)) - 8;
-            out_xh[c] = (d * float(q)) * scale;
+            xh_row[c] = (d * float(q)) * scale;
         } else {
-            out_xh[c] = NAN;
+            xh_row[c] = NAN;
         }
-        out_xh[cols + c] = d_h[c];
+        xh_row[cols + c] = h_row[c];
+    }
+}
+
+__global__ __launch_bounds__(1)
+void mtp_chain_draft_token_kernel(const int32_t* __restrict__ d_argmax_id,
+                                  uint32_t* __restrict__ d_tok,
+                                  int32_t* __restrict__ d_draft_chain,
+                                  uint32_t* __restrict__ d_bad,
+                                  int step_idx, int vocab) {
+    const int32_t id = d_argmax_id[0];
+    if (id < 0 || id >= vocab) {
+        d_draft_chain[step_idx] = -1;
+        *d_bad = 1u;
+        d_tok[0] = 0u;
+    } else {
+        d_draft_chain[step_idx] = id;
+        d_tok[0] = static_cast<uint32_t>(id);
+    }
+}
+
+struct Top2Partial31B {
+    float v0;
+    int32_t i0;
+    float v1;
+    int32_t i1;
+    float sum_exp;
+    uint32_t bad;
+};
+
+__device__ __forceinline__ bool top2_better(float va, int32_t ia, float vb, int32_t ib) {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ void top2_insert(float& v0, int32_t& i0,
+                                            float& v1, int32_t& i1,
+                                            float v, int32_t id) {
+    if (id < 0) return;
+    if (id == i0 || id == i1) return;
+    if (top2_better(v, id, v0, i0)) {
+        v1 = v0;
+        i1 = i0;
+        v0 = v;
+        i0 = id;
+    } else if (top2_better(v, id, v1, i1)) {
+        v1 = v;
+        i1 = id;
+    }
+}
+
+__device__ __forceinline__ void top2_merge(float& v0, int32_t& i0,
+                                           float& v1, int32_t& i1,
+                                           float& se, uint32_t& bad,
+                                           float ov0, int32_t oi0,
+                                           float ov1, int32_t oi1,
+                                           float ose, uint32_t obad) {
+    bad |= obad;
+    if (oi0 < 0) return;
+    if (i0 < 0) {
+        v0 = ov0;
+        i0 = oi0;
+        v1 = ov1;
+        i1 = oi1;
+        se = ose;
+        return;
+    }
+    const bool other_wins = top2_better(ov0, oi0, v0, i0);
+    if (other_wins) {
+        const float diff = v0 - ov0;
+        se = (diff > -24.0f ? se * __expf(diff) : 0.0f) + ose;
+    } else {
+        const float diff = ov0 - v0;
+        if (diff > -24.0f) {
+            se += ose * __expf(diff);
+        }
+    }
+    top2_insert(v0, i0, v1, i1, ov0, oi0);
+    top2_insert(v0, i0, v1, i1, ov1, oi1);
+}
+
+__global__ __launch_bounds__(256)
+void top2_softmax_stage1_kernel(const float* __restrict__ logits, int vocab,
+                                Top2Partial31B* __restrict__ partials) {
+    const int chunk = blockIdx.x;
+    const int b = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float* row = logits + size_t(b) * vocab;
+
+    float v0 = -INFINITY;
+    int32_t i0 = -1;
+    float v1 = -INFINITY;
+    int32_t i1 = -1;
+    float se = 0.0f;
+    uint32_t bad = 0u;
+
+    const int stride = gridDim.x * 256;
+    for (int i = chunk * 256 + tid; i < vocab; i += stride) {
+        const float val = row[i];
+        if (!__builtin_isfinite(val)) {
+            bad = 1u;
+            continue;
+        }
+        if (i0 < 0) {
+            v0 = val;
+            i0 = i;
+            se = 1.0f;
+        } else if (top2_better(val, i, v0, i0)) {
+            const float diff = v0 - val;
+            se = (diff > -24.0f ? se * __expf(diff) : 0.0f) + 1.0f;
+            v1 = v0;
+            i1 = i0;
+            v0 = val;
+            i0 = i;
+        } else {
+            const float diff = val - v0;
+            if (diff > -24.0f) {
+                se += __expf(diff);
+            }
+            if (top2_better(val, i, v1, i1)) {
+                v1 = val;
+                i1 = i;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov0 = __shfl_xor(v0, off, 32);
+        const int32_t oi0 = __shfl_xor(i0, off, 32);
+        const float ov1 = __shfl_xor(v1, off, 32);
+        const int32_t oi1 = __shfl_xor(i1, off, 32);
+        const float ose = __shfl_xor(se, off, 32);
+        const uint32_t obad = __shfl_xor(bad, off, 32);
+        top2_merge(v0, i0, v1, i1, se, bad, ov0, oi0, ov1, oi1, ose, obad);
+    }
+
+    __shared__ Top2Partial31B s_w[8];
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    if (lane == 0) {
+        s_w[wave] = Top2Partial31B{v0, i0, v1, i1, se, bad};
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        if (lane < 8) {
+            const Top2Partial31B p = s_w[lane];
+            v0 = p.v0; i0 = p.i0; v1 = p.v1; i1 = p.i1; se = p.sum_exp; bad = p.bad;
+        } else {
+            v0 = -INFINITY; i0 = -1; v1 = -INFINITY; i1 = -1; se = 0.0f; bad = 0u;
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov0 = __shfl_xor(v0, off, 32);
+            const int32_t oi0 = __shfl_xor(i0, off, 32);
+            const float ov1 = __shfl_xor(v1, off, 32);
+            const int32_t oi1 = __shfl_xor(i1, off, 32);
+            const float ose = __shfl_xor(se, off, 32);
+            const uint32_t obad = __shfl_xor(bad, off, 32);
+            top2_merge(v0, i0, v1, i1, se, bad, ov0, oi0, ov1, oi1, ose, obad);
+        }
+        if (lane == 0) {
+            partials[size_t(b) * gridDim.x + chunk] = Top2Partial31B{v0, i0, v1, i1, se, bad};
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void top2_softmax_stage2_kernel(const Top2Partial31B* __restrict__ partials, int chunks,
+                                Top2Prob31B* __restrict__ out) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    float v0 = -INFINITY;
+    int32_t i0 = -1;
+    float v1 = -INFINITY;
+    int32_t i1 = -1;
+    float se = 0.0f;
+    uint32_t bad = 0u;
+
+    if (tid < chunks) {
+        const Top2Partial31B p = partials[size_t(b) * chunks + tid];
+        v0 = p.v0; i0 = p.i0; v1 = p.v1; i1 = p.i1; se = p.sum_exp; bad = p.bad;
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov0 = __shfl_xor(v0, off, 32);
+        const int32_t oi0 = __shfl_xor(i0, off, 32);
+        const float ov1 = __shfl_xor(v1, off, 32);
+        const int32_t oi1 = __shfl_xor(i1, off, 32);
+        const float ose = __shfl_xor(se, off, 32);
+        const uint32_t obad = __shfl_xor(bad, off, 32);
+        top2_merge(v0, i0, v1, i1, se, bad, ov0, oi0, ov1, oi1, ose, obad);
+    }
+
+    __shared__ Top2Partial31B s_w[8];
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    if (lane == 0) {
+        s_w[wave] = Top2Partial31B{v0, i0, v1, i1, se, bad};
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        if (lane < 8) {
+            const Top2Partial31B p = s_w[lane];
+            v0 = p.v0; i0 = p.i0; v1 = p.v1; i1 = p.i1; se = p.sum_exp; bad = p.bad;
+        } else {
+            v0 = -INFINITY; i0 = -1; v1 = -INFINITY; i1 = -1; se = 0.0f; bad = 0u;
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov0 = __shfl_xor(v0, off, 32);
+            const int32_t oi0 = __shfl_xor(i0, off, 32);
+            const float ov1 = __shfl_xor(v1, off, 32);
+            const int32_t oi1 = __shfl_xor(i1, off, 32);
+            const float ose = __shfl_xor(se, off, 32);
+            const uint32_t obad = __shfl_xor(bad, off, 32);
+            top2_merge(v0, i0, v1, i1, se, bad, ov0, oi0, ov1, oi1, ose, obad);
+        }
+        if (lane == 0) {
+            Top2Prob31B res{};
+            if (bad || i0 < 0) {
+                res.id0 = -1;
+                res.prob0 = NAN;
+                res.id1 = -1;
+                res.prob1 = NAN;
+                res.bad = 1u;
+            } else {
+                const bool ok_se = (se > 0.0f && __builtin_isfinite(se));
+                res.id0 = i0;
+                res.prob0 = ok_se ? (1.0f / se) : 0.0f;
+                res.id1 = i1;
+                if (i1 >= 0 && ok_se) {
+                    const float diff = v1 - v0;
+                    res.prob1 = (diff > -24.0f) ? (__expf(diff) / se) : 0.0f;
+                } else {
+                    res.prob1 = 0.0f;
+                }
+                res.bad = 0u;
+            }
+            out[b] = res;
+        }
+    }
+}
+
+struct KvCompactMoves7 {
+    int count;
+    KvCompactMove31B m[7];
+};
+
+__global__ __launch_bounds__(256)
+void compact_kv_slots_31b_kernel(void* const* __restrict__ d_buf_ptrs,
+                                 size_t token_bytes,
+                                 KvCompactMoves7 moves) {
+    unsigned char* buf = static_cast<unsigned char*>(d_buf_ptrs[blockIdx.x]);
+    if (!buf) return;
+    const int tid = threadIdx.x;
+    for (int i = 0; i < moves.count; ++i) {
+        const unsigned char* src = buf + size_t(moves.m[i].src_slot) * token_bytes;
+        unsigned char* dst = buf + size_t(moves.m[i].dst_slot) * token_bytes;
+        if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst) | token_bytes) & 15u) == 0u) {
+            const size_t n16 = token_bytes >> 4;
+            const auto* s16 = reinterpret_cast<const uint4*>(src);
+            auto* d16 = reinterpret_cast<uint4*>(dst);
+            for (size_t j = tid; j < n16; j += 256) {
+                d16[j] = s16[j];
+            }
+        } else {
+            for (size_t j = tid; j < token_bytes; j += 256) {
+                dst[j] = src[j];
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -1356,10 +1635,69 @@ void embed_lookup_scaled_31b(const void* target_embd_q4, const uint32_t* d_token
 void embed_concat_31b(const void* target_embd_q4, const uint32_t* d_tok,
                       const float* d_h, float* out_xh, float scale,
                       hipStream_t stream) {
-    require(target_embd_q4 && d_tok && d_h && out_xh, "embed_concat_31b: null pointer");
-    hipLaunchKernelGGL(embed_concat_31b_kernel, dim3(1), dim3(256), 0, stream,
-                       static_cast<const unsigned char*>(target_embd_q4), d_tok, d_h, out_xh,
+    embed_concat_batch_31b(target_embd_q4, d_tok, d_h, out_xh, 1, scale, stream);
+}
+
+void embed_concat_batch_31b(const void* target_embd_q4, const uint32_t* d_tokens,
+                            const float* d_h, float* out_xh, int batch, float scale,
+                            hipStream_t stream) {
+    require(target_embd_q4 && d_tokens && d_h && out_xh, "embed_concat_batch_31b: null pointer");
+    require(batch >= 1 && batch <= kGemma4_31B_MaxBatch, "embed_concat_batch_31b: invalid batch");
+    hipLaunchKernelGGL(embed_concat_31b_kernel, dim3(static_cast<unsigned>(batch)), dim3(256), 0, stream,
+                       static_cast<const unsigned char*>(target_embd_q4), d_tokens, d_h, out_xh,
                        kGemma4_31B_Vocab, kGemma4_31B_Hidden, scale);
+    check_hip(hipGetLastError());
+}
+
+void mtp_chain_draft_token_31b(const int32_t* d_argmax_id, uint32_t* d_tok,
+                               int32_t* d_draft_chain, uint32_t* d_bad,
+                               int step_idx, int vocab, hipStream_t stream) {
+    require(d_argmax_id && d_tok && d_draft_chain && d_bad, "mtp_chain_draft_token_31b: null pointer");
+    require(step_idx >= 0 && step_idx < kGemma4_31B_MaxBatch && vocab >= 1,
+            "mtp_chain_draft_token_31b: invalid args");
+    hipLaunchKernelGGL(mtp_chain_draft_token_kernel, dim3(1), dim3(1), 0, stream,
+                       d_argmax_id, d_tok, d_draft_chain, d_bad, step_idx, vocab);
+    check_hip(hipGetLastError());
+}
+
+size_t top2_softmax_batch_31b_workspace_bytes(int vocab, int batch) {
+    require(vocab >= 1 && vocab <= kGemma4_31B_Vocab, "top2_softmax_batch_31b: invalid vocab");
+    require(batch >= 1 && batch <= kGemma4_31B_MaxBatch, "top2_softmax_batch_31b: invalid batch");
+    const int chunks = std::min(kArgmaxChunks, (vocab + 255) / 256);
+    return size_t(batch) * size_t(chunks) * sizeof(Top2Partial31B);
+}
+
+void top2_softmax_batch_31b(const float* logits, int vocab, int batch,
+                            Top2Prob31B* out, void* workspace, size_t workspace_bytes,
+                            hipStream_t stream) {
+    require(logits && out && workspace, "top2_softmax_batch_31b: null pointer");
+    require(vocab >= 1 && vocab <= kGemma4_31B_Vocab, "top2_softmax_batch_31b: invalid vocab");
+    require(batch >= 1 && batch <= kGemma4_31B_MaxBatch, "top2_softmax_batch_31b: invalid batch");
+    const size_t need = top2_softmax_batch_31b_workspace_bytes(vocab, batch);
+    require(workspace_bytes >= need, "top2_softmax_batch_31b: workspace too small");
+
+    const int chunks = std::min(kArgmaxChunks, (vocab + 255) / 256);
+    auto* partials = static_cast<Top2Partial31B*>(workspace);
+    hipLaunchKernelGGL(top2_softmax_stage1_kernel,
+                       dim3(static_cast<unsigned>(chunks), static_cast<unsigned>(batch)),
+                       dim3(256), 0, stream, logits, vocab, partials);
+    hipLaunchKernelGGL(top2_softmax_stage2_kernel,
+                       dim3(static_cast<unsigned>(batch)),
+                       dim3(256), 0, stream, partials, chunks, out);
+    check_hip(hipGetLastError());
+}
+
+void compact_kv_slots_31b(void* const* d_buf_ptrs, int num_bufs, size_t token_bytes,
+                          const KvCompactMove31B* moves, int num_moves,
+                          hipStream_t stream) {
+    if (num_moves == 0 || num_bufs == 0 || token_bytes == 0) return;
+    require(d_buf_ptrs && moves, "compact_kv_slots_31b: null pointer");
+    require(num_bufs > 0 && num_moves >= 1 && num_moves <= 7, "compact_kv_slots_31b: invalid counts");
+    KvCompactMoves7 packed{};
+    packed.count = num_moves;
+    for (int i = 0; i < num_moves; ++i) packed.m[i] = moves[i];
+    hipLaunchKernelGGL(compact_kv_slots_31b_kernel, dim3(static_cast<unsigned>(num_bufs)),
+                       dim3(256), 0, stream, d_buf_ptrs, token_bytes, packed);
     check_hip(hipGetLastError());
 }
 

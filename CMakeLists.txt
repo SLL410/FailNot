@@ -185,6 +185,7 @@ if(G4_ENABLE_HIP)
     list(APPEND G4_MODEL_SOURCES
       src/models/gemma4_31b/gemma4_31b_kernels.hip
       src/models/gemma4_31b/gemma4_31b_attn.hip
+      src/models/gemma4_31b/gemma4_31b_wmma.hip
       src/models/gemma4_31b/gemma4_31b_blas.cpp
       src/models/gemma4_31b/gemma4_31b_model.cpp
       src/models/gemma4_31b/gemma4_31b_mtp.cpp)
@@ -352,6 +353,9 @@ if(G4_ENABLE_HIP)
       add_executable(gemma4_31b_kernels_test tests/gemma4_31b_kernels_test.hip)
       target_link_libraries(gemma4_31b_kernels_test PRIVATE g4_model)
       add_test(NAME gemma4_31b_kernels COMMAND gemma4_31b_kernels_test)
+      add_executable(gemma4_31b_wmma_test tests/gemma4_31b_wmma_test.hip)
+      target_link_libraries(gemma4_31b_wmma_test PRIVATE g4_model)
+      add_test(NAME gemma4_31b_wmma COMMAND gemma4_31b_wmma_test)
       add_executable(gemma4_31b_mtp_test tests/gemma4_31b_mtp_test.cpp)
       target_link_libraries(gemma4_31b_mtp_test PRIVATE g4_model g4_tokenizer)
       add_test(NAME gemma4_31b_mtp COMMAND gemma4_31b_mtp_test)

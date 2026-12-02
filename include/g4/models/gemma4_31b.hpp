@@ -5,6 +5,7 @@
 #include "g4/model.hpp"
 #include "g4/model_engine.hpp"
 #include <hip/hip_runtime.h>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -62,7 +63,19 @@ struct KvLayerView31B {
     double rope_base = 10000.0;          // 10000.0 (layer 58) or 1000000.0 (layer 59)
 };
 
-// Output view of Gemma4_31B_MtpHost::step_verify().
+// Descriptor for single-session speculative tree verification (1 <= count <= 8 nodes).
+// Node 0 is always the root token at depth 0 (positions[0] == pos0, attention_mask[0] == 1).
+// Node i writes its KV to logical slot (pos0 + i) using RoPE position positions[i] == pos0 + depth[i],
+// and attends to prefix [0 .. pos0) plus tree slot j iff ((attention_mask[i] >> j) & 1u) != 0.
+struct TreeVerifyBatch31B {
+    static constexpr uint32_t kMaxNodes = 8;
+    uint32_t count = 0;
+    std::array<uint32_t, kMaxNodes> tokens{};
+    std::array<uint32_t, kMaxNodes> positions{};
+    std::array<uint8_t, kMaxNodes> attention_mask{};
+};
+
+// Output view of Gemma4_31B_MtpHost::step_verify() / step_verify_tree().
 // Device buffers remain valid on execution_stream() until the next engine forward/reset call.
 struct VerifyResult31B {
     const float* d_logits = nullptr; // device FP32 [batch, 262144] raw target logits (before softcap/penalties)
@@ -112,6 +125,19 @@ public:
     // Single-session causal target verification on tokens[0..B-1] (1 <= B <= 8) at
     // [pos0 .. pos0 + B - 1], advancing KV to pos0 + B. Does NOT mutate recent_tokens.
     virtual VerifyResult31B step_verify(uint32_t session, std::span<const uint32_t> tokens) = 0;
+
+    // Single-session speculative tree verification on batch.count (1..8) nodes.
+    // Writes node i to KV logical slot (pos0 + i) with RoPE position batch.positions[i],
+    // advancing KV to pos0 + batch.count. Does NOT mutate recent_tokens.
+    virtual VerifyResult31B step_verify_tree(uint32_t session, const TreeVerifyBatch31B& batch) = 0;
+
+    // O(1) KV compaction after step_verify_tree: moves accepted tree slots
+    // (pos0 + accepted_node_indices[k]) -> (pos0 + k) in ascending order across all
+    // 50 local SWA and 10 global layers (ring/linear/paged, all KV formats), then
+    // rewinds session KV to pos0 + accepted_node_indices.size().
+    virtual void compact_tree_kv(uint32_t session,
+                                 uint32_t pos0,
+                                 std::span<const uint32_t> accepted_node_indices) = 0;
 
     // O(1) KV position rewind after step_verify (frees excess paged global KV pages beyond
     // kv_pages_for_tokens(new_pos); preserves local ring overwrite watermark safely).

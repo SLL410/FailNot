@@ -125,6 +125,49 @@ void embed_concat_31b(const void* target_embd_q4, const uint32_t* d_tok,
                       const float* d_h, float* out_xh, float scale,
                       hipStream_t stream = nullptr);
 
+// Batched MTP input preparation (batch = 1..8, for depth-parallel tree drafting):
+//   out_xh[b, 0..5375]     = target_embd_q4[d_tokens[b]] * scale
+//   out_xh[b, 5376..10751] = d_h[b, 0..5375]
+// HIP-Graph capture safe.
+void embed_concat_batch_31b(const void* target_embd_q4, const uint32_t* d_tokens,
+                            const float* d_h, float* out_xh, int batch, float scale,
+                            hipStream_t stream = nullptr);
+
+// Single-thread GPU draft chaining helper for All-in-One K-Step MTP HIP Graph:
+//   Reads *d_argmax_id; if valid in [0, vocab), writes d_draft_chain[step_idx] = id and
+//   *d_tok = uint32_t(id); otherwise sets *d_bad = 1, d_draft_chain[step_idx] = -1, *d_tok = 0.
+// HIP-Graph capture safe.
+void mtp_chain_draft_token_31b(const int32_t* d_argmax_id, uint32_t* d_tok,
+                               int32_t* d_draft_chain, uint32_t* d_bad,
+                               int step_idx, int vocab,
+                               hipStream_t stream = nullptr);
+
+// Checked batched Top-2 + exact softmax probabilities (online LSE, no softcap; vocab 1..262144, batch 1..8).
+// Rejects any non-finite logit (sets bad = 1, id0 = id1 = -1, prob0 = prob1 = NaN).
+struct alignas(16) Top2Prob31B {
+    int32_t id0 = -1;
+    float prob0 = 0.0f;
+    int32_t id1 = -1;
+    float prob1 = 0.0f;
+    uint32_t bad = 0u;
+    uint32_t pad[3] = {0u, 0u, 0u};
+};
+size_t top2_softmax_batch_31b_workspace_bytes(int vocab, int batch = 1);
+void top2_softmax_batch_31b(const float* logits, int vocab, int batch,
+                            Top2Prob31B* out, void* workspace, size_t workspace_bytes,
+                            hipStream_t stream = nullptr);
+
+// Race-free O(1) KV slot compaction for speculative tree verification.
+// Copies moves[0..num_moves-1] (src_slot -> dst_slot) sequentially per buffer inside
+// one CTA per buffer across d_buf_ptrs[0..num_bufs-1]. Supports num_moves in 0..7.
+struct KvCompactMove31B {
+    uint32_t src_slot = 0;
+    uint32_t dst_slot = 0;
+};
+void compact_kv_slots_31b(void* const* d_buf_ptrs, int num_bufs, size_t token_bytes,
+                          const KvCompactMove31B* moves, int num_moves,
+                          hipStream_t stream = nullptr);
+
 // Elementwise tanh-GeGLU for prefill FFN: out[i] = gelu_tanh(gate[i]) * up[i].
 // gate == out or up == out is permitted.
 void gelu_gate_31b(const float* gate, const float* up, float* out, size_t n,

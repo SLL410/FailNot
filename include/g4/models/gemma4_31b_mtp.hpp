@@ -128,6 +128,28 @@ VerifyDecision31B mtp_verify_logits_cpu(std::span<const float> target_raw_logits
                                         uint64_t& rng_state,
                                         float target_softcap = kMtp31B_TargetSoftcap);
 
+// Outcome of verifying a speculative tree (1..8 nodes) against target logit rows.
+struct TreeVerifyDecision31B {
+    std::vector<uint32_t> emitted;         // 1 .. max_remaining verified output tokens [e_0 .. e_{m-1}].
+    std::vector<uint32_t> accepted_nodes;  // Strictly increasing tree node indices kept in KV (starts with 0, size == emitted.size()).
+    std::vector<uint32_t> committed_tokens;// Tokens corresponding to accepted_nodes (for recent_tokens penalty history).
+    uint32_t accepted_drafts = 0;          // Number of drafted tree nodes accepted.
+    uint32_t h_row_index = 0;              // Tree node index into h_verify[0..B-1] for next pending_h.
+    bool stopped_eos = false;              // True iff emitted.back() satisfies is_stop.
+};
+
+// Pure CPU greedy (with optional repeat/presence/frequency penalties) speculative tree verification.
+// `tree_parent[0]` must be -1; for i >= 1, `0 <= tree_parent[i] < i`.
+TreeVerifyDecision31B mtp_verify_tree_greedy_cpu(std::span<const float> target_raw_logits,
+                                                 uint32_t vocab,
+                                                 std::span<const uint32_t> tree_tokens,
+                                                 std::span<const int32_t> tree_parent,
+                                                 const SamplingOptions& sampling,
+                                                 std::span<const uint32_t> initial_recent_tokens,
+                                                 const std::function<bool(uint32_t)>& is_stop,
+                                                 uint32_t max_remaining,
+                                                 float target_softcap = kMtp31B_TargetSoftcap);
+
 // ============================================================================
 // Gemma 4 31B Dedicated MTP Assistant Engine
 // ============================================================================
