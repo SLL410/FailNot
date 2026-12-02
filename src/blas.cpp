@@ -815,10 +815,10 @@ void Q4Blas::enqueue_half(const void* w, const float* x, float* y, size_t N, siz
             w_half, hi_half, lo_half, y + first, K, lt_scratch, blas_bytes, stream);
     }
 }
-bool Q4Blas::try_enqueue_half_1024(const void* w, const float* x, float* y, size_t M, size_t K,
-                                   uint32_t* status, hipStream_t stream) {
+bool Q4Blas::try_enqueue_half_batch(const void* w, const float* x, float* y, size_t N, size_t M, size_t K,
+                                    uint32_t* status, hipStream_t stream) {
     constexpr size_t tokens = 512;
-    if (!lt_ || !lt_->handle || target_rows_ != 4096 ||
+    if (!lt_ || !lt_->handle || target_rows_ != 4096 || N < 128 || N > 1280 ||
         !M || M > 262144 || !K || K > 8192 || (K % 32) != 0)
         return false;
     ensure_dense_algo(stream);
@@ -827,13 +827,16 @@ bool Q4Blas::try_enqueue_half_1024(const void* w, const float* x, float* y, size
 
     constexpr size_t full_tile_blas_bytes = LtState::full_tile_blas_bytes;
     const size_t weight_bytes = product(product(M, K), sizeof(uint16_t));
-    const size_t single_hi_bytes = product(product(2 * tokens, K), sizeof(uint16_t));
+    const size_t single_hi_bytes = product(product(N, K), sizeof(uint16_t));
     const size_t single_in_bytes = lt_->skip_lo_ ? single_hi_bytes : product(2, single_hi_bytes);
-    const bool single_shot = lt_->fast_1024_ &&
+    const bool single_shot = (lt_->fast_1024_ || N <= tokens) &&
         single_in_bytes <= workspace_bytes - full_tile_blas_bytes &&
         weight_bytes <= workspace_bytes - full_tile_blas_bytes - single_in_bytes;
-    const size_t call_n = single_shot ? 2 * tokens : tokens;
-    const size_t input_bytes = single_shot ? single_in_bytes : product(product(2 * tokens, K), sizeof(uint16_t));
+    const size_t call_n = single_shot ? N : tokens;
+    const size_t sub_hi_bytes = product(product(call_n, K), sizeof(uint16_t));
+    const size_t input_bytes = single_shot
+        ? single_in_bytes
+        : (lt_->skip_lo_ ? sub_hi_bytes : product(2, sub_hi_bytes));
     if (input_bytes > workspace_bytes - full_tile_blas_bytes ||
         weight_bytes > workspace_bytes - full_tile_blas_bytes - input_bytes)
         return false;
@@ -842,39 +845,57 @@ bool Q4Blas::try_enqueue_half_1024(const void* w, const float* x, float* y, size
 
     const size_t main_k = lt_->k_slice_step(K);
     const size_t tail_k = K > main_k ? K % main_k : 0;
-    auto fetch = [&](size_t k_len) {
-        if (auto* p = lt_->dense_plan(int(M), int(call_n), int(k_len), int(K), lt_bytes)) return p;
-        return lt_->cached_plan(int(M), int(call_n), int(k_len), int(K), int(M));
+    auto fetch_n = [&](size_t n_rows, size_t k_len) {
+        if (auto* p = lt_->dense_plan(int(M), int(n_rows), int(k_len), int(K), lt_bytes)) return p;
+        return lt_->cached_plan(int(M), int(n_rows), int(k_len), int(K), int(M));
     };
-    auto* main_plan = fetch(main_k);
-    auto* tail_plan = tail_k ? fetch(tail_k) : main_plan;
-    auto* lo_plan = (lt_->skip_lo_ || K <= main_k) ? main_plan : fetch(K);
+    auto* main_plan = fetch_n(call_n, main_k);
+    auto* tail_plan = tail_k ? fetch_n(call_n, tail_k) : main_plan;
+    auto* lo_plan = (lt_->skip_lo_ || K <= main_k) ? main_plan : fetch_n(call_n, K);
     if (!main_plan || !tail_plan || !lo_plan ||
         main_plan->workspace > lt_bytes || tail_plan->workspace > lt_bytes || lo_plan->workspace > lt_bytes)
         return false;
 
+    const size_t rem_n = single_shot ? 0 : (N % call_n);
+    auto* rem_main = main_plan;
+    auto* rem_tail = tail_plan;
+    auto* rem_lo = lo_plan;
+    if (rem_n > 0) {
+        rem_main = fetch_n(rem_n, main_k);
+        rem_tail = tail_k ? fetch_n(rem_n, tail_k) : rem_main;
+        rem_lo = (lt_->skip_lo_ || K <= main_k) ? rem_main : fetch_n(rem_n, K);
+        if (!rem_main || !rem_tail || !rem_lo ||
+            rem_main->workspace > lt_bytes || rem_tail->workspace > lt_bytes || rem_lo->workspace > lt_bytes)
+            return false;
+    }
+
     if (!w || !x || !y || !status || uintptr_t(y) % alignof(float) ||
         uintptr_t(x) % alignof(float) || uintptr_t(status) % alignof(uint32_t))
-        throw std::invalid_argument("Q4Blas invalid 1024-token pointers");
+        throw std::invalid_argument("Q4Blas invalid batched pointers");
     const size_t wb = product(product(M, K / 32), 18);
-    const size_t xb = product(product(2 * tokens, K), sizeof(float));
-    const size_t yb = product(product(2 * tokens, M), sizeof(float));
+    const size_t xb = product(product(N, K), sizeof(float));
+    const size_t yb = product(product(N, M), sizeof(float));
     (void)end(w, wb); (void)end(x, xb); (void)end(y, yb); (void)end(status, sizeof(uint32_t));
     if (overlaps(w, wb, x, xb) || overlaps(w, wb, y, yb) || overlaps(x, xb, y, yb) ||
         overlaps(status, 4, w, wb) || overlaps(status, 4, x, xb) || overlaps(status, 4, y, yb))
-        throw std::invalid_argument("Q4Blas overlapping 1024-token buffers");
+        throw std::invalid_argument("Q4Blas overlapping batched buffers");
 
     bind_half_stream(stream);
     auto* base = static_cast<unsigned char*>(scratch_);
-    auto* lo = base + (single_shot ? single_hi_bytes : input_bytes / 2);
+    auto* lo = base + (single_shot ? single_hi_bytes : sub_hi_bytes);
     auto* weights = base + input_bytes;
     auto* lt_scratch = base + workspace_bytes - lt_bytes;
     dequant_q4_half_pairs(w, weights, M * K, status, stream, lt_->fast_1024_);
-    for (size_t t = 0; t < 2 * tokens; t += call_n) {
+    for (size_t t = 0; t < N; t += call_n) {
+        const size_t cur_n = std::min(call_n, N - t);
+        const bool is_rem = (cur_n != call_n);
         auto* out = y + t * M;
-        if (lt_->skip_lo_) cast_blas_input_half(x + t * K, base, call_n * K, status, stream);
-        else split_blas_input(x + t * K, base, lo, call_n * K, status, stream);
-        lt_->run_split_k_hi_and_lo(*main_plan, *tail_plan, *lo_plan,
+        if (lt_->skip_lo_) cast_blas_input_half(x + t * K, base, cur_n * K, status, stream);
+        else split_blas_input(x + t * K, base, lo, cur_n * K, status, stream);
+        lt_->run_split_k_hi_and_lo(
+            is_rem ? *rem_main : *main_plan,
+            is_rem ? *rem_tail : *tail_plan,
+            is_rem ? *rem_lo : *lo_plan,
             reinterpret_cast<const uint16_t*>(weights),
             reinterpret_cast<const uint16_t*>(base),
             reinterpret_cast<const uint16_t*>(lo),
@@ -882,11 +903,16 @@ bool Q4Blas::try_enqueue_half_1024(const void* w, const float* x, float* y, size
     }
     return true;
 }
+bool Q4Blas::try_enqueue_half_1024(const void* w, const float* x, float* y, size_t M, size_t K,
+                                   uint32_t* status, hipStream_t stream) {
+    return try_enqueue_half_batch(w, x, y, 1024, M, K, status, stream);
+}
 bool Q4Blas::try_enqueue_half_pair(const void* first, const void* second, const float* x, float* y,
                                    size_t output_stride, size_t N, size_t M, size_t K,
                                    uint32_t* status, hipStream_t stream) {
     constexpr size_t tokens = 512;
-    if (!lt_ || !lt_->handle || target_rows_ != 4096 || N < 128 || (N > tokens && N != 2 * tokens) ||
+    if (!lt_ || !lt_->handle || target_rows_ != 4096 || N < 128 ||
+        (lt_->fast_1024_ ? (N > 1280) : (N > tokens && N != 2 * tokens)) ||
         !M || M > 262144 || !K || K > 8192 || (K % 32) != 0)
         return false;
     ensure_dense_algo(stream);
@@ -919,7 +945,7 @@ bool Q4Blas::try_enqueue_half_pair(const void* first, const void* second, const 
     if (!first || !second || !x || !y || !status || uintptr_t(y) % alignof(float) ||
         uintptr_t(x) % alignof(float) || uintptr_t(status) % alignof(uint32_t))
         throw std::invalid_argument("Q4Blas invalid pair pointers");
-    if (output_stride < N * M || output_stride > 2 * tokens * M)
+    if (output_stride < N * M || output_stride > 1280 * M)
         throw std::invalid_argument("Q4Blas invalid pair output stride");
     const size_t wb = product(product(M, K / 32), 18);
     const size_t xb = product(product(N, K), sizeof(float));

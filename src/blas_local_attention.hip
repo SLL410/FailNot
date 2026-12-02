@@ -35,6 +35,44 @@ void require(bool ok) {
 uint32_t first_token(const PrefillAttention& a) {
     return a.start_position >= W ? a.start_position - (W - 1) : 0;
 }
+struct BidirMaskTable {
+    int count = 0;
+    uint32_t begin[kMaxBidirSpans]{};
+    uint32_t end[kMaxBidirSpans]{};
+};
+__device__ __forceinline__ uint64_t bidir_query_end(const BidirMaskTable& bm, uint64_t q_pos) {
+    uint64_t end = q_pos + 1;
+    #pragma unroll
+    for (int i = 0; i < kMaxBidirSpans; ++i) {
+        if (i >= bm.count) break;
+        if (q_pos >= uint64_t(bm.begin[i]) && q_pos < uint64_t(bm.end[i])) {
+            end = max(end, uint64_t(bm.end[i]));
+            break;
+        }
+    }
+    return end;
+}
+BidirMaskTable build_bidir_mask(const PrefillAttention& a) {
+    BidirMaskTable bm{};
+    if (a.bidir_span_count > 0) {
+        require(a.bidir_span_count <= uint32_t(kMaxBidirSpans));
+        uint32_t prev_end = 0;
+        for (uint32_t i = 0; i < a.bidir_span_count; ++i) {
+            const auto& sp = a.bidir_spans[i];
+            require(sp.begin < sp.end && sp.begin >= prev_end && sp.end <= a.kv_end);
+            bm.begin[i] = sp.begin;
+            bm.end[i] = sp.end;
+            prev_end = sp.end;
+        }
+        bm.count = int(a.bidir_span_count);
+    } else if (a.bidir_begin < a.bidir_end) {
+        require(a.bidir_end <= a.kv_end);
+        bm.count = 1;
+        bm.begin[0] = a.bidir_begin;
+        bm.end[0] = a.bidir_end;
+    }
+    return bm;
+}
 struct Range { uintptr_t first, last; };
 Range range(const void* p, size_t bytes, size_t alignment) {
     const uintptr_t first = reinterpret_cast<uintptr_t>(p);
@@ -107,6 +145,46 @@ void gather(const S* __restrict__ k, const S* __restrict__ v,
     } else {
         pk[dst + t] = float(k[src + t]);
         pv[dst + t] = float(v[src + t]);
+    }
+}
+
+template<class S, bool Vec>
+__global__ __launch_bounds__(Vec ? (std::is_same_v<S, __half> ? 32 : 64) : 256)
+void gather_staged(const S* __restrict__ k, const S* __restrict__ v,
+                   const S* __restrict__ sk, const S* __restrict__ sv,
+                   float* __restrict__ pk, float* __restrict__ pv,
+                   uint32_t first, int count, uint32_t capacity, bool ring,
+                   uint32_t stage_begin, uint32_t stage_count) {
+    const int token = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
+    const uint64_t pos = uint64_t(first) + uint64_t(token);
+    const bool in_stage = (stage_count > 0 && pos >= uint64_t(stage_begin) &&
+                           pos < uint64_t(stage_begin) + uint64_t(stage_count));
+    const size_t src = in_stage
+        ? (size_t(pos - uint64_t(stage_begin)) * KH + kh) * D
+        : (size_t(ring ? uint32_t(pos % capacity) : uint32_t(pos)) * KH + kh) * D;
+    const S* __restrict__ rk = (in_stage ? sk : k) + src;
+    const S* __restrict__ rv = (in_stage ? sv : v) + src;
+    const size_t dst = (size_t(kh) * count + token) * D;
+    if constexpr (Vec && std::is_same_v<S, __half>) {
+        LocalHalf8Pack kp, vp;
+        kp.u = reinterpret_cast<const uint4*>(rk)[t];
+        vp.u = reinterpret_cast<const uint4*>(rv)[t];
+        const float2 k0 = __half22float2(kp.h[0]), k1 = __half22float2(kp.h[1]);
+        const float2 k2 = __half22float2(kp.h[2]), k3 = __half22float2(kp.h[3]);
+        const float2 v0 = __half22float2(vp.h[0]), v1 = __half22float2(vp.h[1]);
+        const float2 v2 = __half22float2(vp.h[2]), v3 = __half22float2(vp.h[3]);
+        float4* __restrict__ dk = reinterpret_cast<float4*>(pk + dst);
+        float4* __restrict__ dv = reinterpret_cast<float4*>(pv + dst);
+        dk[t * 2] = make_float4(k0.x, k0.y, k1.x, k1.y);
+        dk[t * 2 + 1] = make_float4(k2.x, k2.y, k3.x, k3.y);
+        dv[t * 2] = make_float4(v0.x, v0.y, v1.x, v1.y);
+        dv[t * 2 + 1] = make_float4(v2.x, v2.y, v3.x, v3.y);
+    } else if constexpr (Vec && std::is_same_v<S, float>) {
+        reinterpret_cast<float4*>(pk + dst)[t] = reinterpret_cast<const float4*>(rk)[t];
+        reinterpret_cast<float4*>(pv + dst)[t] = reinterpret_cast<const float4*>(rv)[t];
+    } else {
+        pk[dst + t] = float(rk[t]);
+        pv[dst + t] = float(rv[t]);
     }
 }
 
@@ -216,14 +294,12 @@ template<bool Max> __device__ __forceinline__ float ordered_reduce(float value, 
 // Fast 2-barrier register-cached softmax for count < W (first chunks).
 __global__ __launch_bounds__(B)
 void softmax(float* __restrict__ scores, int rows, int count, uint32_t first, uint32_t start,
-             uint32_t bidir_begin, uint32_t bidir_end) {
+             BidirMaskTable bm) {
     const int r = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
     float* __restrict__ s = scores + (size_t(kh) * rows + r) * count;
     const uint64_t q_pos = uint64_t(start) + uint64_t(r >> 1);
     const uint64_t begin = q_pos + 1 > W ? q_pos + 1 - W : 0;
-    const uint64_t end = (bidir_begin < bidir_end && q_pos >= bidir_begin && q_pos < bidir_end)
-                             ? max(q_pos + 1, uint64_t(bidir_end))
-                             : (q_pos + 1);
+    const uint64_t end = bidir_query_end(bm, q_pos);
     __shared__ float tmp[B], max_value, denom;
     float reg[4], mx = -INFINITY;
     #pragma unroll
@@ -297,17 +373,15 @@ void softmax_register_native(float* __restrict__ scores) {
 
 __global__ __launch_bounds__(B)
 void softmax_register(float* __restrict__ scores, int rows, int count, uint32_t first, uint32_t start,
-                      uint32_t bidir_begin, uint32_t bidir_end) {
+                      BidirMaskTable bm) {
     constexpr int tiles = 6;
     const int r = blockIdx.x, t = threadIdx.x;
     float* __restrict__ row = scores + (size_t(blockIdx.y) * rows + r) * count;
     const uint64_t q_pos = uint64_t(start) + uint64_t(r >> 1);
     const int causal_hi = int(start - first) + (r >> 1) + 1;
     const int lo = max(0, causal_hi - W);
-    int hi = causal_hi;
-    if (bidir_begin < bidir_end && q_pos >= bidir_begin && q_pos < bidir_end) {
-        hi = max(hi, min(count, int(uint64_t(bidir_end) - uint64_t(first))));
-    }
+    const uint64_t q_end = bidir_query_end(bm, q_pos);
+    const int hi = min(count, int(q_end - uint64_t(first)));
     __shared__ float wtmp[9];
     float reg[tiles], mx = -INFINITY;
     #pragma unroll
@@ -351,6 +425,36 @@ void unpack(const float* __restrict__ acc, float* __restrict__ out, int rows, in
         const size_t dst = (size_t(r >> 1) * H + kh * G + (r & 1)) * D;
         const size_t src = (size_t(kh) * row_stride + r) * D;
         out[dst + t] = acc[src + t];
+    }
+}
+
+template<bool Vec4>
+__global__ __launch_bounds__(Vec4 ? 64 : 256)
+void unpack_div(const float* __restrict__ acc, const float* __restrict__ stats,
+                float* __restrict__ out, int rows, int row_stride) {
+    const int kh = blockIdx.y, t = threadIdx.x;
+    if constexpr (Vec4) {
+        const int r0 = blockIdx.x * 4;
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int r = r0 + u;
+            if (r < rows) {
+                const size_t row_idx = size_t(kh) * row_stride + r;
+                const float l = stats[row_idx * 2 + 1];
+                const float inv_l = l > 0.f ? (1.f / l) : 0.f;
+                const float4 a4 = reinterpret_cast<const float4*>(acc + row_idx * D)[t];
+                const size_t dst = (size_t(r >> 1) * H + kh * G + (r & 1)) * D;
+                reinterpret_cast<float4*>(out + dst)[t] =
+                    make_float4(a4.x * inv_l, a4.y * inv_l, a4.z * inv_l, a4.w * inv_l);
+            }
+        }
+    } else {
+        const int r = blockIdx.x;
+        const size_t row_idx = size_t(kh) * row_stride + r;
+        const float l = stats[row_idx * 2 + 1];
+        const float inv_l = l > 0.f ? (1.f / l) : 0.f;
+        const size_t dst = (size_t(r >> 1) * H + kh * G + (r & 1)) * D;
+        out[dst + t] = acc[row_idx * D + t] * inv_l;
     }
 }
 
@@ -418,6 +522,43 @@ void gather_kv_local_half(const __half* __restrict__ k, const __half* __restrict
     }
 }
 
+template<bool Vec>
+__global__ __launch_bounds__(Vec ? 32 : 256)
+void gather_kv_local_half_staged(const __half* __restrict__ k, const __half* __restrict__ v,
+                                 const __half* __restrict__ sk, const __half* __restrict__ sv,
+                                 __half* __restrict__ pk, __half* __restrict__ pv,
+                                 uint32_t first, int count, int count_pad,
+                                 uint32_t capacity, bool ring,
+                                 uint32_t stage_begin, uint32_t stage_count) {
+    const int token = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
+    const size_t dst = (size_t(kh) * count_pad + token) * D;
+    if (token < count) {
+        const uint64_t pos = uint64_t(first) + uint64_t(token);
+        const bool in_stage = (stage_count > 0 && pos >= uint64_t(stage_begin) &&
+                               pos < uint64_t(stage_begin) + uint64_t(stage_count));
+        const size_t src = in_stage
+            ? (size_t(pos - uint64_t(stage_begin)) * KH + kh) * D
+            : (size_t(ring ? uint32_t(pos % capacity) : uint32_t(pos)) * KH + kh) * D;
+        const __half* __restrict__ rk = (in_stage ? sk : k) + src;
+        const __half* __restrict__ rv = (in_stage ? sv : v) + src;
+        if constexpr (Vec) {
+            reinterpret_cast<uint4*>(pk + dst)[t] = reinterpret_cast<const uint4*>(rk)[t];
+            reinterpret_cast<uint4*>(pv + dst)[t] = reinterpret_cast<const uint4*>(rv)[t];
+        } else {
+            pk[dst + t] = rk[t];
+            pv[dst + t] = rv[t];
+        }
+    } else {
+        if constexpr (Vec) {
+            reinterpret_cast<uint4*>(pk + dst)[t] = uint4{0, 0, 0, 0};
+            reinterpret_cast<uint4*>(pv + dst)[t] = uint4{0, 0, 0, 0};
+        } else {
+            pk[dst + t] = __float2half_rn(0.f);
+            pv[dst + t] = __float2half_rn(0.f);
+        }
+    }
+}
+
 __device__ __forceinline__ float load_local_quant_elem(const unsigned char* __restrict__ row,
                                                        int d, KvFormat fmt) {
     if (fmt == KvFormat::f16) return __half2float(reinterpret_cast<const __half*>(row)[d]);
@@ -473,6 +614,59 @@ void gather_kv_local_quant_f32(const unsigned char* __restrict__ k, const unsign
     pv[dst] = load_local_quant_elem(vr, d, v_fmt);
 }
 
+__global__ __launch_bounds__(B)
+void gather_kv_local_quant_half_staged(const unsigned char* __restrict__ k, const unsigned char* __restrict__ v,
+                                       const unsigned char* __restrict__ sk, const unsigned char* __restrict__ sv,
+                                       __half* __restrict__ pk, __half* __restrict__ pv,
+                                       KvFormat k_fmt, KvFormat v_fmt,
+                                       uint32_t first, int count, int count_pad,
+                                       uint32_t capacity, bool ring,
+                                       uint32_t stage_begin, uint32_t stage_count) {
+    const int token = blockIdx.x, kh = blockIdx.y, d = threadIdx.x;
+    const size_t dst = (size_t(kh) * count_pad + token) * D + d;
+    if (token < count) {
+        const uint64_t pos = uint64_t(first) + uint64_t(token);
+        const bool in_stage = (stage_count > 0 && pos >= uint64_t(stage_begin) &&
+                               pos < uint64_t(stage_begin) + uint64_t(stage_count));
+        const size_t k_rb = kv_head_row_bytes(k_fmt, D);
+        const size_t v_rb = kv_head_row_bytes(v_fmt, D);
+        const size_t row_idx = in_stage
+            ? (size_t(pos - uint64_t(stage_begin)) * KH + kh)
+            : (size_t(ring ? uint32_t(pos % capacity) : uint32_t(pos)) * KH + kh);
+        const unsigned char* kr = (in_stage ? sk : k) + row_idx * k_rb;
+        const unsigned char* vr = (in_stage ? sv : v) + row_idx * v_rb;
+        pk[dst] = __float2half_rn(load_local_quant_elem(kr, d, k_fmt));
+        pv[dst] = __float2half_rn(load_local_quant_elem(vr, d, v_fmt));
+    } else {
+        const __half z = __float2half_rn(0.f);
+        pk[dst] = z;
+        pv[dst] = z;
+    }
+}
+
+__global__ __launch_bounds__(B)
+void gather_kv_local_quant_f32_staged(const unsigned char* __restrict__ k, const unsigned char* __restrict__ v,
+                                      const unsigned char* __restrict__ sk, const unsigned char* __restrict__ sv,
+                                      float* __restrict__ pk, float* __restrict__ pv,
+                                      KvFormat k_fmt, KvFormat v_fmt,
+                                      uint32_t first, int count, uint32_t capacity, bool ring,
+                                      uint32_t stage_begin, uint32_t stage_count) {
+    const int token = blockIdx.x, kh = blockIdx.y, d = threadIdx.x;
+    const uint64_t pos = uint64_t(first) + uint64_t(token);
+    const bool in_stage = (stage_count > 0 && pos >= uint64_t(stage_begin) &&
+                           pos < uint64_t(stage_begin) + uint64_t(stage_count));
+    const size_t k_rb = kv_head_row_bytes(k_fmt, D);
+    const size_t v_rb = kv_head_row_bytes(v_fmt, D);
+    const size_t row_idx = in_stage
+        ? (size_t(pos - uint64_t(stage_begin)) * KH + kh)
+        : (size_t(ring ? uint32_t(pos % capacity) : uint32_t(pos)) * KH + kh);
+    const unsigned char* kr = (in_stage ? sk : k) + row_idx * k_rb;
+    const unsigned char* vr = (in_stage ? sv : v) + row_idx * v_rb;
+    const size_t dst = (size_t(kh) * count + token) * D + d;
+    pk[dst] = load_local_quant_elem(kr, d, k_fmt);
+    pv[dst] = load_local_quant_elem(vr, d, v_fmt);
+}
+
 // Fast saturated local softmax writing FP16 probabilities in-place into the first
 // half of each float[1536] score row (zero extra workspace, ldb = 2 * 1536 for PV).
 __global__ __launch_bounds__(B)
@@ -511,8 +705,7 @@ void softmax_local_half_sat1536(float* __restrict__ scores) {
 
 __global__ __launch_bounds__(B)
 void softmax_local_half(float* __restrict__ scores, int rows, int rows_pad, int count, int count_pad,
-                        uint32_t first, uint32_t start,
-                        uint32_t bidir_begin, uint32_t bidir_end) {
+                        uint32_t first, uint32_t start, BidirMaskTable bm) {
     constexpr int tiles = 6;
     const int r = blockIdx.x, t = threadIdx.x;
     float* __restrict__ row = scores + (size_t(blockIdx.y) * rows_pad + r) * count_pad;
@@ -527,10 +720,8 @@ void softmax_local_half(float* __restrict__ scores, int rows, int rows_pad, int 
     const uint64_t q_pos = uint64_t(start) + uint64_t(r >> 1);
     const int causal_hi = int(start - first) + (r >> 1) + 1;
     const int lo = max(0, causal_hi - W);
-    int hi = causal_hi;
-    if (bidir_begin < bidir_end && q_pos >= bidir_begin && q_pos < bidir_end) {
-        hi = max(hi, min(count, int(uint64_t(bidir_end) - uint64_t(first))));
-    }
+    const uint64_t q_end = bidir_query_end(bm, q_pos);
+    const int hi = min(count, int(q_end - uint64_t(first)));
     __shared__ float wtmp[9];
     float reg[tiles], mx = -INFINITY;
     #pragma unroll
@@ -552,6 +743,71 @@ void softmax_local_half(float* __restrict__ scores, int rows, int rows_pad, int 
     #pragma unroll
     for (int i = 0; i < tiles; ++i)
         if (t + B * i < count_pad) out_h[t + B * i] = __float2half_rn(reg[i] * inv_d);
+}
+
+// Online-softmax tile kernel for multi-tile local WMMA (tile_pad <= 1024, tiles=4).
+// Writes unnormalized exp(s - m_new) in FP16 into scores, updates stats[row]={m, l},
+// and on !FirstTile rescales acc[row, 0..255] in-place by exp(m_old - m_new).
+template<bool FirstTile>
+__global__ __launch_bounds__(B)
+void softmax_local_half_online(float* __restrict__ scores, float* __restrict__ acc,
+                               float* __restrict__ stats, int rows, int rows_pad,
+                               int tile_cnt, int tile_pad, uint32_t tile_first,
+                               uint32_t start, BidirMaskTable bm) {
+    constexpr int tiles = 4;
+    const int r = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
+    const size_t row_idx = size_t(kh) * rows_pad + r;
+    float* __restrict__ row = scores + row_idx * tile_pad;
+    __half* __restrict__ out_h = reinterpret_cast<__half*>(row);
+    if (r >= rows) {
+        const __half z = __float2half_rn(0.f);
+        #pragma unroll
+        for (int i = 0; i < tiles; ++i)
+            if (t + B * i < tile_pad) out_h[t + B * i] = z;
+        return;
+    }
+    const uint64_t q_pos = uint64_t(start) + uint64_t(r >> 1);
+    const uint64_t win_lo = (q_pos + 1 > W) ? (q_pos + 1 - W) : uint64_t(0);
+    const uint64_t win_hi = bidir_query_end(bm, q_pos);
+    const uint64_t t_lo_pos = max(win_lo, uint64_t(tile_first));
+    const uint64_t t_hi_pos = min(win_hi, uint64_t(tile_first) + uint64_t(tile_cnt));
+    const int lo = (t_lo_pos < t_hi_pos) ? int(t_lo_pos - uint64_t(tile_first)) : tile_cnt;
+    const int hi = (t_lo_pos < t_hi_pos) ? int(t_hi_pos - uint64_t(tile_first)) : tile_cnt;
+
+    __shared__ float wtmp[9];
+    float reg[tiles], mx = -INFINITY;
+    #pragma unroll
+    for (int i = 0; i < tiles; ++i) {
+        const int j = t + B * i;
+        reg[i] = (j >= lo && j < hi) ? row[j] : -INFINITY;
+        mx = fmaxf(mx, reg[i]);
+    }
+    const float tile_m = wave_reduce_fast<true>(mx, wtmp);
+    float m_new = tile_m;
+    float alpha = 0.f;
+    float l_old = 0.f;
+    if constexpr (!FirstTile) {
+        const float m_old = stats[row_idx * 2];
+        l_old = stats[row_idx * 2 + 1];
+        m_new = fmaxf(m_old, tile_m);
+        alpha = (m_old == -INFINITY) ? 0.f : expf(m_old - m_new);
+        acc[row_idx * D + t] *= alpha;
+    }
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < tiles; ++i) {
+        const int j = t + B * i;
+        reg[i] = (j >= lo && j < hi && m_new != -INFINITY) ? expf(reg[i] - m_new) : 0.f;
+        sum += reg[i];
+    }
+    const float den = wave_reduce_fast<false>(sum, wtmp);
+    if (!t) {
+        stats[row_idx * 2] = m_new;
+        stats[row_idx * 2 + 1] = FirstTile ? den : (l_old * alpha + den);
+    }
+    #pragma unroll
+    for (int i = 0; i < tiles; ++i)
+        if (t + B * i < tile_pad) out_h[t + B * i] = __float2half_rn(reg[i]);
 }
 
 bool local_wmma_enabled() {
@@ -711,7 +967,7 @@ struct LocalLtState {
             if (c) hipblasLtMatrixLayoutDestroy(c);
         }
     };
-    using Key = std::tuple<int, int, int, int, int, int, int>;
+    using Key = std::tuple<int, int, int, int, int, int, int, int>;
     hipblasLtHandle_t handle = nullptr;
     int device = -1;
     bool owns_handle = true;
@@ -817,9 +1073,10 @@ struct LocalLtState {
     }
 
     LtPlan* get_plan(int kind, int M, int N, int K, int lda, int ldb, int ldc,
-                     int64_t stride_a, int64_t stride_b, int64_t stride_c) {
+                     int64_t stride_a, int64_t stride_b, int64_t stride_c,
+                     bool require_beta1 = false) {
         if (!handle) return nullptr;
-        const Key key{kind, M, N, K, lda, ldb, ldc};
+        const Key key{kind, M, N, K, lda, ldb, ldc, require_beta1 ? 1 : 0};
         auto it = plans.find(key);
         if (it != plans.end()) return it->second.get();
         auto p = std::make_unique<LtPlan>();
@@ -845,11 +1102,12 @@ struct LocalLtState {
         bool picked = false;
         if ((kind == 0 && has_qk) || (kind == 1 && has_pv)) {
             auto cand = (kind == 0) ? qk_algo : pv_algo;
-            size_t req = 0;
-            if (hipblaslt_ext::matmulIsAlgoSupported(handle, p->op, &one, p->a, p->b, &zero, p->c, p->c, cand, req) == HIPBLAS_STATUS_SUCCESS &&
-                req <= max_ws) {
+            size_t req0 = 0, req1 = 0;
+            if (hipblaslt_ext::matmulIsAlgoSupported(handle, p->op, &one, p->a, p->b, &zero, p->c, p->c, cand, req0) == HIPBLAS_STATUS_SUCCESS &&
+                (!require_beta1 || hipblaslt_ext::matmulIsAlgoSupported(handle, p->op, &one, p->a, p->b, &one, p->c, p->c, cand, req1) == HIPBLAS_STATUS_SUCCESS) &&
+                std::max(req0, req1) <= max_ws) {
                 p->algo = cand;
-                p->ws = req;
+                p->ws = std::max(req0, req1);
                 picked = true;
             }
         }
@@ -862,11 +1120,12 @@ struct LocalLtState {
                 if (hipblasLtMatmulAlgoGetHeuristic(handle, p->op, p->a, p->b, p->c, p->c, pref, 16, hres, &hcnt) == HIPBLAS_STATUS_SUCCESS) {
                     for (int i = 0; i < hcnt; ++i) {
                         if (hres[i].state != HIPBLAS_STATUS_SUCCESS || hres[i].workspaceSize > max_ws) continue;
-                        size_t req = 0;
-                        if (hipblaslt_ext::matmulIsAlgoSupported(handle, p->op, &one, p->a, p->b, &zero, p->c, p->c, hres[i].algo, req) == HIPBLAS_STATUS_SUCCESS &&
-                            std::max(req, hres[i].workspaceSize) <= max_ws) {
+                        size_t req0 = 0, req1 = 0;
+                        if (hipblaslt_ext::matmulIsAlgoSupported(handle, p->op, &one, p->a, p->b, &zero, p->c, p->c, hres[i].algo, req0) == HIPBLAS_STATUS_SUCCESS &&
+                            (!require_beta1 || hipblaslt_ext::matmulIsAlgoSupported(handle, p->op, &one, p->a, p->b, &one, p->c, p->c, hres[i].algo, req1) == HIPBLAS_STATUS_SUCCESS) &&
+                            std::max({req0, req1, hres[i].workspaceSize}) <= max_ws) {
                             p->algo = hres[i].algo;
-                            p->ws = std::max(req, hres[i].workspaceSize);
+                            p->ws = std::max({req0, req1, hres[i].workspaceSize});
                             picked = true;
                             break;
                         }
@@ -883,6 +1142,9 @@ struct LocalLtState {
 void LocalLtDeleter::operator()(LocalLtState* p) const noexcept { delete p; }
 LocalLtPtr create_local_lt(size_t blas_workspace_bytes, void* shared_lt_handle) {
     return LocalLtPtr(new LocalLtState(blas_workspace_bytes, static_cast<hipblasLtHandle_t>(shared_lt_handle)));
+}
+bool local_lt_ready(const LocalLtState* lt) noexcept {
+    return lt && lt->handle != nullptr;
 }
 bool local_wmma_layout_enabled() {
     return local_wmma_enabled();
@@ -928,24 +1190,38 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
     BlasLocalAttention::validate(a, c);
     const detail::BlasLocalAttentionLayout l(c);
     require(c.enabled && bytes >= l.blas);
+    const bool has_stage = a.stage_count > 0;
+    const auto* sk = static_cast<const S*>(a.stage_k);
+    const auto* sv = static_cast<const S*>(a.stage_v);
     const size_t qb = size_t(a.N) * H * D * sizeof(float), kb = size_t(a.capacity) * KH * D * sizeof(S);
-    const Range ranges[] = {range(q, qb, alignof(float)), range(k, kb, alignof(S)), range(v, kb, alignof(S)),
-        range(out, qb, alignof(float)), range(ws, bytes, 256)};
-    disjoint(ranges, 5);
+    if (has_stage) {
+        const size_t sb = size_t(a.stage_count) * KH * D * sizeof(S);
+        const Range ranges[] = {range(q, qb, alignof(float)), range(k, kb, alignof(S)), range(v, kb, alignof(S)),
+            range(sk, sb, alignof(S)), range(sv, sb, alignof(S)), range(out, qb, alignof(float)), range(ws, bytes, 256)};
+        disjoint(ranges, 7);
+    } else {
+        const Range ranges[] = {range(q, qb, alignof(float)), range(k, kb, alignof(S)), range(v, kb, alignof(S)),
+            range(out, qb, alignof(float)), range(ws, bytes, 256)};
+        disjoint(ranges, 5);
+    }
     hipStreamCaptureStatus capture; hip_check(hipStreamIsCapturing(stream, &capture));
     require(capture == hipStreamCaptureStatusNone);
     const int rows = a.N * G, count = int(a.kv_end - first_token(a));
     const uint32_t first = first_token(a);
     const uint32_t first_slot = a.ring ? uint32_t(first % a.capacity) : first;
     const bool q_vec4 = (reinterpret_cast<uintptr_t>(q) & 15) == 0;
-    const bool kv_vec = (reinterpret_cast<uintptr_t>(k) & 15) == 0 && (reinterpret_cast<uintptr_t>(v) & 15) == 0;
+    const bool kv_vec = (reinterpret_cast<uintptr_t>(k) & 15) == 0 && (reinterpret_cast<uintptr_t>(v) & 15) == 0 &&
+                        (!has_stage || ((reinterpret_cast<uintptr_t>(sk) & 15) == 0 && (reinterpret_cast<uintptr_t>(sv) & 15) == 0));
     const bool out_vec4 = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     const float one = 1, zero = 0;
 
-    const bool has_bidir = a.bidir_begin < a.bidir_end;
+    const BidirMaskTable bm = build_bidir_mask(a);
+    const bool has_bidir = bm.count > 0;
     // FP16 WMMA Local Attention via hipBLASLt (online_softmax fast path only):
     // uses direct __half KV gather (no FP32 expansion/transpose), in-place FP16 P
     // softmax (zero extra workspace), and per-handle discovered canonical QK/PV algos.
+    // Supports both single-tile (count <= 1536) and multi-tile online softmax (count > 1536,
+    // e.g. 560/1120 staged spans with ring-wrapped history) inside the same workspace (+0 B VRAM).
     if constexpr (std::is_same_v<S, __half>) {
         if (c.online_softmax && local_wmma_enabled() && lt && lt->handle) {
             const int rows_pad = (rows + 15) & ~15;
@@ -957,7 +1233,7 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
             const size_t v_off = off; off += align256(size_t(KH) * count_pad * D * sizeof(__half));
             const size_t s_off = off; off += align256(size_t(KH) * rows_pad * count_pad * sizeof(float));
             const size_t a_off = off; off += align256(size_t(KH) * rows_pad * D * sizeof(float));
-            if (off <= bytes) {
+            if (count_pad <= 1536 && off <= bytes) {
                 if (!lt->discovered) {
                     lt->ensure_discovered(ws, bytes, lt_ws, lt_ws_bytes, stream, rows_pad, count_pad);
                 }
@@ -974,8 +1250,13 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
                     auto* ac_f = reinterpret_cast<float*>(base + a_off);
                     if (q_vec4) pack_query_local_half<true><<<dim3((rows_pad + 3) / 4, KH), 64, 0, stream>>>(q, pq_h, rows, rows_pad);
                     else pack_query_local_half<false><<<dim3(rows_pad, KH), B, 0, stream>>>(q, pq_h, rows, rows_pad);
-                    if (kv_vec) gather_kv_local_half<true><<<dim3(count_pad, KH), 32, 0, stream>>>(k, v, pk_h, pv_h, first_slot, count, count_pad, a.capacity, a.ring);
-                    else gather_kv_local_half<false><<<dim3(count_pad, KH), B, 0, stream>>>(k, v, pk_h, pv_h, first_slot, count, count_pad, a.capacity, a.ring);
+                    if (has_stage) {
+                        if (kv_vec) gather_kv_local_half_staged<true><<<dim3(count_pad, KH), 32, 0, stream>>>(k, v, sk, sv, pk_h, pv_h, first, count, count_pad, a.capacity, a.ring, a.stage_begin, a.stage_count);
+                        else gather_kv_local_half_staged<false><<<dim3(count_pad, KH), B, 0, stream>>>(k, v, sk, sv, pk_h, pv_h, first, count, count_pad, a.capacity, a.ring, a.stage_begin, a.stage_count);
+                    } else {
+                        if (kv_vec) gather_kv_local_half<true><<<dim3(count_pad, KH), 32, 0, stream>>>(k, v, pk_h, pv_h, first_slot, count, count_pad, a.capacity, a.ring);
+                        else gather_kv_local_half<false><<<dim3(count_pad, KH), B, 0, stream>>>(k, v, pk_h, pv_h, first_slot, count, count_pad, a.capacity, a.ring);
+                    }
                     hip_check(hipGetLastError());
                     if (hipblasLtMatmul(lt->handle, qk_plan->op, &one, pk_h, qk_plan->a, pq_h, qk_plan->b,
                                         &zero, sc_f, qk_plan->c, sc_f, qk_plan->c, &qk_plan->algo,
@@ -984,7 +1265,7 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
                     if (!has_bidir && rows == 1024 && count == 1535)
                         softmax_local_half_sat1536<<<dim3(rows, KH), B, 0, stream>>>(sc_f);
                     else
-                        softmax_local_half<<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, rows, rows_pad, count, count_pad, first, a.start_position, a.bidir_begin, a.bidir_end);
+                        softmax_local_half<<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, rows, rows_pad, count, count_pad, first, a.start_position, bm);
                     hip_check(hipGetLastError());
                     if (hipblasLtMatmul(lt->handle, pv_plan->op, &one, pv_h, pv_plan->a, sc_f, pv_plan->b,
                                         &zero, ac_f, pv_plan->c, ac_f, pv_plan->c, &pv_plan->algo,
@@ -995,11 +1276,86 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
                     hip_check(hipGetLastError());
                     return;
                 }
+            } else {
+                // Multi-tile online-softmax FP16 WMMA for large staged spans (count > 1536).
+                constexpr int tile_k = 1024;
+                size_t toff = 0;
+                const size_t tq_off = toff; toff += align256(size_t(KH) * rows_pad * D * sizeof(__half));
+                const size_t tk_off = toff; toff += align256(size_t(KH) * tile_k * D * sizeof(__half));
+                const size_t tv_off = toff; toff += align256(size_t(KH) * tile_k * D * sizeof(__half));
+                const size_t ts_off = toff; toff += align256(size_t(KH) * rows_pad * tile_k * sizeof(float));
+                const size_t ta_off = toff; toff += align256(size_t(KH) * rows_pad * D * sizeof(float));
+                const size_t tst_off = toff; toff += align256(size_t(KH) * rows_pad * 2 * sizeof(float));
+                if (toff <= bytes) {
+                    if (!lt->discovered) {
+                        lt->ensure_discovered(ws, bytes, lt_ws, lt_ws_bytes, stream, rows_pad, tile_k);
+                    }
+                    auto* base = static_cast<unsigned char*>(ws);
+                    auto* pq_h = reinterpret_cast<__half*>(base + tq_off);
+                    auto* pk_h = reinterpret_cast<__half*>(base + tk_off);
+                    auto* pv_h = reinterpret_cast<__half*>(base + tv_off);
+                    auto* sc_f = reinterpret_cast<float*>(base + ts_off);
+                    auto* ac_f = reinterpret_cast<float*>(base + ta_off);
+                    auto* st_f = reinterpret_cast<float*>(base + tst_off);
+                    bool plans_ok = true;
+                    for (int t_off = 0; t_off < count; t_off += tile_k) {
+                        const int t_cnt = std::min(tile_k, count - t_off);
+                        const int t_pad = (t_cnt + 15) & ~15;
+                        const bool need_b1 = (t_off > 0);
+                        auto* qp = lt->get_plan(0, t_pad, rows_pad, D, D, D, t_pad,
+                                                int64_t(t_pad) * D, int64_t(rows_pad) * D, int64_t(t_pad) * rows_pad);
+                        auto* pp = lt->get_plan(1, D, rows_pad, t_pad, D, 2 * t_pad, D,
+                                                int64_t(t_pad) * D, int64_t(2 * t_pad) * rows_pad, int64_t(rows_pad) * D, need_b1);
+                        if (!qp || !pp || qp->ws > lt_ws_bytes || pp->ws > lt_ws_bytes) { plans_ok = false; break; }
+                    }
+                    if (plans_ok) {
+                        if (q_vec4) pack_query_local_half<true><<<dim3((rows_pad + 3) / 4, KH), 64, 0, stream>>>(q, pq_h, rows, rows_pad);
+                        else pack_query_local_half<false><<<dim3(rows_pad, KH), B, 0, stream>>>(q, pq_h, rows, rows_pad);
+                        for (int t_off = 0; t_off < count; t_off += tile_k) {
+                            const int t_cnt = std::min(tile_k, count - t_off);
+                            const int t_pad = (t_cnt + 15) & ~15;
+                            const uint32_t tile_first = first + uint32_t(t_off);
+                            const bool is_first = (t_off == 0);
+                            auto* qp = lt->get_plan(0, t_pad, rows_pad, D, D, D, t_pad,
+                                                    int64_t(t_pad) * D, int64_t(rows_pad) * D, int64_t(t_pad) * rows_pad);
+                            auto* pp = lt->get_plan(1, D, rows_pad, t_pad, D, 2 * t_pad, D,
+                                                    int64_t(t_pad) * D, int64_t(2 * t_pad) * rows_pad, int64_t(rows_pad) * D, !is_first);
+                            if (has_stage) {
+                                if (kv_vec) gather_kv_local_half_staged<true><<<dim3(t_pad, KH), 32, 0, stream>>>(k, v, sk, sv, pk_h, pv_h, tile_first, t_cnt, t_pad, a.capacity, a.ring, a.stage_begin, a.stage_count);
+                                else gather_kv_local_half_staged<false><<<dim3(t_pad, KH), B, 0, stream>>>(k, v, sk, sv, pk_h, pv_h, tile_first, t_cnt, t_pad, a.capacity, a.ring, a.stage_begin, a.stage_count);
+                            } else {
+                                const uint32_t tf_slot = a.ring ? uint32_t(tile_first % a.capacity) : tile_first;
+                                if (kv_vec) gather_kv_local_half<true><<<dim3(t_pad, KH), 32, 0, stream>>>(k, v, pk_h, pv_h, tf_slot, t_cnt, t_pad, a.capacity, a.ring);
+                                else gather_kv_local_half<false><<<dim3(t_pad, KH), B, 0, stream>>>(k, v, pk_h, pv_h, tf_slot, t_cnt, t_pad, a.capacity, a.ring);
+                            }
+                            hip_check(hipGetLastError());
+                            if (hipblasLtMatmul(lt->handle, qp->op, &one, pk_h, qp->a, pq_h, qp->b,
+                                                &zero, sc_f, qp->c, sc_f, qp->c, &qp->algo,
+                                                lt_ws, lt_ws_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
+                                throw std::runtime_error("BlasLocalAttention hipBLASLt tiled QK failed");
+                            if (is_first)
+                                softmax_local_half_online<true><<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, ac_f, st_f, rows, rows_pad, t_cnt, t_pad, tile_first, a.start_position, bm);
+                            else
+                                softmax_local_half_online<false><<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, ac_f, st_f, rows, rows_pad, t_cnt, t_pad, tile_first, a.start_position, bm);
+                            hip_check(hipGetLastError());
+                            const float beta = is_first ? zero : one;
+                            if (hipblasLtMatmul(lt->handle, pp->op, &one, pv_h, pp->a, sc_f, pp->b,
+                                                &beta, ac_f, pp->c, ac_f, pp->c, &pp->algo,
+                                                lt_ws, lt_ws_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
+                                throw std::runtime_error("BlasLocalAttention hipBLASLt tiled PV failed");
+                        }
+                        if (out_vec4) unpack_div<true><<<dim3((rows + 3) / 4, KH), 64, 0, stream>>>(ac_f, st_f, out, rows, rows_pad);
+                        else unpack_div<false><<<dim3(rows, KH), B, 0, stream>>>(ac_f, st_f, out, rows, rows_pad);
+                        hip_check(hipGetLastError());
+                        return;
+                    }
+                }
             }
         }
     }
 
     require(handle != nullptr);
+    require(count <= W + c.max_queries - 1);
     hipStream_t actual_stream;
     rocblas_pointer_mode pointer; rocblas_atomics_mode atomics; rocblas_math_mode math;
     blas_check(rocblas_get_stream(handle, &actual_stream));
@@ -1014,7 +1370,7 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
     require(bytes >= fp32_l.blas);
     auto at = [&](size_t offset) { return reinterpret_cast<float*>(static_cast<unsigned char*>(ws) + offset); };
     float *pq = at(fp32_l.q), *pk = at(fp32_l.k), *pv = at(fp32_l.v), *scores = at(fp32_l.scores), *acc = at(fp32_l.acc);
-    if (native_qk && rows == 1024 && count == 1535) {
+    if (!has_stage && native_qk && rows == 1024 && count == 1535) {
         if (q_vec4) pack_query<true, true><<<dim3((rows + 3) / 4, KH), 64, 0, stream>>>(q, pq, rows);
         else pack_query<true, false><<<dim3(rows, KH), B, 0, stream>>>(q, pq, rows);
         if constexpr (std::is_same_v<S, __half>) {
@@ -1038,7 +1394,16 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
         if (q_vec4) pack_query<false, true><<<dim3((rows + 3) / 4, KH), 64, 0, stream>>>(q, pq, rows);
         else pack_query<false, false><<<dim3(rows, KH), B, 0, stream>>>(q, pq, rows);
         hip_check(hipGetLastError());
-        if (kv_vec) {
+        if (has_stage) {
+            if (kv_vec) {
+                constexpr int gather_threads = std::is_same_v<S, __half> ? 32 : 64;
+                gather_staged<S, true><<<dim3(count, KH), gather_threads, 0, stream>>>(
+                    k, v, sk, sv, pk, pv, first, count, a.capacity, a.ring, a.stage_begin, a.stage_count);
+            } else {
+                gather_staged<S, false><<<dim3(count, KH), B, 0, stream>>>(
+                    k, v, sk, sv, pk, pv, first, count, a.capacity, a.ring, a.stage_begin, a.stage_count);
+            }
+        } else if (kv_vec) {
             constexpr int gather_threads = std::is_same_v<S, __half> ? 32 : 64;
             gather<S, true><<<dim3(count, KH), gather_threads, 0, stream>>>(
                 k, v, pk, pv, first_slot, count, a.capacity, a.ring);
@@ -1055,8 +1420,8 @@ void run(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws, siz
     if (!has_bidir && native_pv && rows == 1024 && count == 1535)
         softmax_register_native<<<dim3(rows, KH), B, 0, stream>>>(scores);
     else if (count >= W)
-        softmax_register<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, a.bidir_begin, a.bidir_end);
-    else softmax<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, a.bidir_begin, a.bidir_end);
+        softmax_register<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, bm);
+    else softmax<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, bm);
     hip_check(hipGetLastError());
     // V[D,count] * P[count,N*2]; all operands and accumulators stay FP32.
     if (!has_bidir && native_pv && rows == 1024 && count == 1535) {
@@ -1113,17 +1478,32 @@ size_t BlasLocalAttention::workspace_bytes(const BlasLocalAttentionConfig& c) {
 }
 void BlasLocalAttention::validate(const PrefillAttention& a, const BlasLocalAttentionConfig& c) {
     (void)workspace_bytes(c);
-    const bool has_bidir = a.bidir_begin < a.bidir_end;
+    const BidirMaskTable bm = build_bidir_mask(a);
+    const bool has_bidir = bm.count > 0;
+    const bool has_stage = a.stage_count > 0;
     const uint32_t first = first_token(a);
     require(a.query_heads == H && a.kv_heads == KH && a.key_dim == D && a.value_dim == D &&
         a.N >= 1 && a.N <= c.max_queries && a.window == W &&
         uint64_t(a.start_position) + a.N <= UINT32_MAX &&
-        (has_bidir ? (uint64_t(a.start_position) + a.N <= a.kv_end && a.bidir_end <= a.kv_end &&
-                      uint64_t(a.kv_end) - first <= uint64_t(W) + uint64_t(c.max_queries) - 1)
-                   : (uint64_t(a.start_position) + a.N == a.kv_end)) &&
-        a.kv_begin <= first && uint64_t(a.kv_end) - a.kv_begin <= a.capacity &&
-        (a.ring || a.capacity >= a.kv_end) && a.max_splits >= 1 && a.max_splits <= 64 &&
+        a.kv_begin <= first && a.max_splits >= 1 && a.max_splits <= 64 &&
         size_t(a.capacity) <= SIZE_MAX / (KH * D * sizeof(float)));
+    if (has_stage) {
+        require(a.stage_k != nullptr && a.stage_v != nullptr &&
+                uint64_t(a.stage_begin) + uint64_t(a.stage_count) <= UINT32_MAX &&
+                uint64_t(a.start_position) + a.N <= a.kv_end);
+        const uint64_t stage_end = uint64_t(a.stage_begin) + uint64_t(a.stage_count);
+        const uint64_t hist_end = (stage_end >= uint64_t(a.kv_end) && uint64_t(a.stage_begin) <= uint64_t(a.kv_end))
+                                      ? uint64_t(a.stage_begin)
+                                      : uint64_t(a.kv_end);
+        if (a.ring) require(hist_end <= first || a.capacity >= (hist_end - first));
+        else require(a.capacity >= hist_end);
+    } else {
+        require((has_bidir ? (uint64_t(a.start_position) + a.N <= a.kv_end &&
+                              uint64_t(a.kv_end) - first <= uint64_t(W) + uint64_t(c.max_queries) - 1)
+                           : (uint64_t(a.start_position) + a.N == a.kv_end)) &&
+                uint64_t(a.kv_end) - a.kv_begin <= a.capacity &&
+                (a.ring || a.capacity >= a.kv_end));
+    }
 }
 namespace detail {
 void blas_local_attention(rocblas_handle handle, const BlasLocalAttentionConfig& c, void* ws,
@@ -1155,12 +1535,23 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
     BlasLocalAttention::validate(a, c);
     const detail::BlasLocalAttentionLayout l(c);
     require(c.enabled && bytes >= l.blas);
+    const bool has_stage = a.stage_count > 0;
+    const auto* sk_ptr = static_cast<const unsigned char*>(a.stage_k);
+    const auto* sv_ptr = static_cast<const unsigned char*>(a.stage_v);
     const size_t qb = size_t(a.N) * H * D * sizeof(float);
     const size_t kb = size_t(a.capacity) * KH * kv_head_row_bytes(k_fmt, D);
     const size_t vb = size_t(a.capacity) * KH * kv_head_row_bytes(v_fmt, D);
-    const Range ranges[] = {range(q, qb, alignof(float)), range(k, kb, 1), range(v, vb, 1),
-        range(out, qb, alignof(float)), range(ws, bytes, 256)};
-    disjoint(ranges, 5);
+    if (has_stage) {
+        const size_t skb = size_t(a.stage_count) * KH * kv_head_row_bytes(k_fmt, D);
+        const size_t svb = size_t(a.stage_count) * KH * kv_head_row_bytes(v_fmt, D);
+        const Range ranges[] = {range(q, qb, alignof(float)), range(k, kb, 1), range(v, vb, 1),
+            range(sk_ptr, skb, 1), range(sv_ptr, svb, 1), range(out, qb, alignof(float)), range(ws, bytes, 256)};
+        disjoint(ranges, 7);
+    } else {
+        const Range ranges[] = {range(q, qb, alignof(float)), range(k, kb, 1), range(v, vb, 1),
+            range(out, qb, alignof(float)), range(ws, bytes, 256)};
+        disjoint(ranges, 5);
+    }
     hipStreamCaptureStatus capture; hip_check(hipStreamIsCapturing(stream, &capture));
     require(capture == hipStreamCaptureStatusNone);
     const int rows = a.N * G, count = int(a.kv_end - first_token(a));
@@ -1171,7 +1562,8 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
     const float one = 1, zero = 0;
     const auto* kb_ptr = static_cast<const unsigned char*>(k);
     const auto* vb_ptr = static_cast<const unsigned char*>(v);
-    const bool has_bidir = a.bidir_begin < a.bidir_end;
+    const BidirMaskTable bm = build_bidir_mask(a);
+    const bool has_bidir = bm.count > 0;
 
     if (c.online_softmax && local_wmma_enabled() && lt && lt->handle) {
         const int rows_pad = (rows + 15) & ~15;
@@ -1183,7 +1575,7 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
         const size_t v_off = off; off += align256(size_t(KH) * count_pad * D * sizeof(__half));
         const size_t s_off = off; off += align256(size_t(KH) * rows_pad * count_pad * sizeof(float));
         const size_t a_off = off; off += align256(size_t(KH) * rows_pad * D * sizeof(float));
-        if (off <= bytes) {
+        if (count_pad <= 1536 && off <= bytes) {
             if (!lt->discovered) {
                 lt->ensure_discovered(ws, bytes, lt_ws, lt_ws_bytes, stream, rows_pad, count_pad);
             }
@@ -1200,8 +1592,14 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
                 auto* ac_f = reinterpret_cast<float*>(base + a_off);
                 if (q_vec4) pack_query_local_half<true><<<dim3((rows_pad + 3) / 4, KH), 64, 0, stream>>>(q, pq_h, rows, rows_pad);
                 else pack_query_local_half<false><<<dim3(rows_pad, KH), B, 0, stream>>>(q, pq_h, rows, rows_pad);
-                gather_kv_local_quant_half<<<dim3(count_pad, KH), B, 0, stream>>>(
-                    kb_ptr, vb_ptr, pk_h, pv_h, k_fmt, v_fmt, first_slot, count, count_pad, a.capacity, a.ring);
+                if (has_stage) {
+                    gather_kv_local_quant_half_staged<<<dim3(count_pad, KH), B, 0, stream>>>(
+                        kb_ptr, vb_ptr, sk_ptr, sv_ptr, pk_h, pv_h, k_fmt, v_fmt,
+                        first, count, count_pad, a.capacity, a.ring, a.stage_begin, a.stage_count);
+                } else {
+                    gather_kv_local_quant_half<<<dim3(count_pad, KH), B, 0, stream>>>(
+                        kb_ptr, vb_ptr, pk_h, pv_h, k_fmt, v_fmt, first_slot, count, count_pad, a.capacity, a.ring);
+                }
                 hip_check(hipGetLastError());
                 if (hipblasLtMatmul(lt->handle, qk_plan->op, &one, pk_h, qk_plan->a, pq_h, qk_plan->b,
                                     &zero, sc_f, qk_plan->c, sc_f, qk_plan->c, &qk_plan->algo,
@@ -1210,7 +1608,7 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
                 if (!has_bidir && rows == 1024 && count == 1535)
                     softmax_local_half_sat1536<<<dim3(rows, KH), B, 0, stream>>>(sc_f);
                 else
-                    softmax_local_half<<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, rows, rows_pad, count, count_pad, first, a.start_position, a.bidir_begin, a.bidir_end);
+                    softmax_local_half<<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, rows, rows_pad, count, count_pad, first, a.start_position, bm);
                 hip_check(hipGetLastError());
                 if (hipblasLtMatmul(lt->handle, pv_plan->op, &one, pv_h, pv_plan->a, sc_f, pv_plan->b,
                                     &zero, ac_f, pv_plan->c, ac_f, pv_plan->c, &pv_plan->algo,
@@ -1221,10 +1619,85 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
                 hip_check(hipGetLastError());
                 return;
             }
+        } else {
+            constexpr int tile_k = 1024;
+            size_t toff = 0;
+            const size_t tq_off = toff; toff += align256(size_t(KH) * rows_pad * D * sizeof(__half));
+            const size_t tk_off = toff; toff += align256(size_t(KH) * tile_k * D * sizeof(__half));
+            const size_t tv_off = toff; toff += align256(size_t(KH) * tile_k * D * sizeof(__half));
+            const size_t ts_off = toff; toff += align256(size_t(KH) * rows_pad * tile_k * sizeof(float));
+            const size_t ta_off = toff; toff += align256(size_t(KH) * rows_pad * D * sizeof(float));
+            const size_t tst_off = toff; toff += align256(size_t(KH) * rows_pad * 2 * sizeof(float));
+            if (toff <= bytes) {
+                if (!lt->discovered) {
+                    lt->ensure_discovered(ws, bytes, lt_ws, lt_ws_bytes, stream, rows_pad, tile_k);
+                }
+                auto* base = static_cast<unsigned char*>(ws);
+                auto* pq_h = reinterpret_cast<__half*>(base + tq_off);
+                auto* pk_h = reinterpret_cast<__half*>(base + tk_off);
+                auto* pv_h = reinterpret_cast<__half*>(base + tv_off);
+                auto* sc_f = reinterpret_cast<float*>(base + ts_off);
+                auto* ac_f = reinterpret_cast<float*>(base + ta_off);
+                auto* st_f = reinterpret_cast<float*>(base + tst_off);
+                bool plans_ok = true;
+                for (int t_off = 0; t_off < count; t_off += tile_k) {
+                    const int t_cnt = std::min(tile_k, count - t_off);
+                    const int t_pad = (t_cnt + 15) & ~15;
+                    const bool need_b1 = (t_off > 0);
+                    auto* qp = lt->get_plan(0, t_pad, rows_pad, D, D, D, t_pad,
+                                            int64_t(t_pad) * D, int64_t(rows_pad) * D, int64_t(t_pad) * rows_pad);
+                    auto* pp = lt->get_plan(1, D, rows_pad, t_pad, D, 2 * t_pad, D,
+                                            int64_t(t_pad) * D, int64_t(2 * t_pad) * rows_pad, int64_t(rows_pad) * D, need_b1);
+                    if (!qp || !pp || qp->ws > lt_ws_bytes || pp->ws > lt_ws_bytes) { plans_ok = false; break; }
+                }
+                if (plans_ok) {
+                    if (q_vec4) pack_query_local_half<true><<<dim3((rows_pad + 3) / 4, KH), 64, 0, stream>>>(q, pq_h, rows, rows_pad);
+                    else pack_query_local_half<false><<<dim3(rows_pad, KH), B, 0, stream>>>(q, pq_h, rows, rows_pad);
+                    for (int t_off = 0; t_off < count; t_off += tile_k) {
+                        const int t_cnt = std::min(tile_k, count - t_off);
+                        const int t_pad = (t_cnt + 15) & ~15;
+                        const uint32_t tile_first = first + uint32_t(t_off);
+                        const bool is_first = (t_off == 0);
+                        auto* qp = lt->get_plan(0, t_pad, rows_pad, D, D, D, t_pad,
+                                                int64_t(t_pad) * D, int64_t(rows_pad) * D, int64_t(t_pad) * rows_pad);
+                        auto* pp = lt->get_plan(1, D, rows_pad, t_pad, D, 2 * t_pad, D,
+                                                int64_t(t_pad) * D, int64_t(2 * t_pad) * rows_pad, int64_t(rows_pad) * D, !is_first);
+                        if (has_stage) {
+                            gather_kv_local_quant_half_staged<<<dim3(t_pad, KH), B, 0, stream>>>(
+                                kb_ptr, vb_ptr, sk_ptr, sv_ptr, pk_h, pv_h, k_fmt, v_fmt,
+                                tile_first, t_cnt, t_pad, a.capacity, a.ring, a.stage_begin, a.stage_count);
+                        } else {
+                            const uint32_t tf_slot = a.ring ? uint32_t(tile_first % a.capacity) : tile_first;
+                            gather_kv_local_quant_half<<<dim3(t_pad, KH), B, 0, stream>>>(
+                                kb_ptr, vb_ptr, pk_h, pv_h, k_fmt, v_fmt, tf_slot, t_cnt, t_pad, a.capacity, a.ring);
+                        }
+                        hip_check(hipGetLastError());
+                        if (hipblasLtMatmul(lt->handle, qp->op, &one, pk_h, qp->a, pq_h, qp->b,
+                                            &zero, sc_f, qp->c, sc_f, qp->c, &qp->algo,
+                                            lt_ws, lt_ws_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
+                            throw std::runtime_error("BlasLocalAttention hipBLASLt quant tiled QK failed");
+                        if (is_first)
+                            softmax_local_half_online<true><<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, ac_f, st_f, rows, rows_pad, t_cnt, t_pad, tile_first, a.start_position, bm);
+                        else
+                            softmax_local_half_online<false><<<dim3(rows_pad, KH), B, 0, stream>>>(sc_f, ac_f, st_f, rows, rows_pad, t_cnt, t_pad, tile_first, a.start_position, bm);
+                        hip_check(hipGetLastError());
+                        const float beta = is_first ? zero : one;
+                        if (hipblasLtMatmul(lt->handle, pp->op, &one, pv_h, pp->a, sc_f, pp->b,
+                                            &beta, ac_f, pp->c, ac_f, pp->c, &pp->algo,
+                                            lt_ws, lt_ws_bytes, stream) != HIPBLAS_STATUS_SUCCESS)
+                            throw std::runtime_error("BlasLocalAttention hipBLASLt quant tiled PV failed");
+                    }
+                    if (out_vec4) unpack_div<true><<<dim3((rows + 3) / 4, KH), 64, 0, stream>>>(ac_f, st_f, out, rows, rows_pad);
+                    else unpack_div<false><<<dim3(rows, KH), B, 0, stream>>>(ac_f, st_f, out, rows, rows_pad);
+                    hip_check(hipGetLastError());
+                    return;
+                }
+            }
         }
     }
 
     require(handle != nullptr);
+    require(count <= W + c.max_queries - 1);
     BlasLocalAttentionConfig fp32_cfg = c;
     fp32_cfg.online_softmax = false;
     const detail::BlasLocalAttentionLayout fp32_l(fp32_cfg);
@@ -1233,14 +1706,20 @@ void blas_local_attention_quant(rocblas_handle handle, const BlasLocalAttentionC
     float *pq = at(fp32_l.q), *pk = at(fp32_l.k), *pv = at(fp32_l.v), *scores = at(fp32_l.scores), *acc = at(fp32_l.acc);
     if (q_vec4) pack_query<false, true><<<dim3((rows + 3) / 4, KH), 64, 0, stream>>>(q, pq, rows);
     else pack_query<false, false><<<dim3(rows, KH), B, 0, stream>>>(q, pq, rows);
-    gather_kv_local_quant_f32<<<dim3(count, KH), B, 0, stream>>>(
-        kb_ptr, vb_ptr, pk, pv, k_fmt, v_fmt, first_slot, count, a.capacity, a.ring);
+    if (has_stage) {
+        gather_kv_local_quant_f32_staged<<<dim3(count, KH), B, 0, stream>>>(
+            kb_ptr, vb_ptr, sk_ptr, sv_ptr, pk, pv, k_fmt, v_fmt,
+            first, count, a.capacity, a.ring, a.stage_begin, a.stage_count);
+    } else {
+        gather_kv_local_quant_f32<<<dim3(count, KH), B, 0, stream>>>(
+            kb_ptr, vb_ptr, pk, pv, k_fmt, v_fmt, first_slot, count, a.capacity, a.ring);
+    }
     hip_check(hipGetLastError());
     blas_check(rocblas_sgemm_strided_batched(handle, rocblas_operation_transpose, rocblas_operation_none,
         count, rows, D, &one, pk, D, rocblas_stride(count) * D, pq, D, rocblas_stride(rows) * D,
         &zero, scores, count, rocblas_stride(count) * rows, KH));
-    if (count >= W) softmax_register<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, a.bidir_begin, a.bidir_end);
-    else softmax<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, a.bidir_begin, a.bidir_end);
+    if (count >= W) softmax_register<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, bm);
+    else softmax<<<dim3(rows, KH), B, 0, stream>>>(scores, rows, count, first, a.start_position, bm);
     hip_check(hipGetLastError());
     blas_check(rocblas_sgemm_strided_batched(handle, rocblas_operation_none, rocblas_operation_none,
         D, rows, count, &one, pv, D, rocblas_stride(count) * D, scores, count, rocblas_stride(count) * rows,

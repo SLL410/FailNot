@@ -47,6 +47,7 @@ struct LocalLtState;
 struct LocalLtDeleter { void operator()(LocalLtState*) const noexcept; };
 using LocalLtPtr = std::unique_ptr<LocalLtState, LocalLtDeleter>;
 LocalLtPtr create_local_lt(size_t blas_workspace_bytes, void* shared_lt_handle = nullptr);
+bool local_lt_ready(const LocalLtState* lt) noexcept;
 void warmup_local_lt(LocalLtState* lt, void* scratch, size_t scratch_bytes,
                      void* blas_ws, size_t blas_ws_bytes, hipStream_t stream);
 bool local_wmma_layout_enabled();

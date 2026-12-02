@@ -761,7 +761,8 @@ uint32_t safe_multimodal_chunk_aligned_prefix(std::span<const uint32_t> cached_t
                                               std::span<const uint32_t> new_tokens,
                                               std::span<const CachedImageSpan> new_images,
                                               uint32_t prefill_chunk,
-                                              bool has_second_lane) noexcept {
+                                              bool has_second_lane,
+                                              uint32_t staging_cap) noexcept {
     const uint32_t new_prompt_size = static_cast<uint32_t>(new_tokens.size());
     if (cached_prompt_size == 0 || new_prompt_size <= 1) return 0;
     const uint32_t lim = std::min<uint32_t>({static_cast<uint32_t>(cached_tokens.size()),
@@ -770,71 +771,124 @@ uint32_t safe_multimodal_chunk_aligned_prefix(std::span<const uint32_t> cached_t
     while (common < lim && cached_tokens[common] == new_tokens[common]) ++common;
     if (common == 0) return 0;
 
-    const uint32_t chunk = std::max<uint32_t>(1u, prefill_chunk);
-    auto advance_text_segment = [&](uint32_t seg_begin, uint32_t c_seg_end, uint32_t n_seg_end,
-                                    bool both_end_at_image) -> uint32_t {
-        if (c_seg_end < seg_begin || n_seg_end < seg_begin) return seg_begin;
-        const uint32_t c_len = c_seg_end - seg_begin;
-        const uint32_t n_len = n_seg_end - seg_begin;
-        const uint32_t match_end = std::min({common, c_seg_end, n_seg_end});
-        if (match_end <= seg_begin) return seg_begin;
+    if (prefill_chunk <= 1) {
+        // Sequential backend executes text token-by-token and each image span atomically.
+        const uint32_t max_reusable = std::min<uint32_t>({common, cached_prompt_size - 1, new_prompt_size - 1});
+        return safe_multimodal_prefix_match(cached_tokens, cached_images, new_tokens, new_images, max_reusable);
+    }
 
-        // If both prompts flush this exact text segment right before an image span
-        // (is_final_seg == false in both) and all tokens in [seg_begin, c_seg_end) match,
-        // the entire text segment executed with identical chunk shapes in both runs.
-        if (both_end_at_image && c_seg_end == n_seg_end && match_end == c_seg_end &&
-            c_seg_end < new_prompt_size) {
-            return c_seg_end;
-        }
+    constexpr size_t kMaxChunkImages = 16;
+    struct PlannedChunk {
+        uint32_t begin = 0;
+        uint32_t end = 0;
+        bool is_final = false;
+        size_t img_begin = 0;
+        size_t img_end = 0;
+    };
+    const uint32_t chunk_limit = prefill_chunk;
+    const uint32_t max_subtile = std::min<uint32_t>(prefill_chunk, 512u);
 
-        // Otherwise reuse only full nonfinal prefill chunks inside this text segment,
-        // matching Model::append_multimodal run_text_segment() + prefill_pairs().
-        uint32_t block = chunk;
-        if (chunk > 1 && has_second_lane && std::max(c_len, n_len) >= 2u * chunk) {
-            block = 2u * chunk;
+    struct ChunkPlanner {
+        uint32_t prompt_size = 0;
+        std::span<const CachedImageSpan> imgs;
+        uint32_t chunk_limit = 0;
+        uint32_t max_subtile = 0;
+        bool has_second_lane = false;
+        uint32_t staging_cap = 0;
+        uint32_t cursor = 0;
+        size_t idx = 0;
+
+        bool next(PlannedChunk& out) noexcept {
+            if (cursor >= prompt_size) return false;
+            const uint32_t text_end = (idx < imgs.size()) ? imgs[idx].chunk_start() : prompt_size;
+            if (text_end >= cursor && (text_end - cursor) >= chunk_limit) {
+                const uint32_t rem = text_end - cursor;
+                const uint32_t step = (has_second_lane && rem >= 2u * chunk_limit)
+                    ? (2u * chunk_limit)
+                    : chunk_limit;
+                const uint32_t e = cursor + step;
+                out = {cursor, e, e == prompt_size, idx, idx};
+                cursor = e;
+                return true;
+            }
+            if (idx >= imgs.size()) {
+                out = {cursor, prompt_size, true, idx, idx};
+                cursor = prompt_size;
+                return true;
+            }
+            const uint32_t sp_off = imgs[idx].chunk_start();
+            const uint32_t sp_end = imgs[idx].chunk_end();
+            const uint32_t sp_len = sp_end > sp_off ? (sp_end - sp_off) : 0u;
+            if (sp_len == 0 || sp_off < cursor || sp_end > prompt_size) return false;
+            if (sp_len <= max_subtile) {
+                if (sp_end - cursor > chunk_limit) {
+                    out = {cursor, sp_off, false, idx, idx};
+                    cursor = sp_off;
+                    return true;
+                }
+                uint32_t chunk_end = std::min<uint32_t>(prompt_size, cursor + chunk_limit);
+                size_t j = idx;
+                while (j < imgs.size()) {
+                    const uint32_t j_off = imgs[j].chunk_start();
+                    const uint32_t j_end = imgs[j].chunk_end();
+                    const uint32_t j_len = j_end > j_off ? (j_end - j_off) : 0u;
+                    if (j_off >= chunk_end) break;
+                    if (j_len > max_subtile || j_end > chunk_end || (j - idx) >= kMaxChunkImages) {
+                        chunk_end = j_off;
+                        break;
+                    }
+                    ++j;
+                }
+                if (chunk_end <= cursor) return false;
+                out = {cursor, chunk_end, chunk_end == prompt_size, idx, j};
+                cursor = chunk_end;
+                idx = j;
+                return true;
+            }
+            const uint32_t max_stage = std::max<uint32_t>(staging_cap, sp_len);
+            if (sp_end - cursor > max_stage) {
+                out = {cursor, sp_off, false, idx, idx};
+                cursor = sp_off;
+                return true;
+            }
+            const uint32_t next_off = (idx + 1 < imgs.size()) ? imgs[idx + 1].chunk_start() : prompt_size;
+            const uint32_t stage_limit = (sp_end - cursor <= chunk_limit)
+                ? std::min<uint32_t>(max_stage, chunk_limit)
+                : max_stage;
+            const uint32_t span_end = std::min<uint32_t>(next_off, cursor + stage_limit);
+            if (span_end <= cursor) return false;
+            out = {cursor, span_end, span_end == prompt_size, idx, idx + 1};
+            cursor = span_end;
+            ++idx;
+            return true;
         }
-        const uint32_t nonfinal_lim = std::min({match_end,
-                                                c_seg_end > 0 ? c_seg_end - 1 : 0u,
-                                                n_seg_end > 0 ? n_seg_end - 1 : 0u,
-                                                new_prompt_size - 1});
-        if (nonfinal_lim <= seg_begin) return seg_begin;
-        const uint32_t full_blocks = (nonfinal_lim - seg_begin) / block;
-        return seg_begin + full_blocks * block;
     };
 
-    uint32_t cursor = 0;
+    ChunkPlanner c_plan{cached_prompt_size, cached_images, chunk_limit, max_subtile, has_second_lane, staging_cap};
+    ChunkPlanner n_plan{new_prompt_size, new_images, chunk_limit, max_subtile, has_second_lane, staging_cap};
     uint32_t best = 0;
-    size_t ci = 0;
-    size_t ni = 0;
-    while (true) {
-        const bool has_c = ci < cached_images.size();
-        const bool has_n = ni < new_images.size();
-        const uint32_t c_seg_end = has_c ? cached_images[ci].chunk_start() : cached_prompt_size;
-        const uint32_t n_seg_end = has_n ? new_images[ni].chunk_start() : new_prompt_size;
-        const bool both_end_at_image = has_c && has_n && (c_seg_end == n_seg_end);
-
-        const uint32_t seg_hit = advance_text_segment(cursor, c_seg_end, n_seg_end, both_end_at_image);
-        best = seg_hit;
-
-        if (!both_end_at_image || seg_hit != c_seg_end) break;
-
-        const auto& c_img = cached_images[ci];
-        const auto& n_img = new_images[ni];
-        if (c_img.chunk_start() != n_img.chunk_start() ||
-            c_img.chunk_end() != n_img.chunk_end() ||
-            c_img.content_hash != n_img.content_hash) {
-            // Different image (including different same-resolution image): stop before soft tokens.
-            break;
+    PlannedChunk cc{};
+    PlannedChunk nc{};
+    while (c_plan.next(cc) && n_plan.next(nc)) {
+        if (cc.is_final || nc.is_final) break;
+        if (cc.begin != nc.begin || cc.end != nc.end) break;
+        if (cc.end > common || cc.end >= cached_prompt_size || cc.end >= new_prompt_size) break;
+        const size_t c_cnt = cc.img_end - cc.img_begin;
+        const size_t n_cnt = nc.img_end - nc.img_begin;
+        if (c_cnt != n_cnt) break;
+        bool imgs_match = true;
+        for (size_t m = 0; m < c_cnt; ++m) {
+            const auto& ci = cached_images[cc.img_begin + m];
+            const auto& ni = new_images[nc.img_begin + m];
+            if (ci.chunk_start() != ni.chunk_start() ||
+                ci.chunk_end() != ni.chunk_end() ||
+                ci.content_hash != ni.content_hash) {
+                imgs_match = false;
+                break;
+            }
         }
-        const uint32_t img_end = c_img.chunk_end();
-        if (img_end > common || img_end >= cached_prompt_size || img_end >= new_prompt_size) {
-            break;
-        }
-        // Matching nonfinal image span: img_end (soft_end) is an exact cold chunk boundary.
-        best = img_end;
-        cursor = img_end;
-        ++ci;
-        ++ni;
+        if (!imgs_match) break;
+        best = cc.end;
     }
     return best;
 }

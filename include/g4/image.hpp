@@ -72,6 +72,39 @@ struct PreprocessedImage {
     std::vector<int32_t> pos_y;
 };
 
+// Reusable host buffers for preprocess_gemma4_image() / preprocess_gemma4_rgb().
+// Holding 1-2 instances on a scheduler worker thread reuses temporary resize and ~30 MiB
+// patch buffer capacities across requests, eliminating glibc RSS fragmentation.
+struct ImagePreprocessScratch {
+    // Reusable intermediate resize buffers (horizontal pass temp + final resized RGB + filter taps).
+    std::vector<uint8_t> resize_tmp;
+    std::vector<uint8_t> resized_rgb;
+    std::vector<int> tap_bounds;
+    std::vector<int32_t> tap_weights;
+
+    // Reusable patchified output buffers populated in-place; valid until the next preprocess call
+    // on this scratch instance.
+    ImageGeometry geometry{};
+    ImageHash content_hash{};
+    uint32_t patch_size = 16;
+    std::vector<float> patches;
+    std::vector<int32_t> pos_x;
+    std::vector<int32_t> pos_y;
+
+    void release() noexcept {
+        std::vector<uint8_t>().swap(resize_tmp);
+        std::vector<uint8_t>().swap(resized_rgb);
+        std::vector<int>().swap(tap_bounds);
+        std::vector<int32_t>().swap(tap_weights);
+        std::vector<float>().swap(patches);
+        std::vector<int32_t>().swap(pos_x);
+        std::vector<int32_t>().swap(pos_y);
+        geometry = {};
+        content_hash = {};
+        patch_size = 16;
+    }
+};
+
 // Returns true iff n is one of the supported Gemma 4 vision token budgets: 70, 140, 280, 560, 1120.
 bool is_valid_vision_max_tokens(uint32_t n) noexcept;
 
@@ -100,10 +133,24 @@ PreprocessedImage preprocess_gemma4_image(std::span<const uint8_t> encoded_bytes
                                           const ImagePreprocessOptions& opts = {},
                                           const ImageLimits& limits = {});
 
+// Reusable-buffer overload: performs the identical pipeline while reusing temporary resize
+// and output patch capacities inside `scratch` (must be non-null).
+void preprocess_gemma4_image(std::span<const uint8_t> encoded_bytes,
+                             const ImagePreprocessOptions& opts,
+                             const ImageLimits& limits,
+                             ImagePreprocessScratch* scratch);
+
 // Convenience helper for synthetic RGB uint8 buffers (e.g., unit tests without PNG/JPEG encoding).
 PreprocessedImage preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
                                         uint32_t width, uint32_t height,
                                         const ImagePreprocessOptions& opts = {},
                                         const ImageLimits& limits = {});
+
+// Reusable-buffer overload for synthetic RGB uint8 buffers.
+void preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
+                           uint32_t width, uint32_t height,
+                           const ImagePreprocessOptions& opts,
+                           const ImageLimits& limits,
+                           ImagePreprocessScratch* scratch);
 
 } // namespace g4

@@ -1,12 +1,13 @@
-# Gemma 4 26B-A4B 原生 HIP 推理引擎 (Linux)
+# FailNot (v1.0.1)
 
 **语言**: [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | **简体中文**
 
-面向 **AMD RDNA3 (`gfx1100`, wave32)** GPU 的 **Gemma 4 26B-A4B** (`Q4_0` GGUF) 原生 C++20/HIP 推理引擎。
+**FailNot** 是面向 **AMD RDNA3 (`gfx1100`, wave32)** GPU 的 **Gemma 4 26B-A4B** (`Q4_0` GGUF) 原生 C++20/HIP 推理引擎（Linux）。
 
 - **纯自回归与完整原生结构**: 零草稿解码（`draft_enabled: false`，`0` 个 MTP 张量），完整 30 层（25 层局部 1024 滑动窗口环形缓存 + 5 层全局注意力）、128 路由专家（`top-8`）、原始 `Q4_0` 权重、FP32 归一化/RoPE/Softmax/累加，无 CPU 卸载或上下文截断。
+- **可选原生视觉 (`--mmproj`) 与前缀缓存复用**: 内置 27 层 Gemma 4 ViT（`70`/`140`/`280`/`560`/`1120` 档位），支持 RDNA3 WMMA FlashAttention、零拷贝设备端交接及多模态 KV 前缀缓存复用（`--prefix-cache`、`--shared-prefix-cache`）。省略 `--mmproj` 时保持纯文本模式（`+0 B` 显存开销）。
 - **设备端 Paged 全局 KV 缓存与 K/V 独立量化**: 可选 64-token 共享分页全局 KV 池（`--paged-kv`、`--kv-pool-tokens <N|auto>`）在并发会话间动态共享容量并在 `reset()` 时即时回收；支持 `--kv-k-format` / `--kv-v-format`（`f16`/`q8_0`/`q4_0`），单会话最高 **256K** 上下文。
-- **OpenAI 兼容 HTTP/SSE 服务、思考模式控制与 Tool Calling**: 内置 `failnot-server`（默认 `http://127.0.0.1:8080`），支持 `/v1/chat/completions`（SSE 流式）、`/v1/completions`、`/v1/models`、`/health`、4 会话连续批处理、Thinking 开关（`--thinking`、`enable_thinking`）与 `reasoning_content` 分离及 `--thinking-budget <N>` 预算截断、Gemma 4 Tool Calling（`tools` / `tool_calls`）及 GPU repeat/presence/frequency 惩罚项。
+- **OpenAI 兼容 HTTP/SSE 服务、思考模式控制与 Tool Calling**: 内置 `failnot-server`（默认 `http://127.0.0.1:8080`），支持 `/v1/chat/completions`（SSE 流式与多模态 `image_url`）、`/v1/completions`、`/v1/models`、`/health`、4 会话连续批处理、Thinking 开关（`--thinking`、`enable_thinking`）与 `reasoning_content` 分离及 `--thinking-budget <N>` 预算截断、Gemma 4 Tool Calling（`tools` / `tool_calls`）及 GPU repeat/presence/frequency 惩罚项。
 - **便携打包与源码构建**: 支持自包含 Linux x64 便携包打包（`./tools/package_linux_portable.sh`，无需安装 ROCm）以及自动检测标准 ROCm/HIP SDK 的源码编译。
 
 ---
@@ -49,7 +50,8 @@ ctest --test-dir build --output-on-failure
 - **Prefill**: 默认 `skip0`（无损双遍 FP16 WMMA） | `G4_ULTRA_FAST=1`（`skip3`，1.5× 提速） | `G4_FP16_PREFILL_FAST_WMMA=0`（0-bit 精确 FP32）
 - **思考与工具调用**: `--thinking` / `--no-thinking`（默认关闭，API `chat_template_kwargs.enable_thinking`）、`--thinking-budget <N>`（达到 N token 后强制关闭 `<channel|>`）、`--system <text>`、OpenAI `tools` / `tool_calls`
 - **采样**: `failnot-server` 使用官方 Gemma 4 默认值（`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`）；支持 `--min-p`、`--presence-penalty`、`--frequency-penalty`、`--stop`、`--greedy`
-- **KV 缓存**: `--kv-format <f16|q8_0|q4_0>`、`--kv-k-format <fmt>`、`--kv-v-format <fmt>`、`--paged-kv --kv-pool-tokens <N|auto>`
+- **KV 缓存与前缀复用**: `--kv-format <f16|q8_0|q4_0>`、`--kv-k-format <fmt>`、`--kv-v-format <fmt>`、`--paged-kv --kv-pool-tokens <N|auto>`、`--prefix-cache` / `--shared-prefix-cache` / `--no-prefix-cache`
+- **视觉 (可选)**: `--mmproj <path/to/mmproj.gguf>`、`--vision-max-tokens <70|140|280|560|1120>`（`g4_infer` 的 `--image <path>`，`failnot-server` 的 OpenAI `image_url`）
 
 ---
 
@@ -88,3 +90,11 @@ ctest --test-dir build --output-on-failure
 | `非贪婪采样` (`B=1`, `P=1K`) | 默认采样器 vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | 单步开销 `0.4%` (`G=128`) |
 
 > **Windows 用户**: 请参见 [`gemma4-26b-a4b-windows`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b-windows) 分支。
+
+## 许可证
+
+FailNot 的原始代码采用 [MIT License](LICENSE) 许可。
+
+- 内嵌汇编内核、stb_image 及源自 ggml 的代码均保留其上游许可声明。[Assembly kernel](src/blas_local_pv/LICENSE) · [stb_image](third_party/stb/LICENSE) · [ggml](third_party/ggml/LICENSE)
+- 便携包内包含的 ROCm 组件遵循各自许可证。[AMD ROCm licensing](https://rocm.docs.amd.com/en/docs-10.2.0/about/license.html)
+- Gemma 4 模型权重与视觉投影器依据各自独立条款分发。[Google's Gemma 4 license](https://gemma.ai/resources/apache-2/)

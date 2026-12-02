@@ -1383,8 +1383,9 @@ void q4_wmma_grouped_exact_tiled(const void* w,const float* x,float* y,int rows,
         else launch_tiled<false,false>(w,x,y,rows,cols,s,r,choice,status,stream);
     }
 }
-size_t q4_wmma_routed_fragment_bytes(int cols,bool routed,Q4WmmaRouteShape s) {
-    shape_check(s,1024);
+namespace {
+size_t routed_fragment_bytes_impl(int cols, bool routed, Q4WmmaRouteShape s, int max_tokens) {
+    shape_check(s, max_tokens);
     if (cols<32 || cols%32)
         throw std::invalid_argument("Q4 WMMA invalid activation width");
     const size_t xb=mul(mul(size_t(s.tokens)*(routed?s.top_k:1),cols),4);
@@ -1393,14 +1394,14 @@ size_t q4_wmma_routed_fragment_bytes(int cols,bool routed,Q4WmmaRouteShape s) {
         throw std::invalid_argument("Q4 WMMA fragment workspace overflow");
     return offset+xb;
 }
-void q4_wmma_grouped_fragments(const void* w,const float* x,float* y,int rows,int cols,bool routed,
+void grouped_fragments_impl(const void* w,const float* x,float* y,int rows,int cols,bool routed,
         const int32_t* ids,void* workspace,size_t bytes,Q4WmmaRouteShape s,
         uint32_t* status,hipStream_t stream,bool skip_lo,bool fused_gelu_input,
-        bool allow_fp16_round) {
+        bool allow_fp16_round,int max_tokens) {
     matrix_check(rows,cols,{});
     if (fused_gelu_input && !routed)
         throw std::invalid_argument("Q4 WMMA fused_gelu_input requires routed=true");
-    const size_t need=q4_wmma_routed_fragment_bytes(cols,routed,s);
+    const size_t need=routed_fragment_bytes_impl(cols,routed,s,max_tokens);
     if (bytes<need) throw std::invalid_argument("Q4 WMMA insufficient fragment workspace");
     const size_t offset=fragment_offset(s);
     const int assignments=s.tokens*s.top_k;
@@ -1479,6 +1480,25 @@ void q4_wmma_grouped_fragments(const void* w,const float* x,float* y,int rows,in
         else routed_fragments_gemm<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round);
     }
     check(hipGetLastError());
+}
+} // namespace
+size_t q4_wmma_routed_fragment_bytes(int cols,bool routed,Q4WmmaRouteShape s) {
+    return routed_fragment_bytes_impl(cols,routed,s,1024);
+}
+void q4_wmma_grouped_fragments(const void* w,const float* x,float* y,int rows,int cols,bool routed,
+        const int32_t* ids,void* workspace,size_t bytes,Q4WmmaRouteShape s,
+        uint32_t* status,hipStream_t stream,bool skip_lo,bool fused_gelu_input,
+        bool allow_fp16_round) {
+    grouped_fragments_impl(w,x,y,rows,cols,routed,ids,workspace,bytes,s,status,stream,skip_lo,fused_gelu_input,allow_fp16_round,1024);
+}
+size_t q4_wmma_routed_fragment_bytes_large(int cols,bool routed,Q4WmmaRouteShape s) {
+    return routed_fragment_bytes_impl(cols,routed,s,1280);
+}
+void q4_wmma_grouped_fragments_large(const void* w,const float* x,float* y,int rows,int cols,bool routed,
+        const int32_t* ids,void* workspace,size_t bytes,Q4WmmaRouteShape s,
+        uint32_t* status,hipStream_t stream,bool skip_lo,bool fused_gelu_input,
+        bool allow_fp16_round) {
+    grouped_fragments_impl(w,x,y,rows,cols,routed,ids,workspace,bytes,s,status,stream,skip_lo,fused_gelu_input,allow_fp16_round,1280);
 }
 
 namespace {

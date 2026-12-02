@@ -92,9 +92,22 @@ int env_int(const char* name,int fallback,int lo,int hi) {
 }
 size_t expert_workspace(uint32_t rows) {
     const int n=int(rows);
+    if(n>1024)
+        return gpu::q4_wmma_routed_fragment_bytes_large(704,true,{n,128,8});
     if(n>=257 || env_int("G4_FP16_PREFILL_FAST_WMMA",1,0,2)>0)
         return gpu::q4_wmma_routed_fragment_bytes(704,true,{n,128,8});
     return gpu::q4_wmma_route_workspace_bytes({n,128,8});
+}
+uint32_t prefill_lane_rows(const ModelOptions& o, bool is_second_lane = false) {
+    const uint32_t base=std::min(o.prefill_chunk,o.context);
+    if(is_second_lane || o.prefill_backend!=PrefillBackend::wmma ||
+       o.prefill_chunk<512 || o.vision_max_tokens<=o.prefill_chunk)
+        return base;
+    // Expand primary prefill lane up to min(context, 1280, vision_max_tokens + 128)
+    // so 1120-tier coalesced image spans execute in a single batch (zero tail MoE scan),
+    // while text-only and <=560 tiers remain at +0 B VRAM.
+    const uint32_t target=std::min<uint32_t>({o.context,1280u,o.vision_max_tokens+128u});
+    return std::max(base,target);
 }
 bool can_overlap_chunks(const ModelOptions& o){
     return o.prefill_backend==PrefillBackend::wmma && o.tiled_prefill_attention && o.dump_dir.empty() && o.context>=2*o.prefill_chunk && o.prefill_chunk>=256;
@@ -205,6 +218,7 @@ void decode_attention_f16(const float* q,const __half* k,const __half* v,const u
 }
 struct PrefillLaneLayout {
     // Persistent per-lane buffers (live across layer phases).
+    uint32_t row_capacity=0;
     uint64_t x=0,norm=0,router=0,route_weights=0,ids=0,tokens=0,positions=0,rope_table=0;
     // Phase-aliased transient arena (Attention/BLAS vs Dense FFN vs MoE are disjoint).
     uint64_t group_t=0;
@@ -214,10 +228,11 @@ struct PrefillLaneLayout {
     uint64_t arena_bytes=0,total_bytes=0;
     bool uses_q4blas=false;
 };
-PrefillLaneLayout make_prefill_lane_layout(const ModelOptions& o) {
-    const uint32_t rows=std::min(o.prefill_chunk,o.context);
+PrefillLaneLayout make_prefill_lane_layout(const ModelOptions& o, bool is_second_lane = false) {
+    const uint32_t rows=prefill_lane_rows(o,is_second_lane);
     auto sz=[&](uint64_t elems){ return aligned(times(times(elems,rows),4)); };
     PrefillLaneLayout L{};
+    L.row_capacity=rows;
     uint64_t off=0;
     auto take=[&](uint64_t bytes){ const uint64_t p=off; off=plus(off,bytes); return p; };
     L.x=take(sz(H));
@@ -227,7 +242,8 @@ PrefillLaneLayout make_prefill_lane_layout(const ModelOptions& o) {
     L.ids=take(sz(8));
     L.tokens=take(sz(1));
     L.positions=take(sz(1));
-    L.rope_table=take(aligned(gpu::rope_tables_workspace_bytes(rows)));
+    L.rope_table=take(aligned(rows<=1024 ? gpu::rope_tables_workspace_bytes(rows)
+                                         : times(times(uint64_t(rows),768ull),4ull)));
     L.group_t=off;
 
     // Phase 1 (QKV projection -> Attention -> AttnOut projection):
@@ -273,22 +289,27 @@ PrefillLaneLayout make_prefill_lane_layout(const ModelOptions& o) {
         L.total_bytes=plus(L.total_bytes,gpu::Q4Blas::pair_queue_reserve_bytes);
     return L;
 }
-uint64_t prefill_lane_bytes(const ModelOptions& o){
-    return make_prefill_lane_layout(o).total_bytes;
+uint64_t prefill_lane_bytes(const ModelOptions& o, bool is_second_lane = false){
+    return make_prefill_lane_layout(o,is_second_lane).total_bytes;
 }
 uint32_t mm_staging_needed_tokens(const ModelOptions& o){
     if(o.vision_max_tokens==0)return 0;
     const uint32_t cap=std::min(o.vision_max_tokens,o.context);
     if(o.prefill_backend==PrefillBackend::sequential)return cap;
     const uint32_t direct_limit=std::min(o.prefill_chunk,512u);
-    return cap>direct_limit ? cap : 0;
+    if(cap<=direct_limit)return 0;
+    // Add 128-token headroom so large atomic spans (560/1120) can coalesce
+    // short leading/trailing text without per-request hipMalloc.
+    return std::min(o.context,cap+128u);
 }
 uint64_t mm_staging_bytes(const ModelOptions& o,uint32_t max_tokens){
     if(max_tokens==0)return 0;
     const uint64_t x_b=aligned(times(times(uint64_t(max_tokens),uint64_t(H)),4ull));
     const uint64_t k_b=aligned(times(uint64_t(max_tokens),kv_token_bytes(o.effective_kv_k_format(),8u,256u)));
     const uint64_t v_b=aligned(times(uint64_t(max_tokens),kv_token_bytes(o.effective_kv_v_format(),8u,256u)));
-    return plus(x_b,plus(k_b,v_b));
+    const uint64_t pos_b=aligned(times(uint64_t(max_tokens),4ull));
+    const uint64_t tok_b=aligned(times(uint64_t(max_tokens),4ull));
+    return plus(plus(x_b,plus(pos_b,tok_b)),plus(k_b,v_b));
 }
 constexpr uint32_t kMaxPenaltyTokens=512;
 struct SamplingDeviceLayout {
@@ -459,10 +480,11 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
     if(o.repack_global_output)
         out.workspace_bytes=plus(out.workspace_bytes,5*aligned(gpu::fast_q4_repack_bytes(H,8192)));
     if(o.prefill_backend!=PrefillBackend::sequential){
-        const auto lane_bytes=prefill_lane_bytes(o);
+        const auto lane_bytes=prefill_lane_bytes(o,false);
+        const auto lane2_bytes=prefill_lane_bytes(o,true);
         out.workspace_bytes=plus(out.workspace_bytes,lane_bytes);
-        if(can_overlap_chunks(o) && env_flag("G4_SECOND_LANE",true) && lane_bytes>256)
-            out.second_lane_bytes=lane_bytes-256;
+        if(can_overlap_chunks(o) && env_flag("G4_SECOND_LANE",true) && lane2_bytes>256)
+            out.second_lane_bytes=lane2_bytes-256;
     }
     if(const uint32_t mm_stage=mm_staging_needed_tokens(o); mm_stage>0)
         out.workspace_bytes=plus(out.workspace_bytes,mm_staging_bytes(o,mm_stage));
@@ -513,10 +535,15 @@ struct Model::Impl {
     int fp16_prefill_fast_wmma=0; // 0: OFF (default 0-bit-exact); 1: opt-in fast WMMA/GGML + fixed Global/Local Attn; 2: + fixed-token RMSNorm
     int fast_wmma_skip_lo=0; // bit 0: skip Dense lo-pass; bit 1: skip MoE lo-pass (only active when fp16_prefill_fast_wmma>0)
     bool fast_wmma_online_attn=true; // use 1-pass FlashAttention online-softmax when fp16_prefill_fast_wmma>0
+    bool prefill_parallel_dense=false;
+    bool pair_lanes_active=false;
     size_t wmma_route_bytes=0;
     hipStream_t execution_stream=nullptr;
     hipStream_t dense_stream=nullptr;
     hipEvent_t dense_ready=nullptr,dense_done=nullptr;
+    Buffer dense_pf_work;
+    float *dense_pf_gate=nullptr,*dense_pf_up=nullptr;
+    std::unique_ptr<gpu::Q4Blas> dense_blas;
     std::map<uint64_t,hipGraphExec_t> decode_graphs;
     ~Impl(){
         if(execution_stream)(void)hipStreamSynchronize(execution_stream);
@@ -528,6 +555,7 @@ struct Model::Impl {
 #endif
         if(wave_stream)(void)hipStreamSynchronize(wave_stream);
         wave_attn.reset();wave_blas.reset();
+        dense_blas.reset();
         if(wave_stream)(void)hipStreamDestroy(wave_stream);
         if(kv_ready)(void)hipEventDestroy(kv_ready);
         if(wave_done)(void)hipEventDestroy(wave_done);
@@ -543,6 +571,7 @@ struct Model::Impl {
     std::unique_ptr<gpu::GgmlPrefill> ggml_prefill;
 #endif
     struct PrefillScratch {
+        uint32_t row_capacity=0;
         float *x,*norm,*q,*k,*v,*att,*tmp,*dense,*gate,*up,*router,*route_weights;
         float *exgu,*exact,*exdown_fused,*exdown_unfused,*moe;
         int32_t *ids;
@@ -552,10 +581,12 @@ struct Model::Impl {
         size_t attention_bytes=0;
         void* blas_scratch=nullptr;
         void* wmma_routes=nullptr;
+        size_t wmma_route_bytes=0;
     } pf{},wave_pf{};
-    void allocate_prefill_scratch(PrefillScratch& scratch, Buffer& arena){
-        const auto L=make_prefill_lane_layout(options);
+    void allocate_prefill_scratch(PrefillScratch& scratch, Buffer& arena, bool is_second_lane = false){
+        const auto L=make_prefill_lane_layout(options,is_second_lane);
         arena=Buffer(L.arena_bytes);
+        scratch.row_capacity=L.row_capacity;
         auto start=static_cast<std::byte*>(arena.p);
         auto pf_at=[&](uint64_t off){return reinterpret_cast<float*>(start+off);};
         scratch.x=pf_at(L.x);scratch.norm=pf_at(L.norm);
@@ -567,6 +598,7 @@ struct Model::Impl {
         scratch.q=pf_at(L.q);scratch.k=pf_at(L.k);scratch.v=pf_at(L.v);scratch.att=pf_at(L.att);
         scratch.tmp=pf_at(L.tmp);scratch.dense=pf_at(L.dense);scratch.gate=pf_at(L.gate);scratch.up=pf_at(L.up);
         scratch.wmma_routes=L.wmma_routes_size?static_cast<void*>(start+L.wmma_routes):nullptr;
+        scratch.wmma_route_bytes=L.wmma_routes_size?expert_workspace(L.row_capacity):0;
         scratch.moe=pf_at(L.moe);scratch.exgu=pf_at(L.exgu);
         scratch.exdown_fused=pf_at(L.exdown_fused);scratch.exdown_unfused=pf_at(L.exdown_unfused);
         scratch.exact=pf_at(L.exact);
@@ -584,7 +616,7 @@ struct Model::Impl {
         check(hipStreamCreateWithFlags(&wave_stream,hipStreamNonBlocking));
         check(hipEventCreateWithFlags(&kv_ready,hipEventDisableTiming));
         check(hipEventCreateWithFlags(&wave_done,hipEventDisableTiming));
-        allocate_prefill_scratch(wave_pf,wave_work);
+        allocate_prefill_scratch(wave_pf,wave_work,true);
         void* shared_lt=blas?blas->lt_handle():nullptr;
         wave_blas=std::make_unique<gpu::Q4Blas>(4096,wave_pf.blas_scratch,gpu::Q4Blas::workspace_bytes,shared_lt,true);
         if(fp16_prefill_fast_wmma>0) wave_blas->set_fast_mode(true,(fast_wmma_skip_lo&1)!=0);
@@ -594,6 +626,7 @@ struct Model::Impl {
     void swap_lane(){
         std::swap(pf,wave_pf);std::swap(blas,wave_blas);std::swap(tiled_prefill,wave_attn);
         std::swap(execution_stream,wave_stream);
+        wmma_route_bytes=pf.wmma_route_bytes;
     }
     struct LaneGuard{
         Impl& self;
@@ -696,9 +729,20 @@ struct Model::Impl {
         if(!options.dump_dir.empty() && (options.diagnostic_name.empty() || options.sessions!=1))
             throw std::invalid_argument("tensor dump requires named single-session diagnostic");
         size_t free=0,total=0;check(hipMemGetInfo(&free,&total));require_memory(plan,free);
-        const uint64_t extra=can_overlap_chunks(options)?prefill_lane_bytes(options)-256:0;
+        const uint64_t extra=can_overlap_chunks(options)?prefill_lane_bytes(options,true)-256:0;
         const bool use_second_lane=env_flag("G4_SECOND_LANE_EAGER",false) && env_flag("G4_SECOND_LANE",true) && extra && extra<=free-plan.total_bytes();
         if(use_second_lane)plan.workspace_bytes=plus(plan.workspace_bytes,extra);
+        const bool want_prefill_parallel_dense=env_flag("G4_PREFILL_PARALLEL_DENSE",true) &&
+            options.prefill_backend==PrefillBackend::wmma && options.dump_dir.empty();
+        const uint64_t dense_pf_gate_b=want_prefill_parallel_dense
+            ? aligned(times(times(uint64_t(prefill_lane_rows(options,false)),2112ull),4ull)) : 0;
+        const uint64_t dense_pf_buf_bytes=want_prefill_parallel_dense
+            ? plus(times(2ull,dense_pf_gate_b),gpu::Q4Blas::workspace_bytes) : 0;
+        const uint64_t dense_pf_total_bytes=want_prefill_parallel_dense
+            ? plus(dense_pf_buf_bytes,gpu::Q4Blas::pair_queue_reserve_bytes) : 0;
+        const bool use_prefill_parallel_dense=want_prefill_parallel_dense &&
+            dense_pf_total_bytes<=free-plan.total_bytes();
+        if(use_prefill_parallel_dense)plan.workspace_bytes=plus(plan.workspace_bytes,dense_pf_total_bytes);
         // Admission precedes every device allocation, including the packed weight arena.
         weights=Buffer(plan.weight_bytes);work=Buffer(decode_workspace_bytes(options));cache=Buffer(plan.kv_bytes);
         {
@@ -789,10 +833,9 @@ struct Model::Impl {
         decode_rope_table=reinterpret_cast<float*>(cursor);cursor+=aligned(gpu::rope_tables_workspace_bytes(options.sessions));
         attention_work=cursor;attention_bytes=decode_workspace_bytes(options)-(cursor-static_cast<std::byte*>(work.p));
         if(options.prefill_backend!=PrefillBackend::sequential){
-            const uint32_t batch_capacity=std::min(options.prefill_chunk,options.context);
-            allocate_prefill_scratch(pf,prefill_work);
+            allocate_prefill_scratch(pf,prefill_work,false);
             if(options.prefill_backend==PrefillBackend::wmma){
-                wmma_route_bytes=expert_workspace(batch_capacity);
+                wmma_route_bytes=pf.wmma_route_bytes;
                 wmma_status=Buffer(256);
             }
 #ifdef G4_HAS_GGML_PREFILL
@@ -821,12 +864,22 @@ struct Model::Impl {
             second_lane_checked=true;
             init_second_lane();
         }
-        const bool need_dense_stream=!options.fused_ffn_dag &&
-            (options.parallel_ffn || parallel_dense_mode>0 || (parallel_dense_mode<0 && options.sessions>=4));
+        prefill_parallel_dense=use_prefill_parallel_dense;
+        const bool need_dense_stream=prefill_parallel_dense || (!options.fused_ffn_dag &&
+            (options.parallel_ffn || parallel_dense_mode>0 || (parallel_dense_mode<0 && options.sessions>=4)));
         if(need_dense_stream){
             check(hipStreamCreateWithFlags(&dense_stream,hipStreamNonBlocking));
             check(hipEventCreateWithFlags(&dense_ready,hipEventDisableTiming));
             check(hipEventCreateWithFlags(&dense_done,hipEventDisableTiming));
+        }
+        if(prefill_parallel_dense && blas){
+            dense_pf_work=Buffer(dense_pf_buf_bytes);
+            auto* db=static_cast<std::byte*>(dense_pf_work.p);
+            dense_pf_gate=reinterpret_cast<float*>(db);
+            dense_pf_up=reinterpret_cast<float*>(db+dense_pf_gate_b);
+            dense_blas=std::make_unique<gpu::Q4Blas>(4096,db+times(2ull,dense_pf_gate_b),
+                gpu::Q4Blas::workspace_bytes,blas->lt_handle(),true);
+            if(fp16_prefill_fast_wmma>0) dense_blas->set_fast_mode(true,(fast_wmma_skip_lo&1)!=0);
         }
         positions.resize(options.sessions,0);failed_sessions.resize(options.sessions,false);kv.resize(options.sessions);
         auto c=static_cast<std::byte*>(cache.p);
@@ -969,7 +1022,7 @@ struct Model::Impl {
     }
     template<bool Batched,bool Prefill=false>
     void run_model_plan(std::span<const DecodeInput> inputs,uint32_t serial_pos,bool compute_logits,uint32_t graph_bucket=0,int first_layer=0,int last_layer=30,bool signal_kv=false,
-                        std::span<float> raw_logits={},bool external_embeddings=false,uint32_t bidir_begin=0,uint32_t bidir_end=0){
+                        std::span<float> raw_logits={},std::span<const ImageEmbeddingSpan> chunk_images={}){
         int n=int(inputs.size());
         const auto kv_k_fmt=options.effective_kv_k_format();
         const auto kv_v_fmt=options.effective_kv_v_format();
@@ -1036,7 +1089,7 @@ struct Model::Impl {
                         gpu::q4_matvec(w,in,out,rows,cols,execution_stream);
                         return;
                     }
-                    if(n==1024 && blas->try_enqueue_half_1024(w,in,out,rows,cols,
+                    if(n>512 && blas->try_enqueue_half_batch(w,in,out,n,rows,cols,
                         static_cast<uint32_t*>(wmma_status.p),execution_stream))
                         return;
                     for(int begin=0;begin<n;begin+=512)
@@ -1052,7 +1105,7 @@ struct Model::Impl {
         };
         const bool aggregate=Prefill && !ordered && options.prefill_backend==PrefillBackend::wmma;
         auto pair_project=[&](const void* w0,const void* w1,float* y,int width) {
-            const auto stride=size_t(std::min(options.prefill_chunk,options.context))*width;
+            const auto stride=size_t(pf.row_capacity)*width;
             return aggregate && blas->try_enqueue_half_pair(w0,w1,norm,y,stride,n,width,H,
                 static_cast<uint32_t*>(wmma_status.p),execution_stream);
         };
@@ -1069,10 +1122,22 @@ struct Model::Impl {
 #endif
         float* rope_table=Prefill?pf.rope_table:decode_rope_table;
         if(first_layer==0){
-            if(!external_embeddings){
+            const bool pure_image_chunk = Prefill && chunk_images.size()==1 &&
+                chunk_images[0].token_offset==0 && chunk_images[0].token_count==uint32_t(n);
+            if(!pure_image_chunk){
                 if constexpr(Batched)gpu::embedding_batch_q4(embedding,Prefill?pf.tokens:batch_tokens,x,V,H,n,execution_stream);
                 else gpu::embedding_q4(embedding,x,V,H,inputs[0].token,execution_stream);
                 gpu::scale(x,std::sqrt(float(H)),x,n*H,execution_stream);
+            }
+            if constexpr(Prefill){
+                for(const auto& sp:chunk_images){
+                    float* dst=x+size_t(sp.token_offset)*H;
+                    const size_t bytes=size_t(sp.token_count)*H*sizeof(float);
+                    if(sp.host_embeddings)
+                        check(hipMemcpyAsync(dst,sp.host_embeddings,bytes,hipMemcpyHostToDevice,execution_stream));
+                    else
+                        check(hipMemcpyAsync(dst,sp.device_embeddings,bytes,hipMemcpyDeviceToDevice,execution_stream));
+                }
             }
             if constexpr(Batched)gpu::prepare_rope_tables(device_positions,n,rope_table,rope_factors,execution_stream);
         }
@@ -1197,15 +1262,37 @@ struct Model::Impl {
                 const auto session=inputs[0].session;
                 auto [ck,cv]=kv[session][l];
                 // Projection chunks share one cache, while each attention call
-                // retains the proven <=512-query shape and its own causal end.
-                for(int begin=0;begin<n;begin+=512){
-                    const int count=std::min(512,n-begin);
-                    auto a=prefill_attention(options,full,pos+uint32_t(begin),uint32_t(count));
-                    const bool local_bidir=!full && (bidir_begin<bidir_end);
-                    if(local_bidir){
-                        a.bidir_begin=bidir_begin;
-                        a.bidir_end=bidir_end;
+                // retains the proven <=512-query shape and its own causal/bidir end.
+                // On local layers with embedded image spans, align subtile boundaries
+                // so no image span is ever split across two local ring writes.
+                const int max_subtile = int(std::min(options.prefill_chunk, 512u));
+                for(int begin=0, end=0; begin<n; begin=end){
+                    end = std::min(n, begin + (full || chunk_images.empty() ? 512 : max_subtile));
+                    if(!full && !chunk_images.empty()){
+                        for(const auto& sp:chunk_images){
+                            const int s = int(sp.token_offset);
+                            const int e = int(sp.token_offset + sp.token_count);
+                            if(s < end && e > end){ end = s; break; }
+                        }
                     }
+                    const int count = end - begin;
+                    auto a=prefill_attention(options,full,pos+uint32_t(begin),uint32_t(count));
+                    if(!full && !chunk_images.empty()){
+                        uint32_t sc=0;
+                        for(const auto& sp:chunk_images){
+                            const int s = int(sp.token_offset);
+                            const int e = int(sp.token_offset + sp.token_count);
+                            if(s >= begin && e <= end){
+                                a.bidir_spans[sc++] = {pos + sp.token_offset, pos + sp.token_offset + sp.token_count};
+                            }
+                        }
+                        a.bidir_span_count = sc;
+                        if(sc == 1){
+                            a.bidir_begin = a.bidir_spans[0].begin;
+                            a.bidir_end = a.bidir_spans[0].end;
+                        }
+                    }
+                    const bool local_bidir=!full && (a.bidir_span_count>0 || a.bidir_begin<a.bidir_end);
                     const auto kv_offset=size_t(begin)*heads*dim,query_offset=size_t(begin)*16*dim;
                     gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
                     fa.queries=count;fa.capacity=a.capacity;fa.position_upper_bound=a.kv_end;fa.window=a.window;fa.ring=a.ring;
@@ -1218,8 +1305,10 @@ struct Model::Impl {
                         lba.hist_capacity=a.capacity;
                         lba.hist_ring=a.ring;
                         lba.window=kLocalAttentionWindow;
-                        lba.bidir_begin=bidir_begin;
-                        lba.bidir_end=bidir_end;
+                        lba.bidir_begin=a.bidir_begin;
+                        lba.bidir_end=a.bidir_end;
+                        lba.bidir_span_count=a.bidir_span_count;
+                        for(uint32_t bi=0;bi<a.bidir_span_count;++bi)lba.bidir_spans[bi]=a.bidir_spans[bi];
                         lba.k_fmt=kv_k_fmt;
                         lba.v_fmt=kv_v_fmt;
                         gpu::attention_prefill_local_bidir(
@@ -1544,6 +1633,8 @@ struct Model::Impl {
                 (parallel_dense_mode<0?(n>=4):(parallel_dense_mode!=0));
             const bool parallel_dense=fused_projection && !options.fused_ffn_dag &&
                 want_parallel_dense && dense_stream && options.dump_dir.empty();
+            const bool parallel_prefill_dense=Prefill && !ordered && prefill_parallel_dense &&
+                dense_stream && dense_blas && !pair_lanes_active && n>=16 && options.dump_dir.empty();
             const bool combined_dag=fused_projection && n==1 && options.fused_ffn_dag && options.dump_dir.empty();
             if(combined_dag)gpu::fast_q4_gate_up_router(lw.ffn_gate_weight,lw.ffn_up_weight,norm,gate,2112,H,
                 static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,128,H,execution_stream);
@@ -1551,6 +1642,25 @@ struct Model::Impl {
                 check(hipEventRecord(dense_ready,execution_stream));check(hipStreamWaitEvent(dense_stream,dense_ready,0));
                 gpu::fast_q4_gate_up(lw.ffn_gate_weight,lw.ffn_up_weight,norm,gate,2112,H,n,H,dense_stream);
                 gpu::q4_matvec_batch(lw.ffn_down_weight,gate,dense,H,2112,n,dense_stream);
+                check(hipEventRecord(dense_done,dense_stream));
+            }
+            else if(parallel_prefill_dense){
+                check(hipEventRecord(dense_ready,execution_stream));check(hipStreamWaitEvent(dense_stream,dense_ready,0));
+                const auto dstride=size_t(pf.row_capacity)*2112;
+                auto dproj=[&](const void* w,const float* in,float* out,int rows,int cols){
+                    if(n>512 && dense_blas->try_enqueue_half_batch(w,in,out,n,rows,cols,
+                        static_cast<uint32_t*>(wmma_status.p),dense_stream))return;
+                    for(int begin=0;begin<n;begin+=512)
+                        dense_blas->enqueue_half(w,in+size_t(begin)*cols,out+size_t(begin)*rows,std::min(512,n-begin),
+                            rows,cols,static_cast<uint32_t*>(wmma_status.p),dense_stream);
+                };
+                if(!dense_blas->try_enqueue_half_pair(lw.ffn_gate_weight,lw.ffn_up_weight,norm,dense_pf_gate,dstride,n,2112,H,
+                    static_cast<uint32_t*>(wmma_status.p),dense_stream)){
+                    dproj(lw.ffn_gate_weight,norm,dense_pf_gate,2112,H);
+                    dproj(lw.ffn_up_weight,norm,dense_pf_up,2112,H);
+                }
+                gpu::gelu_gate(dense_pf_gate,dense_pf_up,dense_pf_gate,size_t(n)*2112,dense_stream);
+                dproj(lw.ffn_down_weight,dense_pf_gate,dense,H,2112);
                 check(hipEventRecord(dense_done,dense_stream));
             }
             else if(fused_projection)gpu::fast_q4_gate_up(lw.ffn_gate_weight,lw.ffn_up_weight,norm,gate,2112,H,n,H,execution_stream);
@@ -1577,7 +1687,7 @@ struct Model::Impl {
                 static_cast<uint32_t*>(decode_counters.p),128,H,n,2112,H,execution_stream);
             else if(mixed_projection)gpu::fast_q4_down_router_ordered(lw.ffn_down_weight,gate,dense,H,2112,
                 static_cast<const float*>(lw.ffn_gate_inp_weight),att,router,128,H,n,2112,H,execution_stream);
-            else if(!parallel_dense && !combined_dag)project(lw.ffn_down_weight,gate,dense,H,2112);
+            else if(!parallel_dense && !parallel_prefill_dense && !combined_dag)project(lw.ffn_down_weight,gate,dense,H,2112);
             const bool fused_finish=!ordered && options.dump_dir.empty();
             if(!fused_finish)normalize(dense,static_cast<const float*>(lw.post_ffw_norm_1_weight),dense,n);
             if(ordered) gpu::reference_fp16::router(static_cast<const float*>(lw.ffn_gate_inp_weight),
@@ -1710,8 +1820,8 @@ struct Model::Impl {
             // projection output first, then multiply by its routing probability.
             // Google Gemma revision 9e1f741, gemma4/_moe.py lines 173-197.
             if(fused_finish){
-                if(parallel_dense)check(hipStreamWaitEvent(execution_stream,dense_done,0));
                 if(!fused_expert_down && !ggml_reduce)gpu::fast_scale_reduce_experts(exdown,ids,static_cast<const float*>(lw.ffn_down_exps_scale),route_weights,moe,n,128,execution_stream);
+                if(parallel_dense || parallel_prefill_dense)check(hipStreamWaitEvent(execution_stream,dense_done,0));
                 gpu::fast_ffn_finish_next_norm_candidate(dense,moe,x,
                     static_cast<const float*>(lw.post_ffw_norm_1_weight),static_cast<const float*>(lw.post_ffw_norm_2_weight),
                     static_cast<const float*>(lw.post_ffw_norm_weight),static_cast<const float*>(lw.layer_output_scale_weight),
@@ -1914,6 +2024,7 @@ struct Model::Impl {
     }
     size_t prefill_pairs(uint32_t session,std::span<const uint32_t> tokens,std::span<const uint32_t> starts,
                          uint32_t start,std::span<float> raw_logits,bool allow_logits=true){
+        struct PairGuard{bool& active; explicit PairGuard(bool& a):active(a){active=true;} ~PairGuard(){active=false;}} pg{pair_lanes_active};
         size_t i=0;
         const size_t chunk=options.prefill_chunk;
         std::array<DecodeInput,2048> rows{};
@@ -1970,7 +2081,7 @@ struct Model::Impl {
                     second_lane_checked=true;
                     size_t free_now=0,total_now=0;
                     check(hipMemGetInfo(&free_now,&total_now));
-                    const uint64_t extra=prefill_lane_bytes(options)-256;
+                    const uint64_t extra=prefill_lane_bytes(options,true)-256;
                     if(free_now>=plus(extra,options.reserve_bytes)){
                         init_second_lane();
                         plan.workspace_bytes=plus(plan.workspace_bytes,extra);
@@ -2018,9 +2129,10 @@ struct Model::Impl {
     // local layer into mm_staging BEFORE running local bidirectional attention
     // over [history ring] + [staged image], then commits the staged image K/V
     // into the local ring buffer so older sliding-window keys are never overwritten.
-    void run_atomic_image_span(uint32_t session,uint32_t abs_start,uint32_t L,
-                               const ImageEmbeddingSpan& span,const uint32_t* host_positions,
+    void run_atomic_image_span(uint32_t session,uint32_t abs_start,std::span<const uint32_t> span_tokens,
+                               uint32_t img_rel_off,const ImageEmbeddingSpan& span,const uint32_t* host_positions,
                                bool compute_logits,std::span<float> raw_logits){
+        const uint32_t L=uint32_t(span_tokens.size());
         ensure_mm_staging(L);
         const auto kv_k_fmt=options.effective_kv_k_format();
         const auto kv_v_fmt=options.effective_kv_v_format();
@@ -2038,18 +2150,57 @@ struct Model::Impl {
 
         const uint64_t x_b=aligned(times(times(uint64_t(L),uint64_t(H)),4ull));
         const uint64_t k_b=aligned(times(uint64_t(L),kv_token_bytes(kv_k_fmt,8u,256u)));
+        const uint64_t v_b=aligned(times(uint64_t(L),kv_token_bytes(kv_v_fmt,8u,256u)));
+        const uint64_t pos_b=aligned(times(uint64_t(L),4ull));
         auto* stage_base=static_cast<std::byte*>(mm_staging.p);
         float* x_stage=reinterpret_cast<float*>(stage_base);
         void* k_stage=stage_base+x_b;
         void* v_stage=stage_base+x_b+k_b;
+        uint32_t* pos_stage=reinterpret_cast<uint32_t*>(stage_base+x_b+k_b+v_b);
+        uint32_t* tok_stage=reinterpret_cast<uint32_t*>(stage_base+x_b+k_b+v_b+pos_b);
 
-        // Projected vision embeddings skip Q4 embed_tokens lookup and sqrt(2816) scaling.
+        const uint32_t img_len=span.token_count;
+        const uint32_t img_abs_begin=abs_start+img_rel_off;
+        const uint32_t img_abs_end=img_abs_begin+img_len;
+
+        // Embed leading/trailing text rows with Q4 embed_tokens * sqrt(H); copy
+        // projected vision embeddings directly into [img_rel_off, img_rel_off + img_len).
+        if(img_rel_off>0 || img_rel_off+img_len<L){
+            check(hipMemcpyAsync(tok_stage,span_tokens.data(),size_t(L)*sizeof(uint32_t),hipMemcpyHostToDevice,execution_stream));
+            auto embed_text_range=[&](uint32_t rel_begin,uint32_t rel_count){
+                if(rel_count==0)return;
+                if(use_pf){
+                    for(uint32_t off=0;off<rel_count;){
+                        const uint32_t c=std::min<uint32_t>(options.prefill_chunk,rel_count-off);
+                        float* dst=x_stage+size_t(rel_begin+off)*H;
+                        gpu::embedding_batch_q4(embedding,tok_stage+rel_begin+off,dst,V,H,int(c),execution_stream);
+                        gpu::scale(dst,std::sqrt(float(H)),dst,size_t(c)*H,execution_stream);
+                        off+=c;
+                    }
+                }else{
+                    for(uint32_t off=0;off<rel_count;++off){
+                        float* dst=x_stage+size_t(rel_begin+off)*H;
+                        gpu::embedding_q4(embedding,dst,V,H,span_tokens[rel_begin+off],execution_stream);
+                        gpu::scale(dst,std::sqrt(float(H)),dst,H,execution_stream);
+                    }
+                }
+            };
+            embed_text_range(0,img_rel_off);
+            embed_text_range(img_rel_off+img_len,L-(img_rel_off+img_len));
+        }
         if(span.host_embeddings)
-            check(hipMemcpyAsync(x_stage,span.host_embeddings,size_t(L)*H*sizeof(float),hipMemcpyHostToDevice,execution_stream));
+            check(hipMemcpyAsync(x_stage+size_t(img_rel_off)*H,span.host_embeddings,size_t(img_len)*H*sizeof(float),hipMemcpyHostToDevice,execution_stream));
         else
-            check(hipMemcpyAsync(x_stage,span.device_embeddings,size_t(L)*H*sizeof(float),hipMemcpyDeviceToDevice,execution_stream));
+            check(hipMemcpyAsync(x_stage+size_t(img_rel_off)*H,span.device_embeddings,size_t(img_len)*H*sizeof(float),hipMemcpyDeviceToDevice,execution_stream));
+        // Hoist host position H2D upload ONCE outside the 30-layer loop.
+        check(hipMemcpyAsync(pos_stage,host_positions,size_t(L)*sizeof(uint32_t),hipMemcpyHostToDevice,execution_stream));
 
-        const uint32_t step=use_pf ? std::min<uint32_t>({L,options.prefill_chunk,512u}) : 1u;
+        const uint32_t pf_cap=use_pf ? (ordered ? std::min(options.prefill_chunk,options.context) : pf.row_capacity) : 1u;
+        const uint32_t step_proj=use_pf ? std::min<uint32_t>(L,pf_cap) : 1u;
+        const bool single_batch=use_pf && (L<=step_proj);
+        const bool precomputed_rope=use_pf && (L<=pf_cap);
+        const bool carry_norm=single_batch && !ordered && options.dump_dir.empty();
+
         float* norm_buf=use_pf?pf.norm:this->norm;
         float* q_buf=use_pf?pf.q:this->q;
         float* k_buf=use_pf?pf.k:this->k;
@@ -2065,10 +2216,27 @@ struct Model::Impl {
         float* exact_buf=use_pf?pf.exact:this->exact;
         float* moe_buf=use_pf?pf.moe:this->moe;
         int32_t* ids_buf=use_pf?pf.ids:this->ids;
-        uint32_t* dev_pos=use_pf?pf.positions:batch_positions;
         float* rope_table=use_pf?pf.rope_table:decode_rope_table;
         void* attn_ws=use_pf?pf.attention:attention_work;
         const size_t attn_ws_bytes=use_pf?pf.attention_bytes:attention_bytes;
+
+        auto prepare_rope_chunked=[&](const uint32_t* pos_ptr,int count,float* table_ptr){
+            for(int off=0;off<count;off+=1024)
+                gpu::prepare_rope_tables(pos_ptr+off,std::min(1024,count-off),table_ptr+size_t(off)*768,rope_factors,execution_stream);
+        };
+        auto qk_rope_chunked=[&](float* q_ptr,float* k_ptr,int count,int qh,int kh,int dim,const float* rope_ptr){
+            for(int off=0;off<count;off+=1024)
+                gpu::fast_qk_rope(q_ptr+size_t(off)*qh*dim,k_ptr+size_t(off)*kh*dim,std::min(1024,count-off),
+                    qh,kh,dim,rope_ptr+size_t(off)*768,execution_stream);
+        };
+        auto key_rope_chunked=[&](float* k_ptr,int count,int heads,int dim,const float* rope_ptr){
+            for(int off=0;off<count;off+=1024)
+                gpu::prefill_key_rope(k_ptr+size_t(off)*heads*dim,std::min(1024,count-off),
+                    heads,dim,rope_ptr+size_t(off)*768,execution_stream);
+        };
+        if(precomputed_rope){
+            prepare_rope_chunked(pos_stage,int(L),rope_table);
+        }
 
         auto normalize=[&](const float* in,const float* weight,float* out,int tokens,int heads=1,int width=H){
             if(ordered || (use_pf && options.kv_format==KvFormat::f16 && fp16_prefill_fast_wmma==2))
@@ -2107,7 +2275,12 @@ struct Model::Impl {
                         gpu::q4_matvec(w,in,out,rows,cols,execution_stream);
                         return;
                     }
-                    blas->enqueue_half(w,in,out,n,rows,cols,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                    if(n>512 && blas->try_enqueue_half_batch(w,in,out,n,rows,cols,
+                        static_cast<uint32_t*>(wmma_status.p),execution_stream))
+                        return;
+                    for(int begin=0;begin<n;begin+=512)
+                        blas->enqueue_half(w,in+size_t(begin)*cols,out+size_t(begin)*rows,std::min(512,n-begin),
+                            rows,cols,static_cast<uint32_t*>(wmma_status.p),execution_stream);
                 }else blas->enqueue(w,in,out,n,rows,cols,execution_stream);
             }else{
                 gpu::q4_matvec(w,in,out,rows,cols,execution_stream);
@@ -2115,7 +2288,7 @@ struct Model::Impl {
         };
         const bool aggregate=use_pf && !ordered && options.prefill_backend==PrefillBackend::wmma;
         auto pair_project=[&](const void* w0,const void* w1,float* y,int width,int n){
-            const auto stride=size_t(std::min(options.prefill_chunk,options.context))*width;
+            const auto stride=size_t(pf.row_capacity)*width;
             return aggregate && blas->try_enqueue_half_pair(w0,w1,norm_buf,y,stride,n,width,H,
                 static_cast<uint32_t*>(wmma_status.p),execution_stream);
         };
@@ -2133,117 +2306,66 @@ struct Model::Impl {
 
         const uint32_t local_cap=local_capacity(options);
         const uint32_t abs_end=abs_start+L;
+        // First-turn zero triple-KV-copy: when abs_end <= local_cap, every position in
+        // [0, abs_end) maps injectively to slot `pos` in the local ring with zero wrap-around,
+        // so no older sliding-window keys can be overwritten. Write K/V directly to ck/cv,
+        // run BlasLocalAttention directly, and skip kv_commit_staged_to_cache across all 25 local layers.
+        const bool direct_local_kv=(abs_end<=local_cap);
 
-        for(int l=0;l<30;++l){
-            const auto& lw=layers[l];
-            const bool full=(l%6==5);
-            const int dim=full?512:256, heads=full?2:8;
-            const bool paged_global=use_paged_kv && full;
-            const bool cache_only=!compute_logits && l==29 && options.dump_dir.empty();
-            auto [ck,cv]=kv[session][l];
+        auto rope_for_sub=[&](uint32_t sub_b,int c) -> const float* {
+            if(precomputed_rope)return rope_table+size_t(sub_b)*768;
+            prepare_rope_chunked(pos_stage+sub_b,c,rope_table);
+            return rope_table;
+        };
 
-            // Sub-pass 1: compute layer-l K and V for ALL L tokens before running
-            // any local bidirectional attention (global writes directly to global KV;
-            // local stages into contiguous k_stage/v_stage without touching the ring).
-            for(uint32_t b=0;b<L;b+=step){
-                const int c=int(std::min<uint32_t>(step,L-b));
-                const uint32_t sub_pos=abs_start+b;
-                check(hipMemcpyAsync(dev_pos,host_positions+b,size_t(c)*4,hipMemcpyHostToDevice,execution_stream));
-                gpu::prepare_rope_tables(dev_pos,c,rope_table,rope_factors,execution_stream);
-                normalize(x_stage+size_t(b)*H,static_cast<const float*>(lw.attn_norm_weight),norm_buf,c);
-                if(full || !pair_project(lw.attn_k_weight,lw.attn_v_weight,k_buf,heads*dim,c)){
-                    project(lw.attn_k_weight,norm_buf,k_buf,heads*dim,H,c);
-                    if(!full)project(lw.attn_v_weight,norm_buf,v_buf,heads*dim,H,c);
-                }
-                if(full)check(hipMemcpyAsync(v_buf,k_buf,size_t(c)*heads*dim*4,hipMemcpyDeviceToDevice,execution_stream));
-                normalize(k_buf,static_cast<const float*>(lw.attn_k_norm_weight),k_buf,c,heads,dim);
-                if(ordered)normalize(v_buf,nullptr,v_buf,c,heads,dim);
-                else gpu::rms_norm(v_buf,nullptr,v_buf,c*heads,dim,1e-6f,execution_stream);
-                const float* factors=full?rope_factors:nullptr;
-                if(ordered)gpu::reference_fp16::rope(k_buf,heads,dim,c,sub_pos,dev_pos,factors,execution_stream);
-                else gpu::prefill_key_rope(k_buf,c,heads,dim,rope_table,execution_stream);
-
-                if(full){
-                    if(paged_global){
-                        const int32_t* pt_sess=d_page_table+size_t(session)*max_logical_pages;
-                        gpu::kv_store_prefill_quant(k_buf,v_buf,ck,cv,kv_k_fmt,kv_v_fmt,
-                            heads,dim,sub_pos,c,global_pool_tokens,false,execution_stream,pt_sess);
-                    }else if(custom_kv){
-                        gpu::kv_store_prefill_quant(k_buf,v_buf,ck,cv,kv_k_fmt,kv_v_fmt,
-                            heads,dim,sub_pos,c,options.context,false,execution_stream);
-                    }else if(pure_f32_kv){
-                        gpu::kv_copy_prefill(k_buf,v_buf,static_cast<float*>(ck),static_cast<float*>(cv),
-                            heads,dim,dim,sub_pos,c,options.context,false,execution_stream);
-                    }else{
-                        gpu::kv_copy_prefill(k_buf,v_buf,static_cast<__half*>(ck),static_cast<__half*>(cv),
-                            heads,dim,dim,sub_pos,c,options.context,false,execution_stream);
-                    }
+        auto store_global_kv=[&](int l,void* ck,void* cv,uint32_t sub_pos,int c,bool paged_global){
+            for(int ab=0;ab<c;ab+=512){
+                const int ac=std::min(512,c-ab);
+                const size_t kvo=size_t(ab)*2*512;
+                if(paged_global){
+                    const int32_t* pt_sess=d_page_table+size_t(session)*max_logical_pages;
+                    gpu::kv_store_prefill_quant(k_buf+kvo,v_buf+kvo,ck,cv,kv_k_fmt,kv_v_fmt,
+                        2,512,sub_pos+uint32_t(ab),ac,global_pool_tokens,false,execution_stream,pt_sess);
+                }else if(custom_kv){
+                    gpu::kv_store_prefill_quant(k_buf+kvo,v_buf+kvo,ck,cv,kv_k_fmt,kv_v_fmt,
+                        2,512,sub_pos+uint32_t(ab),ac,options.context,false,execution_stream);
+                }else if(pure_f32_kv){
+                    gpu::kv_copy_prefill(k_buf+kvo,v_buf+kvo,static_cast<float*>(ck),static_cast<float*>(cv),
+                        2,512,512,sub_pos+uint32_t(ab),ac,options.context,false,execution_stream);
                 }else{
-                    gpu::kv_store_prefill_quant(k_buf,v_buf,k_stage,v_stage,kv_k_fmt,kv_v_fmt,
-                        8,256,b,c,L,false,execution_stream);
-                }
-                if(!options.dump_dir.empty()){
-                    const auto suffix="_layer_"+std::to_string(l)+".f32";
-                    for(int row=0;row<c;++row){
-                        const auto position=sub_pos+row;
-                        dump(position,"key"+suffix,k_buf+row*heads*dim,heads*dim);
-                        dump(position,"value"+suffix,v_buf+row*heads*dim,heads*dim);
-                        if(full)dump_fp16_cache(position,l,ck,cv,cache_row(session,position,true),heads*dim);
-                        else dump_fp16_cache(position,l,k_stage,v_stage,b+row,heads*dim);
-                    }
+                    gpu::kv_copy_prefill(k_buf+kvo,v_buf+kvo,static_cast<__half*>(ck),static_cast<__half*>(cv),
+                        2,512,512,sub_pos+uint32_t(ab),ac,options.context,false,execution_stream);
                 }
             }
-            if(cache_only)break;
-
-            // Sub-pass 2: compute Q, Attention (strictly causal for global; bidirectional
-            // over [history ring] + [staged image] for local), AttnOut, Dense FFN, and MoE.
-            for(uint32_t b=0;b<L;b+=step){
-                uint32_t sub_b=b;
-                int c=int(std::min<uint32_t>(step,L-b));
-                if(l==29 && compute_logits && options.dump_dir.empty()){
-                    if(b+uint32_t(c)<L)continue;
-                    sub_b=L-1;
-                    c=1;
+            if(!options.dump_dir.empty()){
+                const auto suffix="_layer_"+std::to_string(l)+".f32";
+                for(int row=0;row<c;++row){
+                    const auto position=sub_pos+uint32_t(row);
+                    dump(position,"key"+suffix,k_buf+size_t(row)*2*512,2*512);
+                    dump(position,"value"+suffix,v_buf+size_t(row)*2*512,2*512);
+                    dump_fp16_cache(position,l,ck,cv,cache_row(session,position,true),2*512);
                 }
-                const uint32_t sub_pos=abs_start+sub_b;
-                float* x_sub=x_stage+size_t(sub_b)*H;
-                check(hipMemcpyAsync(dev_pos,host_positions+sub_b,size_t(c)*4,hipMemcpyHostToDevice,execution_stream));
-                gpu::prepare_rope_tables(dev_pos,c,rope_table,rope_factors,execution_stream);
-                normalize(x_sub,static_cast<const float*>(lw.attn_norm_weight),norm_buf,c);
-                project(lw.attn_q_weight,norm_buf,q_buf,16*dim,H,c);
-                normalize(q_buf,static_cast<const float*>(lw.attn_q_norm_weight),q_buf,c,16,dim);
-                const float* factors=full?rope_factors:nullptr;
-                if(ordered)gpu::reference_fp16::rope(q_buf,16,dim,c,sub_pos,dev_pos,factors,execution_stream);
-                else gpu::prefill_key_rope(q_buf,c,16,dim,rope_table,execution_stream);
+            }
+        };
 
-                if(!full){
-                    gpu::LocalBidirAttention lba{};
-                    lba.start_position=sub_pos;
-                    lba.N=c;
-                    lba.kv_begin=local_attention_begin(sub_pos);
-                    lba.kv_end=abs_end;
-                    lba.hist_capacity=local_cap;
-                    lba.hist_ring=true;
-                    lba.stage_begin=abs_start;
-                    lba.stage_count=L;
-                    lba.window=kLocalAttentionWindow;
-                    lba.bidir_begin=abs_start;
-                    lba.bidir_end=abs_end;
-                    lba.k_fmt=kv_k_fmt;
-                    lba.v_fmt=kv_v_fmt;
-                    gpu::attention_prefill_local_bidir(
-                        q_buf,ck,cv,k_stage,v_stage,att_buf,attn_ws,attn_ws_bytes,lba,execution_stream);
-                }else if(use_pf){
-                    const auto a=prefill_attention(options,true,sub_pos,uint32_t(c));
+        auto run_global_attn=[&](void* ck,void* cv,uint32_t sub_b,uint32_t sub_pos,int c,bool paged_global){
+            const int heads=2, dim=512;
+            if(use_pf){
+                for(int ab=0;ab<c;ab+=512){
+                    const int ac=std::min(512,c-ab);
+                    const uint32_t ap=sub_pos+uint32_t(ab);
+                    const size_t qo=size_t(ab)*16*dim;
+                    const uint32_t* pos_sub=pos_stage+sub_b+uint32_t(ab);
+                    const auto a=prefill_attention(options,true,ap,uint32_t(ac));
                     gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
-                    fa.queries=c;fa.capacity=a.capacity;fa.position_upper_bound=a.kv_end;fa.window=0;fa.ring=false;
+                    fa.queries=ac;fa.capacity=a.capacity;fa.position_upper_bound=a.kv_end;fa.window=0;fa.ring=false;
                     if(paged_global){
                         const int32_t* pt_sess=d_page_table+size_t(session)*max_logical_pages;
                         auto a_paged=a;a_paged.capacity=global_pool_tokens;
                         if(tiled_prefill){
-                            if(custom_kv)tiled_prefill->enqueue_quant(q_buf,ck,cv,kv_k_fmt,kv_v_fmt,att_buf,a_paged,pt_sess);
-                            else if(pure_f32_kv)tiled_prefill->enqueue(q_buf,static_cast<const float*>(ck),static_cast<const float*>(cv),att_buf,a_paged,pt_sess);
-                            else tiled_prefill->enqueue(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf,a_paged,pt_sess);
+                            if(custom_kv)tiled_prefill->enqueue_quant(q_buf+qo,ck,cv,kv_k_fmt,kv_v_fmt,att_buf+qo,a_paged,pt_sess);
+                            else if(pure_f32_kv)tiled_prefill->enqueue(q_buf+qo,static_cast<const float*>(ck),static_cast<const float*>(cv),att_buf+qo,a_paged,pt_sess);
+                            else tiled_prefill->enqueue(q_buf+qo,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf+qo,a_paged,pt_sess);
                         }else{
                             gpu::DecodeAttnQuantParams dp{};
                             dp.batch=1;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
@@ -2252,109 +2374,192 @@ struct Model::Impl {
                             dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
                             dp.page_table=d_page_table;dp.page_table_stride=max_logical_pages;
                             dp.sessions[0]=session;
-                            for(int qi=0;qi<c;++qi){
-                                dp.position_upper_bound=sub_pos+uint32_t(qi)+1;
-                                gpu::decode_attention_quant(q_buf+size_t(qi)*16*dim,ck,cv,
-                                    dev_pos+qi,att_buf+size_t(qi)*16*dim,attn_ws,attn_ws_bytes,dp,execution_stream);
+                            for(int qi=0;qi<ac;++qi){
+                                dp.position_upper_bound=ap+uint32_t(qi)+1;
+                                gpu::decode_attention_quant(q_buf+qo+size_t(qi)*16*dim,ck,cv,
+                                    pos_sub+qi,att_buf+qo+size_t(qi)*16*dim,attn_ws,attn_ws_bytes,dp,execution_stream);
                             }
                         }
                     }else if(custom_kv){
-                        if(tiled_prefill)tiled_prefill->enqueue_quant(q_buf,ck,cv,kv_k_fmt,kv_v_fmt,att_buf,a);
+                        if(tiled_prefill)tiled_prefill->enqueue_quant(q_buf+qo,ck,cv,kv_k_fmt,kv_v_fmt,att_buf+qo,a);
                         else{
                             gpu::DecodeAttnQuantParams dp{};
                             dp.batch=1;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
                             dp.capacity=a.capacity;dp.window=0;dp.ring=false;
                             dp.splits=std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits);
                             dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
-                            for(int qi=0;qi<c;++qi){
-                                dp.position_upper_bound=sub_pos+uint32_t(qi)+1;
-                                gpu::decode_attention_quant(q_buf+size_t(qi)*16*dim,ck,cv,
-                                    dev_pos+qi,att_buf+size_t(qi)*16*dim,attn_ws,attn_ws_bytes,dp,execution_stream);
+                            for(int qi=0;qi<ac;++qi){
+                                dp.position_upper_bound=ap+uint32_t(qi)+1;
+                                gpu::decode_attention_quant(q_buf+qo+size_t(qi)*16*dim,ck,cv,
+                                    pos_sub+qi,att_buf+qo+size_t(qi)*16*dim,attn_ws,attn_ws_bytes,dp,execution_stream);
                             }
                         }
                     }else if(pure_f32_kv){
-                        if(tiled_prefill)tiled_prefill->enqueue(q_buf,static_cast<const float*>(ck),static_cast<const float*>(cv),att_buf,a);
-                        else if(options.fast_attention)gpu::fast_attention(q_buf,static_cast<const float*>(ck),static_cast<const float*>(cv),dev_pos,att_buf,attn_ws,attn_ws_bytes,fa,execution_stream);
-                        else gpu::attention_prefill(q_buf,static_cast<const float*>(ck),static_cast<const float*>(cv),att_buf,attn_ws,attn_ws_bytes,a,execution_stream);
+                        if(tiled_prefill)tiled_prefill->enqueue(q_buf+qo,static_cast<const float*>(ck),static_cast<const float*>(cv),att_buf+qo,a);
+                        else if(options.fast_attention)gpu::fast_attention(q_buf+qo,static_cast<const float*>(ck),static_cast<const float*>(cv),pos_sub,att_buf+qo,attn_ws,attn_ws_bytes,fa,execution_stream);
+                        else gpu::attention_prefill(q_buf+qo,static_cast<const float*>(ck),static_cast<const float*>(cv),att_buf+qo,attn_ws,attn_ws_bytes,a,execution_stream);
                     }else{
                         if(ordered_prefill){
                             gpu::Attention row;
                             row.query_heads=16;row.kv_heads=heads;row.key_dim=row.value_dim=dim;
                             row.capacity=a.capacity;row.ring=false;row.window=0;
-                            for(int qi=0;qi<c;++qi){
-                                row.query_position=sub_pos+uint32_t(qi);row.kv_end=row.query_position+1;
-                                gpu::reference_fp16::attention(q_buf+size_t(qi)*16*dim,static_cast<const __half*>(ck),
-                                    static_cast<const __half*>(cv),att_buf+size_t(qi)*16*dim,row,
+                            for(int qi=0;qi<ac;++qi){
+                                row.query_position=ap+uint32_t(qi);row.kv_end=row.query_position+1;
+                                gpu::reference_fp16::attention(q_buf+qo+size_t(qi)*16*dim,static_cast<const __half*>(ck),
+                                    static_cast<const __half*>(cv),att_buf+qo+size_t(qi)*16*dim,row,
                                     static_cast<float*>(attn_ws),attn_ws_bytes,execution_stream);
                             }
-                        }else if(tiled_prefill)tiled_prefill->enqueue(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf,a);
-                        else if(options.fast_attention)gpu::fast_attention(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),dev_pos,att_buf,attn_ws,attn_ws_bytes,fa,execution_stream);
-                        else gpu::attention_prefill(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf,attn_ws,attn_ws_bytes,a,execution_stream);
+                        }else if(tiled_prefill)tiled_prefill->enqueue(q_buf+qo,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf+qo,a);
+                        else if(options.fast_attention)gpu::fast_attention(q_buf+qo,static_cast<const __half*>(ck),static_cast<const __half*>(cv),pos_sub,att_buf+qo,attn_ws,attn_ws_bytes,fa,execution_stream);
+                        else gpu::attention_prefill(q_buf+qo,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf+qo,attn_ws,attn_ws_bytes,a,execution_stream);
                     }
-                }else{
-                    // Sequential backend (c == 1) global causal attention.
-                    gpu::Attention da;da.query_heads=16;da.kv_heads=heads;da.key_dim=da.value_dim=dim;
-                    da.query_position=sub_pos;da.kv_begin=0;da.kv_end=sub_pos+1;da.capacity=options.context;da.window=0;da.ring=false;
-                    gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
-                    fa.queries=1;fa.capacity=options.context;fa.position_upper_bound=sub_pos+1;fa.window=0;fa.ring=false;
-                    fa.splits=options.global_attention_splits;
-                    if(paged_global){
-                        if(pure_f16_kv && options.fast_attention){
-                            fa.page_table=d_page_table;fa.page_table_stride=max_logical_pages;fa.page_sessions[0]=session;
-                            decode_attention_f16(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),
-                                dev_pos,att_buf,attn_ws,attn_ws_bytes,fa,static_cast<uint32_t*>(decode_counters.p),decode_attn_cfg,execution_stream);
-                        }else{
-                            gpu::DecodeAttnQuantParams dp{};
-                            dp.batch=1;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
-                            dp.capacity=options.context;dp.window=0;dp.ring=false;dp.position_upper_bound=sub_pos+1;
-                            dp.splits=std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits);
-                            dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
-                            dp.page_table=d_page_table;dp.page_table_stride=max_logical_pages;dp.sessions[0]=session;
-                            gpu::decode_attention_quant(q_buf,ck,cv,dev_pos,att_buf,attn_ws,attn_ws_bytes,dp,execution_stream);
-                        }
-                    }else if(custom_kv){
+                }
+            }else{
+                // Sequential backend (c == 1) global causal attention.
+                const uint32_t* pos_sub=pos_stage+sub_b;
+                gpu::Attention da;da.query_heads=16;da.kv_heads=heads;da.key_dim=da.value_dim=dim;
+                da.query_position=sub_pos;da.kv_begin=0;da.kv_end=sub_pos+1;da.capacity=options.context;da.window=0;da.ring=false;
+                gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
+                fa.queries=1;fa.capacity=options.context;fa.position_upper_bound=sub_pos+1;fa.window=0;fa.ring=false;
+                fa.splits=options.global_attention_splits;
+                if(paged_global){
+                    if(pure_f16_kv && options.fast_attention){
+                        fa.page_table=d_page_table;fa.page_table_stride=max_logical_pages;fa.page_sessions[0]=session;
+                        decode_attention_f16(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),
+                            pos_sub,att_buf,attn_ws,attn_ws_bytes,fa,static_cast<uint32_t*>(decode_counters.p),decode_attn_cfg,execution_stream);
+                    }else{
                         gpu::DecodeAttnQuantParams dp{};
                         dp.batch=1;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
                         dp.capacity=options.context;dp.window=0;dp.ring=false;dp.position_upper_bound=sub_pos+1;
                         dp.splits=std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits);
                         dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
-                        gpu::decode_attention_quant(q_buf,ck,cv,dev_pos,att_buf,attn_ws,attn_ws_bytes,dp,execution_stream);
-                    }else if(pure_f32_kv){
-                        if(options.fast_attention)gpu::fast_attention(q_buf,static_cast<const float*>(ck),static_cast<const float*>(cv),dev_pos,att_buf,attn_ws,attn_ws_bytes,fa,execution_stream);
-                        else gpu::attention_decode(q_buf,static_cast<const float*>(ck),static_cast<const float*>(cv),att_buf,attn_ws,attn_ws_bytes,da,execution_stream);
-                    }else{
-                        if(options.fast_attention)decode_attention_f16(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),dev_pos,att_buf,attn_ws,attn_ws_bytes,fa,static_cast<uint32_t*>(decode_counters.p),decode_attn_cfg,execution_stream);
-                        else if(ordered)gpu::reference_fp16::attention(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf,da,static_cast<float*>(attn_ws),attn_ws_bytes,execution_stream);
-                        else gpu::attention_decode(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf,attn_ws,attn_ws_bytes,da,execution_stream);
+                        dp.page_table=d_page_table;dp.page_table_stride=max_logical_pages;dp.sessions[0]=session;
+                        gpu::decode_attention_quant(q_buf,ck,cv,pos_sub,att_buf,attn_ws,attn_ws_bytes,dp,execution_stream);
                     }
-                }
-
-                if(!options.dump_dir.empty()){
-                    const auto suffix="_layer_"+std::to_string(l)+".f32";
-                    for(int row=0;row<c;++row){
-                        dump(sub_pos+row,"query"+suffix,q_buf+size_t(row)*16*dim,16*dim);
-                        dump(sub_pos+row,"attention"+suffix,att_buf+size_t(row)*16*dim,16*dim);
-                    }
-                }
-                // AttnOut + Post-Attn Norm + Dense FFN + Router + MoE + Finish -> updates x_sub in-place.
-                project(lw.attn_output_weight,att_buf,tmp_buf,H,16*dim,c);
-                if(ordered){
-                    normalize(tmp_buf,static_cast<const float*>(lw.post_attention_norm_weight),tmp_buf,c);
-                    gpu::add(x_sub,tmp_buf,x_sub,size_t(c)*H,execution_stream);
-                    normalize(x_sub,static_cast<const float*>(lw.ffn_norm_weight),norm_buf,c);
-                    normalize(x_sub,static_cast<const float*>(lw.pre_ffw_norm_2_weight),tmp_buf,c);
-                    normalize(x_sub,nullptr,att_buf,c);
-                    gpu::reference_fp16::scale_mul_rows(att_buf,1.f/std::sqrt(float(H)),
-                        static_cast<const float*>(lw.ffn_gate_inp_scale),c,H,execution_stream);
+                }else if(custom_kv){
+                    gpu::DecodeAttnQuantParams dp{};
+                    dp.batch=1;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
+                    dp.capacity=options.context;dp.window=0;dp.ring=false;dp.position_upper_bound=sub_pos+1;
+                    dp.splits=std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits);
+                    dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
+                    gpu::decode_attention_quant(q_buf,ck,cv,pos_sub,att_buf,attn_ws,attn_ws_bytes,dp,execution_stream);
+                }else if(pure_f32_kv){
+                    if(options.fast_attention)gpu::fast_attention(q_buf,static_cast<const float*>(ck),static_cast<const float*>(cv),pos_sub,att_buf,attn_ws,attn_ws_bytes,fa,execution_stream);
+                    else gpu::attention_decode(q_buf,static_cast<const float*>(ck),static_cast<const float*>(cv),att_buf,attn_ws,attn_ws_bytes,da,execution_stream);
                 }else{
-                    gpu::fast_post_attention_norm_three_candidate(tmp_buf,x_sub,
+                    if(options.fast_attention)decode_attention_f16(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),pos_sub,att_buf,attn_ws,attn_ws_bytes,fa,static_cast<uint32_t*>(decode_counters.p),decode_attn_cfg,execution_stream);
+                    else if(ordered)gpu::reference_fp16::attention(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf,da,static_cast<float*>(attn_ws),attn_ws_bytes,execution_stream);
+                    else gpu::attention_decode(q_buf,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf,attn_ws,attn_ws_bytes,da,execution_stream);
+                }
+            }
+        };
+
+        auto run_local_bidir_attn=[&](void* ck,void* cv,uint32_t sub_pos,int c){
+            const int max_sub=use_pf ? int(std::min({options.context,options.prefill_chunk,512u})) : 512;
+            const bool local_wmma_ready=use_pf && tiled_prefill && !ordered_prefill && !pure_f32_kv &&
+                fp16_prefill_fast_wmma>0 && fast_wmma_online_attn &&
+                tiled_prefill->local_wmma_ready();
+            for(int ab=0;ab<c;ab+=max_sub){
+                const int ac=std::min(max_sub,c-ab);
+                const uint32_t ap=sub_pos+uint32_t(ab);
+                const size_t qo=size_t(ab)*16*256;
+                const bool overlaps_bidir=(ap<img_abs_end) && (ap+uint32_t(ac)>img_abs_begin);
+                const uint32_t sub_kv_end=overlaps_bidir ? std::max(ap+uint32_t(ac),img_abs_end) : (ap+uint32_t(ac));
+                const uint32_t first=local_attention_begin(ap);
+                const bool can_tiled=use_pf && tiled_prefill && !ordered_prefill &&
+                    (local_wmma_ready || (sub_kv_end-first<=kLocalAttentionWindow+uint32_t(max_sub)-1u));
+                if(can_tiled){
+                    auto a=prefill_attention(options,false,ap,uint32_t(ac));
+                    a.kv_end=sub_kv_end;
+                    if(!direct_local_kv){
+                        a.stage_k=k_stage;
+                        a.stage_v=v_stage;
+                        a.stage_begin=abs_start;
+                        a.stage_count=L;
+                    }
+                    if(overlaps_bidir){
+                        a.bidir_begin=img_abs_begin;
+                        a.bidir_end=img_abs_end;
+                        a.bidir_span_count=1;
+                        a.bidir_spans[0]={img_abs_begin,img_abs_end};
+                    }
+                    if(custom_kv)tiled_prefill->enqueue_quant(q_buf+qo,ck,cv,kv_k_fmt,kv_v_fmt,att_buf+qo,a);
+                    else if(pure_f32_kv)tiled_prefill->enqueue(q_buf+qo,static_cast<const float*>(ck),static_cast<const float*>(cv),att_buf+qo,a);
+                    else tiled_prefill->enqueue(q_buf+qo,static_cast<const __half*>(ck),static_cast<const __half*>(cv),att_buf+qo,a);
+                    continue;
+                }
+                gpu::LocalBidirAttention lba{};
+                lba.start_position=ap;
+                lba.N=ac;
+                lba.kv_begin=first;
+                lba.kv_end=sub_kv_end;
+                lba.hist_capacity=local_cap;
+                lba.hist_ring=true;
+                if(!direct_local_kv){
+                    lba.stage_begin=abs_start;
+                    lba.stage_count=L;
+                }
+                lba.window=kLocalAttentionWindow;
+                if(overlaps_bidir){
+                    lba.bidir_begin=img_abs_begin;
+                    lba.bidir_end=img_abs_end;
+                    lba.bidir_span_count=1;
+                    lba.bidir_spans[0]={img_abs_begin,img_abs_end};
+                }
+                lba.k_fmt=kv_k_fmt;
+                lba.v_fmt=kv_v_fmt;
+                gpu::attention_prefill_local_bidir(
+                    q_buf+qo,ck,cv,direct_local_kv?nullptr:k_stage,direct_local_kv?nullptr:v_stage,
+                    att_buf+qo,attn_ws,attn_ws_bytes,lba,execution_stream);
+            }
+        };
+
+        auto run_post_attn_ffn_moe=[&](int l,const LayerWeights& lw,int dim,float* x_sub,uint32_t sub_pos,int c,bool emit_next_norm){
+            // AttnOut + Post-Attn Norm + Dense FFN + Router + MoE + Finish -> updates x_sub in-place.
+            project(lw.attn_output_weight,att_buf,tmp_buf,H,16*dim,c);
+            if(ordered){
+                normalize(tmp_buf,static_cast<const float*>(lw.post_attention_norm_weight),tmp_buf,c);
+                gpu::add(x_sub,tmp_buf,x_sub,size_t(c)*H,execution_stream);
+                normalize(x_sub,static_cast<const float*>(lw.ffn_norm_weight),norm_buf,c);
+                normalize(x_sub,static_cast<const float*>(lw.pre_ffw_norm_2_weight),tmp_buf,c);
+                normalize(x_sub,nullptr,att_buf,c);
+                gpu::reference_fp16::scale_mul_rows(att_buf,1.f/std::sqrt(float(H)),
+                    static_cast<const float*>(lw.ffn_gate_inp_scale),c,H,execution_stream);
+            }else{
+                for(int off=0;off<c;off+=1024){
+                    const int ch=std::min(1024,c-off);
+                    gpu::fast_post_attention_norm_three_candidate(
+                        tmp_buf+size_t(off)*H,x_sub+size_t(off)*H,
                         static_cast<const float*>(lw.post_attention_norm_weight),
                         static_cast<const float*>(lw.ffn_norm_weight),
                         static_cast<const float*>(lw.pre_ffw_norm_2_weight),
                         static_cast<const float*>(lw.ffn_gate_inp_scale),
-                        x_sub,norm_buf,tmp_buf,att_buf,c,1e-6f,1/std::sqrt(float(H)),1,execution_stream);
+                        x_sub+size_t(off)*H,norm_buf+size_t(off)*H,tmp_buf+size_t(off)*H,att_buf+size_t(off)*H,
+                        ch,1e-6f,1/std::sqrt(float(H)),1,execution_stream);
                 }
+            }
 
+            const bool parallel_prefill_dense=use_pf && !ordered && prefill_parallel_dense &&
+                dense_stream && dense_blas && c>=16 && options.dump_dir.empty();
+            if(parallel_prefill_dense){
+                check(hipEventRecord(dense_ready,execution_stream));check(hipStreamWaitEvent(dense_stream,dense_ready,0));
+                const auto dstride=size_t(pf.row_capacity)*2112;
+                auto dproj=[&](const void* w,const float* in,float* out,int rows,int cols){
+                    if(c>512 && dense_blas->try_enqueue_half_batch(w,in,out,c,rows,cols,
+                        static_cast<uint32_t*>(wmma_status.p),dense_stream))return;
+                    for(int begin=0;begin<c;begin+=512)
+                        dense_blas->enqueue_half(w,in+size_t(begin)*cols,out+size_t(begin)*rows,std::min(512,c-begin),
+                            rows,cols,static_cast<uint32_t*>(wmma_status.p),dense_stream);
+                };
+                if(!dense_blas->try_enqueue_half_pair(lw.ffn_gate_weight,lw.ffn_up_weight,norm_buf,dense_pf_gate,dstride,c,2112,H,
+                    static_cast<uint32_t*>(wmma_status.p),dense_stream)){
+                    dproj(lw.ffn_gate_weight,norm_buf,dense_pf_gate,2112,H);
+                    dproj(lw.ffn_up_weight,norm_buf,dense_pf_up,2112,H);
+                }
+                gpu::gelu_gate(dense_pf_gate,dense_pf_up,dense_pf_gate,size_t(c)*2112,dense_stream);
+                dproj(lw.ffn_down_weight,dense_pf_gate,dense_buf,H,2112);
+                check(hipEventRecord(dense_done,dense_stream));
+            }else{
 #ifdef G4_HAS_GGML_PREFILL
                 if(shared_dense){
                     const gpu::GgmlDenseProjection p[]={{lw.ffn_gate_weight,gate_buf,2112},{lw.ffn_up_weight,up_buf,2112}};
@@ -2368,142 +2573,402 @@ struct Model::Impl {
                 if(ordered)gpu::reference_fp16::activation(gate_buf,up_buf,gate_buf,c,2112,2112,execution_stream);
                 else gpu::gelu_gate(gate_buf,up_buf,gate_buf,size_t(c)*2112,execution_stream);
                 project(lw.ffn_down_weight,gate_buf,dense_buf,H,2112,c);
+            }
 
-                const bool fused_finish=!ordered && options.dump_dir.empty();
-                if(!fused_finish)normalize(dense_buf,static_cast<const float*>(lw.post_ffw_norm_1_weight),dense_buf,c);
-                if(ordered){
-                    gpu::reference_fp16::router(static_cast<const float*>(lw.ffn_gate_inp_weight),
-                        att_buf,router_buf,ids_buf,route_w_buf,c,execution_stream);
-                }else{
-                    if(use_pf)gpu::f32_matvec_batch(static_cast<const float*>(lw.ffn_gate_inp_weight),att_buf,router_buf,128,H,c,execution_stream);
-                    else gpu::f32_matvec(static_cast<const float*>(lw.ffn_gate_inp_weight),att_buf,router_buf,128,H,execution_stream);
-                    if(use_pf)gpu::top8_batch_fast(router_buf,128,ids_buf,route_w_buf,c,execution_stream);
-                    else gpu::top8_fast(router_buf,128,ids_buf,route_w_buf,execution_stream);
+            const bool fused_finish=!ordered && options.dump_dir.empty();
+            if(!fused_finish)normalize(dense_buf,static_cast<const float*>(lw.post_ffw_norm_1_weight),dense_buf,c);
+            if(ordered){
+                gpu::reference_fp16::router(static_cast<const float*>(lw.ffn_gate_inp_weight),
+                    att_buf,router_buf,ids_buf,route_w_buf,c,execution_stream);
+            }else if(use_pf){
+                for(int off=0;off<c;off+=1024){
+                    const int ch=std::min(1024,c-off);
+                    gpu::f32_matvec_batch(static_cast<const float*>(lw.ffn_gate_inp_weight),
+                        att_buf+size_t(off)*H,router_buf+size_t(off)*128,128,H,ch,execution_stream);
+                    gpu::top8_batch_fast(router_buf+size_t(off)*128,128,
+                        ids_buf+size_t(off)*8,route_w_buf+size_t(off)*8,ch,execution_stream);
                 }
-                if(!options.dump_dir.empty()){
-                    const auto suffix="_layer_"+std::to_string(l);
-                    for(int row=0;row<c;++row){
-                        dump(sub_pos+uint32_t(row),"router_logits"+suffix+".f32",router_buf+size_t(row)*128,128);
-                        dump(sub_pos+uint32_t(row),"router_ids"+suffix+".i32",ids_buf+size_t(row)*8,8);
-                        dump(sub_pos+uint32_t(row),"router_weights"+suffix+".f32",route_w_buf+size_t(row)*8,8);
-                    }
+            }else{
+                gpu::f32_matvec(static_cast<const float*>(lw.ffn_gate_inp_weight),att_buf,router_buf,128,H,execution_stream);
+                gpu::top8_fast(router_buf,128,ids_buf,route_w_buf,execution_stream);
+            }
+            if(!options.dump_dir.empty()){
+                const auto suffix="_layer_"+std::to_string(l);
+                for(int row=0;row<c;++row){
+                    dump(sub_pos+uint32_t(row),"router_logits"+suffix+".f32",router_buf+size_t(row)*128,128);
+                    dump(sub_pos+uint32_t(row),"router_ids"+suffix+".i32",ids_buf+size_t(row)*8,8);
+                    dump(sub_pos+uint32_t(row),"router_weights"+suffix+".f32",route_w_buf+size_t(row)*8,8);
                 }
+            }
 
-                const bool grouped=use_pf && options.prefill_backend==PrefillBackend::wmma;
-                const bool moe_skip_lo=fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0;
-                const bool allow_fp16_round=fp16_prefill_fast_wmma>0;
-                const bool fragments=grouped &&
-                    wmma_route_bytes>=gpu::q4_wmma_routed_fragment_bytes(704,true,{c,128,8}) &&
-                    (c>=257 || (fp16_prefill_fast_wmma>0 && c>=1));
-                const bool fused_moe_gelu=fragments && !ordered && options.dump_dir.empty();
-                float* exdown_buf=use_pf?(fused_moe_gelu?pf.exdown_fused:pf.exdown_unfused):this->exdown;
-                const bool ggml_grouped=use_pf && options.prefill_backend==PrefillBackend::ggml;
-                const bool wmma_ordered_experts=ordered && grouped && pf.wmma_routes &&
-                    wmma_route_bytes>=gpu::reference_fp16::experts_route_workspace_bytes(c);
+            const bool grouped=use_pf && options.prefill_backend==PrefillBackend::wmma;
+            const bool moe_skip_lo=fp16_prefill_fast_wmma>0 && (fast_wmma_skip_lo&2)!=0;
+            const bool allow_fp16_round=fp16_prefill_fast_wmma>0;
+            const size_t frag_need=(c>1024)
+                ? gpu::q4_wmma_routed_fragment_bytes_large(704,true,{c,128,8})
+                : gpu::q4_wmma_routed_fragment_bytes(704,true,{c,128,8});
+            const bool fragments=grouped && wmma_route_bytes>=frag_need &&
+                (c>=257 || (fp16_prefill_fast_wmma>0 && c>=1));
+            const bool fused_moe_gelu=fragments && !ordered && options.dump_dir.empty();
+            float* exdown_buf=use_pf?(fused_moe_gelu?pf.exdown_fused:pf.exdown_unfused):this->exdown;
+            const bool ggml_grouped=use_pf && options.prefill_backend==PrefillBackend::ggml;
+            const bool wmma_ordered_experts=ordered && grouped && pf.wmma_routes &&
+                wmma_route_bytes>=gpu::reference_fp16::experts_route_workspace_bytes(c);
 
-                if(wmma_ordered_experts){
-                    gpu::reference_fp16::experts_build_routes(ids_buf,pf.wmma_routes,wmma_route_bytes,c,
-                        static_cast<uint32_t*>(wmma_status.p),execution_stream);
-                    gpu::reference_fp16::experts_grouped(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,1408,H,c,false,
-                        pf.wmma_routes,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
-                }
+            if(wmma_ordered_experts){
+                gpu::reference_fp16::experts_build_routes(ids_buf,pf.wmma_routes,wmma_route_bytes,c,
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream);
+                gpu::reference_fp16::experts_grouped(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,1408,H,c,false,
+                    pf.wmma_routes,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            }
 #ifdef G4_HAS_GGML_PREFILL
-                else if(ordered && ggml_grouped)
-                    ggml_prefill->project_ordered(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,c,1408,H,ids_buf,128,false,
-                        static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else if(ordered && ggml_grouped)
+                ggml_prefill->project_ordered(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,c,1408,H,ids_buf,128,false,
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #endif
-                else if(ordered)gpu::reference_fp16::experts(lw.ffn_gate_up_exps_weight,tmp_buf,ids_buf,exgu_buf,1408,H,c,false,execution_stream);
+            else if(ordered)gpu::reference_fp16::experts(lw.ffn_gate_up_exps_weight,tmp_buf,ids_buf,exgu_buf,1408,H,c,false,execution_stream);
 #ifdef G4_HAS_GGML_PREFILL
-                else if(ggml_grouped)ggml_prefill->project(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,c,1408,H,ids_buf,128,false,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else if(ggml_grouped)ggml_prefill->project(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,c,1408,H,ids_buf,128,false,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #endif
-                else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,1408,H,false,
+            else if(fragments){
+                if(c>1024)gpu::q4_wmma_grouped_fragments_large(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,1408,H,false,
                     ids_buf,pf.wmma_routes,wmma_route_bytes,{c,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
                     moe_skip_lo,false,allow_fp16_round);
-                else if(grouped){
-                    gpu::q4_wmma_build_routes(ids_buf,pf.wmma_routes,wmma_route_bytes,{c,128,8},execution_stream);
-                    gpu::q4_wmma_grouped_exact_cached_routes(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,1408,H,false,
-                        pf.wmma_routes,wmma_route_bytes,{c,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
-                }else if(use_pf)gpu::expert_batch_q4(lw.ffn_gate_up_exps_weight,tmp_buf,ids_buf,exgu_buf,128,1408,H,c,false,execution_stream);
-                else gpu::expert_q4(lw.ffn_gate_up_exps_weight,tmp_buf,ids_buf,exgu_buf,128,8,1408,H,false,execution_stream);
+                else gpu::q4_wmma_grouped_fragments(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,1408,H,false,
+                    ids_buf,pf.wmma_routes,wmma_route_bytes,{c,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                    moe_skip_lo,false,allow_fp16_round);
+            }else if(grouped){
+                gpu::q4_wmma_build_routes(ids_buf,pf.wmma_routes,wmma_route_bytes,{c,128,8},execution_stream);
+                gpu::q4_wmma_grouped_exact_cached_routes(lw.ffn_gate_up_exps_weight,tmp_buf,exgu_buf,1408,H,false,
+                    pf.wmma_routes,wmma_route_bytes,{c,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            }else if(use_pf)gpu::expert_batch_q4(lw.ffn_gate_up_exps_weight,tmp_buf,ids_buf,exgu_buf,128,1408,H,c,false,execution_stream);
+            else gpu::expert_q4(lw.ffn_gate_up_exps_weight,tmp_buf,ids_buf,exgu_buf,128,8,1408,H,false,execution_stream);
 
-                if(ordered)gpu::reference_fp16::activation(exgu_buf,exgu_buf+704,exact_buf,c*8,704,1408,execution_stream);
-                else if(fused_moe_gelu){}
-                else if(use_pf)gpu::gelu_expert(exgu_buf,exact_buf,c,704,execution_stream);
-                else for(int e=0;e<8;++e)gpu::gelu_gate(exgu_buf+e*1408,exgu_buf+e*1408+704,exact_buf+e*704,704,execution_stream);
+            if(ordered)gpu::reference_fp16::activation(exgu_buf,exgu_buf+704,exact_buf,c*8,704,1408,execution_stream);
+            else if(fused_moe_gelu){}
+            else if(use_pf){
+                for(int off=0;off<c;off+=1024){
+                    const int ch=std::min(1024,c-off);
+                    gpu::gelu_expert(exgu_buf+size_t(off)*8*1408,exact_buf+size_t(off)*8*704,ch,704,execution_stream);
+                }
+            }else for(int e=0;e<8;++e)gpu::gelu_gate(exgu_buf+e*1408,exgu_buf+e*1408+704,exact_buf+e*704,704,execution_stream);
 
-                const bool ggml_reduce=ggml_grouped && fused_finish && options.prefill_passes==3;
-                const bool ggml_reduce_ordered=ordered && ggml_grouped && options.dump_dir.empty();
-                if(wmma_ordered_experts)
-                    gpu::reference_fp16::experts_grouped(lw.ffn_down_exps_weight,exact_buf,exdown_buf,H,704,c,true,
-                        pf.wmma_routes,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            const bool ggml_reduce=ggml_grouped && fused_finish && options.prefill_passes==3;
+            const bool ggml_reduce_ordered=ordered && ggml_grouped && options.dump_dir.empty();
+            if(wmma_ordered_experts)
+                gpu::reference_fp16::experts_grouped(lw.ffn_down_exps_weight,exact_buf,exdown_buf,H,704,c,true,
+                    pf.wmma_routes,wmma_route_bytes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #ifdef G4_HAS_GGML_PREFILL
-                else if(ggml_reduce_ordered)
-                    ggml_prefill->project_down_reduced_ordered(lw.ffn_down_exps_weight,exact_buf,exdown_buf,c,
-                        ids_buf,static_cast<const float*>(lw.ffn_down_exps_scale),route_w_buf,moe_buf,
-                        static_cast<uint32_t*>(wmma_status.p),execution_stream);
-                else if(ordered && ggml_grouped)
-                    ggml_prefill->project_ordered(lw.ffn_down_exps_weight,exact_buf,exdown_buf,c,H,704,ids_buf,128,true,
-                        static_cast<uint32_t*>(wmma_status.p),execution_stream);
-                else if(ggml_reduce)
-                    ggml_prefill->project_down_reduced(lw.ffn_down_exps_weight,exact_buf,exdown_buf,c,
-                        ids_buf,static_cast<const float*>(lw.ffn_down_exps_scale),route_w_buf,moe_buf,
-                        static_cast<uint32_t*>(wmma_status.p),execution_stream);
-                else if(ggml_grouped)
-                    ggml_prefill->project(lw.ffn_down_exps_weight,exact_buf,exdown_buf,c,H,704,ids_buf,128,true,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else if(ggml_reduce_ordered)
+                ggml_prefill->project_down_reduced_ordered(lw.ffn_down_exps_weight,exact_buf,exdown_buf,c,
+                    ids_buf,static_cast<const float*>(lw.ffn_down_exps_scale),route_w_buf,moe_buf,
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else if(ordered && ggml_grouped)
+                ggml_prefill->project_ordered(lw.ffn_down_exps_weight,exact_buf,exdown_buf,c,H,704,ids_buf,128,true,
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else if(ggml_reduce)
+                ggml_prefill->project_down_reduced(lw.ffn_down_exps_weight,exact_buf,exdown_buf,c,
+                    ids_buf,static_cast<const float*>(lw.ffn_down_exps_scale),route_w_buf,moe_buf,
+                    static_cast<uint32_t*>(wmma_status.p),execution_stream);
+            else if(ggml_grouped)
+                ggml_prefill->project(lw.ffn_down_exps_weight,exact_buf,exdown_buf,c,H,704,ids_buf,128,true,options.prefill_passes,static_cast<uint32_t*>(wmma_status.p),execution_stream);
 #endif
-                else if(ordered)gpu::reference_fp16::experts(lw.ffn_down_exps_weight,exact_buf,ids_buf,exdown_buf,H,704,c,true,execution_stream);
-                else if(fragments)gpu::q4_wmma_grouped_fragments(lw.ffn_down_exps_weight,fused_moe_gelu?exgu_buf:exact_buf,exdown_buf,H,704,true,
+            else if(ordered)gpu::reference_fp16::experts(lw.ffn_down_exps_weight,exact_buf,ids_buf,exdown_buf,H,704,c,true,execution_stream);
+            else if(fragments){
+                if(c>1024)gpu::q4_wmma_grouped_fragments_large(lw.ffn_down_exps_weight,fused_moe_gelu?exgu_buf:exact_buf,exdown_buf,H,704,true,
                     nullptr,pf.wmma_routes,wmma_route_bytes,{c,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
                     moe_skip_lo,fused_moe_gelu,allow_fp16_round);
-                else if(grouped)gpu::q4_wmma_grouped(lw.ffn_down_exps_weight,exact_buf,exdown_buf,H,704,true,pf.wmma_routes,wmma_route_bytes,{c,128,8},
-                    {gpu::Q4WmmaPrecision::exact_weight_half,static_cast<uint32_t*>(wmma_status.p),
-                     c==512?gpu::Q4WmmaExpertTile::register64_k32:gpu::Q4WmmaExpertTile::validated32},execution_stream);
-                else if(use_pf)gpu::expert_batch_q4(lw.ffn_down_exps_weight,exact_buf,ids_buf,exdown_buf,128,H,704,c,true,execution_stream);
-                else gpu::expert_q4(lw.ffn_down_exps_weight,exact_buf,ids_buf,exdown_buf,128,8,H,704,true,execution_stream);
+                else gpu::q4_wmma_grouped_fragments(lw.ffn_down_exps_weight,fused_moe_gelu?exgu_buf:exact_buf,exdown_buf,H,704,true,
+                    nullptr,pf.wmma_routes,wmma_route_bytes,{c,128,8},static_cast<uint32_t*>(wmma_status.p),execution_stream,
+                    moe_skip_lo,fused_moe_gelu,allow_fp16_round);
+            }else if(grouped)gpu::q4_wmma_grouped(lw.ffn_down_exps_weight,exact_buf,exdown_buf,H,704,true,pf.wmma_routes,wmma_route_bytes,{c,128,8},
+                {gpu::Q4WmmaPrecision::exact_weight_half,static_cast<uint32_t*>(wmma_status.p),
+                 c==512?gpu::Q4WmmaExpertTile::register64_k32:gpu::Q4WmmaExpertTile::validated32},execution_stream);
+            else if(use_pf)gpu::expert_batch_q4(lw.ffn_down_exps_weight,exact_buf,ids_buf,exdown_buf,128,H,704,c,true,execution_stream);
+            else gpu::expert_q4(lw.ffn_down_exps_weight,exact_buf,ids_buf,exdown_buf,128,8,H,704,true,execution_stream);
 
-                if(fused_finish){
-                    if(!ggml_reduce)gpu::fast_scale_reduce_experts(exdown_buf,ids_buf,static_cast<const float*>(lw.ffn_down_exps_scale),route_w_buf,moe_buf,c,128,execution_stream);
+            if(fused_finish){
+                if(!ggml_reduce){
+                    for(int off=0;off<c;off+=1024){
+                        const int ch=std::min(1024,c-off);
+                        gpu::fast_scale_reduce_experts(exdown_buf+size_t(off)*8*H,ids_buf+size_t(off)*8,
+                            static_cast<const float*>(lw.ffn_down_exps_scale),route_w_buf+size_t(off)*8,
+                            moe_buf+size_t(off)*H,ch,128,execution_stream);
+                    }
+                }
+                if(parallel_prefill_dense)check(hipStreamWaitEvent(execution_stream,dense_done,0));
+                if(emit_next_norm || c>512){
+                    for(int off=0;off<c;off+=1024){
+                        const int ch=std::min(1024,c-off);
+                        gpu::fast_ffn_finish_next_norm_candidate(dense_buf+size_t(off)*H,moe_buf+size_t(off)*H,x_sub+size_t(off)*H,
+                            static_cast<const float*>(lw.post_ffw_norm_1_weight),
+                            static_cast<const float*>(lw.post_ffw_norm_2_weight),
+                            static_cast<const float*>(lw.post_ffw_norm_weight),
+                            static_cast<const float*>(lw.layer_output_scale_weight),
+                            l==29?output_norm:static_cast<const float*>(layers[l+1].attn_norm_weight),
+                            x_sub+size_t(off)*H,norm_buf+size_t(off)*H,ch,H,1e-6f,1,execution_stream);
+                    }
+                }else{
                     gpu::fast_ffn_finish(dense_buf,moe_buf,x_sub,
                         static_cast<const float*>(lw.post_ffw_norm_1_weight),
                         static_cast<const float*>(lw.post_ffw_norm_2_weight),
                         static_cast<const float*>(lw.post_ffw_norm_weight),
                         static_cast<const float*>(lw.layer_output_scale_weight),
                         x_sub,c,H,1e-6f,execution_stream);
-                }else{
-                    if(!ggml_reduce_ordered){
-                        if(ordered && options.dump_dir.empty()){
-                            gpu::reference_fp16::scale_reduce(exdown_buf,ids_buf,static_cast<const float*>(lw.ffn_down_exps_scale),route_w_buf,moe_buf,c,H,execution_stream);
-                        }else{
-                            gpu::scale_expert_outputs(exdown_buf,static_cast<const float*>(lw.ffn_down_exps_scale),ids_buf,exdown_buf,128,c,H,execution_stream);
-                            if(!options.dump_dir.empty()){
-                                gpu::scale_gather_batch(route_w_buf,static_cast<const float*>(lw.ffn_down_exps_scale),
-                                    ids_buf,router_buf,128,c,execution_stream);
-                                const auto name="router_scaled_weights_layer_"+std::to_string(l)+".f32";
-                                for(int row=0;row<c;++row)dump(sub_pos+row,name,router_buf+row*8,8);
+                }
+            }else{
+                if(!ggml_reduce_ordered){
+                    if(ordered && options.dump_dir.empty()){
+                        gpu::reference_fp16::scale_reduce(exdown_buf,ids_buf,static_cast<const float*>(lw.ffn_down_exps_scale),route_w_buf,moe_buf,c,H,execution_stream);
+                    }else{
+                        for(int off=0;off<c;off+=1024){
+                            const int ch=std::min(1024,c-off);
+                            gpu::scale_expert_outputs(exdown_buf+size_t(off)*8*H,static_cast<const float*>(lw.ffn_down_exps_scale),
+                                ids_buf+size_t(off)*8,exdown_buf+size_t(off)*8*H,128,ch,H,execution_stream);
+                        }
+                        if(!options.dump_dir.empty()){
+                            for(int off=0;off<c;off+=1024){
+                                const int ch=std::min(1024,c-off);
+                                gpu::scale_gather_batch(route_w_buf+size_t(off)*8,static_cast<const float*>(lw.ffn_down_exps_scale),
+                                    ids_buf+size_t(off)*8,router_buf+size_t(off)*8,128,ch,execution_stream);
                             }
-                            if(ordered)gpu::reference_fp16::reduce(exdown_buf,route_w_buf,moe_buf,c,H,execution_stream);
-                            else if(use_pf)gpu::reduceexpert(exdown_buf,route_w_buf,moe_buf,c,H,execution_stream);
-                            else gpu::expert_reduce(exdown_buf,route_w_buf,moe_buf,8,H,execution_stream);
+                            const auto name="router_scaled_weights_layer_"+std::to_string(l)+".f32";
+                            for(int row=0;row<c;++row)dump(sub_pos+uint32_t(row),name,router_buf+size_t(row)*8,8);
+                        }
+                        if(ordered)gpu::reference_fp16::reduce(exdown_buf,route_w_buf,moe_buf,c,H,execution_stream);
+                        else if(use_pf){
+                            for(int off=0;off<c;off+=1024){
+                                const int ch=std::min(1024,c-off);
+                                gpu::reduceexpert(exdown_buf+size_t(off)*8*H,route_w_buf+size_t(off)*8,moe_buf+size_t(off)*H,ch,H,execution_stream);
+                            }
+                        }else gpu::expert_reduce(exdown_buf,route_w_buf,moe_buf,8,H,execution_stream);
+                    }
+                }
+                normalize(moe_buf,static_cast<const float*>(lw.post_ffw_norm_2_weight),moe_buf,c);
+                gpu::add(dense_buf,moe_buf,tmp_buf,size_t(c)*H,execution_stream);
+                if(ordered){
+                    normalize(tmp_buf,static_cast<const float*>(lw.post_ffw_norm_weight),tmp_buf,c);
+                    gpu::add(x_sub,tmp_buf,x_sub,size_t(c)*H,execution_stream);
+                    gpu::scale_device(x_sub,static_cast<const float*>(lw.layer_output_scale_weight),x_sub,size_t(c)*H,execution_stream);
+                }else gpu::fast_norm_residual(tmp_buf,static_cast<const float*>(lw.post_ffw_norm_weight),x_sub,x_sub,c,H,1e-6f,
+                    static_cast<const float*>(lw.layer_output_scale_weight),execution_stream);
+            }
+            if(!options.dump_dir.empty()){
+                const auto name="layer_"+std::to_string(l)+".f32";
+                for(int row=0;row<c;++row)dump(sub_pos+uint32_t(row),name,x_sub+size_t(row)*H,H);
+            }
+        };
+
+        if(carry_norm){
+            normalize(x_stage,static_cast<const float*>(layers[0].attn_norm_weight),norm_buf,int(L));
+        }
+
+        for(int l=0;l<30;++l){
+            const auto& lw=layers[l];
+            const bool full=(l%6==5);
+            const int dim=full?512:256, heads=full?2:8;
+            const bool paged_global=use_paged_kv && full;
+            const bool cache_only=!compute_logits && l==29 && options.dump_dir.empty();
+            auto [ck,cv]=kv[session][l];
+
+            if(full){
+                // Global layers are strictly causal: single-pass execution (no 2-pass K/V split).
+                const bool last_layer_tail_only=(l==29 && compute_logits && options.dump_dir.empty());
+                for(uint32_t b=0;b<L;b+=step_proj){
+                    const int c=int(std::min<uint32_t>(step_proj,L-b));
+                    const uint32_t sub_pos=abs_start+b;
+                    float* x_sub=x_stage+size_t(b)*H;
+                    const float* rope_sub=rope_for_sub(b,c);
+                    if(!carry_norm)normalize(x_sub,static_cast<const float*>(lw.attn_norm_weight),norm_buf,c);
+
+                    if(cache_only || (last_layer_tail_only && b+uint32_t(c)<L)){
+                        project(lw.attn_k_weight,norm_buf,k_buf,heads*dim,H,c);
+                        check(hipMemcpyAsync(v_buf,k_buf,size_t(c)*heads*dim*4,hipMemcpyDeviceToDevice,execution_stream));
+                        normalize(k_buf,static_cast<const float*>(lw.attn_k_norm_weight),k_buf,c,heads,dim);
+                        if(ordered)normalize(v_buf,nullptr,v_buf,c,heads,dim);
+                        else gpu::rms_norm(v_buf,nullptr,v_buf,c*heads,dim,1e-6f,execution_stream);
+                        if(ordered)gpu::reference_fp16::rope(k_buf,heads,dim,c,sub_pos,pos_stage+b,rope_factors,execution_stream);
+                        else key_rope_chunked(k_buf,c,heads,dim,rope_sub);
+                        store_global_kv(l,ck,cv,sub_pos,c,paged_global);
+                        continue;
+                    }
+
+                    if(last_layer_tail_only){
+                        // Final global sub-batch: populate KV for all c tokens, then run Q/Attn/FFN/MoE only on last token.
+                        project(lw.attn_k_weight,norm_buf,k_buf,heads*dim,H,c);
+                        check(hipMemcpyAsync(v_buf,k_buf,size_t(c)*heads*dim*4,hipMemcpyDeviceToDevice,execution_stream));
+                        normalize(k_buf,static_cast<const float*>(lw.attn_k_norm_weight),k_buf,c,heads,dim);
+                        if(ordered)normalize(v_buf,nullptr,v_buf,c,heads,dim);
+                        else gpu::rms_norm(v_buf,nullptr,v_buf,c*heads,dim,1e-6f,execution_stream);
+                        if(ordered)gpu::reference_fp16::rope(k_buf,heads,dim,c,sub_pos,pos_stage+b,rope_factors,execution_stream);
+                        else key_rope_chunked(k_buf,c,heads,dim,rope_sub);
+                        store_global_kv(l,ck,cv,sub_pos,c,paged_global);
+
+                        const uint32_t last_b=L-1;
+                        const uint32_t last_pos=abs_start+last_b;
+                        float* x_last=x_stage+size_t(last_b)*H;
+                        const float* norm_last=norm_buf+size_t(c-1)*H;
+                        const float* rope_last=precomputed_rope ? (rope_table+size_t(last_b)*768) : (rope_sub+size_t(c-1)*768);
+                        project(lw.attn_q_weight,norm_last,q_buf,16*dim,H,1);
+                        normalize(q_buf,static_cast<const float*>(lw.attn_q_norm_weight),q_buf,1,16,dim);
+                        if(ordered)gpu::reference_fp16::rope(q_buf,16,dim,1,last_pos,pos_stage+last_b,rope_factors,execution_stream);
+                        else gpu::prefill_key_rope(q_buf,1,16,dim,rope_last,execution_stream);
+                        run_global_attn(ck,cv,last_b,last_pos,1,paged_global);
+                        run_post_attn_ffn_moe(l,lw,dim,x_last,last_pos,1,carry_norm);
+                        continue;
+                    }
+
+#ifdef G4_HAS_GGML_PREFILL
+                    if(shared_dense){
+                        const gpu::GgmlDenseProjection p[]={{lw.attn_q_weight,q_buf,16*dim},{lw.attn_k_weight,k_buf,heads*dim}};
+                        project_shared(p,2,c);
+                    }else
+#endif
+                    {
+                        project(lw.attn_q_weight,norm_buf,q_buf,16*dim,H,c);
+                        project(lw.attn_k_weight,norm_buf,k_buf,heads*dim,H,c);
+                    }
+                    check(hipMemcpyAsync(v_buf,k_buf,size_t(c)*heads*dim*4,hipMemcpyDeviceToDevice,execution_stream));
+                    normalize(q_buf,static_cast<const float*>(lw.attn_q_norm_weight),q_buf,c,16,dim);
+                    normalize(k_buf,static_cast<const float*>(lw.attn_k_norm_weight),k_buf,c,heads,dim);
+                    if(ordered)normalize(v_buf,nullptr,v_buf,c,heads,dim);
+                    else gpu::rms_norm(v_buf,nullptr,v_buf,c*heads,dim,1e-6f,execution_stream);
+                    if(ordered){
+                        gpu::reference_fp16::rope(q_buf,16,dim,c,sub_pos,pos_stage+b,rope_factors,execution_stream);
+                        gpu::reference_fp16::rope(k_buf,heads,dim,c,sub_pos,pos_stage+b,rope_factors,execution_stream);
+                    }else{
+                        qk_rope_chunked(q_buf,k_buf,c,16,heads,dim,rope_sub);
+                    }
+                    store_global_kv(l,ck,cv,sub_pos,c,paged_global);
+                    run_global_attn(ck,cv,b,sub_pos,c,paged_global);
+                    if(!options.dump_dir.empty()){
+                        const auto suffix="_layer_"+std::to_string(l)+".f32";
+                        for(int row=0;row<c;++row){
+                            dump(sub_pos+uint32_t(row),"query"+suffix,q_buf+size_t(row)*16*dim,16*dim);
+                            dump(sub_pos+uint32_t(row),"attention"+suffix,att_buf+size_t(row)*16*dim,16*dim);
                         }
                     }
-                    normalize(moe_buf,static_cast<const float*>(lw.post_ffw_norm_2_weight),moe_buf,c);
-                    gpu::add(dense_buf,moe_buf,tmp_buf,size_t(c)*H,execution_stream);
-                    if(ordered){
-                        normalize(tmp_buf,static_cast<const float*>(lw.post_ffw_norm_weight),tmp_buf,c);
-                        gpu::add(x_sub,tmp_buf,x_sub,size_t(c)*H,execution_stream);
-                        gpu::scale_device(x_sub,static_cast<const float*>(lw.layer_output_scale_weight),x_sub,size_t(c)*H,execution_stream);
-                    }else gpu::fast_norm_residual(tmp_buf,static_cast<const float*>(lw.post_ffw_norm_weight),x_sub,x_sub,c,H,1e-6f,
-                        static_cast<const float*>(lw.layer_output_scale_weight),execution_stream);
+                    run_post_attn_ffn_moe(l,lw,dim,x_sub,sub_pos,c,carry_norm);
+                }
+                if(cache_only)break;
+                continue;
+            }
+
+            // Local layer: either single-batch (L <= step_proj, zero duplicate attn_norm + fused QKV/RoPE)
+            // or multi-batch (Sub-pass 1 stages all L tokens' K/V before Sub-pass 2 local bidir attention).
+            if(single_batch){
+                const int c=int(L);
+                const float* rope_sub=rope_for_sub(0,c);
+                if(!carry_norm)normalize(x_stage,static_cast<const float*>(lw.attn_norm_weight),norm_buf,c);
+#ifdef G4_HAS_GGML_PREFILL
+                if(shared_dense){
+                    const gpu::GgmlDenseProjection p[]={{lw.attn_q_weight,q_buf,16*dim},{lw.attn_k_weight,k_buf,heads*dim},{lw.attn_v_weight,v_buf,heads*dim}};
+                    project_shared(p,3,c);
+                }else
+#endif
+                {
+                    project(lw.attn_q_weight,norm_buf,q_buf,16*dim,H,c);
+                    if(!pair_project(lw.attn_k_weight,lw.attn_v_weight,k_buf,heads*dim,c)){
+                        project(lw.attn_k_weight,norm_buf,k_buf,heads*dim,H,c);
+                        project(lw.attn_v_weight,norm_buf,v_buf,heads*dim,H,c);
+                    }
+                }
+                normalize(q_buf,static_cast<const float*>(lw.attn_q_norm_weight),q_buf,c,16,dim);
+                normalize(k_buf,static_cast<const float*>(lw.attn_k_norm_weight),k_buf,c,heads,dim);
+                if(ordered)normalize(v_buf,nullptr,v_buf,c,heads,dim);
+                else gpu::rms_norm(v_buf,nullptr,v_buf,c*heads,dim,1e-6f,execution_stream);
+                if(ordered){
+                    gpu::reference_fp16::rope(q_buf,16,dim,c,abs_start,pos_stage,nullptr,execution_stream);
+                    gpu::reference_fp16::rope(k_buf,heads,dim,c,abs_start,pos_stage,nullptr,execution_stream);
+                }else{
+                    qk_rope_chunked(q_buf,k_buf,c,16,heads,dim,rope_sub);
+                }
+                if(direct_local_kv){
+                    gpu::kv_store_prefill_quant(k_buf,v_buf,ck,cv,kv_k_fmt,kv_v_fmt,
+                        8,256,abs_start,c,local_cap,true,execution_stream);
+                }else{
+                    gpu::kv_store_prefill_quant(k_buf,v_buf,k_stage,v_stage,kv_k_fmt,kv_v_fmt,
+                        8,256,0,c,L,false,execution_stream);
                 }
                 if(!options.dump_dir.empty()){
-                    const auto name="layer_"+std::to_string(l)+".f32";
-                    for(int row=0;row<c;++row)dump(sub_pos+row,name,x_sub+row*H,H);
+                    const auto suffix="_layer_"+std::to_string(l)+".f32";
+                    for(int row=0;row<c;++row){
+                        const auto position=abs_start+uint32_t(row);
+                        dump(position,"key"+suffix,k_buf+size_t(row)*heads*dim,heads*dim);
+                        dump(position,"value"+suffix,v_buf+size_t(row)*heads*dim,heads*dim);
+                        if(direct_local_kv)dump_fp16_cache(position,l,ck,cv,cache_row(session,position,false),heads*dim);
+                        else dump_fp16_cache(position,l,k_stage,v_stage,uint32_t(row),heads*dim);
+                    }
+                }
+                run_local_bidir_attn(ck,cv,abs_start,c);
+                if(!options.dump_dir.empty()){
+                    const auto suffix="_layer_"+std::to_string(l)+".f32";
+                    for(int row=0;row<c;++row){
+                        dump(abs_start+uint32_t(row),"query"+suffix,q_buf+size_t(row)*16*dim,16*dim);
+                        dump(abs_start+uint32_t(row),"attention"+suffix,att_buf+size_t(row)*16*dim,16*dim);
+                    }
+                }
+                run_post_attn_ffn_moe(l,lw,dim,x_stage,abs_start,c,carry_norm);
+            }else{
+                // Multi-batch local layer: Sub-pass 1 stages all L tokens' K/V first.
+                for(uint32_t b=0;b<L;b+=step_proj){
+                    const int c=int(std::min<uint32_t>(step_proj,L-b));
+                    const uint32_t sub_pos=abs_start+b;
+                    const float* rope_sub=rope_for_sub(b,c);
+                    normalize(x_stage+size_t(b)*H,static_cast<const float*>(lw.attn_norm_weight),norm_buf,c);
+                    if(!pair_project(lw.attn_k_weight,lw.attn_v_weight,k_buf,heads*dim,c)){
+                        project(lw.attn_k_weight,norm_buf,k_buf,heads*dim,H,c);
+                        project(lw.attn_v_weight,norm_buf,v_buf,heads*dim,H,c);
+                    }
+                    normalize(k_buf,static_cast<const float*>(lw.attn_k_norm_weight),k_buf,c,heads,dim);
+                    if(ordered)normalize(v_buf,nullptr,v_buf,c,heads,dim);
+                    else gpu::rms_norm(v_buf,nullptr,v_buf,c*heads,dim,1e-6f,execution_stream);
+                    if(ordered)gpu::reference_fp16::rope(k_buf,heads,dim,c,sub_pos,pos_stage+b,nullptr,execution_stream);
+                    else key_rope_chunked(k_buf,c,heads,dim,rope_sub);
+                    if(direct_local_kv){
+                        gpu::kv_store_prefill_quant(k_buf,v_buf,ck,cv,kv_k_fmt,kv_v_fmt,
+                            8,256,sub_pos,c,local_cap,true,execution_stream);
+                    }else{
+                        gpu::kv_store_prefill_quant(k_buf,v_buf,k_stage,v_stage,kv_k_fmt,kv_v_fmt,
+                            8,256,b,c,L,false,execution_stream);
+                    }
+                    if(!options.dump_dir.empty()){
+                        const auto suffix="_layer_"+std::to_string(l)+".f32";
+                        for(int row=0;row<c;++row){
+                            const auto position=sub_pos+uint32_t(row);
+                            dump(position,"key"+suffix,k_buf+size_t(row)*heads*dim,heads*dim);
+                            dump(position,"value"+suffix,v_buf+size_t(row)*heads*dim,heads*dim);
+                            if(direct_local_kv)dump_fp16_cache(position,l,ck,cv,cache_row(session,position,false),heads*dim);
+                            else dump_fp16_cache(position,l,k_stage,v_stage,b+uint32_t(row),heads*dim);
+                        }
+                    }
+                }
+                // Sub-pass 2: Q, local bidirectional attention over [history ring] + [staged K/V], AttnOut, FFN, MoE.
+                for(uint32_t b=0;b<L;b+=step_proj){
+                    const int c=int(std::min<uint32_t>(step_proj,L-b));
+                    const uint32_t sub_pos=abs_start+b;
+                    float* x_sub=x_stage+size_t(b)*H;
+                    const float* rope_sub=rope_for_sub(b,c);
+                    normalize(x_sub,static_cast<const float*>(lw.attn_norm_weight),norm_buf,c);
+                    project(lw.attn_q_weight,norm_buf,q_buf,16*dim,H,c);
+                    normalize(q_buf,static_cast<const float*>(lw.attn_q_norm_weight),q_buf,c,16,dim);
+                    if(ordered)gpu::reference_fp16::rope(q_buf,16,dim,c,sub_pos,pos_stage+b,nullptr,execution_stream);
+                    else key_rope_chunked(q_buf,c,16,dim,rope_sub);
+                    run_local_bidir_attn(ck,cv,sub_pos,c);
+                    if(!options.dump_dir.empty()){
+                        const auto suffix="_layer_"+std::to_string(l)+".f32";
+                        for(int row=0;row<c;++row){
+                            dump(sub_pos+uint32_t(row),"query"+suffix,q_buf+size_t(row)*16*dim,16*dim);
+                            dump(sub_pos+uint32_t(row),"attention"+suffix,att_buf+size_t(row)*16*dim,16*dim);
+                        }
+                    }
+                    run_post_attn_ffn_moe(l,lw,dim,x_sub,sub_pos,c,false);
                 }
             }
 
             // Sub-pass 3: commit staged local KV to the session's local ring buffer
             // AFTER all L queries have finished layer-l local bidirectional attention.
-            if(!full){
+            if(!direct_local_kv){
                 const uint32_t keep=std::min<uint32_t>(L,local_cap);
                 const uint32_t src_off=L-keep;
                 gpu::kv_commit_staged_to_cache(
@@ -2514,8 +2979,14 @@ struct Model::Impl {
 
         if(compute_logits){
             float* last_x=x_stage+size_t(L-1)*H;
-            if(ordered)normalize(last_x,output_norm,this->norm,1);
-            else norm_to(last_x,output_norm,this->norm,1);
+            if(carry_norm){
+                // Layer 29 last_layer_tail_only wrote norm_buf[0] = RMS(last_x, output_norm).
+                check(hipMemcpyAsync(this->norm,norm_buf,H*sizeof(float),hipMemcpyDeviceToDevice,execution_stream));
+            }else if(ordered){
+                normalize(last_x,output_norm,this->norm,1);
+            }else{
+                norm_to(last_x,output_norm,this->norm,1);
+            }
             if(ordered)gpu::reference_fp16::project(embedding,this->norm,logit,V,H,1,execution_stream);
             else gpu::q4_matvec(embedding,this->norm,logit,V,H,execution_stream);
             dump_output_logits(abs_end-1,this->norm);
@@ -2580,7 +3051,7 @@ struct Model::Impl {
                         second_lane_checked=true;
                         size_t free_now=0,total_now=0;
                         check(hipMemGetInfo(&free_now,&total_now));
-                        const uint64_t extra=prefill_lane_bytes(options)-256;
+                        const uint64_t extra=prefill_lane_bytes(options,true)-256;
                         if(free_now>=plus(extra,options.reserve_bytes)){
                             init_second_lane();
                             plan.workspace_bytes=plus(plan.workspace_bytes,extra);
@@ -2610,35 +3081,106 @@ struct Model::Impl {
                 }
             };
 
-            const uint32_t local_cap=local_capacity(options);
-            size_t cursor=0;
-            for(const auto& sp:image_spans){
-                // Flush preceding text before entering any image span so images
-                // are never split across prefill chunks.
-                run_text_segment(cursor,sp.token_offset,false);
-                const uint32_t L=sp.token_count;
-                const uint32_t abs_start=start+sp.token_offset;
-                const uint32_t abs_end=abs_start+L;
-                const bool is_final_seg=(sp.token_offset+L==tokens.size());
-                const bool can_direct=chunked && L<=std::min(options.prefill_chunk,512u) &&
-                    (abs_end<=local_cap || local_cap>=(kLocalAttentionWindow-1u)+L);
-                if(can_direct){
-                    if(sp.host_embeddings)
-                        check(hipMemcpyAsync(pf.x,sp.host_embeddings,size_t(L)*H*sizeof(float),hipMemcpyHostToDevice,execution_stream));
-                    else
-                        check(hipMemcpyAsync(pf.x,sp.device_embeddings,size_t(L)*H*sizeof(float),hipMemcpyDeviceToDevice,execution_stream));
-                    check(hipMemcpyAsync(pf.positions,starts.data()+sp.token_offset,size_t(L)*4,hipMemcpyHostToDevice,execution_stream));
-                    std::array<DecodeInput,512> inputs{};
-                    for(uint32_t row=0;row<L;++row)inputs[row]={session,tokens[sp.token_offset+row]};
-                    run_model_plan<true,true>(std::span(inputs).first(L),abs_start,is_final_seg,0,0,30,false,
-                        is_final_seg?raw_logits:std::span<float>{},/*external_embeddings=*/true,abs_start,abs_end);
-                }else{
-                    run_atomic_image_span(session,abs_start,L,sp,starts.data()+sp.token_offset,
-                        is_final_seg,is_final_seg?raw_logits:std::span<float>{});
+            if(!chunked){
+                size_t cursor=0;
+                for(const auto& sp:image_spans){
+                    run_text_segment(cursor,sp.token_offset,false);
+                    const uint32_t L=sp.token_count;
+                    const uint32_t abs_start=start+sp.token_offset;
+                    const bool is_final_seg=(sp.token_offset+L==tokens.size());
+                    run_atomic_image_span(session,abs_start,tokens.subspan(sp.token_offset,L),0u,sp,
+                        starts.data()+sp.token_offset,is_final_seg,is_final_seg?raw_logits:std::span<float>{});
+                    cursor=size_t(sp.token_offset)+size_t(L);
                 }
-                cursor=size_t(sp.token_offset)+size_t(L);
+                run_text_segment(cursor,tokens.size(),true);
+            }else{
+                // Coalesced mixed text+image chunk schedule (synchronized 100% with
+                // safe_multimodal_chunk_aligned_prefix in src/chat.cpp):
+                // - Never splits any image span across chunk boundaries.
+                // - Packs [text + direct image(s) + text] into single chunks <= prefill_chunk
+                //   (up to kMaxBidirSpans=16 images per chunk; local attention subtiles align
+                //   to image boundaries <= min(prefill_chunk, 512)).
+                // - Coalesces short leading/trailing text around large staged images (560/1120)
+                //   within preallocated mm_staging_tokens (zero per-request hipMalloc).
+                const size_t chunk_limit=options.prefill_chunk;
+                const uint32_t max_subtile=std::min(options.prefill_chunk,512u);
+                size_t cursor=0;
+                size_t idx=0;
+                while(cursor<tokens.size()){
+                    const size_t text_end=(idx<image_spans.size()) ? size_t(image_spans[idx].token_offset) : tokens.size();
+                    if(text_end-cursor>=chunk_limit){
+                        const size_t full_len=((text_end-cursor)/chunk_limit)*chunk_limit;
+                        const bool is_final=(cursor+full_len==tokens.size());
+                        run_text_segment(cursor,cursor+full_len,is_final);
+                        cursor+=full_len;
+                        continue;
+                    }
+                    if(idx>=image_spans.size()){
+                        run_text_segment(cursor,tokens.size(),true);
+                        cursor=tokens.size();
+                        break;
+                    }
+                    const auto& sp=image_spans[idx];
+                    const size_t sp_off=size_t(sp.token_offset);
+                    const size_t sp_end=sp_off+size_t(sp.token_count);
+                    if(sp.token_count<=max_subtile){
+                        if(sp_end-cursor>chunk_limit){
+                            run_text_segment(cursor,sp_off,false);
+                            cursor=sp_off;
+                        }
+                        size_t chunk_end=std::min<size_t>(tokens.size(),cursor+chunk_limit);
+                        size_t j=idx;
+                        while(j<image_spans.size()){
+                            const size_t j_off=size_t(image_spans[j].token_offset);
+                            const size_t j_end=j_off+size_t(image_spans[j].token_count);
+                            if(j_off>=chunk_end)break;
+                            if(image_spans[j].token_count>max_subtile || j_end>chunk_end ||
+                               (j-idx)>=size_t(gpu::kMaxBidirSpans)){
+                                chunk_end=j_off;
+                                break;
+                            }
+                            ++j;
+                        }
+                        const size_t count=chunk_end-cursor;
+                        std::array<ImageEmbeddingSpan,gpu::kMaxBidirSpans> rel_spans{};
+                        const size_t n_rel=j-idx;
+                        for(size_t k=0;k<n_rel;++k){
+                            rel_spans[k]=image_spans[idx+k];
+                            rel_spans[k].token_offset=uint32_t(size_t(image_spans[idx+k].token_offset)-cursor);
+                        }
+                        const bool pure_img=(n_rel==1 && rel_spans[0].token_offset==0 && rel_spans[0].token_count==uint32_t(count));
+                        if(!pure_img){
+                            check(hipMemcpyAsync(pf.tokens,tokens.data()+cursor,count*4,hipMemcpyHostToDevice,execution_stream));
+                        }
+                        check(hipMemcpyAsync(pf.positions,starts.data()+cursor,count*4,hipMemcpyHostToDevice,execution_stream));
+                        std::array<DecodeInput,1024> inputs{};
+                        for(size_t row=0;row<count;++row)inputs[row]={session,tokens[cursor+row]};
+                        const bool want_logits=(chunk_end==tokens.size());
+                        run_model_plan<true,true>(std::span(inputs).first(count),start+uint32_t(cursor),
+                            want_logits,0,0,30,false,want_logits?raw_logits:std::span<float>{},
+                            std::span<const ImageEmbeddingSpan>(rel_spans.data(),n_rel));
+                        cursor=chunk_end;
+                        idx=j;
+                    }else{
+                        const size_t max_stage=std::max<size_t>(mm_staging_tokens,size_t(sp.token_count));
+                        if(sp_end-cursor>max_stage){
+                            run_text_segment(cursor,sp_off,false);
+                            cursor=sp_off;
+                        }
+                        const size_t next_off=(idx+1<image_spans.size()) ? size_t(image_spans[idx+1].token_offset) : tokens.size();
+                        const size_t stage_limit=(sp_end-cursor<=chunk_limit)
+                            ? std::min<size_t>(max_stage,chunk_limit)
+                            : max_stage;
+                        const size_t span_end=std::min<size_t>(next_off,cursor+stage_limit);
+                        const bool is_final=(span_end==tokens.size());
+                        run_atomic_image_span(session,start+uint32_t(cursor),tokens.subspan(cursor,span_end-cursor),
+                            uint32_t(sp_off-cursor),sp,starts.data()+cursor,is_final,
+                            is_final?raw_logits:std::span<float>{});
+                        cursor=span_end;
+                        ++idx;
+                    }
+                }
             }
-            run_text_segment(cursor,tokens.size(),true);
 
             int32_t chosen=-1;
             check(hipMemcpyAsync(&chosen,next,sizeof(chosen),hipMemcpyDeviceToHost,execution_stream));
@@ -2798,7 +3340,9 @@ SamplingOptions Model::session_sampling(uint32_t session) const{
 }
 void Model::reset(uint32_t s){impl_->reset(s);}
 uint32_t Model::local_cache_capacity() const{return local_capacity(impl_->options);}
+uint32_t Model::multimodal_staging_capacity() const noexcept{return impl_->mm_staging_tokens;}
 uint32_t Model::hidden_dim() const noexcept{return H;}
+hipStream_t Model::execution_stream() const noexcept{return impl_->execution_stream;}
 bool Model::is_valid_image_boundary(uint32_t position,std::span<const std::pair<uint32_t,uint32_t>> image_spans) noexcept{
     for(const auto& [s,e]:image_spans)
         if(s<position && position<e)return false;

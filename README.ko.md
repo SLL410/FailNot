@@ -1,12 +1,13 @@
-# Gemma 4 26B-A4B 네이티브 HIP 엔진 (Linux)
+# FailNot (v1.0.1)
 
 **언어**: [English](README.md) | **한국어** | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-**AMD RDNA3 (`gfx1100`, wave32)** GPU 대상 **Gemma 4 26B-A4B** (`Q4_0` GGUF) 네이티브 C++20/HIP 추론 엔진입니다.
+**FailNot**은 **AMD RDNA3 (`gfx1100`, wave32)** GPU를 위한 **Gemma 4 26B-A4B** (`Q4_0` GGUF) 네이티브 C++20/HIP 추론 엔진(Linux)입니다.
 
 - **순수 자기회귀 및 원본 모델 구조 보존**: 드래프팅/투기적 디코딩 미사용(`draft_enabled: false`, MTP 텐서 `0`개), 전체 30층(로컬 1024 슬라이딩 윈도우 링 25층 + 글로벌 풀 어텐션 5층), 128개 라우팅 전문가(`top-8`), 원본 `Q4_0` 가중치, FP32 정규화/RoPE/소프트맥스/누적을 유지하며 CPU 오프로드나 컨텍스트 절단이 없습니다.
+- **선택형 네이티브 비전 (`--mmproj`) 및 프리픽스 캐시 재사용**: RDNA3 WMMA FlashAttention과 제로카피 디바이스 핸드오프를 지원하는 27층 Gemma 4 ViT(`70`/`140`/`280`/`560`/`1120` 티어) 및 멀티모달 KV 프리픽스 캐시(`--prefix-cache`, `--shared-prefix-cache`)를 지원합니다. `--mmproj` 생략 시 텍스트 전용(`+0 B` VRAM)으로 동작합니다.
 - **디바이스 Paged 글로벌 KV 캐시 및 K/V 독립 양자화**: 선택형 64-토큰 공유 Paged 글로벌 KV 풀(`--paged-kv`, `--kv-pool-tokens <N|auto>`)로 동시 세션 간 글로벌 KV 용량을 유연하게 공유하고 `reset()` 시 즉시 회수하며, `--kv-k-format` / `--kv-v-format`(`f16`, `q8_0`, `q4_0`)으로 최대 **256K** 컨텍스트를 지원합니다.
-- **OpenAI 호환 HTTP/SSE 서버, 추론(Thinking) 제어 및 Tool Calling**: 내장 `failnot-server` (기본 `http://127.0.0.1:8080`)에서 `/v1/chat/completions` (SSE 스트리밍), `/v1/completions`, `/v1/models`, `/health`, 4세션 연속 배칭, Thinking ON/OFF(`--thinking`, `enable_thinking`) 및 `reasoning_content` 분리·`--thinking-budget <N>` 강제 종료, Gemma 4 Tool Calling(`tools` / `tool_calls`), GPU repeat/presence/frequency 페널티를 지원합니다.
+- **OpenAI 호환 HTTP/SSE 서버, 추론(Thinking) 제어 및 Tool Calling**: 내장 `failnot-server` (기본 `http://127.0.0.1:8080`)에서 `/v1/chat/completions` (SSE 스트리밍 및 멀티모달 `image_url`), `/v1/completions`, `/v1/models`, `/health`, 4세션 연속 배칭, Thinking ON/OFF(`--thinking`, `enable_thinking`) 및 `reasoning_content` 분리·`--thinking-budget <N>` 강제 종료, Gemma 4 Tool Calling(`tools` / `tool_calls`), GPU repeat/presence/frequency 페널티를 지원합니다.
 - **포터블 패키징 및 소스 빌드**: 독립 실행형 Linux x64 포터블 패키징(`./tools/package_linux_portable.sh`, ROCm 미설치 환경 실행 가능)과 표준 ROCm/HIP SDK 자동 탐지 소스 빌드를 지원합니다.
 
 ---
@@ -49,7 +50,8 @@ ctest --test-dir build --output-on-failure
 - **프리필**: 기본값 `skip0` (무손실 2-pass FP16 WMMA) | `G4_ULTRA_FAST=1` (`skip3`, 1.5배 고속) | `G4_FP16_PREFILL_FAST_WMMA=0` (0-bit 정확 FP32)
 - **추론 및 툴 콜링**: `--thinking` / `--no-thinking` (기본 OFF, API `chat_template_kwargs.enable_thinking`), `--thinking-budget <N>` (N토큰 도달 시 `<channel|>` 강제 종료 후 답변), `--system <text>`, OpenAI `tools` / `tool_calls`
 - **샘플링**: `failnot-server`는 공식 Gemma 4 기본값(`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`) 적용; `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--stop`, `--greedy` 지원
-- **KV 캐시**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
+- **KV 캐시 및 프리픽스 재사용**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`, `--prefix-cache` / `--shared-prefix-cache` / `--no-prefix-cache`
+- **비전 (선택형)**: `--mmproj <path/to/mmproj.gguf>`, `--vision-max-tokens <70|140|280|560|1120>` (`g4_infer`의 `--image <path>`, `failnot-server`의 OpenAI `image_url`)
 
 ---
 
@@ -88,3 +90,11 @@ ctest --test-dir build --output-on-failure
 | `논그리디` (`B=1`, `P=1K`) | 기본 샘플러 vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | 스텝 오버헤드 `0.4%` (`G=128`) |
 
 > **Windows 사용자**: [`gemma4-26b-a4b-windows`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b-windows) 브랜치를 참고하세요.
+
+## 라이선스
+
+FailNot의 원본 코드는 [MIT License](LICENSE)로 배포됩니다.
+
+- 내장 어셈블리 커널, stb_image 및 ggml에서 차용한 코드는 각 업스트림 고지를 유지합니다. [Assembly kernel](src/blas_local_pv/LICENSE) · [stb_image](third_party/stb/LICENSE) · [ggml](third_party/ggml/LICENSE)
+- 포터블 번들에 포함된 ROCm 구성요소는 각 라이선스를 따릅니다. [AMD ROCm licensing](https://rocm.docs.amd.com/en/docs-10.2.0/about/license.html)
+- Gemma 4 모델 가중치와 비전 프로젝터는 별도 약관으로 배포됩니다. [Google's Gemma 4 license](https://gemma.ai/resources/apache-2/)

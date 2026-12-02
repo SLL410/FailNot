@@ -20,13 +20,56 @@ void layout(int nh,int kd,int vd,uint32_t cap,int n) {
   require(size_t(cap)<=SIZE_MAX/sizeof(float)/size_t(nh)/size_t(std::max(kd,vd)));
   require(size_t(n)<=SIZE_MAX/sizeof(float)/size_t(nh)/size_t(std::max(kd,vd)));
 }
+struct BidirMaskTable {
+  int count = 0;
+  uint32_t begin[kMaxBidirSpans]{};
+  uint32_t end[kMaxBidirSpans]{};
+};
+
+__device__ __forceinline__ uint64_t bidir_query_end(const BidirMaskTable& bm, uint64_t q_pos) {
+  uint64_t end = q_pos + 1;
+#pragma unroll
+  for (int i = 0; i < kMaxBidirSpans; ++i) {
+    if (i >= bm.count) break;
+    if (q_pos >= uint64_t(bm.begin[i]) && q_pos < uint64_t(bm.end[i])) {
+      end = max(end, uint64_t(bm.end[i]));
+      break;
+    }
+  }
+  return end;
+}
+
+template<class Attn>
+BidirMaskTable build_bidir_mask(const Attn& a) {
+  BidirMaskTable bm{};
+  if (a.bidir_span_count > 0) {
+    require(a.bidir_span_count <= uint32_t(kMaxBidirSpans));
+    uint32_t prev_end = 0;
+    for (uint32_t i = 0; i < a.bidir_span_count; ++i) {
+      const auto& sp = a.bidir_spans[i];
+      require(sp.begin < sp.end && sp.begin >= prev_end && sp.end <= a.kv_end);
+      bm.begin[i] = sp.begin;
+      bm.end[i] = sp.end;
+      prev_end = sp.end;
+    }
+    bm.count = int(a.bidir_span_count);
+  } else if (a.bidir_begin < a.bidir_end) {
+    require(a.bidir_end <= a.kv_end);
+    bm.count = 1;
+    bm.begin[0] = a.bidir_begin;
+    bm.end[0] = a.bidir_end;
+  }
+  return bm;
+}
+
 void validate(const PrefillAttention& a) {
   layout(a.kv_heads,a.key_dim,a.value_dim,a.capacity,a.N);
   require(a.query_heads>0 && a.query_heads<=65535 && a.query_heads%a.kv_heads==0 &&
           a.max_splits>=1 && a.max_splits<=64 && (a.window==0 || a.window==1024));
-  const bool has_bidir = a.bidir_begin < a.bidir_end;
+  const BidirMaskTable bm = build_bidir_mask(a);
+  const bool has_bidir = bm.count > 0;
   if (has_bidir) {
-    require(a.window == 1024 && a.bidir_end <= a.kv_end);
+    require(a.window == 1024);
     require(uint64_t(a.start_position) + a.N <= a.kv_end);
   } else {
     require(uint64_t(a.start_position) + a.N <= UINT32_MAX &&
@@ -42,18 +85,14 @@ int splits(const PrefillAttention& a) { return int(std::min<uint64_t>(a.max_spli
 uint64_t chunk(const PrefillAttention& a) { return (uint64_t(a.kv_end)-a.kv_begin+splits(a)-1)/splits(a); }
 template<class Storage>
 __global__ void att_partial(const float *q, const Storage *k, const Storage *v,
-                            float *scratch, PrefillAttention a, int nc, uint64_t chunk_size) {
+                            float *scratch, PrefillAttention a, BidirMaskTable bm, int nc, uint64_t chunk_size) {
   int h = blockIdx.x, c = blockIdx.y, t = threadIdx.x,
       kh = h / (a.query_heads / a.kv_heads);
   q += size_t(blockIdx.z) * a.query_heads * a.key_dim;
   uint64_t query_position = uint64_t(a.start_position) + blockIdx.z;
   uint64_t lo = uint64_t(a.kv_begin) + uint64_t(c) * chunk_size,
            hi = min(uint64_t(a.kv_end), lo + chunk_size);
-  uint64_t q_end = uint64_t(query_position) + 1;
-  if (a.bidir_begin < a.bidir_end &&
-      query_position >= a.bidir_begin && query_position < a.bidir_end) {
-    q_end = max(q_end, uint64_t(a.bidir_end));
-  }
+  uint64_t q_end = bidir_query_end(bm, query_position);
   uint64_t end = min(hi, q_end);
   if (a.window)
     lo = max(lo, uint64_t(query_position) + 1 > a.window
@@ -129,8 +168,9 @@ __global__ void copykv(const float *k, const float *v, Storage *ck, Storage *cv,
 template<class S> void attention(const float*q,const S*k,const S*v,float*out,void*ws,size_t bytes,const PrefillAttention&a,hipStream_t stream) {
   size_t need=attention_prefill_workspace_bytes(a);
   require(q && k && v && out && ws && bytes>=need && reinterpret_cast<uintptr_t>(ws)%alignof(float)==0);
+  const BidirMaskTable bm = build_bidir_mask(a);
   int nc=splits(a);
-  att_partial<<<dim3(a.query_heads,nc,a.N),T,0,stream>>>(q,k,v,static_cast<float*>(ws),a,nc,chunk(a)); checked();
+  att_partial<<<dim3(a.query_heads,nc,a.N),T,0,stream>>>(q,k,v,static_cast<float*>(ws),a,bm,nc,chunk(a)); checked();
   att_merge<<<dim3(a.query_heads,a.N),T,0,stream>>>(static_cast<float*>(ws),out,a.value_dim,nc); checked();
 }
 template<class S> void copy(const float*k,const float*v,S*ck,S*cv,int nh,int kd,int vd,uint32_t start,int n,uint32_t cap,bool ring,hipStream_t stream) {
@@ -176,6 +216,7 @@ void local_bidir_attn_kernel(const float* __restrict__ q,
                              float* __restrict__ out,
                              float* __restrict__ partials,
                              LocalBidirAttention a,
+                             BidirMaskTable bm,
                              int splits) {
   constexpr int Dim = 256;
   constexpr int Blocks = Dim / 32; // 8
@@ -192,10 +233,7 @@ void local_bidir_attn_kernel(const float* __restrict__ q,
   const uint64_t q_pos = uint64_t(a.start_position) + uint64_t(qi);
   uint64_t lo = (q_pos + 1 > a.window) ? (q_pos + 1 - a.window) : uint64_t(0);
   if (lo < uint64_t(a.kv_begin)) lo = uint64_t(a.kv_begin);
-  uint64_t hi = q_pos + 1;
-  if (a.bidir_begin < a.bidir_end && q_pos >= a.bidir_begin && q_pos < a.bidir_end) {
-    hi = max(hi, uint64_t(a.bidir_end));
-  }
+  uint64_t hi = bidir_query_end(bm, q_pos);
   if (hi > uint64_t(a.kv_end)) hi = uint64_t(a.kv_end);
 
   const uint64_t total = (hi > lo) ? (hi - lo) : uint64_t(0);
@@ -354,14 +392,14 @@ void launch_local_bidir_typed(const float* q,
                               const unsigned char* hist_k, const unsigned char* hist_v,
                               const unsigned char* stage_k, const unsigned char* stage_v,
                               float* out, float* partials, int splits,
-                              const LocalBidirAttention& a, hipStream_t stream) {
+                              const LocalBidirAttention& a, const BidirMaskTable& bm, hipStream_t stream) {
   if (splits == 1) {
     local_bidir_attn_kernel<KFmt, VFmt, true><<<dim3(1, 8, a.N), 32, 0, stream>>>(
-        q, hist_k, hist_v, stage_k, stage_v, out, nullptr, a, 1);
+        q, hist_k, hist_v, stage_k, stage_v, out, nullptr, a, bm, 1);
     checked();
   } else {
     local_bidir_attn_kernel<KFmt, VFmt, false><<<dim3(splits, 8, a.N), 32, 0, stream>>>(
-        q, hist_k, hist_v, stage_k, stage_v, out, partials, a, splits);
+        q, hist_k, hist_v, stage_k, stage_v, out, partials, a, bm, splits);
     checked();
     local_bidir_reduce_kernel<<<dim3(16, a.N), 256, 0, stream>>>(partials, out, splits);
     checked();
@@ -373,12 +411,12 @@ void dispatch_local_bidir_v(const float* q,
                             const unsigned char* hist_k, const unsigned char* hist_v,
                             const unsigned char* stage_k, const unsigned char* stage_v,
                             float* out, float* partials, int splits,
-                            const LocalBidirAttention& a, hipStream_t stream) {
+                            const LocalBidirAttention& a, const BidirMaskTable& bm, hipStream_t stream) {
   switch (a.v_fmt) {
-    case KvFormat::f16:  launch_local_bidir_typed<KFmt, KvFormat::f16>(q, hist_k, hist_v, stage_k, stage_v, out, partials, splits, a, stream); return;
-    case KvFormat::f32:  launch_local_bidir_typed<KFmt, KvFormat::f32>(q, hist_k, hist_v, stage_k, stage_v, out, partials, splits, a, stream); return;
-    case KvFormat::q8_0: launch_local_bidir_typed<KFmt, KvFormat::q8_0>(q, hist_k, hist_v, stage_k, stage_v, out, partials, splits, a, stream); return;
-    case KvFormat::q4_0: launch_local_bidir_typed<KFmt, KvFormat::q4_0>(q, hist_k, hist_v, stage_k, stage_v, out, partials, splits, a, stream); return;
+    case KvFormat::f16:  launch_local_bidir_typed<KFmt, KvFormat::f16>(q, hist_k, hist_v, stage_k, stage_v, out, partials, splits, a, bm, stream); return;
+    case KvFormat::f32:  launch_local_bidir_typed<KFmt, KvFormat::f32>(q, hist_k, hist_v, stage_k, stage_v, out, partials, splits, a, bm, stream); return;
+    case KvFormat::q8_0: launch_local_bidir_typed<KFmt, KvFormat::q8_0>(q, hist_k, hist_v, stage_k, stage_v, out, partials, splits, a, bm, stream); return;
+    case KvFormat::q4_0: launch_local_bidir_typed<KFmt, KvFormat::q4_0>(q, hist_k, hist_v, stage_k, stage_v, out, partials, splits, a, bm, stream); return;
   }
   require(false);
 }
@@ -441,9 +479,7 @@ void attention_prefill_local_bidir(const float* q,
                              ? (uint64_t(a.start_position) + 1 - a.window)
                              : uint64_t(0);
   require(a.kv_begin <= first);
-  if (a.bidir_begin < a.bidir_end) {
-    require(a.bidir_end <= a.kv_end);
-  }
+  const BidirMaskTable bm = build_bidir_mask(a);
   const uint64_t stage_begin = uint64_t(a.stage_begin);
   const uint64_t stage_end = stage_begin + uint64_t(a.stage_count);
   require(stage_end <= UINT32_MAX);
@@ -483,10 +519,10 @@ void attention_prefill_local_bidir(const float* q,
   const auto* sv = static_cast<const unsigned char*>(stage_v);
   auto* partials = (chosen_splits > 1) ? static_cast<float*>(scratch) : nullptr;
   switch (a.k_fmt) {
-    case KvFormat::f16:  dispatch_local_bidir_v<KvFormat::f16>(q, hk, hv, sk, sv, out, partials, chosen_splits, a, stream); return;
-    case KvFormat::f32:  dispatch_local_bidir_v<KvFormat::f32>(q, hk, hv, sk, sv, out, partials, chosen_splits, a, stream); return;
-    case KvFormat::q8_0: dispatch_local_bidir_v<KvFormat::q8_0>(q, hk, hv, sk, sv, out, partials, chosen_splits, a, stream); return;
-    case KvFormat::q4_0: dispatch_local_bidir_v<KvFormat::q4_0>(q, hk, hv, sk, sv, out, partials, chosen_splits, a, stream); return;
+    case KvFormat::f16:  dispatch_local_bidir_v<KvFormat::f16>(q, hk, hv, sk, sv, out, partials, chosen_splits, a, bm, stream); return;
+    case KvFormat::f32:  dispatch_local_bidir_v<KvFormat::f32>(q, hk, hv, sk, sv, out, partials, chosen_splits, a, bm, stream); return;
+    case KvFormat::q8_0: dispatch_local_bidir_v<KvFormat::q8_0>(q, hk, hv, sk, sv, out, partials, chosen_splits, a, bm, stream); return;
+    case KvFormat::q4_0: dispatch_local_bidir_v<KvFormat::q4_0>(q, hk, hv, sk, sv, out, partials, chosen_splits, a, bm, stream); return;
   }
   require(false);
 }

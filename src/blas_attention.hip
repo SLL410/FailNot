@@ -1741,4 +1741,9 @@ void BlasAttention::enqueue_quant(const float* q, const void* k, const void* v,
                                   const PrefillAttention& a, const int32_t* page_table) {
     impl_->run_quant(q, k, v, k_fmt, v_fmt, out, a, page_table);
 }
+bool BlasAttention::local_wmma_ready() const noexcept {
+    return impl_ && impl_->config.online_softmax && impl_->config.include_local &&
+           impl_->use_wmma_attn && detail::local_wmma_layout_enabled() &&
+           detail::local_lt_ready(impl_->local_lt.get());
+}
 } // namespace g4::gpu

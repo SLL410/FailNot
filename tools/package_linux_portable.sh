@@ -237,12 +237,26 @@ exec "$ROOT/failnot-server" --model "$MODEL" "$@"
 EOF
 chmod 755 "$STAGE_DIR/serve_gemma4.sh"
 
-# Copy docs and third-party license.
+# Copy the project license and notices for embedded code.
+cp -f LICENSE "$STAGE_DIR/LICENSE"
 for doc in README.md README.ko.md README.ja.md README.zh-CN.md; do
   [[ -f "$doc" ]] && cp -f "$doc" "$STAGE_DIR/$doc"
 done
 [[ -f src/blas_local_pv/LICENSE ]] && cp -f src/blas_local_pv/LICENSE "$STAGE_DIR/LICENSE.blas_local_pv.txt"
 [[ -f third_party/stb/LICENSE ]] && cp -f third_party/stb/LICENSE "$STAGE_DIR/LICENSE.stb.txt"
+install -Dm644 src/blas_local_pv/LICENSE "$STAGE_DIR/src/blas_local_pv/LICENSE"
+install -Dm644 third_party/stb/LICENSE "$STAGE_DIR/third_party/stb/LICENSE"
+install -Dm644 third_party/ggml/LICENSE "$STAGE_DIR/third_party/ggml/LICENSE"
+
+# Retain the SDK's directory names so each notice stays identifiable.
+for notice_dir in share/doc share/licenses lib/rocm_sysdeps/share/doc lib/rocm_sysdeps/share/licenses; do
+  [[ -d "$ROCM_ROOT/$notice_dir" ]] || continue
+  while IFS= read -r -d '' notice; do
+    relative_path="${notice#"$ROCM_ROOT/"}"
+    install -Dm644 "$notice" "$STAGE_DIR/licenses/rocm/$relative_path"
+  done < <(find -L "$ROCM_ROOT/$notice_dir" -type f \
+    \( -iname 'license*' -o -iname '*licenses*' -o -iname 'notice*' -o -iname 'copying*' -o -name copyright \) -print0)
+done
 
 echo "Creating compressed archive $ARCHIVE_PATH..."
 rm -f "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256"

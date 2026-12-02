@@ -1,12 +1,13 @@
-# Gemma 4 26B-A4B Native HIP Engine (Linux)
+# FailNot (v1.0.1)
 
 **Languages**: **English** | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-Native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF) targeting **AMD RDNA3 (`gfx1100`, wave32)** GPUs.
+**FailNot** is a native C++20/HIP inference engine for **Gemma 4 26B-A4B** (`Q4_0` GGUF) targeting **AMD RDNA3 (`gfx1100`, wave32)** GPUs on Linux.
 
 - **Pure Autoregressive & Native Contract**: Zero drafting (`draft_enabled: false`, `0` MTP tensors), full 30 layers (25 local 1024-token sliding-window rings + 5 global full-attention layers), all 128 routed experts (`top-8`), original `Q4_0` weights, FP32 norm/RoPE/softmax/accumulation, no CPU offload or context truncation.
+- **Opt-in Native Vision (`--mmproj`) & Prefix Cache Reuse**: Native HIP 27-layer Gemma 4 ViT (`70`/`140`/`280`/`560`/`1120` tiers) with RDNA3 WMMA FlashAttention, zero-copy device handoff, and multimodal KV prefix cache reuse (`--prefix-cache`, `--shared-prefix-cache`). Omitting `--mmproj` keeps strictly text-only behavior with `+0 B` VRAM overhead.
 - **Device Paged Global KV Cache & Independent K/V Quantization**: Optional 64-token shared paged global KV pool (`--paged-kv`, `--kv-pool-tokens <N|auto>`) dynamically shares global KV capacity across sessions with instant reclamation on `reset()`, alongside independent `--kv-k-format` / `--kv-v-format` (`f16`, `q8_0`, `q4_0`) up to **256K** context.
-- **OpenAI HTTP/SSE Server, Thinking Control & Tool Calling**: Built-in `failnot-server` (default `http://127.0.0.1:8080`) with `/v1/chat/completions` (SSE streaming), `/v1/completions`, `/v1/models`, `/health`, continuous 4-session batching, Thinking ON/OFF (`--thinking`, `enable_thinking`) with `reasoning_content` separation and `--thinking-budget <N>` force-close, Gemma 4 tool calling (`tools` / `tool_calls`), and GPU repeat/presence/frequency penalties.
+- **OpenAI HTTP/SSE Server, Thinking Control & Tool Calling**: Built-in `failnot-server` (default `http://127.0.0.1:8080`) with `/v1/chat/completions` (SSE streaming & multimodal `image_url`), `/v1/completions`, `/v1/models`, `/health`, continuous 4-session batching, Thinking ON/OFF (`--thinking`, `enable_thinking`) with `reasoning_content` separation and `--thinking-budget <N>` force-close, Gemma 4 tool calling (`tools` / `tool_calls`), and GPU repeat/presence/frequency penalties.
 - **Portable Release & Source Build**: Self-contained Linux x64 portable archive (`./tools/package_linux_portable.sh`, no ROCm installation needed) and source builds that auto-detect standard ROCm/HIP SDKs with no fixed ROCm version or hardcoded checkpoint name.
 
 ---
@@ -49,7 +50,8 @@ ctest --test-dir build --output-on-failure
 - **Prefill**: Default `skip0` (exact 2-pass FP16 WMMA) | `G4_ULTRA_FAST=1` (`skip3`, 1.5× faster) | `G4_FP16_PREFILL_FAST_WMMA=0` (0-bit exact FP32)
 - **Thinking & Tools**: `--thinking` / `--no-thinking` (default off; API `chat_template_kwargs.enable_thinking`), `--thinking-budget <N>` (force-closes `<channel|>` after N reasoning tokens), `--system <text>`, OpenAI `tools` / `tool_calls`
 - **Sampling**: `failnot-server` uses official Gemma 4 defaults (`--temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0`); supports `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--stop`, `--greedy`
-- **KV Cache**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`
+- **KV Cache & Prefix Reuse**: `--kv-format <f16|q8_0|q4_0>`, `--kv-k-format <fmt>`, `--kv-v-format <fmt>`, `--paged-kv --kv-pool-tokens <N|auto>`, `--prefix-cache` / `--shared-prefix-cache` / `--no-prefix-cache`
+- **Vision (Opt-in)**: `--mmproj <path/to/mmproj.gguf>`, `--vision-max-tokens <70|140|280|560|1120>` (`--image <path>` in `g4_infer`, OpenAI `image_url` in `failnot-server`)
 
 ---
 
@@ -88,3 +90,11 @@ Measured on standalone **AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM)** w
 | `Non-Greedy` (`B=1`, `P=1K`) | Default sampler vs `--greedy` | — | **223.0** vs 223.9 | 14,422 MiB (`+0 MiB`) | `0.4%` step overhead (`G=128`) |
 
 > **Windows Users**: See the [`gemma4-26b-a4b-windows`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b-windows) branch.
+
+## License
+
+FailNot's original code is licensed under the [MIT License](LICENSE).
+
+- The embedded assembly kernel, stb_image, and code adapted from ggml retain their upstream notices. [Assembly kernel](src/blas_local_pv/LICENSE) · [stb_image](third_party/stb/LICENSE) · [ggml](third_party/ggml/LICENSE)
+- Bundled ROCm components retain their respective licenses. The Linux portable packager includes license notices available in the SDK. [AMD ROCm licensing](https://rocm.docs.amd.com/en/docs-10.2.0/about/license.html)
+- Gemma 4 model weights and vision projectors are distributed separately under their own terms. Check the specific GGUF distributor's license and notices before redistributing it. [Google's Gemma 4 license](https://gemma.ai/resources/apache-2/)

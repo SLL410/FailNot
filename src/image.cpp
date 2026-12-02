@@ -5,10 +5,13 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 
 // Vendored stb_image.h v2.32 (dual MIT / Public Domain, third_party/stb/PROVENANCE.md).
 // Restricted strictly to in-memory PNG, JPEG, and BMP decoding with no stdio I/O.
@@ -208,13 +211,54 @@ inline uint8_t clip_u8(int32_t v) noexcept {
     return static_cast<uint8_t>(v);
 }
 
+template<class RowFunction>
+void run_row_workers(uint32_t rows, unsigned n_threads, const RowFunction& run) {
+    if (n_threads <= 1) {
+        run(0, rows);
+        return;
+    }
+    const auto boundary = [=](unsigned t) {
+        return static_cast<uint32_t>(uint64_t(t) * rows / n_threads);
+    };
+    std::vector<std::exception_ptr> errors(n_threads - 1);
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(n_threads - 1);
+        unsigned t = 1;
+        try {
+            for (; t < n_threads; ++t) {
+                const uint32_t begin = boundary(t), end = boundary(t + 1);
+                workers.emplace_back([&run, &error = errors[t - 1], begin, end] {
+                    try {
+                        run(begin, end);
+                    } catch (...) {
+                        error = std::current_exception();
+                    }
+                });
+            }
+        } catch (const std::system_error&) {
+            // Complete ranges whose workers could not start. Existing workers still own their ranges.
+            run(boundary(t), rows);
+        }
+        run(0, boundary(1));
+    }
+    for (const auto& error : errors) {
+        if (error) std::rethrow_exception(error);
+    }
+}
+
 // Separable antialiased resampler matching Pillow Image.resize (BICUBIC / BILINEAR)
 // to 0-LSB uint8 parity: double-precision filter weights quantized to 22-bit fixed-point
 // with rounded uint8 clamping between horizontal and vertical passes.
-std::vector<uint8_t> resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t src_h,
-                                   uint32_t dst_w, uint32_t dst_h, bool bicubic) {
+void resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t src_h,
+                   uint32_t dst_w, uint32_t dst_h, bool bicubic,
+                   std::vector<uint8_t>& tmp, std::vector<uint8_t>& out,
+                   std::vector<int>& bounds, std::vector<int32_t>& weights) {
     if (src_w == dst_w && src_h == dst_h) {
-        return std::vector<uint8_t>(src, src + size_t(dst_w) * dst_h * 3);
+        const size_t n = size_t(dst_w) * dst_h * 3;
+        out.resize(n);
+        std::memcpy(out.data(), src, n);
+        return;
     }
 
     constexpr int kPrecisionBits = 22; // 32 - 8 (uint8 pixel) - 2 (headroom)
@@ -222,13 +266,14 @@ std::vector<uint8_t> resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t 
     constexpr double kFixedScale = static_cast<double>(1 << kPrecisionBits);
 
     auto build_taps = [](uint32_t in_n, uint32_t out_n, bool use_bicubic,
-                         std::vector<int>& bounds, std::vector<int32_t>& weights) {
+                         std::vector<int>& tap_bounds, std::vector<int32_t>& tap_weights) {
         const double scale = static_cast<double>(in_n) / static_cast<double>(out_n);
         const double filter_scale = std::max(1.0, scale);
         const double support = (use_bicubic ? 2.0 : 1.0) * filter_scale;
         const int max_taps = static_cast<int>(std::ceil(support)) * 2 + 1;
-        bounds.resize(size_t(out_n) * 2);
-        weights.assign(size_t(out_n) * max_taps, 0);
+        tap_bounds.resize(size_t(out_n) * 2);
+        tap_weights.resize(size_t(out_n) * max_taps);
+        std::fill(tap_weights.begin(), tap_weights.end(), 0);
         std::vector<double> row_d(static_cast<size_t>(max_taps), 0.0);
 
         const double inv_fs = 1.0 / filter_scale;
@@ -241,8 +286,8 @@ std::vector<uint8_t> resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t 
             int count = x1 - x0;
             if (count > max_taps) count = max_taps;
             if (count < 0) count = 0;
-            bounds[2 * o + 0] = x0;
-            bounds[2 * o + 1] = count;
+            tap_bounds[2 * o + 0] = x0;
+            tap_bounds[2 * o + 1] = count;
 
             double sum = 0.0;
             for (int k = 0; k < count; ++k) {
@@ -251,7 +296,7 @@ std::vector<uint8_t> resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t 
                 row_d[k] = w;
                 sum += w;
             }
-            int32_t* wrow = &weights[size_t(o) * max_taps];
+            int32_t* wrow = &tap_weights[size_t(o) * max_taps];
             if (sum != 0.0) {
                 const double inv_sum = 1.0 / sum;
                 for (int k = 0; k < count; ++k) {
@@ -267,68 +312,75 @@ std::vector<uint8_t> resize_rgb_u8(const uint8_t* src, uint32_t src_w, uint32_t 
         return max_taps;
     };
 
-    // Pass 1: horizontal resize [src_h, src_w, 3] -> [src_h, dst_w, 3] (uint8)
-    std::vector<int> h_bounds;
-    std::vector<int32_t> h_weights;
-    const int h_max_taps = build_taps(src_w, dst_w, bicubic, h_bounds, h_weights);
+    auto parallel_for_rows = [](uint32_t total_rows, size_t work_metric, auto&& fn) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned n_threads = (work_metric >= 262144u && hw > 1u && total_rows >= 32u)
+                                       ? std::min<unsigned>(std::min<unsigned>(hw, 8u), total_rows / 16u)
+                                       : 1u;
+        run_row_workers(total_rows, n_threads, fn);
+    };
 
-    std::vector<uint8_t> tmp(size_t(src_h) * dst_w * 3);
-    for (uint32_t y = 0; y < src_h; ++y) {
-        const uint8_t* srow = src + size_t(y) * src_w * 3;
-        uint8_t* drow = tmp.data() + size_t(y) * dst_w * 3;
-        for (uint32_t x = 0; x < dst_w; ++x) {
-            const int x0 = h_bounds[2 * x + 0];
-            const int cnt = h_bounds[2 * x + 1];
-            const int32_t* wrow = &h_weights[size_t(x) * h_max_taps];
-            int32_t r = kHalfBit, g = kHalfBit, b = kHalfBit;
-            for (int k = 0; k < cnt; ++k) {
-                const int32_t w = wrow[k];
-                const uint8_t* p = srow + size_t(x0 + k) * 3;
-                r += static_cast<int32_t>(p[0]) * w;
-                g += static_cast<int32_t>(p[1]) * w;
-                b += static_cast<int32_t>(p[2]) * w;
+    // Pass 1: horizontal resize [src_h, src_w, 3] -> [src_h, dst_w, 3] (uint8)
+    const int h_max_taps = build_taps(src_w, dst_w, bicubic, bounds, weights);
+
+    tmp.resize(size_t(src_h) * dst_w * 3);
+    parallel_for_rows(src_h, size_t(src_h) * dst_w, [&](uint32_t y_beg, uint32_t y_end) {
+        for (uint32_t y = y_beg; y < y_end; ++y) {
+            const uint8_t* srow = src + size_t(y) * src_w * 3;
+            uint8_t* drow = tmp.data() + size_t(y) * dst_w * 3;
+            for (uint32_t x = 0; x < dst_w; ++x) {
+                const int x0 = bounds[2 * x + 0];
+                const int cnt = bounds[2 * x + 1];
+                const int32_t* wrow = &weights[size_t(x) * h_max_taps];
+                int32_t r = kHalfBit, g = kHalfBit, b = kHalfBit;
+                for (int k = 0; k < cnt; ++k) {
+                    const int32_t w = wrow[k];
+                    const uint8_t* p = srow + size_t(x0 + k) * 3;
+                    r += static_cast<int32_t>(p[0]) * w;
+                    g += static_cast<int32_t>(p[1]) * w;
+                    b += static_cast<int32_t>(p[2]) * w;
+                }
+                drow[3 * x + 0] = clip_u8(r >> kPrecisionBits);
+                drow[3 * x + 1] = clip_u8(g >> kPrecisionBits);
+                drow[3 * x + 2] = clip_u8(b >> kPrecisionBits);
             }
-            drow[3 * x + 0] = clip_u8(r >> kPrecisionBits);
-            drow[3 * x + 1] = clip_u8(g >> kPrecisionBits);
-            drow[3 * x + 2] = clip_u8(b >> kPrecisionBits);
         }
-    }
+    });
 
     // Pass 2: vertical resize [src_h, dst_w, 3] -> [dst_h, dst_w, 3] (uint8)
-    std::vector<int> v_bounds;
-    std::vector<int32_t> v_weights;
-    const int v_max_taps = build_taps(src_h, dst_h, bicubic, v_bounds, v_weights);
+    const int v_max_taps = build_taps(src_h, dst_h, bicubic, bounds, weights);
 
-    std::vector<uint8_t> out(size_t(dst_h) * dst_w * 3);
-    std::vector<int32_t> acc(size_t(dst_w) * 3);
-    for (uint32_t y = 0; y < dst_h; ++y) {
-        const int y0 = v_bounds[2 * y + 0];
-        const int cnt = v_bounds[2 * y + 1];
-        const int32_t* wrow = &v_weights[size_t(y) * v_max_taps];
-        std::fill(acc.begin(), acc.end(), kHalfBit);
-        for (int k = 0; k < cnt; ++k) {
-            const int32_t w = wrow[k];
-            const uint8_t* srow = tmp.data() + size_t(y0 + k) * dst_w * 3;
+    out.resize(size_t(dst_h) * dst_w * 3);
+    parallel_for_rows(dst_h, size_t(dst_h) * dst_w, [&](uint32_t y_beg, uint32_t y_end) {
+        std::vector<int32_t> acc(size_t(dst_w) * 3);
+        for (uint32_t y = y_beg; y < y_end; ++y) {
+            const int y0 = bounds[2 * y + 0];
+            const int cnt = bounds[2 * y + 1];
+            const int32_t* wrow = &weights[size_t(y) * v_max_taps];
+            std::fill(acc.begin(), acc.end(), kHalfBit);
+            for (int k = 0; k < cnt; ++k) {
+                const int32_t w = wrow[k];
+                const uint8_t* srow = tmp.data() + size_t(y0 + k) * dst_w * 3;
+                for (size_t i = 0; i < acc.size(); ++i) {
+                    acc[i] += static_cast<int32_t>(srow[i]) * w;
+                }
+            }
+            uint8_t* drow = out.data() + size_t(y) * dst_w * 3;
             for (size_t i = 0; i < acc.size(); ++i) {
-                acc[i] += static_cast<int32_t>(srow[i]) * w;
+                drow[i] = clip_u8(acc[i] >> kPrecisionBits);
             }
         }
-        uint8_t* drow = out.data() + size_t(y) * dst_w * 3;
-        for (size_t i = 0; i < acc.size(); ++i) {
-            drow[i] = clip_u8(acc[i] >> kPrecisionBits);
-        }
-    }
-    return out;
+    });
 }
 
-PreprocessedImage patchify_resized_u8(const std::vector<uint8_t>& resized,
-                                      const ImageGeometry& geom,
-                                      const ImageHash& hash,
-                                      const ImagePreprocessOptions& opts) {
+void patchify_resized_u8(const std::vector<uint8_t>& resized,
+                         const ImageGeometry& geom,
+                         const ImageHash& hash,
+                         const ImagePreprocessOptions& opts,
+                         ImagePreprocessScratch& out) {
     const uint32_t P = opts.patch_size;
     const uint32_t plane_elems = P * P;
     const uint32_t patch_dim = 3 * plane_elems;
-    PreprocessedImage out;
     out.geometry = geom;
     out.content_hash = hash;
     out.patch_size = P;
@@ -342,32 +394,37 @@ PreprocessedImage patchify_resized_u8(const std::vector<uint8_t>& resized,
         1.0f / opts.std_dev[2]
     };
 
-    size_t patch_idx = 0;
-    for (uint32_t gy = 0; gy < geom.grid_h; ++gy) {
-        for (uint32_t gx = 0; gx < geom.grid_w; ++gx) {
-            out.pos_x[patch_idx] = static_cast<int32_t>(gx);
-            out.pos_y[patch_idx] = static_cast<int32_t>(gy);
-            float* dst_r = out.patches.data() + patch_idx * patch_dim;
-            float* dst_g = dst_r + plane_elems;
-            float* dst_b = dst_g + plane_elems;
-            for (uint32_t py = 0; py < P; ++py) {
-                const uint32_t img_y = gy * P + py;
-                const uint8_t* src_row = resized.data() + (size_t(img_y) * geom.resized_width + gx * P) * 3;
-                const size_t row_off = size_t(py) * P;
-                for (uint32_t px = 0; px < P; ++px) {
-                    const float r0 = (static_cast<float>(src_row[3 * px + 0]) * opts.rescale_factor - opts.mean[0]) * inv_std[0];
-                    const float g0 = (static_cast<float>(src_row[3 * px + 1]) * opts.rescale_factor - opts.mean[1]) * inv_std[1];
-                    const float b0 = (static_cast<float>(src_row[3 * px + 2]) * opts.rescale_factor - opts.mean[2]) * inv_std[2];
-                    // Gemma 4 patch pixel range: 2.0 * v - 1.0 maps [0, 1] -> [-1, 1].
-                    dst_r[row_off + px] = 2.0f * r0 - 1.0f;
-                    dst_g[row_off + px] = 2.0f * g0 - 1.0f;
-                    dst_b[row_off + px] = 2.0f * b0 - 1.0f;
+    auto run_patch_rows = [&](uint32_t gy_beg, uint32_t gy_end) {
+        for (uint32_t gy = gy_beg; gy < gy_end; ++gy) {
+            for (uint32_t gx = 0; gx < geom.grid_w; ++gx) {
+                const size_t patch_idx = size_t(gy) * geom.grid_w + gx;
+                out.pos_x[patch_idx] = static_cast<int32_t>(gx);
+                out.pos_y[patch_idx] = static_cast<int32_t>(gy);
+                float* dst_r = out.patches.data() + patch_idx * patch_dim;
+                float* dst_g = dst_r + plane_elems;
+                float* dst_b = dst_g + plane_elems;
+                for (uint32_t py = 0; py < P; ++py) {
+                    const uint32_t img_y = gy * P + py;
+                    const uint8_t* src_row = resized.data() + (size_t(img_y) * geom.resized_width + gx * P) * 3;
+                    const size_t row_off = size_t(py) * P;
+                    for (uint32_t px = 0; px < P; ++px) {
+                        const float r0 = (static_cast<float>(src_row[3 * px + 0]) * opts.rescale_factor - opts.mean[0]) * inv_std[0];
+                        const float g0 = (static_cast<float>(src_row[3 * px + 1]) * opts.rescale_factor - opts.mean[1]) * inv_std[1];
+                        const float b0 = (static_cast<float>(src_row[3 * px + 2]) * opts.rescale_factor - opts.mean[2]) * inv_std[2];
+                        // Gemma 4 patch pixel range: 2.0 * v - 1.0 maps [0, 1] -> [-1, 1].
+                        dst_r[row_off + px] = 2.0f * r0 - 1.0f;
+                        dst_g[row_off + px] = 2.0f * g0 - 1.0f;
+                        dst_b[row_off + px] = 2.0f * b0 - 1.0f;
+                    }
                 }
             }
-            ++patch_idx;
         }
-    }
-    return out;
+    };
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned n_threads = (geom.patch_count >= 1024u && hw > 1u && geom.grid_h >= 16u)
+                                   ? std::min<unsigned>(std::min<unsigned>(hw, 8u), geom.grid_h / 4u)
+                                   : 1u;
+    run_row_workers(geom.grid_h, n_threads, run_patch_rows);
 }
 
 } // namespace
@@ -549,9 +606,13 @@ ImageGeometry compute_gemma4_image_geometry(uint32_t width, uint32_t height,
     return geom;
 }
 
-PreprocessedImage preprocess_gemma4_image(std::span<const uint8_t> encoded_bytes,
-                                          const ImagePreprocessOptions& opts,
-                                          const ImageLimits& limits) {
+void preprocess_gemma4_image(std::span<const uint8_t> encoded_bytes,
+                             const ImagePreprocessOptions& opts,
+                             const ImageLimits& limits,
+                             ImagePreprocessScratch* scratch) {
+    if (!scratch) {
+        throw std::invalid_argument("image: scratch must not be null");
+    }
     // Enforce header caps & compute content hash BEFORE allocating any pixel buffer.
     const ImageInfo info = probe_image_bytes(encoded_bytes, limits);
     const ImageGeometry geom = compute_gemma4_image_geometry(
@@ -571,20 +632,39 @@ PreprocessedImage preprocess_gemma4_image(std::span<const uint8_t> encoded_bytes
                                     (reason ? reason : "unknown error"));
     }
 
-    // Resize to Gemma 4 target dimensions, then immediately free the raw decoded RGB pixel buffer!
-    std::vector<uint8_t> resized = resize_rgb_u8(
+    // Resize to Gemma 4 target dimensions using reusable scratch, then immediately free raw RGB pixels!
+    resize_rgb_u8(
         pixels.get(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
-        geom.resized_width, geom.resized_height, opts.bicubic);
+        geom.resized_width, geom.resized_height, opts.bicubic,
+        scratch->resize_tmp, scratch->resized_rgb, scratch->tap_bounds, scratch->tap_weights);
     pixels.reset(); // Release CPU pixel buffer immediately.
 
-    PreprocessedImage out = patchify_resized_u8(resized, geom, info.content_hash, opts);
+    patchify_resized_u8(scratch->resized_rgb, geom, info.content_hash, opts, *scratch);
+}
+
+PreprocessedImage preprocess_gemma4_image(std::span<const uint8_t> encoded_bytes,
+                                          const ImagePreprocessOptions& opts,
+                                          const ImageLimits& limits) {
+    ImagePreprocessScratch local;
+    preprocess_gemma4_image(encoded_bytes, opts, limits, &local);
+    PreprocessedImage out;
+    out.geometry = local.geometry;
+    out.content_hash = local.content_hash;
+    out.patch_size = local.patch_size;
+    out.patches = std::move(local.patches);
+    out.pos_x = std::move(local.pos_x);
+    out.pos_y = std::move(local.pos_y);
     return out;
 }
 
-PreprocessedImage preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
-                                        uint32_t width, uint32_t height,
-                                        const ImagePreprocessOptions& opts,
-                                        const ImageLimits& limits) {
+void preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
+                           uint32_t width, uint32_t height,
+                           const ImagePreprocessOptions& opts,
+                           const ImageLimits& limits,
+                           ImagePreprocessScratch* scratch) {
+    if (!scratch) {
+        throw std::invalid_argument("image: scratch must not be null");
+    }
     if (width == 0 || height == 0 || width > limits.max_dimension || height > limits.max_dimension ||
         uint64_t(width) * uint64_t(height) > limits.max_pixels) {
         throw std::invalid_argument("image: synthetic RGB dimensions out of bounds");
@@ -596,9 +676,26 @@ PreprocessedImage preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
     const ImageHash hash = compute_image_hash(rgb_pixels);
     const ImageGeometry geom = compute_gemma4_image_geometry(
         width, height, opts.max_soft_tokens, opts.patch_size, opts.pooling_kernel);
-    std::vector<uint8_t> resized = resize_rgb_u8(
-        rgb_pixels.data(), width, height, geom.resized_width, geom.resized_height, opts.bicubic);
-    return patchify_resized_u8(resized, geom, hash, opts);
+    resize_rgb_u8(
+        rgb_pixels.data(), width, height, geom.resized_width, geom.resized_height, opts.bicubic,
+        scratch->resize_tmp, scratch->resized_rgb, scratch->tap_bounds, scratch->tap_weights);
+    patchify_resized_u8(scratch->resized_rgb, geom, hash, opts, *scratch);
+}
+
+PreprocessedImage preprocess_gemma4_rgb(std::span<const uint8_t> rgb_pixels,
+                                        uint32_t width, uint32_t height,
+                                        const ImagePreprocessOptions& opts,
+                                        const ImageLimits& limits) {
+    ImagePreprocessScratch local;
+    preprocess_gemma4_rgb(rgb_pixels, width, height, opts, limits, &local);
+    PreprocessedImage out;
+    out.geometry = local.geometry;
+    out.content_hash = local.content_hash;
+    out.patch_size = local.patch_size;
+    out.patches = std::move(local.patches);
+    out.pos_x = std::move(local.pos_x);
+    out.pos_y = std::move(local.pos_y);
+    return out;
 }
 
 } // namespace g4

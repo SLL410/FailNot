@@ -1,6 +1,7 @@
 #pragma once
 #include "g4/gguf.hpp"
 #include "g4/kv_format.hpp"
+#include <hip/hip_runtime.h>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -132,8 +133,12 @@ public:
     void reset(uint32_t session);
     // Capacity of each per-session local sliding-window ring buffer (tokens).
     uint32_t local_cache_capacity() const;
+    // Preallocated multimodal atomic staging capacity in tokens (0 when direct-only).
+    uint32_t multimodal_staging_capacity() const noexcept;
     // Model hidden dimension (embedding width, 2816 for Gemma 4 26B-A4B).
     uint32_t hidden_dim() const noexcept;
+    // Primary HIP execution stream used by prefill/decode (for zero-copy device handoff).
+    hipStream_t execution_stream() const noexcept;
     // Returns true iff `position` does not fall strictly inside any [start, end)
     // image span. Used by can_truncate() and prefix-cache callers.
     static bool is_valid_image_boundary(

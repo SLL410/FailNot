@@ -236,6 +236,31 @@ void test_multimodal_image_chat_and_prefix_cache() {
             {0, 0, 52, 76, 125}, {1, 0, 99, 111, 128}, {15, 15, 78, 128, 128},
             {16, 17, 108, 125, 128}, {191, 192, 88, 146, 128}, {383, 383, 110, 88, 125}
         }, "Pillow BICUBIC 768->384 downsample exact parity");
+
+        // Verify ImagePreprocessScratch produces bit-identical output and reuses buffer capacities.
+        g4::ImagePreprocessScratch scratch;
+        g4::ImageLimits lims;
+        g4::preprocess_gemma4_image(dec_a, popts, lims, &scratch);
+        require(scratch.patches == prep_a.patches &&
+                scratch.pos_x == prep_a.pos_x &&
+                scratch.pos_y == prep_a.pos_y &&
+                scratch.content_hash == prep_a.content_hash,
+                "ImagePreprocessScratch bit-exact parity with preprocess_gemma4_image (call 1)");
+        const float* patches_ptr_1 = scratch.patches.data();
+        const size_t patches_cap_1 = scratch.patches.capacity();
+        g4::preprocess_gemma4_image(png_dec, popts, lims, &scratch);
+        require(scratch.patches == png_prep.patches &&
+                scratch.pos_x == png_prep.pos_x &&
+                scratch.pos_y == png_prep.pos_y,
+                "ImagePreprocessScratch bit-exact parity across different image (call 2)");
+        g4::preprocess_gemma4_image(dec_a, popts, lims, &scratch);
+        require(scratch.patches == prep_a.patches &&
+                scratch.patches.data() == patches_ptr_1 &&
+                scratch.patches.capacity() == patches_cap_1,
+                "ImagePreprocessScratch reuses patch buffer without reallocation");
+        scratch.release();
+        require(scratch.patches.capacity() == 0 && scratch.resized_rgb.capacity() == 0,
+                "ImagePreprocessScratch::release() frees capacities");
     }
 
     // Security caps: remote URL rejected, pixel cap rejected before decode.
@@ -333,42 +358,47 @@ void test_multimodal_image_chat_and_prefix_cache() {
     const uint32_t hit_mid = g4::safe_multimodal_prefix_match(prompt_t1, img_span_a, prompt_t2, img_span_a, 150);
     require(hit_mid == 10, "prefix match never truncates inside an image span");
 
-    // Chunk-aligned partial prefix matching (preserves exact cold Model::prefill_multimodal chunk shapes):
-    // 4a. Turn 2 follow-up after short trailing text (< prefill_chunk): aligns strictly to soft_end (291),
-    //     NOT mid-trailing-text (320), so EOI + Turn 1 text + Turn 2 text run in one cold-identical chunk
-    //     while Image A ([11, 291)) skips BOTH pixel decode/ViT and image prefill!
+    // Chunk-aligned partial prefix matching (synchronized with coalesced Model::prefill_multimodal):
+    // 4a. Short single-chunk Turn 1 (305 <= 1024) -> Turn 2 (340 <= 1024): chunk shape changed
+    //     from [0, 305) to [0, 340), so partial hit returns 0 to preserve 100% cold==warm parity.
     const uint32_t chunk_hit_t2 = g4::safe_multimodal_chunk_aligned_prefix(
         prompt_t1, /*cached_prompt_size=*/305, img_span_a, prompt_t2, img_span_a, /*prefill_chunk=*/1024, false);
-    require(chunk_hit_t2 == 291, "chunk-aligned Turn 2 hit lands strictly at image soft_end (291)");
+    require(chunk_hit_t2 == 0, "short coalesced single-chunk prompt returns 0 on shape change");
 
-    // 4b. Different same-resolution image B: stops at soft_start (11) (text+BOI segment [0,11) identical,
-    //     image B runs fresh ViT + prefill, ZERO false cache hit!).
+    // 4b. Multi-chunk prompt (> prefill_chunk=1024) with same image A inside Chunk 0 [0, 1024):
+    //     reuses exact coalesced Chunk 0 boundary (1024), skipping BOTH ViT and [0, 1024) prefill!
+    std::vector<uint32_t> long_c1(1150, 42);
+    long_c1[10] = 255999;
+    for (uint32_t k = 11; k < 291; ++k) long_c1[k] = 258880;
+    long_c1[291] = 258882;
+    std::vector<uint32_t> long_c2 = long_c1;
+    long_c2.insert(long_c2.end(), 60, 77);
+    const uint32_t chunk_hit_coal = g4::safe_multimodal_chunk_aligned_prefix(
+        long_c1, /*cached_prompt_size=*/1150, img_span_a, long_c2, img_span_a, /*prefill_chunk=*/1024, false);
+    require(chunk_hit_coal == 1024, "coalesced multi-chunk Turn 2 hits exact chunk 0 boundary (1024)");
+
+    // 4c. Different same-resolution image B inside Chunk 0 [0, 1024): returns 0 (ZERO false hit!).
     const uint32_t chunk_hit_diff = g4::safe_multimodal_chunk_aligned_prefix(
-        prompt_t1, /*cached_prompt_size=*/305, img_span_a, prompt_t2, img_span_b, /*prefill_chunk=*/1024, false);
-    require(chunk_hit_diff == 11, "chunk-aligned different image stops at soft_start (11)");
+        long_c1, /*cached_prompt_size=*/1150, img_span_a, long_c2, img_span_b, /*prefill_chunk=*/1024, false);
+    require(chunk_hit_diff == 0, "different same-resolution image inside coalesced chunk returns 0");
 
-    // 4c. Long trailing text after image (> prefill_chunk=256): reuses soft_end + full nonfinal blocks!
-    std::vector<uint32_t> long_t1(900, 42);
-    long_t1[10] = 255999;
-    for (uint32_t k = 11; k < 291; ++k) long_t1[k] = 258880;
-    long_t1[291] = 258882;
-    std::vector<uint32_t> long_t2 = long_t1;
-    long_t2.insert(long_t2.end(), 50, 77);
-    const uint32_t chunk_hit_long = g4::safe_multimodal_chunk_aligned_prefix(
-        long_t1, /*cached_prompt_size=*/900, img_span_a, long_t2, img_span_a, /*prefill_chunk=*/256, false);
-    require(chunk_hit_long == 291 + 512, "chunk-aligned long trailing text reuses soft_end + 2*256 blocks");
+    // 4d. Staged image (280 > prefill_chunk=256) with staging_cap=408: coalesces [0, 408) + 256-tok text blocks!
+    const uint32_t chunk_hit_staged = g4::safe_multimodal_chunk_aligned_prefix(
+        long_c1, /*cached_prompt_size=*/1150, img_span_a, long_c2, img_span_a, /*prefill_chunk=*/256, false, /*staging_cap=*/408);
+    require(chunk_hit_staged == 408 + 512, "staged coalesced chunk + full 256-tok text blocks reused");
 
-    // 4d. Multi-image: Image 1 matches, Image 2 differs -> keeps Image 1 + inter-image text, stops at Image 2 soft_start.
-    std::vector<uint32_t> two_toks(640, 42);
+    // 4e. Multi-image spanning across chunk boundary (Image 0 at [11, 291), Image 1 at [900, 1180) > 1024):
+    //     Chunk 0 clamps strictly before Image 1 at 900; different Image 1 still reuses [0, 900) (Image 0)!
+    std::vector<uint32_t> two_toks(1250, 42);
     const std::vector<g4::CachedImageSpan> two_cached{
-        {10, 292, info_a.content_hash, 11, 291}, {300, 582, info_a.content_hash, 301, 581}};
+        {10, 292, info_a.content_hash, 11, 291}, {899, 1181, info_a.content_hash, 900, 1180}};
     const std::vector<g4::CachedImageSpan> two_new{
-        {10, 292, info_a.content_hash, 11, 291}, {300, 582, info_b.content_hash, 301, 581}};
-    const uint32_t hit_two = g4::safe_multimodal_prefix_match(two_toks, two_cached, two_toks, two_new, 639);
-    require(hit_two == 300, "multi-image keeps matching first image and stops before differing second image");
+        {10, 292, info_a.content_hash, 11, 291}, {899, 1181, info_b.content_hash, 900, 1180}};
+    const uint32_t hit_two = g4::safe_multimodal_prefix_match(two_toks, two_cached, two_toks, two_new, 1249);
+    require(hit_two == 899, "multi-image keeps matching first image and stops before differing second image");
     const uint32_t chunk_hit_two = g4::safe_multimodal_chunk_aligned_prefix(
-        two_toks, 640, two_cached, two_toks, two_new, 1024, false);
-    require(chunk_hit_two == 301, "chunk-aligned multi-image keeps Image 1 + inter-image segment, stops at Image 2 soft_start");
+        two_toks, 1250, two_cached, two_toks, two_new, 1024, false);
+    require(chunk_hit_two == 900, "chunk-aligned multi-image keeps coalesced Chunk 0 [0, 900), stops at Image 2 soft_start");
 
     std::cout << "[PASS] multimodal image decode/preprocess + hash + opt-in chat + prefix-cache safety\n";
 }

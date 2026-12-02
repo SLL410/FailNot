@@ -7,9 +7,11 @@
 #include "g4/vision.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -280,7 +283,12 @@ int main(int argc, char** argv) {
             }
             vision = std::make_unique<g4::VisionEncoder>(std::filesystem::path(mmproj_path), vision_options);
         }
+        struct PendingCliImage {
+            g4::ChatImageSpan span{};
+            std::vector<uint8_t> encoded_bytes;
+        };
         std::unique_ptr<g4::Tokenizer> tokenizer;
+        std::vector<PendingCliImage> pending_images;
         std::vector<std::vector<float>> vision_embeddings_storage;
         std::vector<g4::ImageEmbeddingSpan> vision_embedding_spans;
         if (text_given) {
@@ -310,32 +318,12 @@ int main(int argc, char** argv) {
                 }
                 auto mm_enc = g4::encode_gemma4_chat_multimodal(*tokenizer, msgs, copts);
                 encoded = std::move(mm_enc.tokens);
-                g4::ImagePreprocessOptions popts;
-                popts.max_soft_tokens = vision_max_tokens;
-                popts.patch_size = vision->config().patch_size;
-                popts.pooling_kernel = vision->config().pooling_kernel_size;
-                popts.mean = vision->config().image_mean;
-                popts.std_dev = vision->config().image_std;
-                vision_embeddings_storage.reserve(mm_enc.image_spans.size());
-                vision_embedding_spans.reserve(mm_enc.image_spans.size());
+                pending_images.reserve(mm_enc.image_spans.size());
                 for (const auto& sp : mm_enc.image_spans) {
-                    auto& raw = msgs[sp.message_index].images[sp.image_index].encoded_bytes;
-                    g4::PreprocessedImage prep = g4::preprocess_gemma4_image(raw, popts, image_limits);
-                    std::vector<uint8_t>().swap(raw);
-                    g4::PatchInput pin;
-                    pin.patches = prep.patches.data();
-                    pin.pos_x = prep.pos_x.data();
-                    pin.pos_y = prep.pos_y.data();
-                    pin.grid_w = prep.geometry.grid_w;
-                    pin.grid_h = prep.geometry.grid_h;
-                    pin.patch_count = prep.geometry.patch_count;
-                    vision_embeddings_storage.push_back(vision->encode_image_host(pin));
-                    g4::ImageEmbeddingSpan espan;
-                    espan.token_offset = sp.soft_token_offset;
-                    espan.token_count = sp.soft_token_count;
-                    espan.embedding_dim = vision->inspection().projection_dim;
-                    espan.host_embeddings = vision_embeddings_storage.back().data();
-                    vision_embedding_spans.push_back(espan);
+                    PendingCliImage pi;
+                    pi.span = sp;
+                    pi.encoded_bytes = std::move(msgs[sp.message_index].images[sp.image_index].encoded_bytes);
+                    pending_images.push_back(std::move(pi));
                 }
             } else if (chat) {
                 if (!enable_thinking && system_text.empty() && tools_json_path.empty()) {
@@ -373,6 +361,111 @@ int main(int argc, char** argv) {
                 "mmproj projection_dim (" + std::to_string(vision->inspection().projection_dim) +
                 ") does not match model hidden_dim (" + std::to_string(model.hidden_dim()) + ")");
         }
+        std::array<g4::ImagePreprocessScratch, 2> prep_scratch;
+        bool device_encode_pending = false;
+        struct AsyncEncodeGuard {
+            hipStream_t stream = nullptr;
+            bool* pending = nullptr;
+            ~AsyncEncodeGuard() {
+                if (pending && *pending) {
+                    (void)hipStreamSynchronize(stream);
+                    *pending = false;
+                }
+            }
+        } async_encode_guard{model.execution_stream(), &device_encode_pending};
+        if (!pending_images.empty()) {
+            g4::ImagePreprocessOptions popts;
+            popts.max_soft_tokens = vision_max_tokens;
+            popts.patch_size = vision->config().patch_size;
+            popts.pooling_kernel = vision->config().pooling_kernel_size;
+            popts.mean = vision->config().image_mean;
+            popts.std_dev = vision->config().image_std;
+            const hipStream_t exec_stream = model.execution_stream();
+
+            auto preprocess_into = [&](size_t idx, g4::ImagePreprocessScratch& sc) {
+                auto& pimg = pending_images[idx];
+                g4::preprocess_gemma4_image(pimg.encoded_bytes, popts, image_limits, &sc);
+                std::vector<uint8_t>().swap(pimg.encoded_bytes);
+                if (sc.geometry.soft_token_count != pimg.span.soft_token_count) {
+                    throw std::runtime_error("vision preprocess soft token count mismatch");
+                }
+            };
+
+            vision_embedding_spans.reserve(pending_images.size());
+            if (pending_images.size() == 1) {
+                auto& sc = prep_scratch[0];
+                preprocess_into(0, sc);
+                const auto& pimg = pending_images[0];
+                g4::PatchInput pin;
+                pin.patches = sc.patches.data();
+                pin.pos_x = sc.pos_x.data();
+                pin.pos_y = sc.pos_y.data();
+                pin.grid_w = sc.geometry.grid_w;
+                pin.grid_h = sc.geometry.grid_h;
+                pin.patch_count = sc.geometry.patch_count;
+                uint32_t encoded_soft = 0;
+                const float* dev_ptr = vision->encode_image_device(pin, exec_stream, encoded_soft);
+                device_encode_pending = true;
+                if (encoded_soft != pimg.span.soft_token_count) {
+                    throw std::runtime_error("vision encode soft token count mismatch");
+                }
+                g4::ImageEmbeddingSpan espan;
+                espan.token_offset = pimg.span.soft_token_offset;
+                espan.token_count = pimg.span.soft_token_count;
+                espan.embedding_dim = vision->inspection().projection_dim;
+                espan.host_embeddings = nullptr;
+                espan.device_embeddings = dev_ptr;
+                vision_embedding_spans.push_back(espan);
+            } else {
+                vision_embeddings_storage.reserve(pending_images.size());
+                preprocess_into(0, prep_scratch[0]);
+                for (size_t i = 0; i < pending_images.size(); ++i) {
+                    const auto& cur_sc = prep_scratch[i & 1u];
+                    const auto& cur_pimg = pending_images[i];
+
+                    std::exception_ptr next_err;
+                    std::thread next_worker;
+                    if (i + 1 < pending_images.size()) {
+                        auto& next_sc = prep_scratch[(i + 1) & 1u];
+                        next_worker = std::thread([&, next_i = i + 1]() {
+                            try {
+                                preprocess_into(next_i, next_sc);
+                            } catch (...) {
+                                next_err = std::current_exception();
+                            }
+                        });
+                    }
+                    struct ThreadJoiner {
+                        std::thread& t;
+                        ~ThreadJoiner() {
+                            if (t.joinable()) t.join();
+                        }
+                    } joiner{next_worker};
+
+                    g4::PatchInput pin;
+                    pin.patches = cur_sc.patches.data();
+                    pin.pos_x = cur_sc.pos_x.data();
+                    pin.pos_y = cur_sc.pos_y.data();
+                    pin.grid_w = cur_sc.geometry.grid_w;
+                    pin.grid_h = cur_sc.geometry.grid_h;
+                    pin.patch_count = cur_sc.geometry.patch_count;
+                    vision_embeddings_storage.push_back(vision->encode_image_host(pin, exec_stream));
+
+                    g4::ImageEmbeddingSpan espan;
+                    espan.token_offset = cur_pimg.span.soft_token_offset;
+                    espan.token_count = cur_pimg.span.soft_token_count;
+                    espan.embedding_dim = vision->inspection().projection_dim;
+                    espan.host_embeddings = vision_embeddings_storage.back().data();
+                    vision_embedding_spans.push_back(espan);
+
+                    if (next_worker.joinable()) next_worker.join();
+                    if (next_err) std::rethrow_exception(next_err);
+                }
+                prep_scratch[0].release();
+                prep_scratch[1].release();
+            }
+            std::vector<PendingCliImage>().swap(pending_images);
+        }
         std::cout << "{\"kind\":\"backend_dispatch\",\"backend\":" << json_string(g4::gpu::linear_backend_name())
                   << ",\"kv_format\":" << json_string(kv_format)
                   << ",\"prefill_backend\":" << json_string(prefill_backend)
@@ -394,8 +487,12 @@ int main(int argc, char** argv) {
             const bool multimodal = !vision_embedding_spans.empty();
             const bool fp16_cache = options.effective_kv_k_format() == g4::KvFormat::f16 &&
                                     options.effective_kv_v_format() == g4::KvFormat::f16;
-            if (multimodal) model.prefill_multimodal(0, tokens, vision_embedding_spans);
-            else if (options.prefill_backend != g4::PrefillBackend::sequential) model.prefill(0, tokens);
+            if (multimodal) {
+                model.prefill_multimodal(0, tokens, vision_embedding_spans);
+                device_encode_pending = false;
+                prep_scratch[0].release();
+                std::vector<std::vector<float>>().swap(vision_embeddings_storage);
+            } else if (options.prefill_backend != g4::PrefillBackend::sequential) model.prefill(0, tokens);
             else for (auto token : tokens) model.step(0, token);
             std::cout << "{\"kind\":\"diagnostic_layer_dump\",\"steps\":" << tokens.size()
                       << ",\"format\":\"little_endian_f32\",\"cache_readback_format\":"
@@ -436,6 +533,12 @@ int main(int argc, char** argv) {
             const g4::TokenId id_close_channel = tokenizer ? tokenizer->special_token("<channel|>") : -1;
             results.resize(options.sessions);
             for (uint32_t s = 0; s < options.sessions; ++s) model.reset(s);
+            if (device_encode_pending) {
+                if (hipStreamSynchronize(model.execution_stream()) != hipSuccess)
+                    throw std::runtime_error("vision encode stream synchronize failed");
+                device_encode_pending = false;
+                prep_scratch[0].release();
+            }
             for (uint32_t s = 0; s < options.sessions; ++s) {
                 auto t0 = std::chrono::steady_clock::now();
                 uint32_t next_tok = !vision_embedding_spans.empty()
@@ -478,8 +581,9 @@ int main(int argc, char** argv) {
                 auto d1 = std::chrono::steady_clock::now();
                 results[s].decode_seconds = std::chrono::duration<double>(d1 - d0).count();
             }
-            vision_embeddings_storage.clear();
-            vision_embeddings_storage.shrink_to_fit();
+            std::vector<std::vector<float>>().swap(vision_embeddings_storage);
+            prep_scratch[0].release();
+            prep_scratch[1].release();
         }
 
         const char* execution = options.sessions == 1 ? "single_session"

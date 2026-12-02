@@ -26,6 +26,7 @@ inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) ::close(s); 
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -34,6 +35,7 @@ inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) ::close(s); 
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -363,6 +365,7 @@ struct InferenceJob {
     bool started_in_thinking = false;
     uint32_t thinking_budget = 0; // 0 = unlimited when thinking enabled.
     uint32_t max_tokens = 4096;
+    uint32_t prompt_token_count = 0; // Preserved after prompt_tokens vector is released post-prefill.
     std::vector<uint32_t> prompt_tokens;
     std::vector<g4::CachedImageSpan> cached_image_spans;
     std::vector<PendingImage> pending_images;
@@ -509,6 +512,7 @@ private:
 
     std::vector<ActiveSlot> slots_;
     std::vector<SlotCache> slot_caches_;
+    std::array<g4::ImagePreprocessScratch, 2> prep_scratch_; // Reused across requests on worker_ thread.
     uint64_t lru_clock_ = 0;
     std::mutex q_mu_;
     std::condition_variable q_cv_;
@@ -568,8 +572,24 @@ private:
         const bool has_second_lane = model_.inspection().second_lane_bytes > 0;
         const uint32_t prefix = g4::safe_multimodal_chunk_aligned_prefix(
             cache.tokens, cache.prompt_size, cache.image_spans,
-            job.prompt_tokens, job.cached_image_spans, chunk, has_second_lane);
+            job.prompt_tokens, job.cached_image_spans, chunk, has_second_lane,
+            model_.multimodal_staging_capacity());
         return prefix && model_.can_truncate(slot, prefix) ? prefix : 0;
+    }
+
+    static void reset_slot_cache(SlotCache& sc) noexcept {
+        sc.scope.reset();
+        std::vector<uint32_t>().swap(sc.tokens);
+        std::vector<g4::CachedImageSpan>().swap(sc.image_spans);
+        std::vector<float>().swap(sc.prompt_logits);
+        sc.prompt_size = 0;
+        sc.last_used_seq = 0;
+    }
+
+    static void release_job_prompt_buffers(InferenceJob& job) noexcept {
+        std::vector<uint32_t>().swap(job.prompt_tokens);
+        std::vector<g4::CachedImageSpan>().swap(job.cached_image_spans);
+        std::vector<PendingImage>().swap(job.pending_images);
     }
 
     bool evict_slot(uint32_t idx) {
@@ -579,7 +599,7 @@ private:
         } catch (...) {
             ok = false;
         }
-        slot_caches_[idx] = SlotCache{};
+        reset_slot_cache(slot_caches_[idx]);
         return ok;
     }
 
@@ -663,7 +683,7 @@ private:
         ev.done = true;
         ev.finish_reason = (reason == "stop" && sl.saw_tool_call) ? "tool_calls" : reason;
         ev.error_message = err_msg;
-        ev.prompt_tokens = static_cast<uint32_t>(sl.job->prompt_tokens.size());
+        ev.prompt_tokens = sl.job->prompt_token_count;
         ev.cached_tokens = sl.cached_tokens;
         ev.completion_tokens = sl.generated;
         sl.job->push_event(std::move(ev));
@@ -747,7 +767,7 @@ private:
             {
                 std::lock_guard<std::mutex> lk(q_mu_);
                 while (!queue_.empty() && queue_.front()->cancelled.load()) {
-                    std::vector<PendingImage>().swap(queue_.front()->pending_images);
+                    release_job_prompt_buffers(*queue_.front());
                     queue_.pop_front();
                 }
                 if (queue_.empty()) return;
@@ -756,7 +776,7 @@ private:
                 if (front_tokens.empty() || front_tokens.size() >= cfg_.model_opts.context) {
                     job = std::move(queue_.front());
                     queue_.pop_front();
-                    std::vector<PendingImage>().swap(job->pending_images);
+                    release_job_prompt_buffers(*job);
                     StreamEvent ev;
                     ev.done = true;
                     ev.finish_reason = "error";
@@ -800,7 +820,7 @@ private:
                     if (need_pages > kv.total_pages) {
                         job = std::move(queue_.front());
                         queue_.pop_front();
-                        std::vector<PendingImage>().swap(job->pending_images);
+                        release_job_prompt_buffers(*job);
                         StreamEvent ev;
                         ev.done = true;
                         ev.finish_reason = "error";
@@ -824,6 +844,17 @@ private:
             }
 
             const uint32_t sidx = static_cast<uint32_t>(best_slot);
+            bool device_encode_pending = false;
+            struct AsyncEncodeGuard {
+                hipStream_t stream = nullptr;
+                bool* pending = nullptr;
+                ~AsyncEncodeGuard() {
+                    if (pending && *pending) {
+                        (void)hipStreamSynchronize(stream);
+                        *pending = false;
+                    }
+                }
+            } async_encode_guard{model_.execution_stream(), &device_encode_pending};
             try {
                 if (cfg_.model_opts.effective_paged_kv()) {
                     while (true) {
@@ -847,52 +878,120 @@ private:
                     cached_tokens_total_ += best_hit;
                 } else {
                     model_.reset(sidx);
-                    slot_caches_[sidx].image_spans.clear();
+                    reset_slot_cache(slot_caches_[sidx]);
                     std::lock_guard<std::mutex> lk(stat_mu_);
                     ++cache_misses_;
                 }
 
                 // Encode ONLY images not already covered by the prefix cache hit (soft_end > best_hit).
                 // Images covered by best_hit skip BOTH pixel decoding and ViT execution.
-                // All raw encoded bytes and intermediate CPU pixel/patch buffers are freed immediately.
+                // - Single uncached image: zero-copy device handoff via encode_image_device() on
+                //   Model::execution_stream() (0 B host embedding alloc, 0 D2H/H2D copy, 0 extra sync).
+                // - Multi-image (>= 2 uncached): CPU/GPU double-buffered pipeline overlapping CPU
+                //   preprocess of image u+1 (on prep_scratch_[(u+1)&1]) with GPU ViT encode of image u.
                 std::vector<std::vector<float>> encoded_embeddings;
                 std::vector<g4::ImageEmbeddingSpan> suffix_image_spans;
                 if (!job->pending_images.empty()) {
                     if (!vision_) throw std::runtime_error("vision encoder not loaded");
-                    g4::ImagePreprocessOptions popts;
-                    popts.max_soft_tokens = cfg_.vision_max_tokens;
-                    popts.patch_size = vision_->config().patch_size;
-                    popts.pooling_kernel = vision_->config().pooling_kernel_size;
-                    popts.mean = vision_->config().image_mean;
-                    popts.std_dev = vision_->config().image_std;
-                    encoded_embeddings.reserve(job->pending_images.size());
-                    suffix_image_spans.reserve(job->pending_images.size());
-                    for (auto& pimg : job->pending_images) {
-                        if (pimg.span.soft_end() <= best_hit) {
-                            // Cache hit covers this entire image soft-token span: skip decode + ViT.
+                    std::vector<size_t> uncached_indices;
+                    uncached_indices.reserve(job->pending_images.size());
+                    for (size_t i = 0; i < job->pending_images.size(); ++i) {
+                        if (job->pending_images[i].span.soft_end() <= best_hit) {
+                            std::vector<uint8_t>().swap(job->pending_images[i].encoded_bytes);
+                        } else {
+                            uncached_indices.push_back(i);
+                        }
+                    }
+
+                    if (!uncached_indices.empty()) {
+                        g4::ImagePreprocessOptions popts;
+                        popts.max_soft_tokens = cfg_.vision_max_tokens;
+                        popts.patch_size = vision_->config().patch_size;
+                        popts.pooling_kernel = vision_->config().pooling_kernel_size;
+                        popts.mean = vision_->config().image_mean;
+                        popts.std_dev = vision_->config().image_std;
+                        const hipStream_t exec_stream = model_.execution_stream();
+
+                        auto preprocess_into = [&](size_t u_idx, g4::ImagePreprocessScratch& sc) {
+                            auto& pimg = job->pending_images[uncached_indices[u_idx]];
+                            g4::preprocess_gemma4_image(pimg.encoded_bytes, popts, cfg_.image_limits, &sc);
                             std::vector<uint8_t>().swap(pimg.encoded_bytes);
-                            continue;
+                            if (sc.geometry.soft_token_count != pimg.span.soft_token_count) {
+                                throw std::runtime_error("vision preprocess soft token count mismatch");
+                            }
+                        };
+
+                        suffix_image_spans.reserve(uncached_indices.size());
+                        if (uncached_indices.size() == 1) {
+                            auto& sc = prep_scratch_[0];
+                            preprocess_into(0, sc);
+                            const auto& pimg = job->pending_images[uncached_indices[0]];
+                            g4::PatchInput pin;
+                            pin.patches = sc.patches.data();
+                            pin.pos_x = sc.pos_x.data();
+                            pin.pos_y = sc.pos_y.data();
+                            pin.grid_w = sc.geometry.grid_w;
+                            pin.grid_h = sc.geometry.grid_h;
+                            pin.patch_count = sc.geometry.patch_count;
+                            uint32_t encoded_soft = 0;
+                            const float* dev_ptr = vision_->encode_image_device(pin, exec_stream, encoded_soft);
+                            device_encode_pending = true;
+                            if (encoded_soft != pimg.span.soft_token_count) {
+                                throw std::runtime_error("vision encode soft token count mismatch");
+                            }
+                            g4::ImageEmbeddingSpan espan;
+                            espan.token_offset = pimg.span.soft_token_offset - best_hit;
+                            espan.token_count = pimg.span.soft_token_count;
+                            espan.embedding_dim = vision_->inspection().projection_dim;
+                            espan.host_embeddings = nullptr;
+                            espan.device_embeddings = dev_ptr;
+                            suffix_image_spans.push_back(espan);
+                        } else {
+                            encoded_embeddings.reserve(uncached_indices.size());
+                            preprocess_into(0, prep_scratch_[0]);
+                            for (size_t u = 0; u < uncached_indices.size(); ++u) {
+                                const auto& cur_sc = prep_scratch_[u & 1u];
+                                const auto& cur_pimg = job->pending_images[uncached_indices[u]];
+
+                                std::exception_ptr next_err;
+                                std::thread next_worker;
+                                if (u + 1 < uncached_indices.size()) {
+                                    auto& next_sc = prep_scratch_[(u + 1) & 1u];
+                                    next_worker = std::thread([&, next_u = u + 1]() {
+                                        try {
+                                            preprocess_into(next_u, next_sc);
+                                        } catch (...) {
+                                            next_err = std::current_exception();
+                                        }
+                                    });
+                                }
+                                struct ThreadJoiner {
+                                    std::thread& t;
+                                    ~ThreadJoiner() {
+                                        if (t.joinable()) t.join();
+                                    }
+                                } joiner{next_worker};
+
+                                g4::PatchInput pin;
+                                pin.patches = cur_sc.patches.data();
+                                pin.pos_x = cur_sc.pos_x.data();
+                                pin.pos_y = cur_sc.pos_y.data();
+                                pin.grid_w = cur_sc.geometry.grid_w;
+                                pin.grid_h = cur_sc.geometry.grid_h;
+                                pin.patch_count = cur_sc.geometry.patch_count;
+                                encoded_embeddings.push_back(vision_->encode_image_host(pin, exec_stream));
+
+                                g4::ImageEmbeddingSpan espan;
+                                espan.token_offset = cur_pimg.span.soft_token_offset - best_hit;
+                                espan.token_count = cur_pimg.span.soft_token_count;
+                                espan.embedding_dim = vision_->inspection().projection_dim;
+                                espan.host_embeddings = encoded_embeddings.back().data();
+                                suffix_image_spans.push_back(espan);
+
+                                if (next_worker.joinable()) next_worker.join();
+                                if (next_err) std::rethrow_exception(next_err);
+                            }
                         }
-                        g4::PreprocessedImage prep = g4::preprocess_gemma4_image(
-                            pimg.encoded_bytes, popts, cfg_.image_limits);
-                        std::vector<uint8_t>().swap(pimg.encoded_bytes);
-                        if (prep.geometry.soft_token_count != pimg.span.soft_token_count) {
-                            throw std::runtime_error("vision preprocess soft token count mismatch");
-                        }
-                        g4::PatchInput pin;
-                        pin.patches = prep.patches.data();
-                        pin.pos_x = prep.pos_x.data();
-                        pin.pos_y = prep.pos_y.data();
-                        pin.grid_w = prep.geometry.grid_w;
-                        pin.grid_h = prep.geometry.grid_h;
-                        pin.patch_count = prep.geometry.patch_count;
-                        encoded_embeddings.push_back(vision_->encode_image_host(pin));
-                        g4::ImageEmbeddingSpan espan;
-                        espan.token_offset = pimg.span.soft_token_offset - best_hit;
-                        espan.token_count = pimg.span.soft_token_count;
-                        espan.embedding_dim = vision_->inspection().projection_dim;
-                        espan.host_embeddings = encoded_embeddings.back().data();
-                        suffix_image_spans.push_back(espan);
                     }
                     std::vector<PendingImage>().swap(job->pending_images);
                 }
@@ -901,7 +1000,12 @@ private:
                 const auto suffix = std::span<const uint32_t>(job->prompt_tokens).subspan(best_hit);
                 auto& cache = slot_caches_[sidx];
                 const bool single_token_prompt = job->prompt_tokens.size() == 1;
-                cache.prompt_logits.resize(job->cache_scope && !single_token_prompt ? tok_.vocab_size() : 0);
+                const bool keep_prefix_cache = job->cache_scope.has_value() && !single_token_prompt;
+                if (keep_prefix_cache) {
+                    cache.prompt_logits.resize(tok_.vocab_size());
+                } else {
+                    std::vector<float>().swap(cache.prompt_logits);
+                }
                 uint32_t first_tok;
                 if (single_token_prompt) {
                     first_tok = model_.step(sidx, suffix.front());
@@ -909,23 +1013,30 @@ private:
                     first_tok = model_.sample_prefill_logits(sidx, cache.prompt_logits);
                 } else if (!suffix_image_spans.empty()) {
                     first_tok = model_.prefill_multimodal(sidx, suffix, suffix_image_spans, cache.prompt_logits);
+                    device_encode_pending = false; // prefill_multimodal synchronizes execution_stream before returning.
                 } else {
                     first_tok = model_.prefill(sidx, suffix, cache.prompt_logits);
                 }
                 // Release temporary host vision embeddings immediately after prefill.
-                encoded_embeddings.clear();
-                encoded_embeddings.shrink_to_fit();
+                std::vector<std::vector<float>>().swap(encoded_embeddings);
 
                 cache.scope = job->cache_scope;
-                cache.tokens = job->prompt_tokens;
-                cache.image_spans = job->cached_image_spans;
-                cache.prompt_size = static_cast<uint32_t>(job->prompt_tokens.size());
+                cache.prompt_size = job->prompt_token_count;
+                if (keep_prefix_cache) {
+                    cache.tokens = std::move(job->prompt_tokens);
+                    cache.image_spans = std::move(job->cached_image_spans);
+                } else {
+                    std::vector<uint32_t>().swap(cache.tokens);
+                    std::vector<g4::CachedImageSpan>().swap(cache.image_spans);
+                }
+                // Free job prompt vectors immediately so duplicate 256K-token buffers are never held during decode.
+                release_job_prompt_buffers(*job);
                 cache.last_used_seq = ++lru_clock_;
 
                 auto& sl = slots_[sidx];
                 sl.job = job;
                 sl.parser = std::make_unique<g4::Gemma4OutputParser>(tok_, job->started_in_thinking);
-                sl.stop_buf = std::make_unique<StopBuffer>(job->stop_strings);
+                sl.stop_buf = std::make_unique<StopBuffer>(std::move(job->stop_strings));
                 sl.generated = 0;
                 sl.cached_tokens = best_hit;
                 sl.force_close_pending = false;
@@ -939,7 +1050,11 @@ private:
                     (void)consume_generated_token(sidx, first_tok);
                 }
             } catch (const std::exception& e) {
-                std::vector<PendingImage>().swap(job->pending_images);
+                if (device_encode_pending) {
+                    (void)hipStreamSynchronize(model_.execution_stream());
+                    device_encode_pending = false;
+                }
+                release_job_prompt_buffers(*job);
                 evict_slot(sidx);
                 slots_[sidx] = ActiveSlot{};
                 StreamEvent ev;
@@ -1004,7 +1119,10 @@ private:
             try {
                 const auto nexts = model_.step_batch(batch);
                 for (size_t b = 0; b < batch.size(); ++b) {
-                    slot_caches_[batch_slots[b]].tokens.push_back(batch[b].token);
+                    auto& sc = slot_caches_[batch_slots[b]];
+                    if (sc.scope && !sc.prompt_logits.empty()) {
+                        sc.tokens.push_back(batch[b].token);
+                    }
                 }
                 for (size_t b = 0; b < batch.size(); ++b) {
                     const uint32_t sidx = batch_slots[b];
@@ -1038,7 +1156,9 @@ private:
                                 }
                             }
                             const uint32_t after_close = model_.step(sidx, static_cast<uint32_t>(id_close_channel_));
-                            slot_caches_[sidx].tokens.push_back(static_cast<uint32_t>(id_close_channel_));
+                            if (slot_caches_[sidx].scope && !slot_caches_[sidx].prompt_logits.empty()) {
+                                slot_caches_[sidx].tokens.push_back(static_cast<uint32_t>(id_close_channel_));
+                            }
                             (void)consume_generated_token(sidx, after_close);
                         }
                     } else {
@@ -1284,6 +1404,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         }
         job->prompt_tokens.reserve(encoded.size());
         for (auto id : encoded) job->prompt_tokens.push_back(static_cast<uint32_t>(id));
+        job->prompt_token_count = static_cast<uint32_t>(job->prompt_tokens.size());
     } catch (const std::exception& e) {
         body = g4::JsonValue{};
         req.headers.clear();

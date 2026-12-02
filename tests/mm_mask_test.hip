@@ -484,6 +484,171 @@ void test_atomic_staged_spans() {
     }
 }
 
+// Test 2b: Multi-span BlasLocalAttention (3 images + causal text in one chunk) & Staged WMMA multi-tile (L=1120, start=10000).
+void test_multispan_and_staged_wmma() {
+    std::cout << "[Test 2b] Multi-span BlasLocalAttention (3 images + text) & Staged WMMA multi-tile online softmax\n";
+    Stream stream;
+    constexpr uint32_t cap = 1535;
+
+    // 2b-1: 3 non-overlapping image spans inside a single 256-token chunk with leading/inter/trailing causal text.
+    {
+        constexpr int N = 256;
+        constexpr uint32_t start = 10000;
+        const uint32_t kv_begin = start - (W - 1);
+        const uint32_t kv_end = start + N;
+        const std::vector<std::pair<uint32_t, uint32_t>> spans = {
+            {start + 5, start + 69},
+            {start + 75, start + 139},
+            {start + 150, start + 214}
+        };
+
+        PrefillAttention a{};
+        a.query_heads = QH; a.kv_heads = KVH; a.key_dim = a.value_dim = D;
+        a.start_position = start; a.N = N;
+        a.kv_begin = kv_begin; a.kv_end = kv_end;
+        a.capacity = cap; a.window = W; a.ring = true; a.max_splits = 64;
+        a.bidir_span_count = 3;
+        for (size_t i = 0; i < 3; ++i) a.bidir_spans[i] = {spans[i].first, spans[i].second};
+
+        std::vector<float> q(size_t(N) * QH * D);
+        for (size_t i = 0; i < q.size(); ++i) q[i] = hash_val(i, 3101) * 0.25f;
+        std::vector<__half> k_h(size_t(cap) * KVH * D), v_h(size_t(cap) * KVH * D);
+        std::vector<float> k_ref(size_t(cap) * KVH * D), v_ref(size_t(cap) * KVH * D);
+        for (uint32_t p = kv_begin; p < kv_end; ++p) {
+            const uint32_t slot = p % cap;
+            for (int kh = 0; kh < KVH; ++kh) {
+                for (int d = 0; d < D; ++d) {
+                    const size_t abs_i = (size_t(p) * KVH + kh) * D + d;
+                    const size_t idx = (size_t(slot) * KVH + kh) * D + d;
+                    k_h[idx] = __float2half_rn(hash_val(abs_i, 3109) * 0.25f);
+                    v_h[idx] = __float2half_rn(hash_val(abs_i, 3119));
+                    k_ref[idx] = __half2float(k_h[idx]);
+                    v_ref[idx] = __half2float(v_h[idx]);
+                }
+            }
+        }
+        DevBuf<float> dq(q), dout_fp32(q.size()), dout_wmma(q.size());
+        DevBuf<__half> dk(k_h), dv(v_h);
+
+        // Multi-span FP64 oracle on boundary rows: text before img0 (4), img0 start/end (5,68),
+        // inter-image text (69,74), img1 start/end (75,138), img2 start (150), trailing text (214,255).
+        const std::vector<int> check_rows = {0, 4, 5, 68, 69, 74, 75, 138, 150, 214, 255};
+        std::vector<float> ref;
+        ref.reserve(check_rows.size() * QH * D);
+        for (int qi : check_rows) {
+            const uint64_t q_pos = uint64_t(start) + uint64_t(qi);
+            uint32_t bb = 0, be = 0;
+            for (const auto& [s, e] : spans) {
+                if (q_pos >= s && q_pos < e) { bb = s; be = e; break; }
+            }
+            const auto r = cpu_local_bidir_oracle(
+                q, k_ref, v_ref, cap, true, {}, {}, 0, 0,
+                start, {qi}, kv_begin, kv_end, bb, be);
+            ref.insert(ref.end(), r.begin(), r.end());
+        }
+
+        BlasLocalAttentionConfig cfg_f{}; cfg_f.enabled = true; cfg_f.max_queries = 512; cfg_f.online_softmax = false;
+        DevBuf<unsigned char> ws_f(BlasLocalAttention::workspace_bytes(cfg_f));
+        BlasLocalAttention blas_f(cfg_f, ws_f.p, ws_f.n, stream.s);
+        blas_f.enqueue(dq.p, dk.p, dv.p, dout_fp32.p, a);
+        hip_ok(hipStreamSynchronize(stream.s));
+        check_near(select_rows(dout_fp32.get(), check_rows), ref, 5e-5f, 2e-4f, "BlasLocal FP32 3-image mixed chunk");
+
+        BlasLocalAttentionConfig cfg_w{}; cfg_w.enabled = true; cfg_w.max_queries = 512; cfg_w.online_softmax = true;
+        DevBuf<unsigned char> ws_w(BlasLocalAttention::workspace_bytes(cfg_w));
+        BlasLocalAttention blas_w(cfg_w, ws_w.p, ws_w.n, stream.s);
+        blas_w.enqueue(dq.p, dk.p, dv.p, dout_wmma.p, a);
+        hip_ok(hipStreamSynchronize(stream.s));
+        check_near(select_rows(dout_wmma.get(), check_rows), ref, 2e-3f, 2e-3f, "BlasLocal WMMA 3-image mixed chunk");
+
+        // Isolation check: perturbing Image 1 (pos start+80) MUST leave Image 0 (row 5) AND inter-image text (row 74) 0-bit identical!
+        const auto base_row5 = select_rows(dout_fp32.get(), {5});
+        const auto base_row74 = select_rows(dout_fp32.get(), {74});
+        const uint32_t mod_slot = (start + 80) % cap;
+        for (int kh = 0; kh < KVH; ++kh)
+            for (int d = 0; d < D; ++d)
+                v_h[(size_t(mod_slot) * KVH + kh) * D + d] = __float2half_rn(9.5f);
+        dv.put(v_h);
+        blas_f.enqueue(dq.p, dk.p, dv.p, dout_fp32.p, a);
+        hip_ok(hipStreamSynchronize(stream.s));
+        expect(max_abs_diff(select_rows(dout_fp32.get(), {5}), base_row5) == 0.0,
+               "Image 0 MUST NOT leak attention to Image 1");
+        expect(max_abs_diff(select_rows(dout_fp32.get(), {74}), base_row74) == 0.0,
+               "Inter-image causal text MUST NOT leak attention to Image 1");
+        std::cout << "  PASS 3-image intra-chunk mask isolation (img0->img1 diff=0, text->img1 diff=0)\n";
+    }
+
+    // 2b-2: Staged BlasLocalAttention WMMA multi-tile online softmax (L=1125 = 4 text + 1089 img + 32 text, start=10000 -> count=2148 > 1536!)
+    {
+        constexpr uint32_t L = 1125, start = 10000, img_off = 4, img_len = 1089;
+        const uint32_t kv_begin = start - (W - 1);
+        const uint32_t kv_end = start + L;
+        const uint32_t img_b = start + img_off, img_e = img_b + img_len;
+
+        std::vector<__half> hk_h(size_t(cap) * KVH * D), hv_h(size_t(cap) * KVH * D);
+        std::vector<float> hk_ref(size_t(cap) * KVH * D), hv_ref(size_t(cap) * KVH * D);
+        for (uint32_t p = kv_begin; p < start; ++p) {
+            const uint32_t slot = p % cap;
+            for (int kh = 0; kh < KVH; ++kh)
+                for (int d = 0; d < D; ++d) {
+                    const size_t abs_i = (size_t(p) * KVH + kh) * D + d;
+                    const size_t idx = (size_t(slot) * KVH + kh) * D + d;
+                    hk_h[idx] = __float2half_rn(hash_val(abs_i, 4101) * 0.25f);
+                    hv_h[idx] = __float2half_rn(hash_val(abs_i, 4111));
+                    hk_ref[idx] = __half2float(hk_h[idx]);
+                    hv_ref[idx] = __half2float(hv_h[idx]);
+                }
+        }
+        std::vector<__half> sk_h(size_t(L) * KVH * D), sv_h(size_t(L) * KVH * D);
+        std::vector<float> sk_ref(size_t(L) * KVH * D), sv_ref(size_t(L) * KVH * D);
+        for (uint32_t i = 0; i < L; ++i) {
+            const uint32_t p = start + i;
+            for (int kh = 0; kh < KVH; ++kh)
+                for (int d = 0; d < D; ++d) {
+                    const size_t abs_i = (size_t(p) * KVH + kh) * D + d;
+                    const size_t idx = (size_t(i) * KVH + kh) * D + d;
+                    sk_h[idx] = __float2half_rn(hash_val(abs_i, 4127) * 0.25f);
+                    sv_h[idx] = __float2half_rn(hash_val(abs_i, 4129));
+                    sk_ref[idx] = __half2float(sk_h[idx]);
+                    sv_ref[idx] = __half2float(sv_h[idx]);
+                }
+        }
+        std::vector<float> q_all(size_t(L) * QH * D);
+        for (size_t i = 0; i < q_all.size(); ++i) q_all[i] = hash_val(i, 4133) * 0.25f;
+
+        DevBuf<__half> d_hk(hk_h), d_hv(hv_h), d_sk(sk_h), d_sv(sv_h);
+        DevBuf<float> d_q(q_all), d_out(q_all.size());
+        BlasLocalAttentionConfig cfg{}; cfg.enabled = true; cfg.max_queries = 512; cfg.online_softmax = true;
+        DevBuf<unsigned char> ws(BlasLocalAttention::workspace_bytes(cfg));
+        BlasLocalAttention blas(cfg, ws.p, ws.n, stream.s);
+
+        for (uint32_t b = 0; b < L; b += 512) {
+            const int c = int(std::min<uint32_t>(512u, L - b));
+            const uint32_t ap = start + b;
+            const bool ov = (ap < img_e) && (ap + uint32_t(c) > img_b);
+            PrefillAttention a{};
+            a.query_heads = QH; a.kv_heads = KVH; a.key_dim = a.value_dim = D;
+            a.start_position = ap; a.N = c;
+            a.kv_begin = ap - (W - 1);
+            a.kv_end = ov ? std::max(ap + uint32_t(c), img_e) : (ap + uint32_t(c));
+            a.capacity = cap; a.window = W; a.ring = true; a.max_splits = 64;
+            a.stage_k = d_sk.p; a.stage_v = d_sv.p;
+            a.stage_begin = start; a.stage_count = L;
+            if (ov) { a.bidir_span_count = 1; a.bidir_spans[0] = {img_b, img_e}; }
+            blas.enqueue(d_q.p + size_t(b) * QH * D, d_hk.p, d_hv.p, d_out.p + size_t(b) * QH * D, a);
+        }
+        hip_ok(hipStreamSynchronize(stream.s));
+        const auto gpu_out = d_out.get();
+
+        // Check leading causal text (0, 3), image start (4), mid (512), SWA boundary (1027, 1028), image end (1092), trailing text (1093, 1124).
+        const std::vector<int> rows = {0, 3, 4, 511, 512, 1027, 1028, 1092, 1093, 1124};
+        const auto ref = cpu_local_bidir_oracle(
+            q_all, hk_ref, hv_ref, cap, true, sk_ref, sv_ref, start, L,
+            start, rows, kv_begin, kv_end, img_b, img_e);
+        check_near(select_rows(gpu_out, rows), ref, 2e-3f, 2e-3f, "BlasLocal WMMA staged multi-tile L=1125 start=10000");
+    }
+}
+
 // Test 3: Q8_0 / mixed quantized KV support + global-layer bidir rejection + boundary helper + text-only parity.
 void test_quant_validation_and_text_parity() {
     std::cout << "[Test 3] Quantized KV bidir, validation, image boundary helper, and text-only 0-bit parity\n";
@@ -631,18 +796,25 @@ void test_real_model(const std::string& model_path) {
     expect(insp_280.total_bytes() == insp_text.total_bytes(), "vision_max_tokens=280 must add +0 B VRAM");
     expect(insp_280.kv_bytes == insp_text.kv_bytes, "vision_max_tokens=280 must keep kv_bytes identical");
 
+    auto opts_560 = opts; opts_560.vision_max_tokens = 560;
+    const auto insp_560 = inspect_model(reader, opts_560);
+    expect(insp_560.kv_bytes == insp_text.kv_bytes, "vision_max_tokens=560 must keep kv_bytes identical");
+    const uint64_t stage_delta_560 = insp_560.workspace_bytes - insp_text.workspace_bytes;
+    expect(stage_delta_560 > (11ull << 20) && stage_delta_560 < (15ull << 20), "vision_max_tokens=560 staging must be ~12 MiB (+0 B prefill lane)");
+
     auto opts_1120 = opts; opts_1120.vision_max_tokens = 1120;
     const auto insp_1120 = inspect_model(reader, opts_1120);
     expect(insp_1120.kv_bytes == insp_text.kv_bytes, "vision_max_tokens=1120 must keep local_capacity=1535 (+0 B KV)");
     const uint64_t stage_delta = insp_1120.workspace_bytes - insp_text.workspace_bytes;
-    expect(stage_delta > (20ull << 20) && stage_delta < (25ull << 20), "vision_max_tokens=1120 staging must be ~22 MiB");
-    std::cout << "  PASS VRAM accounting (text/280 delta=0 B, 1120 kv_delta=0 B, stage_delta="
-              << (stage_delta >> 20) << " MiB)\n";
+    expect(stage_delta > (60ull << 20) && stage_delta < (76ull << 20), "vision_max_tokens=1120 staging + single-batch lane must be ~68 MiB");
+    std::cout << "  PASS VRAM accounting (text/280 delta=0 B, 560 delta=" << (stage_delta_560 >> 20)
+              << " MiB, 1120 kv_delta=0 B, ws_delta=" << (stage_delta >> 20) << " MiB)\n";
 
     gpu::set_linear_backend(gpu::LinearBackend::packed4);
     Model model(reader, opts_1120);
     expect(model.local_cache_capacity() == 1535u, "local_cache_capacity must stay 1535");
     expect(model.hidden_dim() == H_MODEL, "Model::hidden_dim() must return 2816");
+    expect(model.execution_stream() != nullptr, "Model::execution_stream() must return active HIP stream");
 
     // 4b. Text-only 0-bit regression parity: prefill() vs prefill_multimodal(..., {})
     {
@@ -731,8 +903,29 @@ void test_real_model(const std::string& model_path) {
                   << ", can_truncate/truncate image boundary safe)\n";
     }
 
-    // 4d. 560-token and 1120-token atomic staged spans with preceding >1024 text forcing ring wrap!
+    // 4d. First-turn (P3 direct local KV, abs_end <= local_cap) AND ring-wrapped (prefix=1100,
+    // abs_end > local_cap) 560-token and 1120-token atomic spans!
     for (uint32_t img_len : {560u, 1120u}) {
+        // First-turn direct local KV path (P1 single-batch + P3 zero triple-copy)
+        {
+            model.reset(0);
+            constexpr uint32_t first_prefix = 4;
+            std::vector<uint32_t> tokens = {2, 105, 2364, 255999};
+            tokens.insert(tokens.end(), img_len, 258880);
+            tokens.insert(tokens.end(), {258882, 611, 107, 105, 4368, 107});
+            auto emb = make_embeds(img_len, 43210 + img_len);
+            ImageEmbeddingSpan sp{first_prefix, img_len, model.hidden_dim(), emb.data(), nullptr};
+            std::vector<float> raw(V_MODEL);
+            const uint32_t tok = model.prefill_multimodal(0, tokens, std::span(&sp, 1), raw);
+            expect(tok < V_MODEL, "first-turn atomic large-image prefill returned invalid token");
+            for (float f : raw) expect(std::isfinite(f), "nonfinite logit from first-turn large-image prefill");
+            const uint32_t next_tok = model.step(0, tok);
+            expect(next_tok < V_MODEL, "decode step after first-turn large-image prefill failed");
+            const uint32_t replay_tok = model.sample_prefill_logits(0, raw);
+            expect(replay_tok == tok, "sample_prefill_logits replay must match first-turn multimodal prefill token");
+            std::cout << "  PASS " << img_len << "-token atomic first-turn direct-KV real-model prefill (total="
+                      << tokens.size() << ", tok=" << tok << ", next=" << next_tok << ")\n";
+        }
         model.reset(0);
         // Preceding 1100 text tokens forces start_pos = 1100 > 1024 and end > 1535 (ring wrap!).
         constexpr uint32_t prefix_len = 1100;
@@ -757,6 +950,41 @@ void test_real_model(const std::string& model_path) {
         std::cout << "  PASS " << img_len << "-token atomic ring-wrapped real-model prefill (prefix="
                   << prefix_len << ", total=" << tokens.size() << ", tok=" << tok
                   << ", next=" << next_tok << ")\n";
+    }
+
+    // 4e. Real-model warm multimodal partial prefix cache hit vs cold prefill 0-bit parity!
+    {
+        // Turn 1: [4 text + 256 img + 890 text] = 1150 tokens -> Chunk 0 = [0, 1024), Chunk 1 = [1024, 1150).
+        // Turn 2: Turn 1 + 60 follow-up tokens = 1210 tokens -> Chunk 0 = [0, 1024) identical!
+        std::vector<uint32_t> t1 = {2, 105, 2364, 255999};
+        t1.insert(t1.end(), 256, 258880);
+        t1.push_back(258882);
+        for (int i = 0; i < 889; ++i) t1.push_back(4521 + uint32_t(i % 23));
+        std::vector<uint32_t> t2 = t1;
+        for (int i = 0; i < 60; ++i) t2.push_back(611 + uint32_t(i % 19));
+
+        auto emb = make_embeds(256, 88888);
+        ImageEmbeddingSpan sp{4u, 256u, model.hidden_dim(), emb.data(), nullptr};
+
+        // Warm session 0: prefill Turn 1, truncate to chunk boundary 1024, then prefill suffix [1024, 1210).
+        model.reset(0);
+        (void)model.prefill_multimodal(0, t1, std::span(&sp, 1));
+        expect(model.can_truncate(0, 1024), "must allow truncate at coalesced chunk boundary 1024");
+        model.truncate(0, 1024, std::span<const uint32_t>(t2).first(1024));
+        std::vector<float> raw_warm(V_MODEL), raw_cold(V_MODEL);
+        const uint32_t tok_warm = model.prefill(0, std::span<const uint32_t>(t2).subspan(1024), raw_warm);
+
+        // Cold session 1: fresh prefill_multimodal of full Turn 2 [0, 1210).
+        model.reset(1);
+        const uint32_t tok_cold = model.prefill_multimodal(1, t2, std::span(&sp, 1), raw_cold);
+        expect(tok_warm == tok_cold, "warm partial multimodal prefix hit must match cold prefill token");
+        expect(std::memcmp(raw_warm.data(), raw_cold.data(), raw_warm.size() * sizeof(float)) == 0,
+               "warm partial multimodal prefix hit logits must be 100% bitwise identical to cold prefill");
+        const uint32_t dec_warm = model.step(0, tok_warm);
+        const uint32_t dec_cold = model.step(1, tok_cold);
+        expect(dec_warm == dec_cold, "post-warm-hit decode step must match cold decode step");
+        std::cout << "  PASS warm vs cold multimodal partial prefix hit 0-bit parity (hit=1024/1210, tok="
+                  << tok_warm << ", next=" << dec_warm << ")\n";
     }
 }
 
@@ -833,13 +1061,128 @@ void test_image_dumps_and_direct_span_limit(const std::string& model_path) {
     }
     std::cout << "  PASS image span admission and staged tensor dumps\n";
 }
+
+void bench_multimodal_prefill(const std::string& model_path) {
+    std::cout << "[Bench] 5-trial median pure Model::prefill_multimodal on " << model_path << "\n";
+    GgufReader reader(model_path);
+    ModelOptions opts{};
+    opts.context = 8192;
+    opts.sessions = 1;
+    opts.diagnostic_name = "mm_prefill_bench";
+    opts.kv_format = KvFormat::f16;
+    opts.paged_kv = true;
+    opts.kv_pool_tokens = 8192;
+    opts.prefill_backend = PrefillBackend::wmma;
+    opts.prefill_chunk = 1024;
+    opts.fast_attention = true;
+    opts.tiled_prefill_attention = true;
+    opts.decode_graph = true;
+    opts.vision_max_tokens = 1120;
+    gpu::set_linear_backend(gpu::LinearBackend::packed4);
+    Model model(reader, opts);
+
+    auto make_embeds = [](uint32_t n_soft, uint64_t seed) {
+        std::vector<float> e(size_t(n_soft) * H_MODEL);
+        for (size_t i = 0; i < e.size(); ++i) e[i] = hash_val(i, seed) * 0.5f;
+        return e;
+    };
+
+    auto run_case = [&](const char* label, const std::vector<uint32_t>& tokens,
+                        const std::vector<ImageEmbeddingSpan>& spans,
+                        uint32_t warm_prefix_text = 0) {
+        std::vector<uint32_t> prefix_toks(warm_prefix_text, 4521);
+        if (!prefix_toks.empty()) prefix_toks[0] = 2;
+        auto exec_once = [&]() -> double {
+            model.reset(0);
+            if (!prefix_toks.empty()) (void)model.prefill(0, prefix_toks);
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint32_t tok = spans.empty()
+                ? model.prefill(0, tokens)
+                : model.prefill_multimodal(0, tokens, spans);
+            const auto t1 = std::chrono::steady_clock::now();
+            expect(tok < V_MODEL, "bench prefill returned invalid token");
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+        (void)exec_once(); // 1 warmup
+        std::vector<double> ms;
+        ms.reserve(5);
+        for (int i = 0; i < 5; ++i) ms.push_back(exec_once());
+        std::vector<double> sorted = ms;
+        std::sort(sorted.begin(), sorted.end());
+        const double med = sorted[2];
+        const double tps = double(tokens.size()) / (med * 1e-3);
+        std::cout << "  BENCH " << label
+                  << " tokens=" << tokens.size()
+                  << " median_ms=" << med
+                  << " tok_s=" << tps
+                  << " trials=[" << ms[0] << ", " << ms[1] << ", " << ms[2]
+                  << ", " << ms[3] << ", " << ms[4] << "]\n";
+    };
+
+    // Text-only reference cases
+    {
+        std::vector<uint32_t> t292(292, 4521); t292[0] = 2;
+        run_case("text_292", t292, {});
+        std::vector<uint32_t> t1024(1024, 4521); t1024[0] = 2;
+        run_case("text_1024", t1024, {});
+    }
+
+    // Single-image realistic prompts: 4 text (incl BOI) + N_soft + 32 text (incl EOI)
+    for (auto [label, n_soft] : std::initializer_list<std::pair<const char*, uint32_t>>{
+             {"280_tier_256img", 256u},
+             {"560_tier_529img", 529u},
+             {"1120_tier_1089img", 1089u}}) {
+        std::vector<uint32_t> tokens = {2, 105, 2364, 255999};
+        tokens.insert(tokens.end(), n_soft, 258880);
+        tokens.push_back(258882);
+        for (int i = 0; i < 31; ++i) tokens.push_back(4521 + uint32_t(i % 17));
+        auto emb = make_embeds(n_soft, 1000 + n_soft);
+        std::vector<ImageEmbeddingSpan> spans{{4u, n_soft, H_MODEL, emb.data(), nullptr}};
+        run_case(label, tokens, spans);
+    }
+
+    // 1120-tier with ring-wrapped history (prefilled 1100 text tokens before the image turn)
+    {
+        constexpr uint32_t n_soft = 1089;
+        std::vector<uint32_t> tokens = {105, 2364, 107, 255999};
+        tokens.insert(tokens.end(), n_soft, 258880);
+        tokens.push_back(258882);
+        for (int i = 0; i < 31; ++i) tokens.push_back(4521 + uint32_t(i % 17));
+        auto emb = make_embeds(n_soft, 2089);
+        std::vector<ImageEmbeddingSpan> spans{{4u, n_soft, H_MODEL, emb.data(), nullptr}};
+        run_case("1120_ringwrap_1089img", tokens, spans, 1100u);
+    }
+
+    // 10-image 70-tier (~685 tok): 4 text + 10*(BOI + 64 soft + EOI) + 21 text = 685 tok
+    {
+        std::vector<uint32_t> tokens = {2, 105, 2364, 107};
+        std::vector<std::vector<float>> embs(10);
+        std::vector<ImageEmbeddingSpan> spans;
+        spans.reserve(10);
+        for (int i = 0; i < 10; ++i) {
+            tokens.push_back(255999);
+            const uint32_t off = uint32_t(tokens.size());
+            tokens.insert(tokens.end(), 64, 258880);
+            tokens.push_back(258882);
+            embs[i] = make_embeds(64, 7000 + uint64_t(i));
+            spans.push_back({off, 64u, H_MODEL, embs[i].data(), nullptr});
+        }
+        for (int i = 0; i < 21; ++i) tokens.push_back(4521 + uint32_t(i % 17));
+        run_case("10img_70tier_685tok", tokens, spans);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         std::cout << std::unitbuf;
+        if (argc >= 3 && std::string(argv[2]) == "--bench") {
+            bench_multimodal_prefill(argv[1]);
+            return 0;
+        }
         test_blas_local_280();
         test_atomic_staged_spans();
+        test_multispan_and_staged_wmma();
         test_quant_validation_and_text_parity();
         if (argc >= 2) {
             test_real_model(argv[1]);

@@ -3,6 +3,12 @@
 #include "g4/kv_format.hpp"
 
 namespace g4::gpu {
+struct BidirSpan {
+  uint32_t begin = 0;
+  uint32_t end = 0;
+};
+static constexpr int kMaxBidirSpans = 16;
+
 // Device buffers only; no allocation or synchronization. All buffers disjoint.
 // Q/out[N,query_heads,key_dim/value_dim], cache[capacity,kv_heads,dim].
 // All prefix and chunk KV must be written before attention. Finite Q/K/V required.
@@ -14,13 +20,21 @@ struct PrefillAttention {
   uint32_t capacity = 0, window = 0; // window is 0 (full) or 1024.
   bool ring = false;
   int max_splits = 32; // 1..64; splits=min(max_splits,ceil(resident range/256)).
-  // Optional single intra-image bidirectional span [bidir_begin, bidir_end)
-  // (absolute half-open positions; disabled when bidir_begin >= bidir_end).
-  // Allowed only on local sliding-window layers (window == 1024).
+  // Optional intra-image bidirectional span(s) (absolute half-open positions).
+  // Use either legacy single-span [bidir_begin, bidir_end) or sorted, non-overlapping
+  // bidir_spans[0..bidir_span_count). Allowed only on local sliding-window layers (window == 1024).
   // Exact Gemma 4 local mask:
-  //   allow(q, k) = ((k <= q) || (q in [bidir_begin, bidir_end) && k in [bidir_begin, bidir_end)))
-  //                 && (q - k < window).
+  //   allow(q, k) = ((k <= q) || same_image_span(q, k)) && (q - k < window).
   uint32_t bidir_begin = 0, bidir_end = 0;
+  uint32_t bidir_span_count = 0;
+  BidirSpan bidir_spans[kMaxBidirSpans]{};
+  // Optional split history + staged K/V for local layers (window == 1024):
+  // Positions inside [stage_begin, stage_begin + stage_count) read from stage_k/stage_v
+  // at index (pos - stage_begin); all other positions read from k/v (ring/linear).
+  const void *stage_k = nullptr;
+  const void *stage_v = nullptr;
+  uint32_t stage_begin = 0;
+  uint32_t stage_count = 0;
 };
 // chunk_size=ceil(resident range/splits). QK is unscaled, matching decode.
 // FP32 scratch[N,query_heads,splits,value_dim+2]; no logits materialization.
@@ -55,6 +69,8 @@ struct LocalBidirAttention {
   uint32_t window = 1024;
   uint32_t bidir_begin = 0;
   uint32_t bidir_end = 0;
+  uint32_t bidir_span_count = 0;
+  BidirSpan bidir_spans[kMaxBidirSpans]{};
   KvFormat k_fmt = KvFormat::f16;
   KvFormat v_fmt = KvFormat::f16;
 };

@@ -1,16 +1,23 @@
 #include "g4/vision.hpp"
 
 #include <hip/hip_runtime.h>
+#include <hipblaslt/hipblaslt.h>
+#include <hipblaslt/hipblaslt-ext.hpp>
 #include <rocblas/rocblas.h>
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <iomanip>
+#include <iostream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 // Native HIP Gemma 4 vision encoder & mmproj GGUF loader.
@@ -30,7 +37,8 @@ constexpr uint32_t kGgmlBF16 = 30;
 
 constexpr size_t kAlign = 256;
 constexpr size_t kRocblasWsBytes = 4ull << 20;      // 4 MiB fixed rocBLAS workspace inside arena
-constexpr uint32_t kMaxChunk = 1024;                // Chunk bound for QKV/MLP to cap scratch VRAM
+constexpr uint32_t kMaxQkvChunk = 2560;             // Larger QKV chunk reduces GEMM launches within L3
+constexpr uint32_t kMaxMlpChunk = 1536;             // Keeps 2*I FP32 + I BF16 MLP chunk inside 96 MiB L3
 constexpr size_t kDequantFp32Elems = 2479104;       // ~9.46 MiB (allocated only if F16/Q8_0 weights exist)
 
 [[noreturn]] void fail(const std::string& msg) {
@@ -144,6 +152,8 @@ struct LayerPlan {
     WeightSlot ffn_gate, ffn_up, ffn_down;
     WeightSlot attn_q_b, attn_k_b, attn_v_b, attn_out_b;
     WeightSlot ffn_gate_b, ffn_up_b, ffn_down_b;
+    bool can_fuse_qkv = false;
+    bool can_fuse_gate_up = false;
 };
 
 struct ScratchLayout {
@@ -176,13 +186,15 @@ struct ScratchLayout {
     size_t mlp_norm_off = 0;
     size_t mlp_gate_fp32_off = 0;
     size_t mlp_up_fp32_off = 0;
+    size_t mlp_mid_bf16_off = 0;
     // Phase 3: 3x3 pooling + standardization + projector
     size_t pooled_fp32_off = 0;
     size_t pooled_bf16_off = 0;
     size_t proj_out_fp32_off = 0;
 
     uint32_t max_patches = 0;
-    uint32_t chunk_size = 0;
+    uint32_t qkv_chunk_size = 0;
+    uint32_t mlp_chunk_size = 0;
 };
 
 struct VisionPlan {
@@ -216,7 +228,8 @@ ScratchLayout compute_scratch_layout(const VisionConfig& cfg,
         fail("invalid max_patches");
     }
     const uint32_t S = static_cast<uint32_t>(max_patches_sz);
-    const uint32_t C = std::min<uint32_t>(S, kMaxChunk);
+    const uint32_t C_qkv = std::min<uint32_t>(S, kMaxQkvChunk);
+    const uint32_t C_mlp = std::min<uint32_t>(S, kMaxMlpChunk);
     const size_t H = cfg.hidden_size;
     const size_t I = cfg.intermediate_size;
     const size_t P = mul_checked(3, mul_checked(cfg.patch_size, cfg.patch_size));
@@ -224,7 +237,8 @@ ScratchLayout compute_scratch_layout(const VisionConfig& cfg,
     const size_t D_proj = cfg.projection_dim;
 
     s.max_patches = S;
-    s.chunk_size = C;
+    s.qkv_chunk_size = C_qkv;
+    s.mlp_chunk_size = C_mlp;
 
     size_t cursor = 0;
     s.x_fp32_off = cursor;
@@ -253,29 +267,47 @@ ScratchLayout compute_scratch_layout(const VisionConfig& cfg,
 
     // Phase 1: Tiled online attention
     const size_t sh_bf16_bytes = align_up(mul_checked(mul_checked(S, H), sizeof(uint16_t)));
-    const size_t ch_fp32_bytes = align_up(mul_checked(mul_checked(C, H), sizeof(float)));
-    const size_t front_bytes = std::max(sh_bf16_bytes, mul_checked(2, ch_fp32_bytes));
+    const size_t qkv_ch_fp32_bytes = align_up(mul_checked(mul_checked(C_qkv, H), sizeof(float)));
+    const size_t qkv_ch_bf16_bytes = align_up(mul_checked(mul_checked(C_qkv, H), sizeof(uint16_t)));
+    // Front buffer holds:
+    //   - Fused BF16 QKV: qkv_h_chunk [C_qkv, H] BF16 + qkv_tmp_chunk [C_qkv, 3*H] FP32 (placed after qkv_ch_fp32_bytes?
+    //     No: place qkv_tmp_chunk at +qkv_ch_bf16_bytes for fused BF16, or +qkv_ch_fp32_bytes for unfused!
+    //     Unfused uses [C_qkv, H] FP32 + [C_qkv, H] FP32 = 2 * qkv_ch_fp32_bytes <= qkv_ch_bf16_bytes + 3 * qkv_ch_fp32_bytes).
+    //   - Attention & OutProj: attn_ctx_bf16 [S, H] BF16.
+    // To keep a single qkv_tmp_chunk_off safe for both fused BF16 (h=BF16, tmp=3*H FP32) and
+    // unfused F32/F16/Q8_0 (h=FP32, tmp=H FP32), place tmp at qkv_ch_fp32_bytes for unfused or
+    // compute exact requirement: max(sh_bf16, qkv_ch_bf16 + 3*qkv_ch_fp32, 2*qkv_ch_fp32).
+    const size_t qkv_front_need = std::max(
+        qkv_ch_bf16_bytes + mul_checked(3, qkv_ch_fp32_bytes),
+        mul_checked(2, qkv_ch_fp32_bytes));
+    const size_t front_bytes = std::max(sh_bf16_bytes, qkv_front_need);
 
     s.attn_ctx_bf16_off = s.union_base;
     s.qkv_h_chunk_off = s.union_base;
-    s.qkv_tmp_chunk_off = s.union_base + ch_fp32_bytes;
+    // Note: fused BF16 uses qkv_h_chunk as BF16 (qkv_ch_bf16_bytes) and writes 3*H FP32 starting at
+    // qkv_tmp_chunk_off = union_base + qkv_ch_bf16_bytes. Unfused uses qkv_h_chunk as FP32 and writes
+    // 1*H FP32 at union_base + qkv_ch_fp32_bytes (handled via helper offset below).
+    s.qkv_tmp_chunk_off = s.union_base + qkv_ch_bf16_bytes;
 
     const size_t qkv_base = s.union_base + front_bytes;
     s.q_bf16_off = qkv_base;
     s.k_bf16_off = qkv_base + sh_bf16_bytes;
     s.v_bf16_off = qkv_base + mul_checked(2, sh_bf16_bytes);
+    const size_t mlp_ch_fp32_bytes = align_up(mul_checked(mul_checked(C_mlp, H), sizeof(float)));
     s.out_h_chunk_off = qkv_base;
-    s.out_tmp_chunk_off = qkv_base + ch_fp32_bytes;
+    s.out_tmp_chunk_off = qkv_base + mlp_ch_fp32_bytes;
 
-    const size_t back_bytes = std::max(mul_checked(3, sh_bf16_bytes), mul_checked(2, ch_fp32_bytes));
+    const size_t back_bytes = std::max(mul_checked(3, sh_bf16_bytes), mul_checked(2, mlp_ch_fp32_bytes));
     const size_t phase1_bytes = front_bytes + back_bytes;
 
-    // Phase 2: Chunked Gated MLP (C <= 1024)
-    const size_t ci_fp32_bytes = align_up(mul_checked(mul_checked(C, I), sizeof(float)));
+    // Phase 2: Chunked Gated MLP (C_mlp <= 1024 to stay inside 96 MiB L3)
+    const size_t ci_fp32_bytes = align_up(mul_checked(mul_checked(C_mlp, I), sizeof(float)));
+    const size_t ci_bf16_bytes = align_up(mul_checked(mul_checked(C_mlp, I), sizeof(uint16_t)));
     s.mlp_norm_off = s.union_base;
-    s.mlp_gate_fp32_off = s.union_base + ch_fp32_bytes;
+    s.mlp_gate_fp32_off = s.union_base + mlp_ch_fp32_bytes;
     s.mlp_up_fp32_off = s.mlp_gate_fp32_off + ci_fp32_bytes;
-    const size_t phase2_bytes = ch_fp32_bytes + mul_checked(2, ci_fp32_bytes);
+    s.mlp_mid_bf16_off = s.mlp_up_fp32_off + ci_fp32_bytes;
+    const size_t phase2_bytes = mlp_ch_fp32_bytes + mul_checked(2, ci_fp32_bytes) + ci_bf16_bytes;
 
     // Phase 3: 3x3 pooling + standardization + projector
     const size_t nh_fp32_bytes = align_up(mul_checked(mul_checked(N, H), sizeof(float)));
@@ -491,6 +523,15 @@ VisionPlan build_plan(const GgufReader& gguf, const VisionOptions& options) {
         lp.ffn_gate_b = plan_opt_bias(pfx + "ffn_gate.bias", cfg.intermediate_size);
         lp.ffn_up_b = plan_opt_bias(pfx + "ffn_up.bias", cfg.intermediate_size);
         lp.ffn_down_b = plan_opt_bias(pfx + "ffn_down.bias", cfg.hidden_size);
+
+        lp.can_fuse_qkv = (lp.attn_q.dtype == kGgmlBF16 && lp.attn_k.dtype == kGgmlBF16 &&
+                           lp.attn_v.dtype == kGgmlBF16 &&
+                           !lp.attn_q_b.present && !lp.attn_k_b.present && !lp.attn_v_b.present &&
+                           lp.attn_k.offset == lp.attn_q.offset + lp.attn_q.bytes &&
+                           lp.attn_v.offset == lp.attn_k.offset + lp.attn_k.bytes);
+        lp.can_fuse_gate_up = (lp.ffn_gate.dtype == kGgmlBF16 && lp.ffn_up.dtype == kGgmlBF16 &&
+                               !lp.ffn_gate_b.present && !lp.ffn_up_b.present &&
+                               lp.ffn_up.offset == lp.ffn_gate.offset + lp.ffn_gate.bytes);
     }
 
     plan.scratch = compute_scratch_layout(cfg, options.max_soft_tokens, plan.has_dequant_weights);
@@ -516,14 +557,38 @@ VisionInspection inspect_vision(const std::filesystem::path& mmproj_path,
 }
 
 struct VisionEncoder::Impl {
+    struct LtPlan {
+        hipblasLtMatmulDesc_t op = nullptr;
+        hipblasLtMatrixLayout_t a = nullptr;
+        hipblasLtMatrixLayout_t b = nullptr;
+        hipblasLtMatrixLayout_t c = nullptr;
+        hipblasLtMatmulAlgo_t algo{};
+        size_t workspace = 0;
+        bool valid = false;
+
+        LtPlan() = default;
+        ~LtPlan() noexcept {
+            if (op) (void)hipblasLtMatmulDescDestroy(op);
+            if (a) (void)hipblasLtMatrixLayoutDestroy(a);
+            if (b) (void)hipblasLtMatrixLayoutDestroy(b);
+            if (c) (void)hipblasLtMatrixLayoutDestroy(c);
+        }
+        LtPlan(const LtPlan&) = delete;
+        LtPlan& operator=(const LtPlan&) = delete;
+    };
+
     int device_ = -1;
     VisionPlan plan_{};
     unsigned char* weight_arena_ = nullptr;
     unsigned char* scratch_arena_ = nullptr;
     rocblas_handle blas_ = nullptr;
+    hipblasLtHandle_t blaslt_ = nullptr;
+    std::map<std::tuple<int, int, int>, std::unique_ptr<LtPlan>> lt_plans_;
     std::vector<int32_t> host_pos_x_;
     std::vector<int32_t> host_pos_y_;
     uint64_t encode_alloc_count_ = 0;
+    bool profile_enabled_ = false;
+    std::vector<hipEvent_t> prof_events_;
 
     explicit Impl(const GgufReader& gguf, VisionOptions options) {
         plan_ = build_plan(gguf, options);
@@ -543,10 +608,28 @@ struct VisionEncoder::Impl {
             blas_check(rocblas_set_math_mode(blas_, rocblas_default_math),
                        "rocblas_set_math_mode");
 
+            if (hipblasLtCreate(&blaslt_) != HIPBLAS_STATUS_SUCCESS) {
+                (void)hipGetLastError();
+                blaslt_ = nullptr;
+            }
+
             upload_all_weights(gguf);
 
             host_pos_x_.resize(plan_.scratch.max_patches);
             host_pos_y_.resize(plan_.scratch.max_patches);
+
+            if (const char* env = std::getenv("G4_VISION_PROFILE"); env && env[0] == '1' && env[1] == '\0') {
+                profile_enabled_ = true;
+                // Events: start, after_p0, per-layer (after_1a, after_1b, after_1c, after_2), after_p3, after_d2h
+                const size_t n_ev = 4 + size_t(plan_.cfg.num_layers) * 4;
+                prof_events_.resize(n_ev, nullptr);
+                for (size_t i = 0; i < n_ev; ++i) {
+                    hip_check(hipEventCreate(&prof_events_[i]), "hipEventCreate profile");
+                }
+            }
+
+            // Pre-tune all canonical BF16 linear shapes once using the static scratch arena (+0 B VRAM).
+            pretune_bf16_shapes();
         } catch (...) {
             cleanup();
             throw;
@@ -556,6 +639,15 @@ struct VisionEncoder::Impl {
     ~Impl() noexcept { cleanup(); }
 
     void cleanup() noexcept {
+        for (hipEvent_t ev : prof_events_) {
+            if (ev) (void)hipEventDestroy(ev);
+        }
+        prof_events_.clear();
+        lt_plans_.clear();
+        if (blaslt_) {
+            (void)hipblasLtDestroy(blaslt_);
+            blaslt_ = nullptr;
+        }
         if (blas_) {
             (void)rocblas_destroy_handle(blas_);
             blas_ = nullptr;
@@ -568,6 +660,244 @@ struct VisionEncoder::Impl {
             (void)hipFree(weight_arena_);
             weight_arena_ = nullptr;
         }
+    }
+
+    // Builds and times up to 16 hipBLASLt heuristic candidates for TN BF16 x BF16 -> FP32
+    // (HIPBLAS_COMPUTE_32F), selecting the fastest valid algorithm within kRocblasWsBytes.
+    // On ROCm 10.2 / gfx1100, heuristic rank 0 can be 4-6x slower than the fastest candidate.
+    LtPlan* get_or_tune_lt_plan(int M, int N, int K,
+                                const uint16_t* a_sample,
+                                const uint16_t* b_sample,
+                                float* c_sample,
+                                hipStream_t stream,
+                                bool allow_timing) {
+        if (!blaslt_) return nullptr;
+        const auto key = std::make_tuple(M, N, K);
+        if (auto it = lt_plans_.find(key); it != lt_plans_.end()) {
+            return it->second->valid ? it->second.get() : nullptr;
+        }
+
+        auto plan = std::make_unique<LtPlan>();
+        hipblasLtMatmulPreference_t pref = nullptr;
+        auto cleanup_pref = [&]() noexcept {
+            if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);
+            pref = nullptr;
+        };
+
+        const hipblasOperation_t trans_a = HIPBLAS_OP_T;
+        const hipblasOperation_t trans_b = HIPBLAS_OP_N;
+        const size_t max_ws = kRocblasWsBytes;
+        constexpr int kMaxCand = 32;
+        hipblasLtMatmulHeuristicResult_t cands[kMaxCand]{};
+        int count = 0;
+
+        bool ok = (hipblasLtMatmulDescCreate(&plan->op, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS) &&
+                  (hipblasLtMatmulDescSetAttribute(plan->op, HIPBLASLT_MATMUL_DESC_TRANSA,
+                                                   &trans_a, sizeof(trans_a)) == HIPBLAS_STATUS_SUCCESS) &&
+                  (hipblasLtMatmulDescSetAttribute(plan->op, HIPBLASLT_MATMUL_DESC_TRANSB,
+                                                   &trans_b, sizeof(trans_b)) == HIPBLAS_STATUS_SUCCESS) &&
+                  (hipblasLtMatrixLayoutCreate(&plan->a, HIP_R_16BF, K, M, K) == HIPBLAS_STATUS_SUCCESS) &&
+                  (hipblasLtMatrixLayoutCreate(&plan->b, HIP_R_16BF, K, N, K) == HIPBLAS_STATUS_SUCCESS) &&
+                  (hipblasLtMatrixLayoutCreate(&plan->c, HIP_R_32F, M, N, M) == HIPBLAS_STATUS_SUCCESS) &&
+                  (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) &&
+                  (hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                         &max_ws, sizeof(max_ws)) == HIPBLAS_STATUS_SUCCESS) &&
+                  (hipblasLtMatmulAlgoGetHeuristic(blaslt_, plan->op, plan->a, plan->b, plan->c, plan->c,
+                                                   pref, kMaxCand, cands, &count) == HIPBLAS_STATUS_SUCCESS) &&
+                  (count > 0);
+        cleanup_pref();
+
+        if (!ok) {
+            (void)hipGetLastError();
+            auto* raw = plan.get();
+            lt_plans_.emplace(key, std::move(plan));
+            return raw->valid ? raw : nullptr;
+        }
+
+        const float alpha = 1.0f, beta = 0.0f;
+        void* ws = scratch_arena_ + plan_.scratch.rocblas_ws_off;
+        int best_idx = -1;
+
+        if (allow_timing && a_sample && b_sample && c_sample) {
+            hipEvent_t ev0 = nullptr, ev1 = nullptr;
+            const bool have_ev = (hipEventCreate(&ev0) == hipSuccess) &&
+                                 (hipEventCreate(&ev1) == hipSuccess);
+            if (!have_ev) {
+                (void)hipGetLastError();
+            }
+            float best_ms = std::numeric_limits<float>::infinity();
+            for (int i = 0; i < count; ++i) {
+                if (cands[i].state != HIPBLAS_STATUS_SUCCESS || cands[i].workspaceSize > max_ws) continue;
+                auto run_once = [&]() {
+                    return hipblasLtMatmul(blaslt_, plan->op, &alpha,
+                                           a_sample, plan->a, b_sample, plan->b,
+                                           &beta, c_sample, plan->c, c_sample, plan->c,
+                                           &cands[i].algo, ws, max_ws, stream);
+                };
+                if (run_once() != HIPBLAS_STATUS_SUCCESS) {
+                    (void)hipGetLastError();
+                    continue;
+                }
+                if (!have_ev) {
+                    best_idx = i;
+                    break;
+                }
+                if (hipEventRecord(ev0, stream) != hipSuccess) {
+                    (void)hipGetLastError();
+                    continue;
+                }
+                if (run_once() != HIPBLAS_STATUS_SUCCESS || run_once() != HIPBLAS_STATUS_SUCCESS) {
+                    (void)hipStreamSynchronize(stream);
+                    (void)hipGetLastError();
+                    continue;
+                }
+                if (hipEventRecord(ev1, stream) != hipSuccess ||
+                    hipEventSynchronize(ev1) != hipSuccess) {
+                    (void)hipGetLastError();
+                    continue;
+                }
+                float ms = 0.0f;
+                if (hipEventElapsedTime(&ms, ev0, ev1) == hipSuccess) {
+                    if (ms < best_ms) {
+                        best_ms = ms;
+                        best_idx = i;
+                    }
+                } else {
+                    (void)hipGetLastError();
+                }
+            }
+            if (ev0) (void)hipEventDestroy(ev0);
+            if (ev1) (void)hipEventDestroy(ev1);
+        } else {
+            // Reuse the closest-N pre-tuned algorithm for matching (M, K) without syncing or timing.
+            std::vector<std::pair<int, const LtPlan*>> matching;
+            for (const auto& [k2, p2] : lt_plans_) {
+                if (p2->valid && std::get<0>(k2) == M && std::get<2>(k2) == K) {
+                    matching.emplace_back(std::abs(std::get<1>(k2) - N), p2.get());
+                }
+            }
+            std::sort(matching.begin(), matching.end(),
+                      [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+            for (const auto& [dist, p2] : matching) {
+                (void)dist;
+                auto probe = p2->algo;
+                size_t req = 0;
+                if (hipblaslt_ext::matmulIsAlgoSupported(
+                        blaslt_, plan->op, &alpha, plan->a, plan->b,
+                        &beta, plan->c, plan->c, probe, req) == HIPBLAS_STATUS_SUCCESS &&
+                    req <= max_ws) {
+                    plan->algo = probe;
+                    plan->workspace = req;
+                    plan->valid = true;
+                    auto* raw = plan.get();
+                    lt_plans_.emplace(key, std::move(plan));
+                    return raw;
+                }
+                (void)hipGetLastError();
+            }
+            for (int i = 0; i < count; ++i) {
+                if (cands[i].state == HIPBLAS_STATUS_SUCCESS && cands[i].workspaceSize <= max_ws) {
+                    best_idx = i;
+                    break;
+                }
+            }
+        }
+
+        if (best_idx >= 0) {
+            plan->algo = cands[best_idx].algo;
+            plan->workspace = cands[best_idx].workspaceSize;
+            plan->valid = true;
+        }
+        auto* raw = plan.get();
+        lt_plans_.emplace(key, std::move(plan));
+        return raw->valid ? raw : nullptr;
+    }
+
+    void pretune_bf16_shapes() {
+        if (!blaslt_ || plan_.layers.empty()) return;
+        const auto& lp = plan_.layers[0];
+        const auto& cfg = plan_.cfg;
+        const auto& sc = plan_.scratch;
+        const int H = static_cast<int>(cfg.hidden_size);
+        const int I = static_cast<int>(cfg.intermediate_size);
+        const int C_qkv = static_cast<int>(sc.qkv_chunk_size);
+        const int C_mlp = static_cast<int>(sc.mlp_chunk_size);
+        const int S_max = static_cast<int>(sc.max_patches);
+        const int N_soft_max = static_cast<int>(plan_.inspection.max_soft_tokens);
+        const int D_proj = static_cast<int>(cfg.projection_dim);
+
+        hip_check(hipMemset(scratch_arena_ + sc.union_base, 0,
+                            sc.total_bytes - sc.union_base), "hipMemset pretune");
+
+        if (lp.can_fuse_qkv) {
+            (void)get_or_tune_lt_plan(
+                3 * H, C_qkv, H,
+                weight_ptr<uint16_t>(lp.attn_q),
+                scratch_ptr<uint16_t>(sc.qkv_h_chunk_off),
+                scratch_ptr<float>(sc.qkv_tmp_chunk_off),
+                nullptr, true);
+        } else {
+            const WeightSlot* bf_qkv =
+                (lp.attn_q.dtype == kGgmlBF16) ? &lp.attn_q :
+                (lp.attn_k.dtype == kGgmlBF16) ? &lp.attn_k :
+                (lp.attn_v.dtype == kGgmlBF16) ? &lp.attn_v : nullptr;
+            if (bf_qkv) {
+                const size_t unfused_tmp_off =
+                    sc.union_base + align_up(mul_checked(mul_checked(sc.qkv_chunk_size, cfg.hidden_size), sizeof(float)));
+                (void)get_or_tune_lt_plan(
+                    H, C_qkv, H,
+                    weight_ptr<uint16_t>(*bf_qkv),
+                    scratch_ptr<uint16_t>(sc.qkv_h_chunk_off),
+                    scratch_ptr<float>(unfused_tmp_off),
+                    nullptr, true);
+            }
+        }
+        if (lp.attn_out.dtype == kGgmlBF16) {
+            // Phase 1c runs full-S attn_out into [qkv_base .. phase1_end) (size >= 3*S_max*H*2 >= S_max*H*4).
+            (void)get_or_tune_lt_plan(
+                H, S_max, H,
+                weight_ptr<uint16_t>(lp.attn_out),
+                scratch_ptr<uint16_t>(sc.attn_ctx_bf16_off),
+                scratch_ptr<float>(sc.out_h_chunk_off),
+                nullptr, true);
+        }
+        if (lp.can_fuse_gate_up) {
+            (void)get_or_tune_lt_plan(
+                2 * I, C_mlp, H,
+                weight_ptr<uint16_t>(lp.ffn_gate),
+                scratch_ptr<uint16_t>(sc.mlp_norm_off),
+                scratch_ptr<float>(sc.mlp_gate_fp32_off),
+                nullptr, true);
+        } else {
+            const WeightSlot* bf_gu =
+                (lp.ffn_gate.dtype == kGgmlBF16) ? &lp.ffn_gate :
+                (lp.ffn_up.dtype == kGgmlBF16) ? &lp.ffn_up : nullptr;
+            if (bf_gu) {
+                (void)get_or_tune_lt_plan(
+                    I, C_mlp, H,
+                    weight_ptr<uint16_t>(*bf_gu),
+                    scratch_ptr<uint16_t>(sc.mlp_norm_off),
+                    scratch_ptr<float>(sc.mlp_gate_fp32_off),
+                    nullptr, true);
+            }
+        }
+        if (lp.ffn_down.dtype == kGgmlBF16) {
+            (void)get_or_tune_lt_plan(
+                H, C_mlp, I,
+                weight_ptr<uint16_t>(lp.ffn_down),
+                scratch_ptr<uint16_t>(sc.mlp_mid_bf16_off),
+                scratch_ptr<float>(sc.mlp_norm_off),
+                nullptr, true);
+        }
+        if (plan_.mm_proj.dtype == kGgmlBF16) {
+            (void)get_or_tune_lt_plan(
+                D_proj, N_soft_max, H,
+                weight_ptr<uint16_t>(plan_.mm_proj),
+                scratch_ptr<uint16_t>(sc.pooled_bf16_off),
+                scratch_ptr<float>(sc.proj_out_fp32_off),
+                nullptr, true);
+        }
+        hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize pretune");
     }
 
     template <typename T>
@@ -658,6 +988,47 @@ struct VisionEncoder::Impl {
         }
     }
 
+    // Executes row-major Y_fp32[N, M] = X_bf16[N, K] @ W_bf16[M, K]^T via tuned hipBLASLt (or rocBLAS fallback).
+    void run_bf16_gemm(const uint16_t* w_bf16,
+                       const uint16_t* x_bf16,
+                       float* y_fp32,
+                       uint32_t M,
+                       uint32_t N,
+                       uint32_t K,
+                       bool allow_timing,
+                       hipStream_t stream) {
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        // Runtime GEMMs strictly reuse constructor pre-tuned algorithms without live timing or sync.
+        (void)allow_timing;
+        LtPlan* lt = get_or_tune_lt_plan(static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                                         nullptr, nullptr, nullptr, stream, /*allow_timing=*/false);
+        if (lt) {
+            void* ws = scratch_arena_ + plan_.scratch.rocblas_ws_off;
+            const hipblasStatus_t st = hipblasLtMatmul(
+                blaslt_, lt->op, &alpha,
+                w_bf16, lt->a, x_bf16, lt->b,
+                &beta, y_fp32, lt->c, y_fp32, lt->c,
+                &lt->algo, ws, kRocblasWsBytes, stream);
+            if (st != HIPBLAS_STATUS_SUCCESS) {
+                fail("hipblasLtMatmul(BF16) failed with status=" + std::to_string(static_cast<int>(st)));
+            }
+        } else {
+            blas_check(rocblas_gemm_ex(
+                blas_,
+                rocblas_operation_transpose, rocblas_operation_none,
+                static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                &alpha,
+                w_bf16, rocblas_datatype_bf16_r, static_cast<int>(K),
+                x_bf16, rocblas_datatype_bf16_r, static_cast<int>(K),
+                &beta,
+                y_fp32, rocblas_datatype_f32_r, static_cast<int>(M),
+                y_fp32, rocblas_datatype_f32_r, static_cast<int>(M),
+                rocblas_datatype_f32_r,
+                rocblas_gemm_algo_standard, 0, 0), "rocblas_gemm_ex(BF16)");
+        }
+    }
+
     // Executes row-major Y_fp32[N, M] = X[N, K] @ W[M, K]^T (+ optional bias).
     // Supports native BF16 (via BF16->FP32 WMMA), F32 (via SGEMM), and tiled dequant for F16/Q8_0.
     // x_is_bf16 specifies whether x_ptr points to BF16 (uint16_t) or FP32 (float).
@@ -670,6 +1041,7 @@ struct VisionEncoder::Impl {
                     float* y_fp32,
                     uint32_t N,
                     uint16_t* bf16_conv_buf,
+                    bool allow_timing,
                     hipStream_t stream) {
         const uint32_t M = w.rows;
         const uint32_t K = w.cols;
@@ -686,18 +1058,7 @@ struct VisionEncoder::Impl {
                                               size_t(N) * K, stream);
                 x_bf16 = bf16_conv_buf;
             }
-            blas_check(rocblas_gemm_ex(
-                blas_,
-                rocblas_operation_transpose, rocblas_operation_none,
-                static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
-                &alpha,
-                weight_ptr<uint16_t>(w), rocblas_datatype_bf16_r, static_cast<int>(K),
-                x_bf16, rocblas_datatype_bf16_r, static_cast<int>(K),
-                &beta,
-                y_fp32, rocblas_datatype_f32_r, static_cast<int>(M),
-                y_fp32, rocblas_datatype_f32_r, static_cast<int>(M),
-                rocblas_datatype_f32_r,
-                rocblas_gemm_algo_standard, 0, 0), "rocblas_gemm_ex(BF16)");
+            run_bf16_gemm(weight_ptr<uint16_t>(w), x_bf16, y_fp32, M, N, K, allow_timing, stream);
         } else if (w.dtype == kGgmlF32) {
             if (x_is_bf16) fail("internal error: F32 linear requires FP32 input");
             blas_check(rocblas_sgemm(
@@ -774,6 +1135,9 @@ struct VisionEncoder::Impl {
             fail("pos_x and pos_y must either both be provided or both be null");
         }
 
+        // All canonical BF16 GEMM shapes are pre-tuned in the constructor; never time or sync
+        // inside encode_image() (neither for out_is_device=true nor out_is_device=false).
+        constexpr bool allow_timing = false;
         const uint32_t S = input.patch_count;
         const int32_t* h_px = input.pos_x;
         const int32_t* h_py = input.pos_y;
@@ -810,13 +1174,22 @@ struct VisionEncoder::Impl {
         const uint32_t H = cfg.hidden_size;
         const uint32_t I = cfg.intermediate_size;
         const uint32_t P = 3u * cfg.patch_size * cfg.patch_size;
-        const uint32_t C = sc.chunk_size;
+        const uint32_t C_qkv = sc.qkv_chunk_size;
+        const uint32_t C_mlp = sc.mlp_chunk_size;
 
         float* x_fp32 = scratch_ptr<float>(sc.x_fp32_off);
         int32_t* d_pos_x = scratch_ptr<int32_t>(sc.pos_x_off);
         int32_t* d_pos_y = scratch_ptr<int32_t>(sc.pos_y_off);
 
         // Phase 0: Upload patches & 2D coordinates, patch projection, add 2D positional embeddings.
+        size_t ev_idx = 0;
+        auto mark_ev = [&]() {
+            if (profile_enabled_) {
+                hip_check(hipEventRecord(prof_events_[ev_idx++], stream), "hipEventRecord profile");
+            }
+        };
+        mark_ev(); // 0: start
+
         float* patch_in = scratch_ptr<float>(sc.patch_in_fp32_off);
         hip_check(hipMemcpyAsync(patch_in, input.patches, size_t(S) * P * sizeof(float),
                                  hipMemcpyHostToDevice, stream), "hipMemcpyAsync patches");
@@ -864,13 +1237,14 @@ struct VisionEncoder::Impl {
             }
         } else {
             run_linear(plan_.patch_embd, plan_.patch_embd_bias, patch_in, false, x_fp32, S,
-                       nullptr, stream);
+                       nullptr, allow_timing, stream);
         }
 
         const float* tbl_x = weight_ptr<float>(plan_.pos_embd);
         const float* tbl_y = tbl_x + size_t(cfg.position_embedding_size) * H;
         vision_gpu::add_pos_embed_2d(x_fp32, tbl_x, tbl_y, d_pos_x, d_pos_y,
                                      S, H, cfg.position_embedding_size, stream);
+        mark_ev(); // 1: after Phase 0
 
         // Phase 1 & 2: 27 ViT Transformer layers
         uint16_t* q_bf16 = scratch_ptr<uint16_t>(sc.q_bf16_off);
@@ -879,12 +1253,15 @@ struct VisionEncoder::Impl {
         uint16_t* attn_ctx_bf16 = scratch_ptr<uint16_t>(sc.attn_ctx_bf16_off);
         void* qkv_h_chunk = scratch_ptr<void>(sc.qkv_h_chunk_off);
         float* qkv_tmp_chunk = scratch_ptr<float>(sc.qkv_tmp_chunk_off);
+        float* qkv_unfused_tmp_chunk = scratch_ptr<float>(
+            sc.union_base + align_up(mul_checked(mul_checked(C_qkv, H), sizeof(float))));
         float* out_h_chunk = scratch_ptr<float>(sc.out_h_chunk_off);
         float* out_tmp_chunk = scratch_ptr<float>(sc.out_tmp_chunk_off);
 
         void* mlp_norm = scratch_ptr<void>(sc.mlp_norm_off);
         float* mlp_gate_fp32 = scratch_ptr<float>(sc.mlp_gate_fp32_off);
         float* mlp_up_fp32 = scratch_ptr<float>(sc.mlp_up_fp32_off);
+        uint16_t* mlp_mid_bf16 = scratch_ptr<uint16_t>(sc.mlp_mid_bf16_off);
 
         for (uint32_t l = 0; l < cfg.num_layers; ++l) {
             const auto& lp = plan_.layers[l];
@@ -896,119 +1273,157 @@ struct VisionEncoder::Impl {
             const float* w_ffn_post = weight_ptr<float>(lp.ffn_post_norm);
 
             // --- Phase 1a: Chunked Pre-Attn RMSNorm + Q/K/V projections + QK-Norm/2D-RoPE + V-Norm ---
-            const bool q_bf = (lp.attn_q.dtype == kGgmlBF16);
-            const bool k_bf = (lp.attn_k.dtype == kGgmlBF16);
-            const bool v_bf = (lp.attn_v.dtype == kGgmlBF16);
-            const bool qkv_same = (q_bf == k_bf) && (k_bf == v_bf);
-            for (uint32_t s0 = 0; s0 < S; s0 += C) {
-                const uint32_t len = std::min<uint32_t>(C, S - s0);
-                const float* x_chunk = x_fp32 + size_t(s0) * H;
-                auto prep_ln1 = [&](bool want_bf16) {
-                    if (want_bf16) {
-                        vision_gpu::rms_norm_fp32_to_bf16(
-                            x_chunk, w_ln1, static_cast<uint16_t*>(qkv_h_chunk),
-                            len, H, cfg.norm_eps, stream);
-                    } else {
-                        vision_gpu::rms_norm_fp32(
-                            x_chunk, w_ln1, static_cast<float*>(qkv_h_chunk),
-                            len, H, cfg.norm_eps, stream);
-                    }
-                };
+            if (lp.can_fuse_qkv) {
+                const uint16_t* w_qkv = weight_ptr<uint16_t>(lp.attn_q);
+                for (uint32_t s0 = 0; s0 < S; s0 += C_qkv) {
+                    const uint32_t len = std::min<uint32_t>(C_qkv, S - s0);
+                    const float* x_chunk = x_fp32 + size_t(s0) * H;
+                    uint16_t* h_bf16 = static_cast<uint16_t*>(qkv_h_chunk);
+                    vision_gpu::rms_norm_fp32_to_bf16(x_chunk, w_ln1, h_bf16, len, H, cfg.norm_eps, stream);
+                    run_bf16_gemm(w_qkv, h_bf16, qkv_tmp_chunk, 3u * H, len, H, allow_timing, stream);
+                    vision_gpu::qkv_norm_rope2d_to_bf16(
+                        qkv_tmp_chunk, w_qn, w_kn, d_pos_x + s0, d_pos_y + s0,
+                        q_bf16 + size_t(s0) * H, k_bf16 + size_t(s0) * H, v_bf16 + size_t(s0) * H,
+                        len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, cfg.rope_theta, stream);
+                }
+            } else {
+                const bool q_bf = (lp.attn_q.dtype == kGgmlBF16);
+                const bool k_bf = (lp.attn_k.dtype == kGgmlBF16);
+                const bool v_bf = (lp.attn_v.dtype == kGgmlBF16);
+                const bool qkv_same = (q_bf == k_bf) && (k_bf == v_bf);
+                for (uint32_t s0 = 0; s0 < S; s0 += C_qkv) {
+                    const uint32_t len = std::min<uint32_t>(C_qkv, S - s0);
+                    const float* x_chunk = x_fp32 + size_t(s0) * H;
+                    auto prep_ln1 = [&](bool want_bf16) {
+                        if (want_bf16) {
+                            vision_gpu::rms_norm_fp32_to_bf16(
+                                x_chunk, w_ln1, static_cast<uint16_t*>(qkv_h_chunk),
+                                len, H, cfg.norm_eps, stream);
+                        } else {
+                            vision_gpu::rms_norm_fp32(
+                                x_chunk, w_ln1, static_cast<float*>(qkv_h_chunk),
+                                len, H, cfg.norm_eps, stream);
+                        }
+                    };
 
-                if (qkv_same) prep_ln1(q_bf);
+                    if (qkv_same) prep_ln1(q_bf);
 
-                if (!qkv_same) prep_ln1(q_bf);
-                run_linear(lp.attn_q, lp.attn_q_b, qkv_h_chunk, q_bf, qkv_tmp_chunk, len,
-                           nullptr, stream);
-                vision_gpu::qk_norm_rope2d_to_bf16(
-                    qkv_tmp_chunk, w_qn, d_pos_x + s0, d_pos_y + s0, q_bf16 + size_t(s0) * H,
-                    len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, cfg.rope_theta, stream);
+                    if (!qkv_same) prep_ln1(q_bf);
+                    run_linear(lp.attn_q, lp.attn_q_b, qkv_h_chunk, q_bf, qkv_unfused_tmp_chunk, len,
+                               nullptr, allow_timing, stream);
+                    vision_gpu::qk_norm_rope2d_to_bf16(
+                        qkv_unfused_tmp_chunk, w_qn, d_pos_x + s0, d_pos_y + s0, q_bf16 + size_t(s0) * H,
+                        len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, cfg.rope_theta, stream);
 
-                if (!qkv_same) prep_ln1(k_bf);
-                run_linear(lp.attn_k, lp.attn_k_b, qkv_h_chunk, k_bf, qkv_tmp_chunk, len,
-                           nullptr, stream);
-                vision_gpu::qk_norm_rope2d_to_bf16(
-                    qkv_tmp_chunk, w_kn, d_pos_x + s0, d_pos_y + s0, k_bf16 + size_t(s0) * H,
-                    len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, cfg.rope_theta, stream);
+                    if (!qkv_same) prep_ln1(k_bf);
+                    run_linear(lp.attn_k, lp.attn_k_b, qkv_h_chunk, k_bf, qkv_unfused_tmp_chunk, len,
+                               nullptr, allow_timing, stream);
+                    vision_gpu::qk_norm_rope2d_to_bf16(
+                        qkv_unfused_tmp_chunk, w_kn, d_pos_x + s0, d_pos_y + s0, k_bf16 + size_t(s0) * H,
+                        len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, cfg.rope_theta, stream);
 
-                if (!qkv_same) prep_ln1(v_bf);
-                run_linear(lp.attn_v, lp.attn_v_b, qkv_h_chunk, v_bf, qkv_tmp_chunk, len,
-                           nullptr, stream);
-                vision_gpu::v_norm_noscale_to_bf16(
-                    qkv_tmp_chunk, v_bf16 + size_t(s0) * H,
-                    len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, stream);
+                    if (!qkv_same) prep_ln1(v_bf);
+                    run_linear(lp.attn_v, lp.attn_v_b, qkv_h_chunk, v_bf, qkv_unfused_tmp_chunk, len,
+                               nullptr, allow_timing, stream);
+                    vision_gpu::v_norm_noscale_to_bf16(
+                        qkv_unfused_tmp_chunk, v_bf16 + size_t(s0) * H,
+                        len, cfg.num_heads, cfg.head_dim, cfg.norm_eps, stream);
+                }
             }
+            mark_ev(); // after Phase 1a
 
             // --- Phase 1b: Tiled Online Bidirectional Self-Attention (scale = 1.0f, O(S) VRAM) ---
             vision_gpu::vit_tiled_attention_bf16(
                 q_bf16, k_bf16, v_bf16, attn_ctx_bf16, nullptr,
                 S, cfg.num_heads, cfg.head_dim, 1.0f, stream);
+            mark_ev(); // after Phase 1b
 
-            // --- Phase 1c: Chunked Attention Output Projection + Post-RMSNorm + FP32 Residual ---
-            for (uint32_t s0 = 0; s0 < S; s0 += C) {
-                const uint32_t len = std::min<uint32_t>(C, S - s0);
-                const uint16_t* ctx_chunk = attn_ctx_bf16 + size_t(s0) * H;
-                if (lp.attn_out.dtype == kGgmlBF16) {
-                    run_linear(lp.attn_out, lp.attn_out_b, ctx_chunk, true, out_tmp_chunk, len,
-                               nullptr, stream);
-                } else {
+            // --- Phase 1c: Attention Output Projection + Post-RMSNorm + FP32 Residual ---
+            // For BF16 attn_out, [qkv_base .. phase1_end) holds 3*S*H*2 = 6*S*H free bytes (Q/K/V are dead),
+            // which strictly exceeds the full [S, H] FP32 output (4*S*H bytes) -> run full-S in one GEMM!
+            if (lp.attn_out.dtype == kGgmlBF16) {
+                float* out_full_fp32 = out_h_chunk; // starts at qkv_base, size >= 3 * S * H * 2 >= S * H * 4
+                run_linear(lp.attn_out, lp.attn_out_b, attn_ctx_bf16, true, out_full_fp32, S,
+                           nullptr, allow_timing, stream);
+                vision_gpu::post_rmsnorm_residual_add(
+                    out_full_fp32, w_attn_post, x_fp32, S, H, cfg.norm_eps, stream);
+            } else {
+                for (uint32_t s0 = 0; s0 < S; s0 += C_mlp) {
+                    const uint32_t len = std::min<uint32_t>(C_mlp, S - s0);
+                    const uint16_t* ctx_chunk = attn_ctx_bf16 + size_t(s0) * H;
                     vision_gpu::cast_bf16_to_fp32(ctx_chunk, out_h_chunk, size_t(len) * H, stream);
                     run_linear(lp.attn_out, lp.attn_out_b, out_h_chunk, false, out_tmp_chunk, len,
-                               nullptr, stream);
+                               nullptr, allow_timing, stream);
+                    vision_gpu::post_rmsnorm_residual_add(
+                        out_tmp_chunk, w_attn_post, x_fp32 + size_t(s0) * H,
+                        len, H, cfg.norm_eps, stream);
                 }
-                vision_gpu::post_rmsnorm_residual_add(
-                    out_tmp_chunk, w_attn_post, x_fp32 + size_t(s0) * H,
-                    len, H, cfg.norm_eps, stream);
             }
+            mark_ev(); // after Phase 1c
 
-            // --- Phase 2: Chunked Gated MLP (C <= 1024) + Post-RMSNorm + FP32 Residual ---
-            const bool gate_bf = (lp.ffn_gate.dtype == kGgmlBF16);
-            const bool up_bf = (lp.ffn_up.dtype == kGgmlBF16);
-            const bool gate_up_same = (gate_bf == up_bf);
-            for (uint32_t s0 = 0; s0 < S; s0 += C) {
-                const uint32_t len = std::min<uint32_t>(C, S - s0);
-                float* x_chunk = x_fp32 + size_t(s0) * H;
-                auto prep_ln2 = [&](bool want_bf16) {
-                    if (want_bf16) {
-                        vision_gpu::rms_norm_fp32_to_bf16(
-                            x_chunk, w_ln2, static_cast<uint16_t*>(mlp_norm),
-                            len, H, cfg.norm_eps, stream);
+            // --- Phase 2: Chunked Gated MLP (C_mlp <= 1024) + Post-RMSNorm + FP32 Residual ---
+            if (lp.can_fuse_gate_up && lp.ffn_down.dtype == kGgmlBF16) {
+                const uint16_t* w_gu = weight_ptr<uint16_t>(lp.ffn_gate);
+                for (uint32_t s0 = 0; s0 < S; s0 += C_mlp) {
+                    const uint32_t len = std::min<uint32_t>(C_mlp, S - s0);
+                    float* x_chunk = x_fp32 + size_t(s0) * H;
+                    uint16_t* norm_bf16 = static_cast<uint16_t*>(mlp_norm);
+                    vision_gpu::rms_norm_fp32_to_bf16(x_chunk, w_ln2, norm_bf16, len, H, cfg.norm_eps, stream);
+                    run_bf16_gemm(w_gu, norm_bf16, mlp_gate_fp32, 2u * I, len, H, allow_timing, stream);
+                    vision_gpu::geglu_interleaved_fp32_to_bf16(mlp_gate_fp32, mlp_mid_bf16, len, I, stream);
+                    float* down_fp32 = static_cast<float*>(mlp_norm);
+                    run_linear(lp.ffn_down, lp.ffn_down_b, mlp_mid_bf16, true, down_fp32, len,
+                               nullptr, allow_timing, stream);
+                    vision_gpu::post_rmsnorm_residual_add(
+                        down_fp32, w_ffn_post, x_chunk, len, H, cfg.norm_eps, stream);
+                }
+            } else {
+                const bool gate_bf = (lp.ffn_gate.dtype == kGgmlBF16);
+                const bool up_bf = (lp.ffn_up.dtype == kGgmlBF16);
+                const bool gate_up_same = (gate_bf == up_bf);
+                for (uint32_t s0 = 0; s0 < S; s0 += C_mlp) {
+                    const uint32_t len = std::min<uint32_t>(C_mlp, S - s0);
+                    float* x_chunk = x_fp32 + size_t(s0) * H;
+                    auto prep_ln2 = [&](bool want_bf16) {
+                        if (want_bf16) {
+                            vision_gpu::rms_norm_fp32_to_bf16(
+                                x_chunk, w_ln2, static_cast<uint16_t*>(mlp_norm),
+                                len, H, cfg.norm_eps, stream);
+                        } else {
+                            vision_gpu::rms_norm_fp32(
+                                x_chunk, w_ln2, static_cast<float*>(mlp_norm),
+                                len, H, cfg.norm_eps, stream);
+                        }
+                    };
+
+                    if (gate_up_same) prep_ln2(gate_bf);
+
+                    // Gate & Up projections -> full FP32 before gelu_pytorch_tanh * up
+                    if (!gate_up_same) prep_ln2(gate_bf);
+                    run_linear(lp.ffn_gate, lp.ffn_gate_b, mlp_norm, gate_bf, mlp_gate_fp32, len,
+                               nullptr, allow_timing, stream);
+                    if (!gate_up_same) prep_ln2(up_bf);
+                    run_linear(lp.ffn_up, lp.ffn_up_b, mlp_norm, up_bf, mlp_up_fp32, len,
+                               nullptr, allow_timing, stream);
+
+                    // Down projection: mlp_norm is dead; write FP32 down projection into mlp_norm (sized C * H * 4).
+                    float* down_fp32 = static_cast<float*>(mlp_norm);
+                    if (lp.ffn_down.dtype == kGgmlBF16) {
+                        // Fused FP32 GeGLU -> BF16 directly into disjoint mlp_mid_bf16 (eliminates extra cast pass).
+                        vision_gpu::geglu_fp32_to_bf16(mlp_gate_fp32, mlp_up_fp32, mlp_mid_bf16,
+                                                       size_t(len) * I, stream);
+                        run_linear(lp.ffn_down, lp.ffn_down_b, mlp_mid_bf16, true, down_fp32, len,
+                                   nullptr, allow_timing, stream);
                     } else {
-                        vision_gpu::rms_norm_fp32(
-                            x_chunk, w_ln2, static_cast<float*>(mlp_norm),
-                            len, H, cfg.norm_eps, stream);
+                        vision_gpu::geglu_inplace_fp32(mlp_gate_fp32, mlp_up_fp32, size_t(len) * I, stream);
+                        run_linear(lp.ffn_down, lp.ffn_down_b, mlp_gate_fp32, false, down_fp32, len,
+                                   nullptr, allow_timing, stream);
                     }
-                };
-
-                if (gate_up_same) prep_ln2(gate_bf);
-
-                // Gate & Up projections -> full FP32 before gelu_pytorch_tanh * up
-                if (!gate_up_same) prep_ln2(gate_bf);
-                run_linear(lp.ffn_gate, lp.ffn_gate_b, mlp_norm, gate_bf, mlp_gate_fp32, len,
-                           nullptr, stream);
-                if (!gate_up_same) prep_ln2(up_bf);
-                run_linear(lp.ffn_up, lp.ffn_up_b, mlp_norm, up_bf, mlp_up_fp32, len,
-                           nullptr, stream);
-
-                // In-place FP32 GeGLU: mlp_gate_fp32 = gelu_pytorch_tanh(gate) * up
-                vision_gpu::geglu_inplace_fp32(mlp_gate_fp32, mlp_up_fp32, size_t(len) * I, stream);
-
-                // Down projection: mlp_up_fp32 & mlp_norm are now dead.
-                // Write FP32 down projection into mlp_norm (sized C * H * 4).
-                float* down_fp32 = static_cast<float*>(mlp_norm);
-                if (lp.ffn_down.dtype == kGgmlBF16) {
-                    // Cast mlp_gate_fp32 -> BF16 into dead mlp_up_fp32 (100% disjoint).
-                    uint16_t* mid_bf16 = reinterpret_cast<uint16_t*>(mlp_up_fp32);
-                    vision_gpu::cast_fp32_to_bf16(mlp_gate_fp32, mid_bf16, size_t(len) * I, stream);
-                    run_linear(lp.ffn_down, lp.ffn_down_b, mid_bf16, true, down_fp32, len,
-                               nullptr, stream);
-                } else {
-                    run_linear(lp.ffn_down, lp.ffn_down_b, mlp_gate_fp32, false, down_fp32, len,
-                               nullptr, stream);
+                    vision_gpu::post_rmsnorm_residual_add(
+                        down_fp32, w_ffn_post, x_chunk, len, H, cfg.norm_eps, stream);
                 }
-                vision_gpu::post_rmsnorm_residual_add(
-                    down_fp32, w_ffn_post, x_chunk, len, H, cfg.norm_eps, stream);
             }
+            mark_ev(); // after Phase 2
         }
 
         // Phase 3: 3x3 Spatial Pooling -> * sqrt(H) -> optional (h - std_bias) * std_scale
@@ -1032,20 +1447,56 @@ struct VisionEncoder::Impl {
             vision_gpu::rms_norm_fp32_to_bf16(
                 pooled_fp32, nullptr, pooled_bf16, n_soft, H, cfg.norm_eps, stream);
             run_linear(plan_.mm_proj, plan_.mm_proj_bias, pooled_bf16, true, proj_dst, n_soft,
-                       nullptr, stream);
+                       nullptr, allow_timing, stream);
         } else {
             vision_gpu::rms_norm_fp32(
                 pooled_fp32, nullptr, pooled_fp32, n_soft, H, cfg.norm_eps, stream);
             run_linear(plan_.mm_proj, plan_.mm_proj_bias, pooled_fp32, false, proj_dst, n_soft,
-                       nullptr, stream);
+                       nullptr, allow_timing, stream);
         }
+        mark_ev(); // after Phase 3
 
         if (!out_is_device) {
             hip_check(hipMemcpyAsync(out_embeddings, proj_dst,
                                      size_t(n_soft) * cfg.projection_dim * sizeof(float),
                                      hipMemcpyDeviceToHost, stream),
                       "hipMemcpyAsync vision output");
+            mark_ev(); // after D2H
             hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize vision output");
+        } else if (profile_enabled_) {
+            mark_ev(); // dummy D2H
+            hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize vision profile");
+        }
+
+        if (profile_enabled_) {
+            auto dt = [&](size_t a, size_t b) {
+                float ms = 0.0f;
+                hip_check(hipEventElapsedTime(&ms, prof_events_[a], prof_events_[b]), "hipEventElapsedTime");
+                return double(ms);
+            };
+            const double p0 = dt(0, 1);
+            double p1a = 0.0, p1b = 0.0, p1c = 0.0, p2 = 0.0;
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const size_t base = 1 + size_t(l) * 4;
+                p1a += dt(base, base + 1);
+                p1b += dt(base + 1, base + 2);
+                p1c += dt(base + 2, base + 3);
+                p2 += dt(base + 3, base + 4);
+            }
+            const size_t p3_start = 1 + size_t(cfg.num_layers) * 4;
+            const double p3 = dt(p3_start, p3_start + 1);
+            const double d2h = dt(p3_start + 1, p3_start + 2);
+            const double total = dt(0, p3_start + 2);
+            std::cerr << "[vision-profile] S=" << S << " N_soft=" << n_soft
+                      << std::fixed << std::setprecision(3)
+                      << " total=" << total << "ms"
+                      << " p0=" << p0 << "ms"
+                      << " p1a_qkv=" << p1a << "ms"
+                      << " p1b_attn=" << p1b << "ms"
+                      << " p1c_out=" << p1c << "ms"
+                      << " p2_mlp=" << p2 << "ms"
+                      << " p3_proj=" << p3 << "ms"
+                      << " d2h=" << d2h << "ms\n";
         }
         return n_soft;
     }
@@ -1092,6 +1543,14 @@ std::vector<float> VisionEncoder::encode_image_host(const PatchInput& input, hip
     std::vector<float> out(size_t(n_soft) * cfg.projection_dim);
     (void)impl_->encode_image(input, stream, out.data(), false);
     return out;
+}
+
+const float* VisionEncoder::encode_image_device(const PatchInput& input,
+                                                hipStream_t stream,
+                                                uint32_t& out_soft_tokens) {
+    float* dst = impl_->scratch_ptr<float>(impl_->plan_.scratch.proj_out_fp32_off);
+    out_soft_tokens = impl_->encode_image(input, stream, dst, /*out_is_device=*/true);
+    return dst;
 }
 
 uint64_t VisionEncoder::encode_alloc_count() const noexcept {

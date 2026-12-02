@@ -54,6 +54,7 @@ public:
     void enqueue_quant(const float* q, const void* k, const void* v,
                        KvFormat k_fmt, KvFormat v_fmt, float* out,
                        const PrefillAttention& a, const int32_t* page_table = nullptr);
+    bool local_wmma_ready() const noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

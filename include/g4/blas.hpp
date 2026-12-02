@@ -56,6 +56,11 @@ public:
     // x[1024,K] and y[1024,M] use the same layout and lifetime as enqueue_half.
     bool try_enqueue_half_1024(const void* w,const float* x,float* y,size_t M,size_t K,
                                uint32_t* device_status,hipStream_t stream = nullptr);
+    // Generalized single-dequant batched half projection for N in [128, 1280]:
+    // runs single-shot when inputs+weights fit in workspace, otherwise shares one
+    // weight dequant across <=512-token sub-batches. False queues no work.
+    bool try_enqueue_half_batch(const void* w,const float* x,float* y,size_t N,size_t M,size_t K,
+                                uint32_t* device_status,hipStream_t stream = nullptr);
     // The two outputs occupy one device arena at y and y+output_stride.
     // Both are ready on stream when the queued group completes. A false
     // result queues no work. Shared input and matrices use enqueue_half's

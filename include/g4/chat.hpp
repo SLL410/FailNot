@@ -110,15 +110,16 @@ uint32_t safe_multimodal_prefix_match(std::span<const uint32_t> cached_tokens,
 
 // Computes the longest partial reusable prefix length (< new_tokens.size()) between a cached
 // prompt and an incoming prompt that preserves IDENTICAL cold Model::prefill_multimodal()
-// chunk shapes (exact image soft_end boundaries and full nonfinal prefill chunk blocks inside
-// inter-image/trailing text segments) while enforcing 128-bit image content hashes.
+// chunk shapes (exact coalesced direct/staged chunk boundaries and full nonfinal prefill
+// blocks) while enforcing 128-bit image content hashes.
 uint32_t safe_multimodal_chunk_aligned_prefix(std::span<const uint32_t> cached_tokens,
                                               uint32_t cached_prompt_size,
                                               std::span<const CachedImageSpan> cached_images,
                                               std::span<const uint32_t> new_tokens,
                                               std::span<const CachedImageSpan> new_images,
                                               uint32_t prefill_chunk,
-                                              bool has_second_lane) noexcept;
+                                              bool has_second_lane,
+                                              uint32_t staging_cap = 0) noexcept;
 
 // Parses OpenAI-style JSON "tools" array into ToolDefinition vector.
 std::vector<ToolDefinition> parse_openai_tools(const JsonValue& tools_json);

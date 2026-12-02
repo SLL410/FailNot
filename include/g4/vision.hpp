@@ -105,6 +105,15 @@ public:
     // Convenience overload returning host FP32 embeddings [N_soft * projection_dim].
     std::vector<float> encode_image_host(const PatchInput& input, hipStream_t stream = nullptr);
 
+    // Zero-copy device output helper: encodes one patchified image asynchronously into the
+    // encoder's pre-allocated static scratch buffer (proj_out_fp32_off, +0 B extra VRAM) with
+    // ZERO D2H copy and ZERO host synchronization. Sets out_soft_tokens = N_soft and returns a
+    // device pointer to [N_soft, projection_dim] FP32 embeddings valid on stream until the next
+    // encode_image*() call or VisionEncoder destruction.
+    const float* encode_image_device(const PatchInput& input,
+                                     hipStream_t stream,
+                                     uint32_t& out_soft_tokens);
+
     // Diagnostic counter of device allocations performed inside encode_image() (always 0).
     uint64_t encode_alloc_count() const noexcept;
 
@@ -165,6 +174,22 @@ void qk_norm_rope2d_to_bf16(const float* src,
                             float rope_theta,
                             hipStream_t stream);
 
+// Fused interleaved QKV per-head Q/K RMSNorm + 2D Axial NeoX RoPE + V scale-free RMSNorm -> RNE BF16.
+// Reads contiguous row-major qkv [num_patches, 3 * num_heads * head_dim] and writes disjoint dst_q/k/v.
+void qkv_norm_rope2d_to_bf16(const float* qkv,
+                             const float* q_norm_w,
+                             const float* k_norm_w,
+                             const int32_t* pos_x,
+                             const int32_t* pos_y,
+                             uint16_t* dst_q,
+                             uint16_t* dst_k,
+                             uint16_t* dst_v,
+                             uint32_t num_patches,
+                             uint32_t num_heads,
+                             uint32_t head_dim,
+                             float eps,
+                             float rope_theta,
+                             hipStream_t stream);
 // Per-head scale-free RMSNorm (with_scale=False) for V -> RNE BF16.
 void v_norm_noscale_to_bf16(const float* src,
                             uint16_t* dst,
@@ -175,7 +200,8 @@ void v_norm_noscale_to_bf16(const float* src,
                             hipStream_t stream);
 
 // Tiled online bidirectional ViT self-attention (O(S) VRAM, zero [H, S, S] materialization).
-// Reads BF16 Q/K/V [S, H, D], accumulates exact FP32 online softmax + V, writes out_bf16 and/or out_fp32.
+// Reads BF16 Q/K/V [S, H, D], accumulates FP32 online softmax + V (using RDNA3 BF16 WMMA on
+// gfx1100 for head_dim=72), writes out_bf16 and/or out_fp32.
 void vit_tiled_attention_bf16(const uint16_t* q,
                               const uint16_t* k,
                               const uint16_t* v,
@@ -186,6 +212,22 @@ void vit_tiled_attention_bf16(const uint16_t* q,
                               uint32_t head_dim,
                               float scale,
                               hipStream_t stream);
+
+// Exact scalar FP32 reference oracle for tiled online bidirectional ViT self-attention.
+void vit_tiled_attention_bf16_scalar(const uint16_t* q,
+                                     const uint16_t* k,
+                                     const uint16_t* v,
+                                     uint16_t* out_bf16,
+                                     float* out_fp32,
+                                     uint32_t num_patches,
+                                     uint32_t num_heads,
+                                     uint32_t head_dim,
+                                     float scale,
+                                     hipStream_t stream);
+
+// Test/validation hook: when true, vit_tiled_attention_bf16 dispatches the exact scalar FP32 path.
+void set_force_scalar_attention(bool force) noexcept;
+bool get_force_scalar_attention() noexcept;
 
 // Fused post-RMSNorm + FP32 residual addition: residual += rmsnorm(x_proj, norm_w, eps).
 void post_rmsnorm_residual_add(const float* x_proj,
@@ -198,6 +240,21 @@ void post_rmsnorm_residual_add(const float* x_proj,
 
 // In-place FP32 GeGLU: gate[i] = gelu_pytorch_tanh(gate[i]) * up[i].
 void geglu_inplace_fp32(float* gate, const float* up, size_t n, hipStream_t stream);
+
+// Fused FP32 GeGLU -> RNE BF16: out_bf16[i] = bf16(gelu_pytorch_tanh(gate[i]) * up[i]).
+void geglu_fp32_to_bf16(const float* gate,
+                        const float* up,
+                        uint16_t* out_bf16,
+                        size_t n,
+                        hipStream_t stream);
+
+// Fused interleaved Gate+Up FP32 GeGLU -> RNE BF16:
+// Reads gate_up [rows, 2 * intermediate_size] (gate [0..I), up [I..2I)) and writes out_bf16 [rows, I].
+void geglu_interleaved_fp32_to_bf16(const float* gate_up,
+                                    uint16_t* out_bf16,
+                                    uint32_t rows,
+                                    uint32_t intermediate_size,
+                                    hipStream_t stream);
 
 // Non-overlapping k x k spatial average pooling + sqrt(hidden_size) scaling +
 // optional (val - std_bias) * std_scale in FP32.
