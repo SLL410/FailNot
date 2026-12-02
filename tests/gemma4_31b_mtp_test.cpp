@@ -110,6 +110,48 @@ void test_greedy_exact_parity_no_penalties() {
                 "softcap saturation earliest-ID tie-break");
     }
 
+    // Case A2: High-magnitude near-softcap logits (199.5f..200.0f under softcap=30.0f, and 61.0f under softcap=10.0f)
+    // must NOT be skipped by safe_raw_lower_bound() when a penalized or earlier entry saturates near +softcap.
+    {
+        // Penalized ID 50 sits at 199.5f (with tiny negative penalty=0.0f/repeat=1.0000001f -> triggers pen pass),
+        // while earlier unpenalized ID 3 sits at 199.5f (exact tie -> earliest ID 3 must win) and ID 7 at 199.8f.
+        g4::SamplingOptions pen_greedy{};
+        pen_greedy.greedy = true;
+        pen_greedy.presence_penalty = 1e-7f; // tiny positive penalty so ID 50 enters heap first with ~29.9999008f
+        const std::vector<uint32_t> recent{50u};
+
+        std::vector<float> raw(V, -10.0f);
+        raw[50] = 199.5f;
+        raw[3] = 199.5f;
+        auto dist_tie = g4::mtp_build_distribution(raw, pen_greedy, recent, 30.0f);
+        require(dist_tie.count == 1 && dist_tie.entries[0].id == 3,
+                "near-softcap 199.5f unpenalized earlier ID must beat penalized 199.5f");
+
+        raw[7] = 199.8f;
+        auto dist_hi = g4::mtp_build_distribution(raw, pen_greedy, recent, 30.0f);
+        // Compare against brute-force reference applying 30 * tanh(x / 30) to every element.
+        float best_v = -std::numeric_limits<float>::infinity();
+        uint32_t best_id = 0;
+        for (uint32_t i = 0; i < V; ++i) {
+            float v = 30.0f * std::tanh(raw[i] / 30.0f);
+            if (i == 50) v -= pen_greedy.presence_penalty;
+            if (v > best_v || (v == best_v && i < best_id)) {
+                best_v = v;
+                best_id = i;
+            }
+        }
+        require(dist_hi.count == 1 && dist_hi.entries[0].id == best_id,
+                "near-softcap 199.5f..199.8f matches brute-force softcap argmax");
+
+        // Also check smaller softcap = 10.0f around raw = 61.0f..62.0f.
+        std::vector<float> raw10(V, -10.0f);
+        raw10[50] = 61.0f;
+        raw10[2] = 61.5f;
+        auto dist10 = g4::mtp_build_distribution(raw10, pen_greedy, recent, 10.0f);
+        require(dist10.count == 1 && dist10.entries[0].id == 2,
+                "smaller softcap=10.0f near-saturation candidate at 61.5f not skipped");
+    }
+
     // Case B: All K=4 drafts accepted + bonus token emitted.
     {
         const std::vector<uint32_t> verify_toks{10, 20, 21, 22, 23}; // id_last=10, drafts=[20,21,22,23]

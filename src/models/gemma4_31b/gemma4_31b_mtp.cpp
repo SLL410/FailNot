@@ -215,12 +215,12 @@ inline float safe_raw_lower_bound(float cap_val, float softcap) noexcept {
     if (cap_val > softcap) {
         return std::numeric_limits<float>::infinity();
     }
-    // For saturated values near +softcap, force exact tanhf evaluation for all raw >= 200.0f
-    // so earliest-ID tie-breaking is bit-exact with GPU kernels.
-    if (cap_val >= softcap - 1e-4f) {
-        return 200.0f;
+    // For values near +softcap, return softcap * 4.0f (tanh(4.0) ~= 0.99933 < 0.9999)
+    // so every high-magnitude candidate is evaluated with exact tanhf + earliest-ID tie-breaking.
+    if (cap_val >= softcap * (1.0f - 1e-4f)) {
+        return softcap * 4.0f;
     }
-    if (cap_val <= -softcap + 1e-4f) {
+    if (cap_val <= -softcap * (1.0f - 1e-4f)) {
         return -std::numeric_limits<float>::infinity();
     }
     const double ratio = std::clamp(double(cap_val) / double(softcap), -0.9999999, 0.9999999);
@@ -800,6 +800,7 @@ struct MtpAssistant31B::Impl {
     };
 
     struct GraphKey {
+        hipStream_t stream = nullptr;
         const void* target_embd = nullptr;
         const void* l58_k = nullptr;
         const void* l58_v = nullptr;
@@ -808,6 +809,8 @@ struct MtpAssistant31B::Impl {
         uint32_t l58_cap = 0;
         uint32_t l58_win = 0;
         bool l58_ring = true;
+        uint32_t l58_session = 0;
+        double l58_rope_base = 10000.0;
 
         const void* l59_k = nullptr;
         const void* l59_v = nullptr;
@@ -815,10 +818,13 @@ struct MtpAssistant31B::Impl {
         KvFormat l59_k_fmt = KvFormat::f16;
         KvFormat l59_v_fmt = KvFormat::f16;
         uint32_t l59_cap = 0;
+        bool l59_ring = false;
         bool l59_keqv = true;
         bool l59_paged = false;
         const int32_t* l59_page_table = nullptr;
         uint32_t l59_page_table_stride = 0;
+        uint32_t l59_session = 0;
+        double l59_rope_base = 1000000.0;
         uint32_t session = 0;
 
         bool operator==(const GraphKey&) const = default;
@@ -1099,8 +1105,10 @@ struct MtpAssistant31B::Impl {
 
     GraphKey make_graph_key(uint32_t session,
                             const KvLayerView31B& v58,
-                            const KvLayerView31B& v59) const noexcept {
+                            const KvLayerView31B& v59,
+                            hipStream_t stream) const noexcept {
         GraphKey k{};
+        k.stream = stream;
         k.target_embd = host.target_token_embd_q4();
         k.l58_k = v58.cache_k;
         k.l58_v = v58.cache_v;
@@ -1109,6 +1117,8 @@ struct MtpAssistant31B::Impl {
         k.l58_cap = v58.capacity;
         k.l58_win = v58.window;
         k.l58_ring = v58.ring;
+        k.l58_session = v58.session;
+        k.l58_rope_base = v58.rope_base;
 
         k.l59_k = v59.cache_k;
         k.l59_v = v59.cache_v;
@@ -1116,10 +1126,13 @@ struct MtpAssistant31B::Impl {
         k.l59_k_fmt = v59.k_fmt;
         k.l59_v_fmt = v59.v_fmt;
         k.l59_cap = v59.capacity;
+        k.l59_ring = v59.ring;
         k.l59_keqv = v59.keqv;
         k.l59_paged = v59.paged;
         k.l59_page_table = v59.page_table;
         k.l59_page_table_stride = v59.page_table_stride;
+        k.l59_session = v59.session;
+        k.l59_rope_base = v59.rope_base;
         k.session = session;
         return k;
     }
@@ -1279,7 +1292,7 @@ struct MtpAssistant31B::Impl {
             return;
         }
 
-        const GraphKey key = make_graph_key(session, v58, v59);
+        const GraphKey key = make_graph_key(session, v58, v59, stream);
         if (!sg.valid || !(sg.key == key)) {
             sg.destroy();
             sg.key = key;
@@ -1644,6 +1657,10 @@ struct MtpAssistant31B::Impl {
         } catch (...) {
             host.invalidate_pending_hidden(session);
             (void)hipStreamSynchronize(stream);
+            try {
+                host.rollback_kv(session, pos0);
+            } catch (...) {
+            }
             throw;
         }
 
