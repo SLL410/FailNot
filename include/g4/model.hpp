@@ -1,6 +1,7 @@
 #pragma once
 #include "g4/gguf.hpp"
 #include "g4/kv_format.hpp"
+#include "g4/parallel.hpp"
 #include <hip/hip_runtime.h>
 #include <chrono>
 #include <cstdint>
@@ -97,6 +98,8 @@ struct ModelOptions {
     uint64_t vram_budget_bytes = 0;
     uint32_t cpu_threads = 0;
     SamplingOptions sampling{};
+    // Multi-GPU extension seam (default: ParallelMode::single, zero single-GPU overhead).
+    ParallelConfig parallel{};
 };
 struct ModelInspection {
     // Explicit device buffers only: configured BLAS workspace is included;
@@ -131,6 +134,9 @@ struct ModelInspection {
     uint64_t mtp_weight_bytes = 0;
     uint64_t mtp_scratch_bytes = 0;
 };
+// Compile-time / build-time model family support queries.
+bool supports_gemma4_26b() noexcept;
+bool supports_gemma4_31b() noexcept;
 // Host inspection returns the minimum admitted plan. Model::inspection() includes
 // a second prefill lane when the device can hold it in addition to the reserve.
 ModelInspection inspect_model(const GgufReader&, const ModelOptions& = {});

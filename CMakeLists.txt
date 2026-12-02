@@ -5,8 +5,14 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(G4_ENABLE_HIP "Build the native ROCm backend" ON)
+option(G4_ENABLE_GEMMA4_26B "Build Gemma 4 26B-A4B MoE engine" ON)
+option(G4_ENABLE_GEMMA4_31B "Build Gemma 4 31B Dense + MTP engine" ON)
 option(G4_SANITIZE "Enable CPU address and undefined behavior sanitizers" OFF)
 option(G4_BUILD_EXPERIMENTS "Build isolated post-freeze kernel experiments" OFF)
+if(NOT G4_ENABLE_GEMMA4_26B AND NOT G4_ENABLE_GEMMA4_31B)
+  message(FATAL_ERROR "At least one of G4_ENABLE_GEMMA4_26B or G4_ENABLE_GEMMA4_31B must be ON")
+endif()
+message(STATUS "Configuring model engines: Gemma4-26B=${G4_ENABLE_GEMMA4_26B}, Gemma4-31B=${G4_ENABLE_GEMMA4_31B}")
 set(G4_MODEL "" CACHE FILEPATH "Optional local GGUF for integration tests")
 set(G4_MODEL_31B "" CACHE FILEPATH "Optional local Gemma 4 31B GGUF for integration tests")
 set(G4_MTP_MODEL "" CACHE FILEPATH "Optional local Gemma 4 31B MTP GGUF for integration tests")
@@ -34,10 +40,12 @@ target_compile_options(g4_image PRIVATE -Wall -Wextra -Wpedantic)
 add_library(g4_chat src/json.cpp src/chat.cpp)
 target_link_libraries(g4_chat PUBLIC g4_tokenizer g4_image)
 target_compile_options(g4_chat PRIVATE -Wall -Wextra -Wpedantic)
-add_library(g4_cpu_moe src/cpu_moe_q4.cpp)
-target_include_directories(g4_cpu_moe PUBLIC include)
-target_link_libraries(g4_cpu_moe PRIVATE Threads::Threads)
-target_compile_options(g4_cpu_moe PRIVATE -Wall -Wextra -Wpedantic)
+if(G4_ENABLE_GEMMA4_26B)
+  add_library(g4_cpu_moe src/cpu_moe_q4.cpp)
+  target_include_directories(g4_cpu_moe PUBLIC include)
+  target_link_libraries(g4_cpu_moe PRIVATE Threads::Threads)
+  target_compile_options(g4_cpu_moe PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 if(BUILD_TESTING)
   foreach(test gguf scheduler memory model_registry)
@@ -45,9 +53,11 @@ if(BUILD_TESTING)
     target_link_libraries(${test}_test PRIVATE g4_core)
     add_test(NAME ${test} COMMAND ${test}_test)
   endforeach()
-  add_executable(cpu_moe_test tests/cpu_moe_test.cpp)
-  target_link_libraries(cpu_moe_test PRIVATE g4_cpu_moe)
-  add_test(NAME cpu_moe COMMAND cpu_moe_test)
+  if(G4_ENABLE_GEMMA4_26B)
+    add_executable(cpu_moe_test tests/cpu_moe_test.cpp)
+    target_link_libraries(cpu_moe_test PRIVATE g4_cpu_moe)
+    add_test(NAME cpu_moe COMMAND cpu_moe_test)
+  endif()
   if(G4_MODEL)
     add_test(NAME local_gguf COMMAND gguf_test "${G4_MODEL}")
     add_test(NAME local_memory COMMAND memory_test "${G4_MODEL}")
@@ -78,86 +88,118 @@ if(G4_ENABLE_HIP)
   if(NOT WIN32 AND CMAKE_HIP_COMPILER_ROCM_ROOT)
     list(APPEND CMAKE_BUILD_RPATH "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib")
   endif()
-  add_library(g4_gpu src/kernels.hip src/fast_linear.hip)
-  target_include_directories(g4_gpu PUBLIC include)
-  target_link_libraries(g4_gpu PUBLIC hip::host)
-  target_compile_options(g4_gpu PRIVATE -Wall -Wextra)
-  add_library(g4_batch_gpu src/batch_kernels.hip)
-  target_include_directories(g4_batch_gpu PUBLIC include)
-  target_link_libraries(g4_batch_gpu PUBLIC g4_gpu)
-  target_compile_options(g4_batch_gpu PRIVATE -Wall -Wextra)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
   add_library(g4_prefill_gpu src/prefill_kernels.hip)
   target_include_directories(g4_prefill_gpu PUBLIC include)
-  target_link_libraries(g4_prefill_gpu PUBLIC g4_batch_gpu)
+  target_link_libraries(g4_prefill_gpu PUBLIC hip::host)
   target_compile_options(g4_prefill_gpu PRIVATE -Wall -Wextra)
-  add_library(g4_blas src/blas.cpp src/dequant.hip src/blas_attention.cpp src/blas_attention.hip src/blas_local_attention.hip)
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  # Only assemble and embed the gfx1100-specific local PV/QK HSACOs when gfx1100 is among
-  # CMAKE_HIP_ARCHITECTURES. In multi-arch builds, runtime dispatch restricts execution to gfx1100.
-  set(G4_TARGETS_GFX1100 OFF)
-  foreach(_g4_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
-    string(REGEX REPLACE ":.*$" "" _g4_arch_base "${_g4_arch}")
-    if(_g4_arch_base STREQUAL "gfx1100")
-      set(G4_TARGETS_GFX1100 ON)
+
+  if(G4_ENABLE_GEMMA4_26B)
+    add_library(g4_gpu src/kernels.hip src/fast_linear.hip)
+    target_include_directories(g4_gpu PUBLIC include)
+    target_link_libraries(g4_gpu PUBLIC hip::host)
+    target_compile_options(g4_gpu PRIVATE -Wall -Wextra)
+    add_library(g4_batch_gpu src/batch_kernels.hip)
+    target_include_directories(g4_batch_gpu PUBLIC include)
+    target_link_libraries(g4_batch_gpu PUBLIC g4_gpu)
+    target_compile_options(g4_batch_gpu PRIVATE -Wall -Wextra)
+    target_link_libraries(g4_prefill_gpu PUBLIC g4_batch_gpu)
+    add_library(g4_blas src/blas.cpp src/dequant.hip src/blas_attention.cpp src/blas_attention.hip src/blas_local_attention.hip)
+    # Only assemble and embed the gfx1100-specific local PV/QK HSACOs when gfx1100 is among
+    # CMAKE_HIP_ARCHITECTURES. In multi-arch builds, runtime dispatch restricts execution to gfx1100.
+    set(G4_TARGETS_GFX1100 OFF)
+    foreach(_g4_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
+      string(REGEX REPLACE ":.*$" "" _g4_arch_base "${_g4_arch}")
+      if(_g4_arch_base STREQUAL "gfx1100")
+        set(G4_TARGETS_GFX1100 ON)
+      endif()
+    endforeach()
+    if(G4_TARGETS_GFX1100)
+      get_filename_component(G4_LLVM_BIN "${CMAKE_HIP_COMPILER}" DIRECTORY)
+      find_program(G4_AMDGPU_LINKER ld.lld HINTS
+        "${G4_LLVM_BIN}"
+        "${CMAKE_HIP_COMPILER_ROCM_ROOT}/llvm/bin"
+        "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib/llvm/bin"
+        "$ENV{ROCM_PATH}/llvm/bin"
+        "$ENV{ROCM_PATH}/lib/llvm/bin"
+        "/opt/rocm/llvm/bin"
+        "/opt/rocm/lib/llvm/bin"
+        REQUIRED)
+      set(G4_LOCAL_PV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/blas_local_pv")
+      set(G4_LOCAL_PV_BUILD "${CMAKE_CURRENT_BINARY_DIR}/local_pv")
+      add_custom_command(
+        OUTPUT "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${G4_LOCAL_PV_BUILD}"
+        COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/specialize.py" "${G4_LOCAL_PV_BUILD}/pv.s"
+        COMMAND "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa -mcpu=gfx1100
+                -c "${G4_LOCAL_PV_BUILD}/pv.s" -o "${G4_LOCAL_PV_BUILD}/pv.o"
+        COMMAND "${G4_AMDGPU_LINKER}" -shared "${G4_LOCAL_PV_BUILD}/pv.o" -o "${G4_LOCAL_PV_BUILD}/pv.hsaco"
+        COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/embed.py"
+                "${G4_LOCAL_PV_BUILD}/pv.hsaco" "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp"
+        DEPENDS "${G4_LOCAL_PV_SOURCE}/kernel8_batched_gmem.s" "${G4_LOCAL_PV_SOURCE}/specialize.py" "${G4_LOCAL_PV_SOURCE}/embed.py"
+        VERBATIM)
+      add_custom_command(
+        OUTPUT "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${G4_LOCAL_PV_BUILD}"
+        COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/specialize_qk.py" "${G4_LOCAL_PV_BUILD}/qk.s"
+        COMMAND "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa -mcpu=gfx1100
+                -c "${G4_LOCAL_PV_BUILD}/qk.s" -o "${G4_LOCAL_PV_BUILD}/qk.o"
+        COMMAND "${G4_AMDGPU_LINKER}" -shared "${G4_LOCAL_PV_BUILD}/qk.o" -o "${G4_LOCAL_PV_BUILD}/qk.hsaco"
+        COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/embed.py"
+                "${G4_LOCAL_PV_BUILD}/qk.hsaco" "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp" local_qk_image
+        DEPENDS "${G4_LOCAL_PV_SOURCE}/kernel8_batched_gmem.s" "${G4_LOCAL_PV_SOURCE}/specialize_qk.py" "${G4_LOCAL_PV_SOURCE}/embed.py"
+        VERBATIM)
+      target_sources(g4_blas PRIVATE "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp" "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp")
+      target_include_directories(g4_blas PRIVATE "${G4_LOCAL_PV_BUILD}")
+      target_compile_definitions(g4_blas PRIVATE G4_HAS_GFX1100_LOCAL_PV=1)
     endif()
-  endforeach()
-  if(G4_TARGETS_GFX1100)
-    get_filename_component(G4_LLVM_BIN "${CMAKE_HIP_COMPILER}" DIRECTORY)
-    find_program(G4_AMDGPU_LINKER ld.lld HINTS
-      "${G4_LLVM_BIN}"
-      "${CMAKE_HIP_COMPILER_ROCM_ROOT}/llvm/bin"
-      "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib/llvm/bin"
-      "$ENV{ROCM_PATH}/llvm/bin"
-      "$ENV{ROCM_PATH}/lib/llvm/bin"
-      "/opt/rocm/llvm/bin"
-      "/opt/rocm/lib/llvm/bin"
-      REQUIRED)
-    set(G4_LOCAL_PV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/blas_local_pv")
-    set(G4_LOCAL_PV_BUILD "${CMAKE_CURRENT_BINARY_DIR}/local_pv")
-    add_custom_command(
-      OUTPUT "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory "${G4_LOCAL_PV_BUILD}"
-      COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/specialize.py" "${G4_LOCAL_PV_BUILD}/pv.s"
-      COMMAND "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa -mcpu=gfx1100
-              -c "${G4_LOCAL_PV_BUILD}/pv.s" -o "${G4_LOCAL_PV_BUILD}/pv.o"
-      COMMAND "${G4_AMDGPU_LINKER}" -shared "${G4_LOCAL_PV_BUILD}/pv.o" -o "${G4_LOCAL_PV_BUILD}/pv.hsaco"
-      COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/embed.py"
-              "${G4_LOCAL_PV_BUILD}/pv.hsaco" "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp"
-      DEPENDS "${G4_LOCAL_PV_SOURCE}/kernel8_batched_gmem.s" "${G4_LOCAL_PV_SOURCE}/specialize.py" "${G4_LOCAL_PV_SOURCE}/embed.py"
-      VERBATIM)
-    add_custom_command(
-      OUTPUT "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory "${G4_LOCAL_PV_BUILD}"
-      COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/specialize_qk.py" "${G4_LOCAL_PV_BUILD}/qk.s"
-      COMMAND "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa -mcpu=gfx1100
-              -c "${G4_LOCAL_PV_BUILD}/qk.s" -o "${G4_LOCAL_PV_BUILD}/qk.o"
-      COMMAND "${G4_AMDGPU_LINKER}" -shared "${G4_LOCAL_PV_BUILD}/qk.o" -o "${G4_LOCAL_PV_BUILD}/qk.hsaco"
-      COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/embed.py"
-              "${G4_LOCAL_PV_BUILD}/qk.hsaco" "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp" local_qk_image
-      DEPENDS "${G4_LOCAL_PV_SOURCE}/kernel8_batched_gmem.s" "${G4_LOCAL_PV_SOURCE}/specialize_qk.py" "${G4_LOCAL_PV_SOURCE}/embed.py"
-      VERBATIM)
-    target_sources(g4_blas PRIVATE "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp" "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp")
-    target_include_directories(g4_blas PRIVATE "${G4_LOCAL_PV_BUILD}")
-    target_compile_definitions(g4_blas PRIVATE G4_HAS_GFX1100_LOCAL_PV=1)
+    target_include_directories(g4_blas PUBLIC include)
+    target_link_libraries(g4_blas PUBLIC hip::host roc::rocblas ${G4_HIPBLASLT})
+    target_compile_options(g4_blas PRIVATE -Wall -Wextra)
+    add_executable(g4_blas_bench tools/blas_bench.cpp)
+    target_link_libraries(g4_blas_bench PRIVATE g4_blas g4_gpu)
+    add_executable(g4_kernel_bench tools/kernel_bench.hip)
+    target_link_libraries(g4_kernel_bench PRIVATE g4_gpu)
   endif()
-  target_include_directories(g4_blas PUBLIC include)
-  target_link_libraries(g4_blas PUBLIC hip::host roc::rocblas ${G4_HIPBLASLT})
-  target_compile_options(g4_blas PRIVATE -Wall -Wextra)
-  add_executable(g4_blas_bench tools/blas_bench.cpp)
-  target_link_libraries(g4_blas_bench PRIVATE g4_blas g4_gpu)
-  add_library(g4_model
-    src/model.cpp
-    src/reference_fp16.hip
-    src/models/gemma4_31b/gemma4_31b_kernels.hip
-    src/models/gemma4_31b/gemma4_31b_attn.hip
-    src/models/gemma4_31b/gemma4_31b_blas.cpp
-    src/models/gemma4_31b/gemma4_31b_model.cpp
-    src/models/gemma4_31b/gemma4_31b_mtp.cpp)
-  add_library(g4_fast_misc src/fast_misc.hip src/fast_attention.hip src/prefill_wmma.hip src/decode_control.hip src/decode_qkv.hip src/decode_gqa.hip src/decode_wmma.hip src/kv_quant.hip)
+
+  set(G4_FAST_MISC_SOURCES src/fast_misc.hip src/decode_control.hip)
+  if(G4_ENABLE_GEMMA4_26B)
+    list(APPEND G4_FAST_MISC_SOURCES
+      src/fast_attention.hip
+      src/prefill_wmma.hip
+      src/decode_qkv.hip
+      src/decode_gqa.hip
+      src/decode_wmma.hip
+      src/kv_quant.hip)
+  endif()
+  add_library(g4_fast_misc ${G4_FAST_MISC_SOURCES})
   target_include_directories(g4_fast_misc PUBLIC include)
   target_link_libraries(g4_fast_misc PUBLIC hip::host)
-  target_link_libraries(g4_model PUBLIC g4_core g4_gpu g4_batch_gpu g4_prefill_gpu g4_blas g4_fast_misc g4_cpu_moe)
-  if(G4_GGML_SOURCE_DIR AND G4_GGML_BUILD_DIR)
+
+  set(G4_MODEL_SOURCES src/model.cpp)
+  if(G4_ENABLE_GEMMA4_26B)
+    list(APPEND G4_MODEL_SOURCES src/reference_fp16.hip)
+  endif()
+  if(G4_ENABLE_GEMMA4_31B)
+    list(APPEND G4_MODEL_SOURCES
+      src/models/gemma4_31b/gemma4_31b_kernels.hip
+      src/models/gemma4_31b/gemma4_31b_attn.hip
+      src/models/gemma4_31b/gemma4_31b_blas.cpp
+      src/models/gemma4_31b/gemma4_31b_model.cpp
+      src/models/gemma4_31b/gemma4_31b_mtp.cpp)
+  endif()
+  add_library(g4_model ${G4_MODEL_SOURCES})
+  target_link_libraries(g4_model PUBLIC g4_core g4_prefill_gpu g4_fast_misc hip::host)
+  if(G4_ENABLE_GEMMA4_26B)
+    target_compile_definitions(g4_model PUBLIC G4_HAS_GEMMA4_26B=1)
+    target_link_libraries(g4_model PUBLIC g4_gpu g4_batch_gpu g4_blas g4_cpu_moe)
+  endif()
+  if(G4_ENABLE_GEMMA4_31B)
+    target_compile_definitions(g4_model PUBLIC G4_HAS_GEMMA4_31B=1)
+    target_link_libraries(g4_model PUBLIC ${G4_HIPBLASLT})
+  endif()
+  if(G4_ENABLE_GEMMA4_26B AND G4_GGML_SOURCE_DIR AND G4_GGML_BUILD_DIR)
     execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY "${G4_GGML_SOURCE_DIR}"
       OUTPUT_VARIABLE G4_GGML_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE
       RESULT_VARIABLE G4_GGML_REVISION_STATUS)
@@ -207,117 +249,119 @@ if(G4_ENABLE_HIP)
   add_executable(g4_device_probe tools/device_probe.hip)
   target_include_directories(g4_device_probe PRIVATE include)
   target_link_libraries(g4_device_probe PRIVATE hip::host)
-  add_executable(g4_kernel_bench tools/kernel_bench.hip)
-  target_link_libraries(g4_kernel_bench PRIVATE g4_gpu)
-  if(G4_BUILD_EXPERIMENTS)
+  if(G4_BUILD_EXPERIMENTS AND G4_ENABLE_GEMMA4_26B)
     add_library(g4_q4_i8x3 src/q4_i8x3.hip)
     target_include_directories(g4_q4_i8x3 PUBLIC include)
     target_link_libraries(g4_q4_i8x3 PUBLIC hip::host)
   endif()
   if(BUILD_TESTING)
-    add_executable(blas_local_attention_test tests/blas_local_attention_test.hip)
-    target_link_libraries(blas_local_attention_test PRIVATE g4_blas g4_fast_misc g4_prefill_gpu)
-    add_test(NAME blas_local_attention COMMAND blas_local_attention_test --gpu-test)
-    add_executable(blas_attention_test tests/blas_attention_test.hip)
-    target_link_libraries(blas_attention_test PRIVATE g4_blas g4_fast_misc g4_prefill_gpu)
-    add_test(NAME blas_attention_host COMMAND blas_attention_test --host-only)
-    add_test(NAME blas_attention COMMAND blas_attention_test --gpu-test)
-    add_executable(fast_linear_test tests/fast_linear_test.hip)
-    target_link_libraries(fast_linear_test PRIVATE g4_batch_gpu g4_fast_misc)
-    add_test(NAME fast_linear COMMAND fast_linear_test)
-    add_executable(fast_misc_test tests/fast_misc_test.hip)
-    target_link_libraries(fast_misc_test PRIVATE g4_fast_misc g4_batch_gpu)
-    add_test(NAME fast_misc COMMAND fast_misc_test)
-    add_executable(fast_attention_test tests/fast_attention_test.hip)
-    target_link_libraries(fast_attention_test PRIVATE g4_fast_misc)
-    add_test(NAME fast_attention COMMAND fast_attention_test)
-    add_executable(decode_qkv_test tests/decode_qkv_test.hip)
-    target_link_libraries(decode_qkv_test PRIVATE g4_fast_misc g4_batch_gpu)
-    add_test(NAME decode_qkv_host COMMAND decode_qkv_test --host-only)
-    add_executable(decode_wmma_test tests/decode_wmma_test.hip)
-    target_link_libraries(decode_wmma_test PRIVATE g4_fast_misc g4_batch_gpu)
-    add_test(NAME decode_wmma COMMAND decode_wmma_test --run-gpu)
-    add_executable(decode_gqa_test tests/decode_gqa_test.hip)
-    target_link_libraries(decode_gqa_test PRIVATE g4_fast_misc)
-    add_test(NAME decode_gqa COMMAND decode_gqa_test --run-gpu)
-    add_executable(kv_quant_test tests/kv_quant_test.hip)
-    target_link_libraries(kv_quant_test PRIVATE g4_blas g4_fast_misc)
-    add_test(NAME kv_quant COMMAND kv_quant_test)
-    add_executable(paged_kv_test tests/paged_kv_test.hip)
-    target_link_libraries(paged_kv_test PRIVATE g4_blas g4_fast_misc g4_model)
-    add_test(NAME paged_kv COMMAND paged_kv_test)
     add_executable(chat_tool_test tests/chat_tool_test.cpp)
     target_link_libraries(chat_tool_test PRIVATE g4_chat g4_model)
     add_test(NAME chat_tool COMMAND chat_tool_test)
     add_executable(vision_test tests/vision_test.cpp)
     target_link_libraries(vision_test PRIVATE g4_vision g4_image Threads::Threads)
     add_test(NAME vision COMMAND vision_test)
-    add_executable(mm_mask_test tests/mm_mask_test.hip)
-    target_link_libraries(mm_mask_test PRIVATE g4_blas g4_prefill_gpu g4_fast_misc g4_model)
-    add_test(NAME mm_mask COMMAND mm_mask_test)
-    add_executable(elastic_vmm_test tests/elastic_vmm_test.cpp)
-    target_link_libraries(elastic_vmm_test PRIVATE g4_model g4_tokenizer)
-    if(G4_MODEL)
-      add_test(NAME local_paged_kv_model COMMAND paged_kv_test "${G4_MODEL}")
-      add_test(NAME local_chat_tool COMMAND chat_tool_test "${G4_MODEL}")
-      add_test(NAME local_mm_mask_model COMMAND mm_mask_test "${G4_MODEL}")
-      add_test(NAME local_elastic_vmm COMMAND elastic_vmm_test "${G4_MODEL}")
-      add_test(NAME local_server_prefix_cache COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/server_prefix_cache_test.py" "$<TARGET_FILE:failnot-server>" "${G4_MODEL}")
-    endif()
-    if(G4_BUILD_EXPERIMENTS)
-      add_library(g4_decode_attention_wmma src/decode_attention_wmma.hip)
-      target_include_directories(g4_decode_attention_wmma PUBLIC include)
-      target_link_libraries(g4_decode_attention_wmma PUBLIC g4_fast_misc hip::host)
-    endif()
-    add_executable(kernels_test tests/kernels_test.hip)
-    target_link_libraries(kernels_test PRIVATE g4_gpu)
-    add_test(NAME kernels COMMAND kernels_test)
     add_executable(mailbox_test tests/mailbox_test.hip)
     target_link_libraries(mailbox_test PRIVATE hip::host Threads::Threads)
     add_test(NAME mailbox COMMAND mailbox_test)
-    add_executable(batch_kernels_test tests/batch_kernels_test.hip)
-    target_link_libraries(batch_kernels_test PRIVATE g4_batch_gpu)
-    add_test(NAME batch_kernels COMMAND batch_kernels_test)
-    add_executable(prefill_kernels_test tests/prefill_kernels_test.hip)
-    target_link_libraries(prefill_kernels_test PRIVATE g4_prefill_gpu)
-    add_test(NAME prefill_kernels COMMAND prefill_kernels_test)
     add_executable(model_batch_test tests/model_batch_test.cpp)
+    target_link_libraries(model_batch_test PRIVATE g4_model g4_tokenizer)
     add_executable(model_graph_test tests/model_graph_test.cpp)
     target_link_libraries(model_graph_test PRIVATE g4_model)
-    target_link_libraries(model_batch_test PRIVATE g4_model g4_tokenizer)
-    add_executable(prefill_wmma_test tests/prefill_wmma_test.hip)
-    target_link_libraries(prefill_wmma_test PRIVATE g4_fast_misc g4_gpu)
-    add_test(NAME prefill_wmma_host COMMAND prefill_wmma_test --host-only)
-    add_executable(model_prefill_test tests/model_prefill_test.cpp)
-    target_link_libraries(model_prefill_test PRIVATE g4_model)
     if(G4_MODEL)
+      add_test(NAME local_chat_tool COMMAND chat_tool_test "${G4_MODEL}")
+      add_test(NAME local_server_prefix_cache COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/server_prefix_cache_test.py" "$<TARGET_FILE:failnot-server>" "${G4_MODEL}")
       add_test(NAME local_model_batch_contract COMMAND model_batch_test "${G4_MODEL}")
-      add_test(NAME local_model_prefill_contract COMMAND model_prefill_test "${G4_MODEL}")
       add_test(NAME local_model_graph_contract COMMAND model_graph_test "${G4_MODEL}")
       add_test(NAME local_fp16_cache COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fp16_cache_test.py" "$<TARGET_FILE:g4_infer>" "${G4_MODEL}")
     endif()
-    add_executable(blas_test tests/blas_test.cpp)
-    target_link_libraries(blas_test PRIVATE g4_blas)
-    add_test(NAME blas COMMAND blas_test)
-    add_executable(model_contract_test tests/model_contract_test.cpp)
-    target_link_libraries(model_contract_test PRIVATE g4_model)
-    if(G4_MODEL)
-      add_test(NAME local_model_contract COMMAND model_contract_test "${G4_MODEL}")
+
+    if(G4_ENABLE_GEMMA4_26B)
+      add_executable(blas_local_attention_test tests/blas_local_attention_test.hip)
+      target_link_libraries(blas_local_attention_test PRIVATE g4_blas g4_fast_misc g4_prefill_gpu)
+      add_test(NAME blas_local_attention COMMAND blas_local_attention_test --gpu-test)
+      add_executable(blas_attention_test tests/blas_attention_test.hip)
+      target_link_libraries(blas_attention_test PRIVATE g4_blas g4_fast_misc g4_prefill_gpu)
+      add_test(NAME blas_attention_host COMMAND blas_attention_test --host-only)
+      add_test(NAME blas_attention COMMAND blas_attention_test --gpu-test)
+      add_executable(fast_linear_test tests/fast_linear_test.hip)
+      target_link_libraries(fast_linear_test PRIVATE g4_batch_gpu g4_fast_misc)
+      add_test(NAME fast_linear COMMAND fast_linear_test)
+      add_executable(fast_misc_test tests/fast_misc_test.hip)
+      target_link_libraries(fast_misc_test PRIVATE g4_fast_misc g4_batch_gpu)
+      add_test(NAME fast_misc COMMAND fast_misc_test)
+      add_executable(fast_attention_test tests/fast_attention_test.hip)
+      target_link_libraries(fast_attention_test PRIVATE g4_fast_misc)
+      add_test(NAME fast_attention COMMAND fast_attention_test)
+      add_executable(decode_qkv_test tests/decode_qkv_test.hip)
+      target_link_libraries(decode_qkv_test PRIVATE g4_fast_misc g4_batch_gpu)
+      add_test(NAME decode_qkv_host COMMAND decode_qkv_test --host-only)
+      add_executable(decode_wmma_test tests/decode_wmma_test.hip)
+      target_link_libraries(decode_wmma_test PRIVATE g4_fast_misc g4_batch_gpu)
+      add_test(NAME decode_wmma COMMAND decode_wmma_test --run-gpu)
+      add_executable(decode_gqa_test tests/decode_gqa_test.hip)
+      target_link_libraries(decode_gqa_test PRIVATE g4_fast_misc)
+      add_test(NAME decode_gqa COMMAND decode_gqa_test --run-gpu)
+      add_executable(kv_quant_test tests/kv_quant_test.hip)
+      target_link_libraries(kv_quant_test PRIVATE g4_blas g4_fast_misc)
+      add_test(NAME kv_quant COMMAND kv_quant_test)
+      add_executable(paged_kv_test tests/paged_kv_test.hip)
+      target_link_libraries(paged_kv_test PRIVATE g4_blas g4_fast_misc g4_model)
+      add_test(NAME paged_kv COMMAND paged_kv_test)
+      add_executable(mm_mask_test tests/mm_mask_test.hip)
+      target_link_libraries(mm_mask_test PRIVATE g4_blas g4_prefill_gpu g4_fast_misc g4_model)
+      add_test(NAME mm_mask COMMAND mm_mask_test)
+      add_executable(elastic_vmm_test tests/elastic_vmm_test.cpp)
+      target_link_libraries(elastic_vmm_test PRIVATE g4_model g4_tokenizer)
+      if(G4_BUILD_EXPERIMENTS)
+        add_library(g4_decode_attention_wmma src/decode_attention_wmma.hip)
+        target_include_directories(g4_decode_attention_wmma PUBLIC include)
+        target_link_libraries(g4_decode_attention_wmma PUBLIC g4_fast_misc hip::host)
+      endif()
+      add_executable(kernels_test tests/kernels_test.hip)
+      target_link_libraries(kernels_test PRIVATE g4_gpu)
+      add_test(NAME kernels COMMAND kernels_test)
+      add_executable(batch_kernels_test tests/batch_kernels_test.hip)
+      target_link_libraries(batch_kernels_test PRIVATE g4_batch_gpu)
+      add_test(NAME batch_kernels COMMAND batch_kernels_test)
+      add_executable(prefill_kernels_test tests/prefill_kernels_test.hip)
+      target_link_libraries(prefill_kernels_test PRIVATE g4_prefill_gpu)
+      add_test(NAME prefill_kernels COMMAND prefill_kernels_test)
+      add_executable(prefill_wmma_test tests/prefill_wmma_test.hip)
+      target_link_libraries(prefill_wmma_test PRIVATE g4_fast_misc g4_gpu)
+      add_test(NAME prefill_wmma_host COMMAND prefill_wmma_test --host-only)
+      add_executable(model_prefill_test tests/model_prefill_test.cpp)
+      target_link_libraries(model_prefill_test PRIVATE g4_model)
+      add_executable(blas_test tests/blas_test.cpp)
+      target_link_libraries(blas_test PRIVATE g4_blas)
+      add_test(NAME blas COMMAND blas_test)
+      add_executable(model_contract_test tests/model_contract_test.cpp)
+      target_link_libraries(model_contract_test PRIVATE g4_model)
+      if(G4_MODEL)
+        add_test(NAME local_paged_kv_model COMMAND paged_kv_test "${G4_MODEL}")
+        add_test(NAME local_mm_mask_model COMMAND mm_mask_test "${G4_MODEL}")
+        add_test(NAME local_elastic_vmm COMMAND elastic_vmm_test "${G4_MODEL}")
+        add_test(NAME local_model_prefill_contract COMMAND model_prefill_test "${G4_MODEL}")
+        add_test(NAME local_model_contract COMMAND model_contract_test "${G4_MODEL}")
+      endif()
     endif()
-    add_executable(gemma4_31b_kernels_test tests/gemma4_31b_kernels_test.hip)
-    target_link_libraries(gemma4_31b_kernels_test PRIVATE g4_model)
-    add_test(NAME gemma4_31b_kernels COMMAND gemma4_31b_kernels_test)
-    add_executable(gemma4_31b_mtp_test tests/gemma4_31b_mtp_test.cpp)
-    target_link_libraries(gemma4_31b_mtp_test PRIVATE g4_model g4_tokenizer)
-    add_test(NAME gemma4_31b_mtp COMMAND gemma4_31b_mtp_test)
-    if(G4_MODEL_31B AND G4_MTP_MODEL)
-      add_test(NAME local_gemma4_31b_mtp COMMAND gemma4_31b_mtp_test "${G4_MODEL_31B}" "${G4_MTP_MODEL}")
-    elseif(G4_MODEL AND G4_MTP_MODEL)
-      add_test(NAME local_gemma4_31b_mtp COMMAND gemma4_31b_mtp_test "${G4_MODEL}" "${G4_MTP_MODEL}")
-    elseif(G4_MTP_MODEL)
-      add_test(NAME local_gemma4_31b_mtp COMMAND gemma4_31b_mtp_test "${G4_MTP_MODEL}")
+
+    if(G4_ENABLE_GEMMA4_31B)
+      add_executable(gemma4_31b_kernels_test tests/gemma4_31b_kernels_test.hip)
+      target_link_libraries(gemma4_31b_kernels_test PRIVATE g4_model)
+      add_test(NAME gemma4_31b_kernels COMMAND gemma4_31b_kernels_test)
+      add_executable(gemma4_31b_mtp_test tests/gemma4_31b_mtp_test.cpp)
+      target_link_libraries(gemma4_31b_mtp_test PRIVATE g4_model g4_tokenizer)
+      add_test(NAME gemma4_31b_mtp COMMAND gemma4_31b_mtp_test)
+      if(G4_MODEL_31B AND G4_MTP_MODEL)
+        add_test(NAME local_gemma4_31b_mtp COMMAND gemma4_31b_mtp_test "${G4_MODEL_31B}" "${G4_MTP_MODEL}")
+      elseif(G4_MODEL AND G4_MTP_MODEL)
+        add_test(NAME local_gemma4_31b_mtp COMMAND gemma4_31b_mtp_test "${G4_MODEL}" "${G4_MTP_MODEL}")
+      elseif(G4_MTP_MODEL)
+        add_test(NAME local_gemma4_31b_mtp COMMAND gemma4_31b_mtp_test "${G4_MTP_MODEL}")
+      endif()
     endif()
   endif()
 endif()

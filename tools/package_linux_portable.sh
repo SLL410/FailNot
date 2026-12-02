@@ -48,17 +48,57 @@ if [[ -z "$ROCM_ROOT" || -z "$HIP_COMPILER" ]]; then
   exit 1
 fi
 
+# Model family selection: all (default: 26B + 31B), 26b (26B-A4B MoE only), or 31b (31B Dense + MTP only).
+G4_MODELS="${G4_MODELS:-all}"
+case "${G4_MODELS,,}" in
+  all)
+    ENABLE_26B=ON
+    ENABLE_31B=ON
+    MODEL_SLUG="all"
+    ;;
+  26b)
+    ENABLE_26B=ON
+    ENABLE_31B=OFF
+    MODEL_SLUG="26b"
+    ;;
+  31b)
+    ENABLE_26B=OFF
+    ENABLE_31B=ON
+    MODEL_SLUG="31b"
+    ;;
+  *)
+    echo "error: invalid G4_MODELS='$G4_MODELS' (expected all, 26b, or 31b)" >&2
+    exit 1
+    ;;
+esac
+
 # Accept single arch (gfx1100, gfx1200, gfx1201) or semicolon/comma-separated multi-arch ("gfx1100;gfx1201").
 HIP_ARCH="${HIP_ARCH:-gfx1100}"
 HIP_ARCH="${HIP_ARCH//,/;}"
-BUILD_DIR="${G4_PORTABLE_BUILD_DIR:-build-linux-portable}"
-BUNDLE_NAME="${G4_BUNDLE_NAME:-gemma4-26b-a4b-linux-x64-portable}"
+ARCH_SLUG=""
+IFS=';' read -r -a TARGET_ARCHES <<< "$HIP_ARCH"
+for raw_arch in "${TARGET_ARCHES[@]}"; do
+  base_arch="${raw_arch%%:*}"
+  [[ -n "$base_arch" ]] || continue
+  if [[ -n "$ARCH_SLUG" ]]; then
+    ARCH_SLUG="${ARCH_SLUG}-${base_arch}"
+  else
+    ARCH_SLUG="$base_arch"
+  fi
+done
+if [[ -z "$ARCH_SLUG" ]]; then
+  echo "error: HIP_ARCH must specify at least one GPU target (e.g. gfx1100, gfx1201, or gfx1100;gfx1201)" >&2
+  exit 1
+fi
+
+BUILD_DIR="${G4_PORTABLE_BUILD_DIR:-build-linux-portable-${MODEL_SLUG}-${ARCH_SLUG}}"
+BUNDLE_NAME="${G4_BUNDLE_NAME:-failnot-gemma4-${MODEL_SLUG}-${ARCH_SLUG}-linux-x64-portable}"
 DIST_ROOT="${G4_DIST_DIR:-dist}"
 STAGE_DIR="$DIST_ROOT/$BUNDLE_NAME"
 ARCHIVE_PATH="$DIST_ROOT/${BUNDLE_NAME}.tar.gz"
 JOBS="${G4_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
-echo "Building pure-native Linux portable binaries (ROCM_ROOT=$ROCM_ROOT, HIP_ARCH=$HIP_ARCH)..."
+echo "Building pure-native Linux portable binaries (ROCM_ROOT=$ROCM_ROOT, G4_MODELS=$MODEL_SLUG, HIP_ARCH=$HIP_ARCH)..."
 rm -rf "$BUILD_DIR"
 cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -66,6 +106,8 @@ cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_ROOT" \
   -DCMAKE_PREFIX_PATH="$ROCM_ROOT" \
   -DCMAKE_HIP_ARCHITECTURES="$HIP_ARCH" \
+  -DG4_ENABLE_GEMMA4_26B="$ENABLE_26B" \
+  -DG4_ENABLE_GEMMA4_31B="$ENABLE_31B" \
   -DBUILD_TESTING=OFF \
   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
   -DCMAKE_INSTALL_RPATH='$ORIGIN/lib' \
@@ -125,7 +167,6 @@ if [[ -d "$ROCM_ROOT/lib/hipblaslt/library" ]]; then
 fi
 
 # Bundle kpack device code archives for all targeted architectures (ROCm kpack SDKs).
-IFS=';' read -r -a TARGET_ARCHES <<< "$HIP_ARCH"
 for raw_arch in "${TARGET_ARCHES[@]}"; do
   base_arch="${raw_arch%%:*}"
   [[ -n "$base_arch" ]] || continue
@@ -135,37 +176,50 @@ for raw_arch in "${TARGET_ARCHES[@]}"; do
   fi
 done
 
-# Write shared runtime environment resolver used by wrapper scripts (supports single & multi-arch bundles).
+# Write shared runtime environment resolver used by wrapper scripts (supports single-arch,
+# multi-arch, and heterogeneous mixed-GPU RDNA3+RDNA4 hosts without locking hipBLASLt to 1 arch).
 cat > "$STAGE_DIR/lib/resolve_rocm_env.sh" << 'EOF'
 # Sourced by launcher scripts to configure LD_LIBRARY_PATH and Tensile library paths
-# cleanly for both single-arch (gfx1100 / gfx1200 / gfx1201) and multi-arch bundles.
+# cleanly for single-arch (gfx1100 / gfx1200 / gfx1201), multi-arch, and mixed-GPU
+# (e.g., RDNA3 gfx1100 + RDNA4 gfx1201 on the same host) bundles.
 export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export ROCBLAS_TENSILE_LIBPATH="${ROCBLAS_TENSILE_LIBPATH:-$ROOT/lib/rocblas/library}"
 if [[ -z "${HIPBLASLT_TENSILE_LIBPATH:-}" ]]; then
   _lt_root="$ROOT/lib/hipblaslt/library"
-  _detected_arch=""
-  if [[ -x "$ROOT/g4_device_probe" ]]; then
-    _probe_out="$("$ROOT/g4_device_probe" 2>/dev/null || true)"
-    if [[ "$_probe_out" =~ \"gfx_target\":\"([^\":]+) ]]; then
-      _detected_arch="${BASH_REMATCH[1]}"
-    fi
+  _arch_dirs=()
+  if [[ -d "$_lt_root" ]]; then
+    for _d in "$_lt_root"/gfx*; do
+      [[ -d "$_d" ]] && _arch_dirs+=("$_d")
+    done
   fi
-  if [[ -n "$_detected_arch" && -d "$_lt_root/$_detected_arch" ]]; then
-    export HIPBLASLT_TENSILE_LIBPATH="$_lt_root/$_detected_arch"
-  else
-    _arch_dirs=()
-    if [[ -d "$_lt_root" ]]; then
-      for _d in "$_lt_root"/gfx*; do
-        [[ -d "$_d" ]] && _arch_dirs+=("$_d")
+  if [[ "${#_arch_dirs[@]}" -gt 1 ]]; then
+    # Multi-arch bundle: keep root path so heterogeneous RDNA3+RDNA4 hosts resolve each
+    # GPU's Tensile library independently instead of locking to a single arch subdir.
+    export HIPBLASLT_TENSILE_LIBPATH="$_lt_root"
+  elif [[ "${#_arch_dirs[@]}" -eq 1 ]]; then
+    _distinct_arches=()
+    if [[ -x "$ROOT/g4_device_probe" ]]; then
+      _probe_out="$("$ROOT/g4_device_probe" 2>/dev/null || true)"
+      while [[ "$_probe_out" =~ \"gfx_target\":\"([^\":]+) ]]; do
+        _arch="${BASH_REMATCH[1]}"
+        _probe_out="${_probe_out#*"${BASH_REMATCH[0]}"}"
+        _seen=0
+        for _a in "${_distinct_arches[@]}"; do
+          [[ "$_a" == "$_arch" ]] && _seen=1 && break
+        done
+        [[ "$_seen" -eq 0 ]] && _distinct_arches+=("$_arch")
       done
     fi
-    if [[ "${#_arch_dirs[@]}" -eq 1 ]]; then
-      export HIPBLASLT_TENSILE_LIBPATH="${_arch_dirs[0]}"
-    else
+    if [[ "${#_distinct_arches[@]}" -gt 1 ]]; then
       export HIPBLASLT_TENSILE_LIBPATH="$_lt_root"
+    else
+      export HIPBLASLT_TENSILE_LIBPATH="${_arch_dirs[0]}"
     fi
+    unset _distinct_arches _probe_out _arch _seen _a
+  else
+    export HIPBLASLT_TENSILE_LIBPATH="$_lt_root"
   fi
-  unset _lt_root _detected_arch _probe_out _arch_dirs _d
+  unset _lt_root _arch_dirs _d
 fi
 EOF
 chmod 644 "$STAGE_DIR/lib/resolve_rocm_env.sh"
@@ -299,9 +353,9 @@ if [[ -d docs ]]; then
 fi
 [[ -f src/blas_local_pv/LICENSE ]] && cp -f src/blas_local_pv/LICENSE "$STAGE_DIR/LICENSE.blas_local_pv.txt"
 [[ -f third_party/stb/LICENSE ]] && cp -f third_party/stb/LICENSE "$STAGE_DIR/LICENSE.stb.txt"
-install -Dm644 src/blas_local_pv/LICENSE "$STAGE_DIR/src/blas_local_pv/LICENSE"
-install -Dm644 third_party/stb/LICENSE "$STAGE_DIR/third_party/stb/LICENSE"
-install -Dm644 third_party/ggml/LICENSE "$STAGE_DIR/third_party/ggml/LICENSE"
+[[ -f src/blas_local_pv/LICENSE ]] && install -Dm644 src/blas_local_pv/LICENSE "$STAGE_DIR/src/blas_local_pv/LICENSE"
+[[ -f third_party/stb/LICENSE ]] && install -Dm644 third_party/stb/LICENSE "$STAGE_DIR/third_party/stb/LICENSE"
+[[ -f third_party/ggml/LICENSE ]] && install -Dm644 third_party/ggml/LICENSE "$STAGE_DIR/third_party/ggml/LICENSE"
 
 # Retain the SDK's directory names so each notice stays identifiable.
 for notice_dir in share/doc share/licenses lib/rocm_sysdeps/share/doc lib/rocm_sysdeps/share/licenses; do

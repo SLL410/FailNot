@@ -47,6 +47,27 @@ if [[ -z "$ROCM_ROOT" || -z "$HIP_COMPILER" ]]; then
   exit 1
 fi
 
+# Model family selection: all (default: 26B + 31B), 26b (26B-A4B MoE only), or 31b (31B Dense + MTP only).
+G4_MODELS="${G4_MODELS:-all}"
+case "${G4_MODELS,,}" in
+  all)
+    ENABLE_26B=ON
+    ENABLE_31B=ON
+    ;;
+  26b)
+    ENABLE_26B=ON
+    ENABLE_31B=OFF
+    ;;
+  31b)
+    ENABLE_26B=OFF
+    ENABLE_31B=ON
+    ;;
+  *)
+    echo "error: invalid G4_MODELS='$G4_MODELS' (expected all, 26b, or 31b)" >&2
+    exit 1
+    ;;
+esac
+
 # Target GPU architectures: single arch (gfx1100, gfx1200, gfx1201) or semicolon/comma-separated
 # multi-arch fat binary (e.g. HIP_ARCH="gfx1100;gfx1201").
 BUILD_DIR="${G4_BUILD_DIR:-build}"
@@ -61,11 +82,19 @@ CMAKE_ARGS=(
   -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_ROOT"
   -DCMAKE_PREFIX_PATH="$ROCM_ROOT"
   -DCMAKE_HIP_ARCHITECTURES="$HIP_ARCH"
+  -DG4_ENABLE_GEMMA4_26B="$ENABLE_26B"
+  -DG4_ENABLE_GEMMA4_31B="$ENABLE_31B"
 )
 if [[ -n "${G4_MODEL:-}" ]]; then
   CMAKE_ARGS+=(-DG4_MODEL="$G4_MODEL")
 fi
+if [[ -n "${G4_MODEL_31B:-}" ]]; then
+  CMAKE_ARGS+=(-DG4_MODEL_31B="$G4_MODEL_31B")
+fi
+if [[ -n "${G4_MTP_MODEL:-}" ]]; then
+  CMAKE_ARGS+=(-DG4_MTP_MODEL="$G4_MTP_MODEL")
+fi
 
-echo "Configuring with ROCM_ROOT=$ROCM_ROOT HIP_COMPILER=$HIP_COMPILER HIP_ARCH=$HIP_ARCH"
+echo "Configuring with ROCM_ROOT=$ROCM_ROOT HIP_COMPILER=$HIP_COMPILER G4_MODELS=${G4_MODELS,,} HIP_ARCH=$HIP_ARCH"
 cmake "${CMAKE_ARGS[@]}" "$@"
 cmake --build "$BUILD_DIR" --parallel "$JOBS"

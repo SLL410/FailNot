@@ -1,8 +1,12 @@
 #include "g4/model.hpp"
 #include "g4/model_engine.hpp"
 #include "g4/models/gemma4_31b.hpp"
-#include "reference_fp16.hpp"
+#ifndef G4_HAS_GEMMA4_31B
+#include "g4/models/gemma4_31b_mtp.hpp"
+#endif
 #include "g4/kernels.hpp"
+#ifdef G4_HAS_GEMMA4_26B
+#include "reference_fp16.hpp"
 #include "g4/batch_kernels.hpp"
 #include "g4/blas.hpp"
 #include "g4/blas_attention.hpp"
@@ -19,6 +23,7 @@
 #include "g4/cpu_moe_q4.hpp"
 #include "g4/gemma4_expert_prior.hpp"
 #include "g4/ggml_prefill.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -50,7 +55,40 @@
 // src/models/gemma4.cpp and conversion/gemma.py. No engine is invoked or linked.
 namespace g4 {
 namespace {
-constexpr uint32_t H=2816, V=262144;
+constexpr uint32_t V=262144;
+uint64_t plus(uint64_t a,uint64_t b) {
+    if(b>UINT64_MAX-a) throw std::overflow_error("model memory sum overflow");
+    return a+b;
+}
+void validate_parallel_options(const ParallelConfig& parallel, bool apply_device) {
+    if(parallel.mode!=ParallelMode::single) {
+        throw std::invalid_argument(
+            std::string("parallel mode '")+parallel_mode_name(parallel.mode)+
+            "' is not supported yet; only ParallelMode::single is currently implemented");
+    }
+    if(parallel.tp_size>1u || parallel.pp_size>1u) {
+        throw std::invalid_argument(
+            "multi-GPU tp_size/pp_size > 1 is not supported yet; only single-GPU execution is implemented");
+    }
+    if(parallel.device_ids.size()>1u) {
+        throw std::invalid_argument(
+            "multi-GPU device_ids (> 1 device) is not supported yet; specify at most one device_id");
+    }
+    if(parallel.device_ids.size()==1u) {
+        if(parallel.device_ids[0]<0)
+            throw std::invalid_argument("parallel.device_ids[0] must be >= 0");
+        if(apply_device) {
+            const hipError_t err=hipSetDevice(parallel.device_ids[0]);
+            if(err!=hipSuccess) {
+                throw std::runtime_error(
+                    std::string("hipSetDevice(")+std::to_string(parallel.device_ids[0])+
+                    ") failed: "+hipGetErrorString(err));
+            }
+        }
+    }
+}
+#ifdef G4_HAS_GEMMA4_26B
+constexpr uint32_t H=2816;
 constexpr uint32_t kLocalAttentionWindow=1024;
 constexpr uint64_t kExpertGateUpBytes=1408ull*(H/32u)*18ull; // 2,230,272 B
 constexpr uint64_t kExpertDownBytes=uint64_t(H)*(704u/32u)*18ull; // 1,115,136 B
@@ -235,10 +273,6 @@ bool parse_expert_tensor_name(std::string_view name,int& layer_out,bool& is_gate
 }
 uint32_t local_attention_begin(uint32_t position) {
     return position>=kLocalAttentionWindow ? position-(kLocalAttentionWindow-1) : 0;
-}
-uint64_t plus(uint64_t a,uint64_t b) {
-    if(b>UINT64_MAX-a) throw std::overflow_error("model memory sum overflow");
-    return a+b;
 }
 uint64_t times(uint64_t a,uint64_t b) {
     if(a && b>UINT64_MAX/a) throw std::overflow_error("model memory product overflow");
@@ -548,12 +582,37 @@ void validate_sampling_options(const SamplingOptions& s) {
 void integer(const GgufReader& r,const char* key,uint64_t expected) {
     if(r.get_uint(key)!=expected) throw std::runtime_error(std::string("unsupported metadata: ")+key);
 }
+#endif
+}
+bool supports_gemma4_26b() noexcept {
+#ifdef G4_HAS_GEMMA4_26B
+    return true;
+#else
+    return false;
+#endif
+}
+bool supports_gemma4_31b() noexcept {
+#ifdef G4_HAS_GEMMA4_31B
+    return true;
+#else
+    return false;
+#endif
 }
 uint64_t ModelInspection::total_bytes() const {
     return plus(plus(weight_bytes,kv_bytes),plus(workspace_bytes,reserve_bytes));
 }
 ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
-    if(is_gemma4_31b(r)) return inspect_gemma4_31b(r,o);
+    validate_parallel_options(o.parallel,false);
+    if(is_gemma4_31b(r)) {
+#ifdef G4_HAS_GEMMA4_31B
+        return inspect_gemma4_31b(r,o);
+#else
+        throw std::logic_error("Gemma 4 31B Dense engine is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_31B=ON)");
+#endif
+    }
+#ifndef G4_HAS_GEMMA4_26B
+    throw std::logic_error("Gemma 4 26B-A4B MoE engine is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_26B=ON)");
+#else
     if(!o.context || o.context>262144 || !o.sessions || o.sessions>4)
         throw std::invalid_argument("context must be 1..262144 and sessions 1..4");
     if(o.vision_max_tokens>262144)
@@ -711,9 +770,21 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
         out.workspace_bytes=plus(out.workspace_bytes,out.offload_dma_workspace_bytes);
     if(k_off>0)out.second_lane_bytes=0;
     (void)out.total_bytes();return out;
+#endif
 }
 uint32_t recommend_paged_kv_pool_tokens(const GgufReader& r,const ModelOptions& o,uint64_t available) {
-    if(is_gemma4_31b(r)) return recommend_paged_kv_pool_tokens_31b(r,o,available);
+    validate_parallel_options(o.parallel,false);
+    if(is_gemma4_31b(r)) {
+#ifdef G4_HAS_GEMMA4_31B
+        return recommend_paged_kv_pool_tokens_31b(r,o,available);
+#else
+        throw std::logic_error("Gemma 4 31B Dense engine is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_31B=ON)");
+#endif
+    }
+#ifndef G4_HAS_GEMMA4_26B
+    (void)available;
+    throw std::logic_error("Gemma 4 26B-A4B MoE engine is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_26B=ON)");
+#else
     const uint64_t max_tokens=times(uint64_t(o.sessions),uint64_t(o.context));
     ModelOptions probe=o;
     probe.paged_kv=true;
@@ -730,6 +801,7 @@ uint32_t recommend_paged_kv_pool_tokens(const GgufReader& r,const ModelOptions& 
     const uint64_t fit_pages=std::min(max_pages,(available-fixed_bytes)/per_page_bytes);
     const uint64_t fit_tokens=std::min(max_tokens,fit_pages*uint64_t(kKvPageTokens));
     return uint32_t(fit_tokens);
+#endif
 }
 void require_memory(const ModelInspection& i,uint64_t available) {
     if(i.total_bytes()>available)throw std::runtime_error("aggregate device memory admission rejected: required="+std::to_string(i.total_bytes())+" available="+std::to_string(available));
@@ -740,6 +812,7 @@ void validate_request(uint32_t context,std::span<const uint32_t> p,uint32_t n) {
     for(auto t:p)if(t>=V)throw std::invalid_argument("token ID outside vocabulary");
 }
 
+#ifdef G4_HAS_GEMMA4_26B
 struct Gemma4_26B_Impl {
     ModelOptions options;
     ModelInspection plan;
@@ -5298,6 +5371,55 @@ public:
 private:
     Gemma4_26B_Impl impl_;
 };
+#endif // G4_HAS_GEMMA4_26B
+
+#ifndef G4_HAS_GEMMA4_31B
+bool is_gemma4_31b_mtp(const GgufReader&) { return false; }
+MtpInspection31B inspect_gemma4_31b_mtp(const GgufReader&) {
+    throw std::logic_error("Gemma 4 31B + MTP support is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_31B=ON)");
+}
+#endif
+
+#ifndef G4_HAS_GEMMA4_26B
+namespace gpu {
+namespace {
+std::atomic<LinearBackend> g_linear_backend_stub{LinearBackend::packed4};
+}
+void set_linear_backend(LinearBackend choice) {
+    if(choice!=LinearBackend::reference &&
+       choice!=LinearBackend::wave32 &&
+       choice!=LinearBackend::packed4)
+        throw std::invalid_argument("unsupported linear backend");
+    g_linear_backend_stub.store(choice,std::memory_order_relaxed);
+}
+LinearBackend linear_backend() noexcept {
+    return g_linear_backend_stub.load(std::memory_order_relaxed);
+}
+const char* linear_backend_name() noexcept {
+    const auto b=linear_backend();
+    return b==LinearBackend::packed4 ? "packed4" :
+           b==LinearBackend::reference ? "reference" : "wave32";
+}
+} // namespace gpu
+#endif
+
+namespace {
+std::unique_ptr<IModelEngine> make_model_engine(const GgufReader& r,ModelOptions o) {
+    validate_parallel_options(o.parallel,true);
+    if(is_gemma4_31b(r)) {
+#ifdef G4_HAS_GEMMA4_31B
+        return make_gemma4_31b_engine(r,std::move(o));
+#else
+        throw std::logic_error("Gemma 4 31B Dense engine is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_31B=ON)");
+#endif
+    }
+#ifdef G4_HAS_GEMMA4_26B
+    return std::make_unique<Gemma4_26B_Engine>(r,std::move(o));
+#else
+    throw std::logic_error("Gemma 4 26B-A4B MoE engine is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_26B=ON)");
+#endif
+}
+} // namespace
 
 struct Model::Impl {
     std::unique_ptr<IModelEngine> engine;
@@ -5305,10 +5427,7 @@ struct Model::Impl {
 };
 
 Model::Model(const GgufReader& r,ModelOptions o)
-    : impl_(std::make_unique<Impl>(
-          is_gemma4_31b(r)
-              ? make_gemma4_31b_engine(r,std::move(o))
-              : std::unique_ptr<IModelEngine>(std::make_unique<Gemma4_26B_Engine>(r,std::move(o))))) {}
+    : impl_(std::make_unique<Impl>(make_model_engine(r,std::move(o)))) {}
 Model::~Model()=default;
 Model::Model(Model&&) noexcept=default;
 Model& Model::operator=(Model&&) noexcept=default;
