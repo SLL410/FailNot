@@ -1,0 +1,743 @@
+#include "g4/models/gemma4_31b_wmma.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace g4::gpu::m31b;
+
+namespace {
+
+#define HIP_CHECK(call)                                                                      \
+    do {                                                                                     \
+        hipError_t _e = (call);                                                              \
+        if (_e != hipSuccess) {                                                              \
+            std::fprintf(stderr, "HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, \
+                         __LINE__);                                                          \
+            std::exit(1);                                                                    \
+        }                                                                                    \
+    } while (0)
+
+struct DevBuf {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    DevBuf() = default;
+    explicit DevBuf(size_t n) : bytes(n) {
+        if (n > 0) HIP_CHECK(hipMalloc(&ptr, n));
+    }
+    ~DevBuf() {
+        if (ptr) (void)hipFree(ptr);
+    }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    void upload(const void* src, size_t n) const {
+        HIP_CHECK(hipMemcpy(ptr, src, n, hipMemcpyHostToDevice));
+    }
+    void download(void* dst, size_t n) const {
+        HIP_CHECK(hipMemcpy(dst, ptr, n, hipMemcpyDeviceToHost));
+    }
+};
+
+uint16_t float_to_f16_bits(float f) {
+    __half h = __float2half_rn(f);
+    uint16_t bits;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+float f16_bits_to_float(uint16_t bits) {
+    __half_raw raw;
+    raw.x = bits;
+    return __half2float(__half(raw));
+}
+
+std::vector<uint8_t> make_random_q4(int rows, int cols, uint64_t seed, float scale_mag = 0.08f) {
+    const int blocks = cols / 32;
+    std::vector<uint8_t> w(size_t(rows) * size_t(blocks) * 18);
+    std::mt19937_64 rng(seed);
+    std::uniform_real_distribution<float> sd(-scale_mag, scale_mag);
+    std::uniform_int_distribution<int> qd(0, 255);
+    for (size_t b = 0; b < size_t(rows) * size_t(blocks); ++b) {
+        uint8_t* p = w.data() + b * 18;
+        float sc = sd(rng);
+        // Inject occasional tiny/subnormal-adjacent and zero scales to stress edge cases.
+        if ((b % 1009) == 7) sc = 0.0f;
+        else if ((b % 1009) == 13) sc = 1e-5f;
+        uint16_t sb = float_to_f16_bits(sc);
+        std::memcpy(p, &sb, 2);
+        for (int i = 0; i < 16; ++i) p[2 + i] = static_cast<uint8_t>(qd(rng));
+    }
+    return w;
+}
+
+std::vector<float> make_random_x(int rows, int cols, uint64_t seed, float mag = 2.0f) {
+    std::vector<float> x(size_t(rows) * size_t(cols));
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<float> nd(0.0f, mag);
+    for (float& v : x) v = nd(rng);
+    // Inject a few large activations (within FP16 normal range) to stress dual-half precision.
+    if (x.size() > 37) {
+        x[17] = 127.3125f;
+        x[35] = -89.625f;
+    }
+    return x;
+}
+
+double gelu_tanh_f64(double x) {
+    constexpr double kSqrt2OverPi = 0.7978845608028654;
+    constexpr double kCoeff = 0.044715;
+    return 0.5 * x * (1.0 + std::tanh(kSqrt2OverPi * (x + kCoeff * x * x * x)));
+}
+
+void cpu_q4_gemm_f64(const uint8_t* w, const float* x, std::vector<double>& y,
+                     int M, int N, int K) {
+    y.assign(size_t(N) * size_t(M), 0.0);
+    const int blocks = K / 32;
+    for (int n = 0; n < N; ++n) {
+        const float* xn = x + size_t(n) * K;
+        for (int m = 0; m < M; ++m) {
+            const uint8_t* wm = w + size_t(m) * size_t(blocks) * 18;
+            double acc = 0.0;
+            for (int qb = 0; qb < blocks; ++qb) {
+                const uint8_t* bp = wm + size_t(qb) * 18;
+                uint16_t sb;
+                std::memcpy(&sb, bp, 2);
+                const double d = double(f16_bits_to_float(sb));
+                const float* xb = xn + qb * 32;
+                double bsum = 0.0;
+                for (int i = 0; i < 16; ++i) {
+                    const uint8_t packed = bp[2 + i];
+                    bsum += double(int(packed & 15) - 8) * double(xb[i]);
+                    bsum += double(int(packed >> 4) - 8) * double(xb[i + 16]);
+                }
+                acc += d * bsum;
+            }
+            y[size_t(n) * M + m] = acc;
+        }
+    }
+}
+
+struct ErrStats {
+    double max_abs = 0.0;
+    double rel_l2 = 0.0;
+    bool all_finite = true;
+};
+
+ErrStats compare_f64(const std::vector<float>& got, const std::vector<double>& ref) {
+    ErrStats st{};
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i])) {
+            st.all_finite = false;
+            return st;
+        }
+        const double diff = std::abs(double(got[i]) - ref[i]);
+        st.max_abs = std::max(st.max_abs, diff);
+        num += diff * diff;
+        den += ref[i] * ref[i];
+    }
+    st.rel_l2 = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+    return st;
+}
+
+void assert_pass(const char* name, const ErrStats& st, double max_rel_l2) {
+    std::printf("  [ACC] %-44s rel_l2=%.3e max_abs=%.3e %s\n",
+                name, st.rel_l2, st.max_abs,
+                (st.all_finite && st.rel_l2 <= max_rel_l2) ? "PASS" : "FAIL");
+    if (!st.all_finite || st.rel_l2 > max_rel_l2) {
+        std::fprintf(stderr, "FAILED accuracy gate: %s (rel_l2=%.3e > %.3e)\n",
+                     name, st.rel_l2, max_rel_l2);
+        std::exit(1);
+    }
+}
+
+void run_accuracy_suite() {
+    std::printf("=== FP64-Oracle Accuracy Suite ===\n");
+
+    // 1. B=1 GEMV (aligned4, odd M, unaligned/odd-blocks fallback, TP shard shape)
+    for (auto [M, K, unaligned, label] : std::vector<std::tuple<int, int, bool, const char*>>{
+             {256, 5376, false, "b1_gemv [256x5376] aligned4"},
+             {137, 2048, false, "b1_gemv [137x2048] odd-M"},
+             {96, 96, false, "b1_gemv [96x96] odd-blocks"},
+             {128, 512, true, "b1_gemv [128x512] unaligned+2B"},
+             {512, 8192, false, "b1_gemv [512x8192] K>=8192"},
+             {137, 16384, false, "b1_gemv [137x16384] quadrow+tail"}}) {
+        auto hw = make_random_q4(M, K, 100 + M + K);
+        auto hx = make_random_x(1, K, 200 + M);
+        std::vector<double> ref;
+        cpu_q4_gemm_f64(hw.data(), hx.data(), ref, M, 1, K);
+
+        DevBuf dw(hw.size() + 4), dx(hx.size() * 4), dy(size_t(M) * 4);
+        const size_t off = unaligned ? 2 : 0;
+        HIP_CHECK(hipMemcpy(static_cast<uint8_t*>(dw.ptr) + off, hw.data(), hw.size(), hipMemcpyHostToDevice));
+        dx.upload(hx.data(), hx.size() * 4);
+        q4_gemv_b1_31b(static_cast<uint8_t*>(dw.ptr) + off, static_cast<float*>(dx.ptr),
+                       static_cast<float*>(dy.ptr), M, K);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> got(M);
+        dy.download(got.data(), size_t(M) * 4);
+        assert_pass(label, compare_f64(got, ref), 5e-6);
+    }
+
+    // 2. B=1 Fused QKV (3-proj & 2-proj) and Fused Gate+Up+GeGLU
+    {
+        const int K = 1024, Mq = 256, Mk = 128, Mv = 131;
+        auto wq = make_random_q4(Mq, K, 301), wk = make_random_q4(Mk, K, 302), wv = make_random_q4(Mv, K, 303);
+        auto hx = make_random_x(1, K, 304);
+        std::vector<double> rq, rk, rv;
+        cpu_q4_gemm_f64(wq.data(), hx.data(), rq, Mq, 1, K);
+        cpu_q4_gemm_f64(wk.data(), hx.data(), rk, Mk, 1, K);
+        cpu_q4_gemm_f64(wv.data(), hx.data(), rv, Mv, 1, K);
+
+        DevBuf dwq(wq.size()), dwk(wk.size()), dwv(wv.size()), dx(hx.size() * 4);
+        DevBuf dyq(Mq * 4), dyk(Mk * 4), dyv(Mv * 4);
+        dwq.upload(wq.data(), wq.size());
+        dwk.upload(wk.data(), wk.size());
+        dwv.upload(wv.data(), wv.size());
+        dx.upload(hx.data(), hx.size() * 4);
+
+        QkvProj31B p3{dwq.ptr, dwk.ptr, dwv.ptr, static_cast<float*>(dyq.ptr),
+                      static_cast<float*>(dyk.ptr), static_cast<float*>(dyv.ptr), Mq, Mk, Mv};
+        q4_qkv_b1_31b(p3, static_cast<float*>(dx.ptr), K);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> gq(Mq), gk(Mk), gv(Mv);
+        dyq.download(gq.data(), Mq * 4);
+        dyk.download(gk.data(), Mk * 4);
+        dyv.download(gv.data(), Mv * 4);
+        assert_pass("b1_qkv 3-proj Q", compare_f64(gq, rq), 5e-6);
+        assert_pass("b1_qkv 3-proj K", compare_f64(gk, rk), 5e-6);
+        assert_pass("b1_qkv 3-proj V (odd M)", compare_f64(gv, rv), 5e-6);
+
+        QkvProj31B p2{dwq.ptr, dwk.ptr, nullptr, static_cast<float*>(dyq.ptr),
+                      static_cast<float*>(dyk.ptr), nullptr, Mq, Mk, 0};
+        q4_qkv_b1_31b(p2, static_cast<float*>(dx.ptr), K);
+        HIP_CHECK(hipDeviceSynchronize());
+        dyq.download(gq.data(), Mq * 4);
+        dyk.download(gk.data(), Mk * 4);
+        assert_pass("b1_qkv 2-proj QK", compare_f64(gq, rq), 5e-6);
+
+        // Fused Gate+Up+GeGLU B=1
+        const int Mg = 197;
+        auto wg = make_random_q4(Mg, K, 310), wu = make_random_q4(Mg, K, 311);
+        std::vector<double> rg, ru, rgu(Mg);
+        cpu_q4_gemm_f64(wg.data(), hx.data(), rg, Mg, 1, K);
+        cpu_q4_gemm_f64(wu.data(), hx.data(), ru, Mg, 1, K);
+        for (int i = 0; i < Mg; ++i) rgu[i] = gelu_tanh_f64(rg[i]) * ru[i];
+        DevBuf dwg(wg.size()), dwu(wu.size()), dyo(Mg * 4);
+        dwg.upload(wg.data(), wg.size());
+        dwu.upload(wu.data(), wu.size());
+        q4_gate_up_gelu_b1_31b(dwg.ptr, dwu.ptr, static_cast<float*>(dx.ptr),
+                               static_cast<float*>(dyo.ptr), Mg, K);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> go(Mg);
+        dyo.download(go.data(), Mg * 4);
+        assert_pass("b1_gate_up_gelu [197x1024]", compare_f64(go, rgu), 1e-5);
+    }
+
+    // 3. Fused LM Head + Argmax + Online LSE MaxProb (MTP K=1024 & Target K=5376, softcap & raw)
+    for (auto [V, K, cap, nt, label] : std::vector<std::tuple<int, int, float, bool, const char*>>{
+             {4096, 1024, 0.0f, true, "lm_head_argmax [4096x1024] raw NT"},
+             {4099, 1024, 30.0f, false, "lm_head_argmax [4099x1024] cap=30"},
+             {1024, 5376, 30.0f, true, "lm_head_argmax [1024x5376] cap=30 NT"}}) {
+        auto hw = make_random_q4(V, K, 400 + V + K, 0.05f);
+        auto hx = make_random_x(1, K, 450 + K, 0.5f);
+        std::vector<double> ref_raw;
+        cpu_q4_gemm_f64(hw.data(), hx.data(), ref_raw, V, 1, K);
+        std::vector<double> ref(V);
+        double best_v = -1e300;
+        int32_t best_id = -1;
+        for (int i = 0; i < V; ++i) {
+            double v = (cap > 0.0f) ? double(cap) * std::tanh(ref_raw[i] / double(cap)) : ref_raw[i];
+            ref[i] = v;
+            if (v > best_v) { best_v = v; best_id = i; }
+        }
+        double sum_exp = 0.0;
+        for (int i = 0; i < V; ++i) sum_exp += std::exp(ref[i] - best_v);
+        const double ref_prob = 1.0 / sum_exp;
+
+        DevBuf dw(hw.size()), dx(hx.size() * 4), did(4), dmax(4), dprob(4), dlogits(size_t(V) * 4);
+        const size_t wsb = q4_lm_head_argmax_31b_workspace_bytes(V);
+        DevBuf dws(wsb);
+        dw.upload(hw.data(), hw.size());
+        dx.upload(hx.data(), hx.size() * 4);
+        q4_lm_head_argmax_31b(dw.ptr, static_cast<float*>(dx.ptr), V, K,
+                              static_cast<int32_t*>(did.ptr), static_cast<float*>(dmax.ptr),
+                              static_cast<float*>(dprob.ptr), dws.ptr, wsb,
+                              cap, nt, static_cast<float*>(dlogits.ptr));
+        HIP_CHECK(hipDeviceSynchronize());
+        int32_t gid = -999;
+        float gmax = 0.0f, gprob = 0.0f;
+        std::vector<float> glogits(V);
+        did.download(&gid, 4);
+        dmax.download(&gmax, 4);
+        dprob.download(&gprob, 4);
+        dlogits.download(glogits.data(), size_t(V) * 4);
+        const double prob_err = std::abs(double(gprob) - ref_prob);
+        const double max_err = std::abs(double(gmax) - best_v);
+        const bool ok = (gid == best_id) && (max_err < 1e-4) && (prob_err < 1e-5);
+        std::printf("  [ACC] %-44s id=%d/%d max_err=%.2e prob_err=%.2e %s\n",
+                    label, gid, best_id, max_err, prob_err, ok ? "PASS" : "FAIL");
+        if (!ok) std::exit(1);
+        assert_pass("  -> lm_head materialized logits", compare_f64(glogits, ref), 5e-6);
+    }
+
+    // 4. Verify WMMA (B = 2, 3, 5, 8, 10) - 2-pass & 1-pass + QKV + Gate+Up+GeGLU
+    for (int B : {2, 3, 5, 8, 10}) {
+        const int M = 197, K = 512;
+        auto hw = make_random_q4(M, K, 500 + B);
+        auto hx = make_random_x(B, K, 600 + B);
+        std::vector<double> ref;
+        cpu_q4_gemm_f64(hw.data(), hx.data(), ref, M, B, K);
+        DevBuf dw(hw.size()), dx(hx.size() * 4), dy(size_t(B) * M * 4), dstat(4);
+        dw.upload(hw.data(), hw.size());
+        dx.upload(hx.data(), hx.size() * 4);
+        HIP_CHECK(hipMemset(dstat.ptr, 0, 4));
+
+        Verify31BOptions o2{WmmaPrecision31B::two_pass, static_cast<uint32_t*>(dstat.ptr)};
+        q4_verify_gemm_31b(dw.ptr, static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, K, B, o2);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> got(size_t(B) * M);
+        dy.download(got.data(), got.size() * 4);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "verify_gemm B=%d 2-pass [197x512]", B);
+        assert_pass(buf, compare_f64(got, ref), 5e-6);
+
+        Verify31BOptions o1{WmmaPrecision31B::fast_fp16, static_cast<uint32_t*>(dstat.ptr)};
+        q4_verify_gemm_31b(dw.ptr, static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, K, B, o1);
+        HIP_CHECK(hipDeviceSynchronize());
+        dy.download(got.data(), got.size() * 4);
+        std::snprintf(buf, sizeof(buf), "verify_gemm B=%d 1-pass [197x512]", B);
+        assert_pass(buf, compare_f64(got, ref), 2e-3);
+    }
+
+    // Verify MWaves=1,2,4 dispatch paths (M=128/K=8192 -> 1x4, M=7000/K=128 -> 2x2, M=12800/K=128 -> 4x1)
+    for (auto [M, K, label] : std::vector<std::tuple<int, int, const char*>>{
+             {128, 8192, "verify_gemm B=8 MW1xKW4 [128x8192]"},
+             {7000, 128, "verify_gemm B=8 MW2xKW2 [7000x128]"},
+             {12800, 128, "verify_gemm B=8 MW4xKW1 [12800x128]"},
+             {128, 96, "verify_gemm B=8 odd-blocks [128x96]"}}) {
+        const int B = 8;
+        auto hw = make_random_q4(M, K, 700 + M);
+        auto hx = make_random_x(B, K, 750 + K);
+        std::vector<double> ref;
+        cpu_q4_gemm_f64(hw.data(), hx.data(), ref, M, B, K);
+        DevBuf dw(hw.size()), dx(hx.size() * 4), dy(size_t(B) * M * 4);
+        dw.upload(hw.data(), hw.size());
+        dx.upload(hx.data(), hx.size() * 4);
+        q4_verify_gemm_31b(dw.ptr, static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, K, B);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> got(size_t(B) * M);
+        dy.download(got.data(), got.size() * 4);
+        assert_pass(label, compare_f64(got, ref), 5e-6);
+    }
+
+    // Verify Fused QKV & Fused Gate+Up+GeGLU (B = 8, 2-pass & 1-pass)
+    {
+        const int B = 8, K = 512, Mq = 256, Mk = 128, Mv = 131;
+        auto wq = make_random_q4(Mq, K, 801), wk = make_random_q4(Mk, K, 802), wv = make_random_q4(Mv, K, 803);
+        auto hx = make_random_x(B, K, 804);
+        std::vector<double> rq, rk, rv;
+        cpu_q4_gemm_f64(wq.data(), hx.data(), rq, Mq, B, K);
+        cpu_q4_gemm_f64(wk.data(), hx.data(), rk, Mk, B, K);
+        cpu_q4_gemm_f64(wv.data(), hx.data(), rv, Mv, B, K);
+        DevBuf dwq(wq.size()), dwk(wk.size()), dwv(wv.size()), dx(hx.size() * 4);
+        DevBuf dyq(size_t(B) * Mq * 4), dyk(size_t(B) * Mk * 4), dyv(size_t(B) * Mv * 4);
+        dwq.upload(wq.data(), wq.size());
+        dwk.upload(wk.data(), wk.size());
+        dwv.upload(wv.data(), wv.size());
+        dx.upload(hx.data(), hx.size() * 4);
+        QkvProj31B p3{dwq.ptr, dwk.ptr, dwv.ptr, static_cast<float*>(dyq.ptr),
+                      static_cast<float*>(dyk.ptr), static_cast<float*>(dyv.ptr), Mq, Mk, Mv};
+        q4_verify_qkv_31b(p3, static_cast<float*>(dx.ptr), K, B);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> gq(size_t(B) * Mq), gk(size_t(B) * Mk), gv(size_t(B) * Mv);
+        dyq.download(gq.data(), gq.size() * 4);
+        dyk.download(gk.data(), gk.size() * 4);
+        dyv.download(gv.data(), gv.size() * 4);
+        assert_pass("verify_qkv B=8 2-pass Q", compare_f64(gq, rq), 5e-6);
+        assert_pass("verify_qkv B=8 2-pass K", compare_f64(gk, rk), 5e-6);
+        assert_pass("verify_qkv B=8 2-pass V", compare_f64(gv, rv), 5e-6);
+
+        // Gate+Up+GeGLU verify
+        const int Mg = 259;
+        auto wg = make_random_q4(Mg, K, 810), wu = make_random_q4(Mg, K, 811);
+        std::vector<double> rg, ru, rgu(size_t(B) * Mg);
+        cpu_q4_gemm_f64(wg.data(), hx.data(), rg, Mg, B, K);
+        cpu_q4_gemm_f64(wu.data(), hx.data(), ru, Mg, B, K);
+        for (size_t i = 0; i < rgu.size(); ++i) rgu[i] = gelu_tanh_f64(rg[i]) * ru[i];
+        DevBuf dwg(wg.size()), dwu(wu.size()), dyo(rgu.size() * 4);
+        dwg.upload(wg.data(), wg.size());
+        dwu.upload(wu.data(), wu.size());
+        q4_verify_gate_up_gelu_31b(dwg.ptr, dwu.ptr, static_cast<float*>(dx.ptr),
+                                   static_cast<float*>(dyo.ptr), Mg, K, B,
+                                   Verify31BOptions{WmmaPrecision31B::two_pass, nullptr});
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> go(rgu.size());
+        dyo.download(go.data(), go.size() * 4);
+        assert_pass("verify_gate_up_gelu B=8 2-pass", compare_f64(go, rgu), 1e-5);
+        q4_verify_gate_up_gelu_31b(dwg.ptr, dwu.ptr, static_cast<float*>(dx.ptr),
+                                   static_cast<float*>(dyo.ptr), Mg, K, B,
+                                   Verify31BOptions{WmmaPrecision31B::fast_fp16, nullptr});
+        HIP_CHECK(hipDeviceSynchronize());
+        dyo.download(go.data(), go.size() * 4);
+        assert_pass("verify_gate_up_gelu B=8 1-pass", compare_f64(go, rgu), 3e-3);
+    }
+
+    // 5. Prefill WMMA (N = 16, 37, 64, 131, 256) - 2-pass & 1-pass + Fused Gate+Up+GeGLU
+    for (int N : {16, 37, 64, 131, 256}) {
+        const int M = 261, K = 256;
+        auto hw = make_random_q4(M, K, 900 + N);
+        auto hx = make_random_x(N, K, 950 + N);
+        std::vector<double> ref;
+        cpu_q4_gemm_f64(hw.data(), hx.data(), ref, M, N, K);
+        DevBuf dw(hw.size()), dx(hx.size() * 4), dy(size_t(N) * M * 4), dstat(4);
+        dw.upload(hw.data(), hw.size());
+        dx.upload(hx.data(), hx.size() * 4);
+        HIP_CHECK(hipMemset(dstat.ptr, 0, 4));
+
+        Prefill31BOptions o2{WmmaPrecision31B::two_pass, static_cast<uint32_t*>(dstat.ptr)};
+        q4_prefill_gemm_31b(dw.ptr, static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, N, K, o2);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> got(size_t(N) * M);
+        dy.download(got.data(), got.size() * 4);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "prefill_gemm N=%d 2-pass [261x256]", N);
+        assert_pass(buf, compare_f64(got, ref), 5e-6);
+
+        Prefill31BOptions o1{WmmaPrecision31B::fast_fp16, static_cast<uint32_t*>(dstat.ptr)};
+        q4_prefill_gemm_31b(dw.ptr, static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, N, K, o1);
+        HIP_CHECK(hipDeviceSynchronize());
+        dy.download(got.data(), got.size() * 4);
+        std::snprintf(buf, sizeof(buf), "prefill_gemm N=%d 1-pass [261x256]", N);
+        assert_pass(buf, compare_f64(got, ref), 2e-3);
+    }
+
+    // Prefill N=1024 + Prefill Fused Gate+Up+GeGLU N=64, 256 + unaligned K=96
+    {
+        const int M = 128, N = 1024, K = 128;
+        auto hw = make_random_q4(M, K, 1001);
+        auto hx = make_random_x(N, K, 1002);
+        std::vector<double> ref;
+        cpu_q4_gemm_f64(hw.data(), hx.data(), ref, M, N, K);
+        DevBuf dw(hw.size()), dx(hx.size() * 4), dy(size_t(N) * M * 4);
+        dw.upload(hw.data(), hw.size());
+        dx.upload(hx.data(), hx.size() * 4);
+        q4_prefill_gemm_31b(dw.ptr, static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, N, K,
+                            Prefill31BOptions{WmmaPrecision31B::two_pass, nullptr});
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> got(size_t(N) * M);
+        dy.download(got.data(), got.size() * 4);
+        assert_pass("prefill_gemm N=1024 2-pass [128x128]", compare_f64(got, ref), 5e-6);
+        q4_prefill_gemm_31b(dw.ptr, static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, N, K,
+                            Prefill31BOptions{WmmaPrecision31B::fast_fp16, nullptr});
+        HIP_CHECK(hipDeviceSynchronize());
+        dy.download(got.data(), got.size() * 4);
+        assert_pass("prefill_gemm N=1024 1-pass [128x128]", compare_f64(got, ref), 2e-3);
+    }
+    for (int N : {16, 64, 256}) {
+        const int M = 192, K = 192;
+        auto wg = make_random_q4(M, K, 1100 + N), wu = make_random_q4(M, K, 1150 + N);
+        auto hx = make_random_x(N, K, 1180 + N);
+        std::vector<double> rg, ru, rgu(size_t(N) * M);
+        cpu_q4_gemm_f64(wg.data(), hx.data(), rg, M, N, K);
+        cpu_q4_gemm_f64(wu.data(), hx.data(), ru, M, N, K);
+        for (size_t i = 0; i < rgu.size(); ++i) rgu[i] = gelu_tanh_f64(rg[i]) * ru[i];
+        DevBuf dwg(wg.size()), dwu(wu.size()), dx(hx.size() * 4), dy(rgu.size() * 4);
+        dwg.upload(wg.data(), wg.size());
+        dwu.upload(wu.data(), wu.size());
+        dx.upload(hx.data(), hx.size() * 4);
+        q4_prefill_gate_up_gelu_31b(dwg.ptr, dwu.ptr, static_cast<float*>(dx.ptr),
+                                    static_cast<float*>(dy.ptr), M, N, K,
+                                    Prefill31BOptions{WmmaPrecision31B::two_pass, nullptr});
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> got(rgu.size());
+        dy.download(got.data(), got.size() * 4);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "prefill_gate_up_gelu N=%d 2-pass", N);
+        assert_pass(buf, compare_f64(got, rgu), 1e-5);
+        q4_prefill_gate_up_gelu_31b(dwg.ptr, dwu.ptr, static_cast<float*>(dx.ptr),
+                                    static_cast<float*>(dy.ptr), M, N, K,
+                                    Prefill31BOptions{WmmaPrecision31B::fast_fp16, nullptr});
+        HIP_CHECK(hipDeviceSynchronize());
+        dy.download(got.data(), got.size() * 4);
+        std::snprintf(buf, sizeof(buf), "prefill_gate_up_gelu N=%d 1-pass", N);
+        assert_pass(buf, compare_f64(got, rgu), 3e-3);
+    }
+
+    // 6. Sticky non-finite status flag check & LM head NaN rejection
+    {
+        const int M = 64, N = 16, K = 64;
+        auto hw = make_random_q4(M, K, 1201);
+        auto hx = make_random_x(N, K, 1202);
+        hx[7] = std::numeric_limits<float>::quiet_NaN();
+        DevBuf dw(hw.size()), dx(hx.size() * 4), dy(size_t(N) * M * 4), dstat(4);
+        dw.upload(hw.data(), hw.size());
+        dx.upload(hx.data(), hx.size() * 4);
+        HIP_CHECK(hipMemset(dstat.ptr, 0, 4));
+        q4_prefill_gemm_31b(dw.ptr, static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, N, K,
+                            Prefill31BOptions{WmmaPrecision31B::two_pass, static_cast<uint32_t*>(dstat.ptr)});
+        HIP_CHECK(hipDeviceSynchronize());
+        uint32_t st = 0;
+        dstat.download(&st, 4);
+        const bool ok = (st & kStatusNonFinite) != 0u;
+        std::printf("  [ACC] %-44s status=0x%x %s\n", "sticky non-finite detection", st, ok ? "PASS" : "FAIL");
+        if (!ok) std::exit(1);
+
+        // LM head NaN rejection
+        DevBuf did(4), dmax(4), dprob(4), dws(q4_lm_head_argmax_31b_workspace_bytes(M));
+        q4_lm_head_argmax_31b(dw.ptr, static_cast<float*>(dx.ptr), M, K,
+                              static_cast<int32_t*>(did.ptr), static_cast<float*>(dmax.ptr),
+                              static_cast<float*>(dprob.ptr), dws.ptr, dws.bytes, 30.0f, true, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        int32_t id = 0;
+        float ml = 0, mp = 0;
+        did.download(&id, 4); dmax.download(&ml, 4); dprob.download(&mp, 4);
+        const bool ok_nan = (id == -1) && std::isnan(ml) && std::isnan(mp);
+        std::printf("  [ACC] %-44s id=%d %s\n", "lm_head NaN rejection", id, ok_nan ? "PASS" : "FAIL");
+        if (!ok_nan) std::exit(1);
+    }
+
+    std::printf("ALL FP64-ORACLE ACCURACY TESTS PASSED!\n\n");
+}
+
+template <typename Fn>
+double bench_5trials_ms(Fn&& fn, int warmup = 4, int iters_per_trial = 20) {
+    hipEvent_t t0, t1;
+    HIP_CHECK(hipEventCreate(&t0));
+    HIP_CHECK(hipEventCreate(&t1));
+    for (int i = 0; i < warmup; ++i) fn(i);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    double trials[5];
+    for (int tr = 0; tr < 5; ++tr) {
+        HIP_CHECK(hipEventRecord(t0));
+        for (int i = 0; i < iters_per_trial; ++i) fn(tr * iters_per_trial + i);
+        HIP_CHECK(hipEventRecord(t1));
+        HIP_CHECK(hipEventSynchronize(t1));
+        float ms = 0.0f;
+        HIP_CHECK(hipEventElapsedTime(&ms, t0, t1));
+        trials[tr] = double(ms) / double(iters_per_trial);
+    }
+    HIP_CHECK(hipEventDestroy(t0));
+    HIP_CHECK(hipEventDestroy(t1));
+    std::sort(trials, trials + 5);
+    return trials[2]; // median of 5 trials
+}
+
+void run_microbench_suite() {
+    hipDeviceProp_t prop{};
+    int dev = 0;
+    HIP_CHECK(hipGetDevice(&dev));
+    HIP_CHECK(hipGetDeviceProperties(&prop, dev));
+    std::printf("=== 5-Trial Cold-VRAM Microbenchmarks (%s, %s, %d WGPs) ===\n",
+                prop.name, prop.gcnArchName, prop.multiProcessorCount);
+
+    // 4-slot rotating weight pool (4 * 65.03 MB = 260 MB > 2.7x of 96 MiB Infinity Cache)
+    // guarantees honest cold-VRAM bandwidth for every B=1 GEMV and B=8 Verify trial!
+    constexpr int kSlots = 4;
+    const size_t bytes_ffn = size_t(kFfn) * size_t(kHidden / 32) * 18;      // 65.03 MB
+    const size_t bytes_qkv = size_t(kQkvLocal) * size_t(kHidden / 32) * 18; // 49.55 MB
+    const size_t bytes_ol  = size_t(kHidden) * size_t(kOutLocal / 32) * 18; // 24.77 MB
+    const size_t bytes_og  = size_t(kHidden) * size_t(kOutGlobal / 32) * 18;// 49.55 MB
+    const size_t bytes_mtp_embd = size_t(kVocab) * size_t(kMtpHidden / 32) * 18; // 144 MiB
+
+    // Stride each slot to 256-byte aligned 68 MiB -> 4 slots = 272 MiB (> 2.8x IC), plus 2nd pool for up!
+    const size_t slot_stride = (bytes_ffn + 255) & ~size_t(255);
+    DevBuf dw_pool_a(slot_stride * kSlots);
+    DevBuf dw_pool_b(slot_stride * kSlots);
+    DevBuf dw_mtp_embd(bytes_mtp_embd * 2); // 288 MiB (2x 144 MiB > 3x IC)
+    DevBuf dx(size_t(1024) * kFfn * sizeof(float));
+    DevBuf dy(size_t(1024) * kFfn * sizeof(float));
+    DevBuf dy2(size_t(8) * kQkvLocal * sizeof(float));
+    DevBuf dy3(size_t(8) * kQkvLocal * sizeof(float));
+
+    HIP_CHECK(hipMemset(dw_pool_a.ptr, 0x34, slot_stride * kSlots));
+    HIP_CHECK(hipMemset(dw_pool_b.ptr, 0x34, slot_stride * kSlots));
+    HIP_CHECK(hipMemset(dw_mtp_embd.ptr, 0x34, bytes_mtp_embd * 2));
+    HIP_CHECK(hipMemset(dx.ptr, 0x3c, size_t(1024) * kFfn * sizeof(float)));
+
+    auto slot_a = [&](int iter) -> const void* {
+        return static_cast<const uint8_t*>(dw_pool_a.ptr) + size_t(iter & (kSlots - 1)) * slot_stride;
+    };
+    auto slot_b = [&](int iter) -> const void* {
+        return static_cast<const uint8_t*>(dw_pool_b.ptr) + size_t(iter & (kSlots - 1)) * slot_stride;
+    };
+
+    // --- 1. B=1 High-BW GEMV (Cold VRAM) ---
+    std::printf("\n-- 1. High-BW B=1 GEMV / QKV / Gate+Up+GeGLU / LM Head (Cold VRAM) --\n");
+    auto bench_b1 = [&](const char* name, int M, int K) {
+        const double bytes = double(size_t(M) * size_t(K / 32) * 18) + double(size_t(K + M) * 4);
+        const double ms = bench_5trials_ms([&](int it) {
+            q4_gemv_b1_31b(slot_a(it), static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, K);
+        }, 4, 24);
+        const double gbps = (bytes / 1e9) / (ms / 1e3);
+        std::printf("  %-34s %7.4f ms  %6.1f GB/s\n", name, ms, gbps);
+        return ms;
+    };
+    const double b1_ffn_up  = bench_b1("b1_gemv [21504x5376]", kFfn, kHidden);
+    const double b1_ffn_dn  = bench_b1("b1_gemv [5376x21504]", kHidden, kFfn);
+    const double b1_qkv_loc = bench_b1("b1_gemv [16384x5376]", kQkvLocal, kHidden);
+    const double b1_o_glob  = bench_b1("b1_gemv [5376x16384]", kHidden, kOutGlobal);
+    const double b1_o_loc   = bench_b1("b1_gemv [5376x8192]",  kHidden, kOutLocal);
+
+    const double b1_gu = bench_5trials_ms([&](int it) {
+        q4_gate_up_gelu_b1_31b(slot_a(it), slot_b(it), static_cast<float*>(dx.ptr),
+                               static_cast<float*>(dy.ptr), kFfn, kHidden);
+    }, 4, 20);
+    {
+        const double bytes = 2.0 * double(bytes_ffn) + double(size_t(kHidden + kFfn) * 4);
+        std::printf("  %-34s %7.4f ms  %6.1f GB/s\n", "b1_gate_up_gelu [21504x5376]",
+                    b1_gu, (bytes / 1e9) / (b1_gu / 1e3));
+    }
+
+    const size_t q_bytes = size_t(8192) * size_t(kHidden / 32) * 18;
+    const size_t k_bytes = size_t(4096) * size_t(kHidden / 32) * 18;
+    auto make_qkv_loc = [&](int it) {
+        const auto* base = static_cast<const uint8_t*>(slot_a(it));
+        return QkvProj31B{base, base + q_bytes, base + q_bytes + k_bytes,
+                          static_cast<float*>(dy.ptr), static_cast<float*>(dy2.ptr),
+                          static_cast<float*>(dy3.ptr), 8192, 4096, 4096};
+    };
+    auto make_qkv_glob = [&](int it) {
+        const auto* base = static_cast<const uint8_t*>(slot_a(it));
+        return QkvProj31B{base, base + q_bytes, nullptr,
+                          static_cast<float*>(dy.ptr), static_cast<float*>(dy2.ptr), nullptr,
+                          8192, 2048, 0};
+    };
+    const double b1_qkv_f_loc = bench_5trials_ms([&](int it) {
+        q4_qkv_b1_31b(make_qkv_loc(it), static_cast<float*>(dx.ptr), kHidden);
+    }, 4, 24);
+    const double b1_qkv_f_glob = bench_5trials_ms([&](int it) {
+        q4_qkv_b1_31b(make_qkv_glob(it), static_cast<float*>(dx.ptr), kHidden);
+    }, 4, 24);
+    std::printf("  %-34s %7.4f ms  %6.1f GB/s\n", "b1_qkv_fused local (8k+4k+4k)",
+                b1_qkv_f_loc, (double(bytes_qkv) / 1e9) / (b1_qkv_f_loc / 1e3));
+    std::printf("  %-34s %7.4f ms  %6.1f GB/s\n", "b1_qkv_fused global (8k+2k)",
+                b1_qkv_f_glob, (double(size_t(kQkvGlobal) * size_t(kHidden / 32) * 18) / 1e9) / (b1_qkv_f_glob / 1e3));
+
+    // MTP LM Head + Argmax + MaxProb [262144 x 1024] (144 MiB x 2 rotating -> cold VRAM)
+    {
+        DevBuf did(4), dmax(4), dprob(4), dws(q4_lm_head_argmax_31b_workspace_bytes(kVocab));
+        const double ms_lm = bench_5trials_ms([&](int it) {
+            const void* wp = static_cast<const uint8_t*>(dw_mtp_embd.ptr) + size_t(it & 1) * bytes_mtp_embd;
+            q4_lm_head_argmax_31b(wp, static_cast<float*>(dx.ptr), kVocab, kMtpHidden,
+                                  static_cast<int32_t*>(did.ptr), static_cast<float*>(dmax.ptr),
+                                  static_cast<float*>(dprob.ptr), dws.ptr, dws.bytes, 0.0f, true, nullptr);
+        }, 3, 12);
+        std::printf("  %-34s %7.4f ms  %6.1f GB/s\n", "lm_head_argmax+prob [262144x1024]",
+                    ms_lm, (double(bytes_mtp_embd) / 1e9) / (ms_lm / 1e3));
+    }
+
+    const double proj_b1_linear_ms =
+        48.0 * (b1_qkv_f_loc + b1_o_loc + b1_gu + b1_ffn_dn) +
+        12.0 * (b1_qkv_f_glob + b1_o_glob + b1_gu + b1_ffn_dn);
+    std::printf("  >> Projected 60-layer 31B B=1 cold-VRAM linear: %.2f ms (linear ceiling: %.1f tok/s)\n",
+                proj_b1_linear_ms, 1000.0 / proj_b1_linear_ms);
+    (void)b1_qkv_loc; (void)bytes_ol; (void)bytes_og;
+
+    // --- 2. MTP Verify B=8 WMMA (Cold VRAM) ---
+    for (WmmaPrecision31B prec : {WmmaPrecision31B::two_pass, WmmaPrecision31B::fast_fp16}) {
+        const char* pname = (prec == WmmaPrecision31B::two_pass) ? "2-pass (hi+lo/256)" : "1-pass (fast_fp16)";
+        std::printf("\n-- 2. 31B MTP Verify B=8 WMMA [%s] (Cold VRAM) --\n", pname);
+        Verify31BOptions vo{prec, nullptr};
+
+        auto bench_v8 = [&](const char* name, int M, int K, double b1_ref) {
+            const double bytes = double(size_t(M) * size_t(K / 32) * 18);
+            const double flops = 2.0 * double(M) * 8.0 * double(K);
+            const double ms = bench_5trials_ms([&](int it) {
+                q4_verify_gemm_31b(slot_a(it), static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, K, 8, vo);
+            }, 4, 24);
+            std::printf("  %-34s %7.4f ms  %6.1f GB/s  %5.1f TFLOPS  (%.2fx B=1)\n",
+                        name, ms, (bytes / 1e9) / (ms / 1e3), (flops / 1e12) / (ms / 1e3),
+                        b1_ref > 0 ? (ms / b1_ref) : 0.0);
+            return ms;
+        };
+
+        const double v8_ffn_up = bench_v8("verify_gemm B=8 [21504x5376]", kFfn, kHidden, b1_ffn_up);
+        const double v8_ffn_dn = bench_v8("verify_gemm B=8 [5376x21504]", kHidden, kFfn, b1_ffn_dn);
+        (void)bench_v8("verify_gemm B=8 [16384x5376]", kQkvLocal, kHidden, b1_qkv_loc);
+        const double v8_o_glob = bench_v8("verify_gemm B=8 [5376x16384]", kHidden, kOutGlobal, b1_o_glob);
+        const double v8_o_loc  = bench_v8("verify_gemm B=8 [5376x8192]",  kHidden, kOutLocal, b1_o_loc);
+        (void)bench_v8("verify_gemm B=8 TP2 [10752x5376]", 10752, kHidden, 0.0);
+
+        const double v8_qkv_loc = bench_5trials_ms([&](int it) {
+            q4_verify_qkv_31b(make_qkv_loc(it), static_cast<float*>(dx.ptr), kHidden, 8, vo);
+        }, 4, 24);
+        const double v8_qkv_glob = bench_5trials_ms([&](int it) {
+            q4_verify_qkv_31b(make_qkv_glob(it), static_cast<float*>(dx.ptr), kHidden, 8, vo);
+        }, 4, 24);
+        const double v8_gu = bench_5trials_ms([&](int it) {
+            q4_verify_gate_up_gelu_31b(slot_a(it), slot_b(it), static_cast<float*>(dx.ptr),
+                                       static_cast<float*>(dy.ptr), kFfn, kHidden, 8, vo);
+        }, 4, 20);
+        std::printf("  %-34s %7.4f ms  %6.1f GB/s  (%.2fx B=1)\n", "verify_qkv B=8 local (8k+4k+4k)",
+                    v8_qkv_loc, (double(bytes_qkv) / 1e9) / (v8_qkv_loc / 1e3), v8_qkv_loc / b1_qkv_f_loc);
+        std::printf("  %-34s %7.4f ms  %6.1f GB/s  (%.2fx B=1)\n", "verify_qkv B=8 global (8k+2k)",
+                    v8_qkv_glob, (double(size_t(kQkvGlobal) * size_t(kHidden / 32) * 18) / 1e9) / (v8_qkv_glob / 1e3),
+                    v8_qkv_glob / b1_qkv_f_glob);
+        std::printf("  %-34s %7.4f ms  %6.1f GB/s  (%.2fx B=1)\n", "verify_gate_up_gelu B=8 [21504]",
+                    v8_gu, (2.0 * double(bytes_ffn) / 1e9) / (v8_gu / 1e3), v8_gu / b1_gu);
+
+        const double proj_v8_ms =
+            48.0 * (v8_qkv_loc + v8_o_loc + v8_gu + v8_ffn_dn) +
+            12.0 * (v8_qkv_glob + v8_o_glob + v8_gu + v8_ffn_dn);
+        std::printf("  >> Projected 60-layer 31B B=8 verify linear time: %.2f ms (ffn_up=%.4f ms)\n",
+                    proj_v8_ms, v8_ffn_up);
+    }
+
+    // --- 3. 31B Prefill WMMA (N = 64, 256, 1024) ---
+    for (WmmaPrecision31B prec : {WmmaPrecision31B::two_pass, WmmaPrecision31B::fast_fp16}) {
+        const char* pname = (prec == WmmaPrecision31B::two_pass) ? "2-pass (hi+lo/256)" : "1-pass (fast_fp16)";
+        std::printf("\n-- 3. 31B Prefill Fused Q4->FP16 WMMA [%s] --\n", pname);
+        Prefill31BOptions po{prec, nullptr};
+
+        for (int N : {64, 256, 1024}) {
+            const int iters = (N >= 1024) ? 5 : 10;
+            auto bench_p = [&](const char* name, int M, int K) {
+                const double flops = 2.0 * double(M) * double(N) * double(K);
+                const double ms = bench_5trials_ms([&](int it) {
+                    q4_prefill_gemm_31b(slot_a(it), static_cast<float*>(dx.ptr), static_cast<float*>(dy.ptr), M, N, K, po);
+                }, 3, iters);
+                const double tflops = (flops / 1e12) / (ms / 1e3);
+                std::printf("  N=%-4d %-26s %7.3f ms  %6.2f TFLOPS\n", N, name, ms, tflops);
+                return ms;
+            };
+            const double p_up   = bench_p("gemm [21504x5376]", kFfn, kHidden);
+            const double p_dn   = bench_p("gemm [5376x21504]", kHidden, kFfn);
+            const double p_qkvl = bench_p("gemm [16384x5376]", kQkvLocal, kHidden);
+            const double p_qkvg = bench_p("gemm [10240x5376]", kQkvGlobal, kHidden);
+            const double p_ol   = bench_p("gemm [5376x8192]",  kHidden, kOutLocal);
+            const double p_og   = bench_p("gemm [5376x16384]", kHidden, kOutGlobal);
+            const double p_gu   = bench_5trials_ms([&](int it) {
+                q4_prefill_gate_up_gelu_31b(slot_a(it), slot_b(it), static_cast<float*>(dx.ptr),
+                                            static_cast<float*>(dy.ptr), kFfn, N, kHidden, po);
+            }, 3, iters);
+            const double gu_tflops = (4.0 * double(kFfn) * double(N) * double(kHidden) / 1e12) / (p_gu / 1e3);
+            std::printf("  N=%-4d %-26s %7.3f ms  %6.2f TFLOPS\n", N, "gate_up_gelu [21504x5376]", p_gu, gu_tflops);
+
+            const double proj_ms =
+                48.0 * (p_qkvl + p_ol + p_gu + p_dn) +
+                12.0 * (p_qkvg + p_og + p_gu + p_dn);
+            const double proj_tok_s = double(N) / (proj_ms / 1e3);
+            std::printf("  >> Projected 60-layer 31B Prefill N=%d linear: %.1f ms (%.0f tok/s) [unfused up=%.3f ms]\n",
+                        N, proj_ms, proj_tok_s, p_up);
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    run_accuracy_suite();
+    run_microbench_suite();
+    return 0;
+}

@@ -1,0 +1,1203 @@
+#include "g4/models/gemma4_31b_wmma.hpp"
+#include "g4/gpu_arch.hpp"
+#include "arch/gfx11/wmma_31b_gfx11.hpp"
+#include "arch/gfx12/wmma_31b_gfx12.hpp"
+
+#include <hip/hip_fp16.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+// Dedicated Gemma 4 31B WMMA runtime dispatch + high-BW B=1 vectorized GEMV / QKV /
+// Gate+Up+GeGLU / Fused LM-Head+Argmax+MaxProb kernels.
+// Strictly isolated from 26B; all dimensions (M, N, K) are runtime-parameterized.
+// Dispatch checks active HIP device per call (safe for heterogeneous RDNA3+RDNA4 processes).
+namespace g4::gpu::m31b {
+namespace {
+
+void check_hip(hipError_t e) {
+    if (e != hipSuccess) {
+        throw std::runtime_error(std::string("gemma4_31b_wmma HIP: ") + hipGetErrorString(e));
+    }
+}
+
+void require(bool ok, const char* msg) {
+    if (!ok) {
+        throw std::invalid_argument(std::string("gemma4_31b_wmma: ") + msg);
+    }
+}
+
+g4::gpu_arch::WmmaArch require_wmma_arch() {
+    const auto arch = g4::gpu_arch::current_device_wmma_arch();
+    if (arch != g4::gpu_arch::WmmaArch::rdna3 && arch != g4::gpu_arch::WmmaArch::rdna4) {
+        throw std::runtime_error("gemma4_31b_wmma: requires RDNA3 (gfx11*) or RDNA4 (gfx12*) wave32 GPU");
+    }
+    return arch;
+}
+
+inline bool is_aligned4(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & 3u) == 0u;
+}
+
+// ============================================================================
+// High-BW Vectorized B = 1 Q4_0 Helpers (RDNA3 & RDNA4 portable HIP)
+//   Lean VGPR footprint (<= 64 VGPRs -> 16 waves/SIMD max occupancy!)
+// ============================================================================
+
+using u32x4_a4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+
+__device__ __forceinline__ float gelu_tanh_b1(float x) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    return 0.5f * x * (1.0f + tanhf(kSqrt2OverPi * (x + kCoeff * x * x * x)));
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ void load_q4_pair_36b(
+    const unsigned char* __restrict__ p, uint4& v0, uint4& v1, uint32_t& d8) {
+    const auto* dw = reinterpret_cast<const uint32_t*>(__builtin_assume_aligned(p, 4));
+    if constexpr (NonTemporal) {
+        const u32x4_a4 t0 = __builtin_nontemporal_load(reinterpret_cast<const u32x4_a4*>(dw));
+        const u32x4_a4 t1 = __builtin_nontemporal_load(reinterpret_cast<const u32x4_a4*>(dw + 4));
+        v0 = {t0[0], t0[1], t0[2], t0[3]};
+        v1 = {t1[0], t1[1], t1[2], t1[3]};
+        d8 = __builtin_nontemporal_load(dw + 8);
+    } else {
+        __builtin_memcpy(&v0, dw, 16);
+        __builtin_memcpy(&v1, dw + 4, 16);
+        d8 = dw[8];
+    }
+}
+
+__device__ __forceinline__ float dot_q4_block_f32(
+    uint16_t scale_bits, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    const float* __restrict__ xp) {
+    const float d = __half2float(__ushort_as_half(scale_bits));
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    const uint32_t ws[4] = {w0, w1, w2, w3};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t qs = ws[j] ^ 0x88888888u;
+        float4 lo, hi;
+        __builtin_memcpy(&lo, xp + j * 4, 16);
+        __builtin_memcpy(&hi, xp + 16 + j * 4, 16);
+        s0 = __builtin_fmaf(float(int32_t(qs << 28) >> 28), lo.x, s0);
+        s1 = __builtin_fmaf(float(int32_t(qs << 20) >> 28), lo.y, s1);
+        s2 = __builtin_fmaf(float(int32_t(qs << 12) >> 28), lo.z, s2);
+        s3 = __builtin_fmaf(float(int32_t(qs << 4)  >> 28), lo.w, s3);
+        s0 = __builtin_fmaf(float(int32_t(qs << 24) >> 28), hi.x, s0);
+        s1 = __builtin_fmaf(float(int32_t(qs << 16) >> 28), hi.y, s1);
+        s2 = __builtin_fmaf(float(int32_t(qs << 8)  >> 28), hi.z, s2);
+        s3 = __builtin_fmaf(float(int32_t(qs)       >> 28), hi.w, s3);
+    }
+    return d * ((s0 + s1) + (s2 + s3));
+}
+
+__device__ __forceinline__ float dot_q4_pair_f32(
+    uint4 v0, uint4 v1, uint32_t d8, const float* __restrict__ xp) {
+    const uint16_t sc0 = uint16_t(v0.x);
+    const uint32_t w0 = (v0.x >> 16) | (v0.y << 16);
+    const uint32_t w1 = (v0.y >> 16) | (v0.z << 16);
+    const uint32_t w2 = (v0.z >> 16) | (v0.w << 16);
+    const uint32_t w3 = (v0.w >> 16) | (v1.x << 16);
+    const float r0 = dot_q4_block_f32(sc0, w0, w1, w2, w3, xp);
+    const uint16_t sc1 = uint16_t(v1.x >> 16);
+    const float r1 = dot_q4_block_f32(sc1, v1.y, v1.z, v1.w, d8, xp + 32);
+    return r0 + r1;
+}
+
+// Dual-row dot product reusing each loaded float4 of X across TWO rows simultaneously.
+__device__ __forceinline__ void dot_q4_block_dual_f32(
+    uint16_t sc_a, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint16_t sc_b, uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3,
+    const float* __restrict__ xp, float& out_a, float& out_b) {
+    const float da = __half2float(__ushort_as_half(sc_a));
+    const float db = __half2float(__ushort_as_half(sc_b));
+    float sa0 = 0.0f, sa1 = 0.0f, sa2 = 0.0f, sa3 = 0.0f;
+    float sb0 = 0.0f, sb1 = 0.0f, sb2 = 0.0f, sb3 = 0.0f;
+    const uint32_t wa[4] = {a0, a1, a2, a3};
+    const uint32_t wb[4] = {b0, b1, b2, b3};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t qa = wa[j] ^ 0x88888888u;
+        const uint32_t qb = wb[j] ^ 0x88888888u;
+        float4 lo, hi;
+        __builtin_memcpy(&lo, xp + j * 4, 16);
+        __builtin_memcpy(&hi, xp + 16 + j * 4, 16);
+        sa0 = __builtin_fmaf(float(int32_t(qa << 28) >> 28), lo.x, sa0);
+        sa1 = __builtin_fmaf(float(int32_t(qa << 20) >> 28), lo.y, sa1);
+        sa2 = __builtin_fmaf(float(int32_t(qa << 12) >> 28), lo.z, sa2);
+        sa3 = __builtin_fmaf(float(int32_t(qa << 4)  >> 28), lo.w, sa3);
+        sa0 = __builtin_fmaf(float(int32_t(qa << 24) >> 28), hi.x, sa0);
+        sa1 = __builtin_fmaf(float(int32_t(qa << 16) >> 28), hi.y, sa1);
+        sa2 = __builtin_fmaf(float(int32_t(qa << 8)  >> 28), hi.z, sa2);
+        sa3 = __builtin_fmaf(float(int32_t(qa)       >> 28), hi.w, sa3);
+
+        sb0 = __builtin_fmaf(float(int32_t(qb << 28) >> 28), lo.x, sb0);
+        sb1 = __builtin_fmaf(float(int32_t(qb << 20) >> 28), lo.y, sb1);
+        sb2 = __builtin_fmaf(float(int32_t(qb << 12) >> 28), lo.z, sb2);
+        sb3 = __builtin_fmaf(float(int32_t(qb << 4)  >> 28), lo.w, sb3);
+        sb0 = __builtin_fmaf(float(int32_t(qb << 24) >> 28), hi.x, sb0);
+        sb1 = __builtin_fmaf(float(int32_t(qb << 16) >> 28), hi.y, sb1);
+        sb2 = __builtin_fmaf(float(int32_t(qb << 8)  >> 28), hi.z, sb2);
+        sb3 = __builtin_fmaf(float(int32_t(qb)       >> 28), hi.w, sb3);
+    }
+    out_a += da * ((sa0 + sa1) + (sa2 + sa3));
+    out_b += db * ((sb0 + sb1) + (sb2 + sb3));
+}
+
+__device__ __forceinline__ void dot_q4_pair_dual_f32(
+    uint4 av0, uint4 av1, uint32_t ad8,
+    uint4 bv0, uint4 bv1, uint32_t bd8,
+    const float* __restrict__ xp, float& out_a, float& out_b) {
+    dot_q4_block_dual_f32(
+        uint16_t(av0.x), (av0.x >> 16) | (av0.y << 16), (av0.y >> 16) | (av0.z << 16),
+        (av0.z >> 16) | (av0.w << 16), (av0.w >> 16) | (av1.x << 16),
+        uint16_t(bv0.x), (bv0.x >> 16) | (bv0.y << 16), (bv0.y >> 16) | (bv0.z << 16),
+        (bv0.z >> 16) | (bv0.w << 16), (bv0.w >> 16) | (bv1.x << 16),
+        xp, out_a, out_b);
+    dot_q4_block_dual_f32(
+        uint16_t(av1.x >> 16), av1.y, av1.z, av1.w, ad8,
+        uint16_t(bv1.x >> 16), bv1.y, bv1.z, bv1.w, bd8,
+        xp + 32, out_a, out_b);
+}
+
+__device__ __forceinline__ float dot_q4_single_unaligned_f32(
+    const unsigned char* __restrict__ p, const float* __restrict__ xp) {
+    uint16_t sc;
+    uint4 qw;
+    __builtin_memcpy(&sc, p, 2);
+    __builtin_memcpy(&qw, p + 2, 16);
+    return dot_q4_block_f32(sc, qw.x, qw.y, qw.z, qw.w, xp);
+}
+
+template <int SubWidth>
+__device__ __forceinline__ float subwave_sum(float v) {
+    #pragma unroll
+    for (int off = SubWidth >> 1; off > 0; off >>= 1) {
+        v += __shfl_down(v, off, 32);
+    }
+    return v;
+}
+
+// 4-block-unrolled uint4 single-row B=1 dot product (2 pairs = 4 Q4_0 blocks in flight).
+template <int SubWidth, bool Aligned4, bool NonTemporal>
+__device__ __forceinline__ float row_dot_b1_u4(
+    const unsigned char* __restrict__ row_ptr, const float* __restrict__ x,
+    int blocks, int k_lane) {
+    float acc = 0.0f;
+    if constexpr (Aligned4) {
+        const int pairs = blocks >> 1;
+        int p_idx = k_lane;
+        for (; p_idx + SubWidth < pairs; p_idx += SubWidth * 2) {
+            uint4 a0, a1, b0, b1;
+            uint32_t ad8, bd8;
+            load_q4_pair_36b<NonTemporal>(row_ptr + size_t(p_idx) * 36, a0, a1, ad8);
+            load_q4_pair_36b<NonTemporal>(row_ptr + size_t(p_idx + SubWidth) * 36, b0, b1, bd8);
+            acc += dot_q4_pair_f32(a0, a1, ad8, x + size_t(p_idx) * 64);
+            acc += dot_q4_pair_f32(b0, b1, bd8, x + size_t(p_idx + SubWidth) * 64);
+        }
+        if (p_idx < pairs) {
+            uint4 a0, a1;
+            uint32_t ad8;
+            load_q4_pair_36b<NonTemporal>(row_ptr + size_t(p_idx) * 36, a0, a1, ad8);
+            acc += dot_q4_pair_f32(a0, a1, ad8, x + size_t(p_idx) * 64);
+        }
+    } else {
+        for (int qb = k_lane; qb < blocks; qb += SubWidth) {
+            acc += dot_q4_single_unaligned_f32(row_ptr + size_t(qb) * 18, x + size_t(qb) * 32);
+        }
+    }
+    return subwave_sum<SubWidth>(acc);
+}
+
+// 4-block (2 rows x 2 blocks = 72 B = 4x uint4 + 2x uint32) dual-row B=1 dot product!
+// Keeps VGPRs <= 64 (16 waves/SIMD max occupancy on gfx1100!) while issuing 4x uint4 loads
+// simultaneously per iteration and sharing every loaded float4 of X across BOTH rows.
+template <int SubWidth, bool Aligned4, bool NonTemporal>
+__device__ __forceinline__ void row2_dot_b1_u4(
+    const unsigned char* __restrict__ row0_ptr,
+    const unsigned char* __restrict__ row1_ptr,
+    const float* __restrict__ x, int blocks, int k_lane,
+    float& out0, float& out1) {
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if constexpr (Aligned4) {
+        const int pairs = blocks >> 1;
+        #pragma unroll 2
+        for (int p_idx = k_lane; p_idx < pairs; p_idx += SubWidth) {
+            uint4 r0a0, r0a1, r1a0, r1a1;
+            uint32_t r0ad8, r1ad8;
+            const size_t off_a = size_t(p_idx) * 36;
+            load_q4_pair_36b<NonTemporal>(row0_ptr + off_a, r0a0, r0a1, r0ad8);
+            load_q4_pair_36b<NonTemporal>(row1_ptr + off_a, r1a0, r1a1, r1ad8);
+            dot_q4_pair_dual_f32(r0a0, r0a1, r0ad8, r1a0, r1a1, r1ad8,
+                                 x + size_t(p_idx) * 64, acc0, acc1);
+        }
+    } else {
+        for (int qb = k_lane; qb < blocks; qb += SubWidth) {
+            const float* xp = x + size_t(qb) * 32;
+            acc0 += dot_q4_single_unaligned_f32(row0_ptr + size_t(qb) * 18, xp);
+            acc1 += dot_q4_single_unaligned_f32(row1_ptr + size_t(qb) * 18, xp);
+        }
+    }
+    out0 = subwave_sum<SubWidth>(acc0);
+    out1 = subwave_sum<SubWidth>(acc1);
+}
+
+// ============================================================================
+// High-BW B = 1 GEMV / Fused QKV / Fused Gate+Up+GeGLU Kernels
+// ============================================================================
+
+__device__ __forceinline__ void dot_q4_block_quad_f32(
+    uint16_t s0, uint32_t q00, uint32_t q01, uint32_t q02, uint32_t q03,
+    uint16_t s1, uint32_t q10, uint32_t q11, uint32_t q12, uint32_t q13,
+    uint16_t s2, uint32_t q20, uint32_t q21, uint32_t q22, uint32_t q23,
+    uint16_t s3, uint32_t q30, uint32_t q31, uint32_t q32, uint32_t q33,
+    const float* __restrict__ xp,
+    float& out0, float& out1, float& out2, float& out3) {
+    const uint32_t w0[4] = {q00, q01, q02, q03};
+    const uint32_t w1[4] = {q10, q11, q12, q13};
+    const uint32_t w2[4] = {q20, q21, q22, q23};
+    const uint32_t w3[4] = {q30, q31, q32, q33};
+    float a0 = 0.0f, b0 = 0.0f;
+    float a1 = 0.0f, b1 = 0.0f;
+    float a2 = 0.0f, b2 = 0.0f;
+    float a3 = 0.0f, b3 = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 lo = *reinterpret_cast<const float4*>(xp + j * 4);
+        const float4 hi = *reinterpret_cast<const float4*>(xp + 16 + j * 4);
+        auto accum = [&](uint32_t raw_q, float& sa, float& sb) {
+            const uint32_t q = raw_q ^ 0x88888888u;
+            sa = __builtin_fmaf(float(int32_t(q << 28) >> 28), lo.x, sa);
+            sb = __builtin_fmaf(float(int32_t(q << 20) >> 28), lo.y, sb);
+            sa = __builtin_fmaf(float(int32_t(q << 12) >> 28), lo.z, sa);
+            sb = __builtin_fmaf(float(int32_t(q << 4)  >> 28), lo.w, sb);
+            sa = __builtin_fmaf(float(int32_t(q << 24) >> 28), hi.x, sa);
+            sb = __builtin_fmaf(float(int32_t(q << 16) >> 28), hi.y, sb);
+            sa = __builtin_fmaf(float(int32_t(q << 8)  >> 28), hi.z, sa);
+            sb = __builtin_fmaf(float(int32_t(q)       >> 28), hi.w, sb);
+        };
+        accum(w0[j], a0, b0);
+        accum(w1[j], a1, b1);
+        accum(w2[j], a2, b2);
+        accum(w3[j], a3, b3);
+    }
+    out0 += __half2float(__ushort_as_half(s0)) * (a0 + b0);
+    out1 += __half2float(__ushort_as_half(s1)) * (a1 + b1);
+    out2 += __half2float(__ushort_as_half(s2)) * (a2 + b2);
+    out3 += __half2float(__ushort_as_half(s3)) * (a3 + b3);
+}
+
+// 4-row-per-wave B=1 GEMV for large K (K >= 16384 where X > 32 KiB L0 cache):
+// Shares every loaded float4 of X across 4 weight rows in registers (4x less L0->L1 X traffic!).
+template <bool Aligned4>
+__global__ __launch_bounds__(128)
+void q4_gemv_b1_u4_quadrow_kernel(const unsigned char* __restrict__ w,
+                                  const float* __restrict__ x,
+                                  float* __restrict__ y,
+                                  int M, int K) {
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int row0 = int(blockIdx.x) * 16 + wave * 4;
+    if (row0 >= M) return;
+
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+    if constexpr (Aligned4) {
+        if (__builtin_expect(row0 + 3 < M, 1)) {
+            const unsigned char* p0 = w + size_t(row0) * row_bytes;
+            const unsigned char* p1 = p0 + row_bytes;
+            const unsigned char* p2 = p1 + row_bytes;
+            const unsigned char* p3 = p2 + row_bytes;
+            const int pairs = blocks >> 1;
+            // Stagger starting K-pair across CTAs to prevent GDDR6 channel camp-on at 9 KiB row strides (K=16384).
+            const int num_chunks = (pairs + 31) >> 5;
+            const int chunk_shift = (num_chunks > 1) ? (int(blockIdx.x) % num_chunks) : 0;
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (int c = 0; c < num_chunks; ++c) {
+                int chunk = c + chunk_shift;
+                if (chunk >= num_chunks) chunk -= num_chunks;
+                const int p_idx = (chunk << 5) + lane;
+                if (p_idx >= pairs) continue;
+                const size_t off = size_t(p_idx) * 36;
+                uint4 a0, b0, a1, b1, a2, b2, a3, b3;
+                uint32_t d0, d1, d2, d3;
+                load_q4_pair_36b<false>(p0 + off, a0, b0, d0);
+                load_q4_pair_36b<false>(p1 + off, a1, b1, d1);
+                load_q4_pair_36b<false>(p2 + off, a2, b2, d2);
+                load_q4_pair_36b<false>(p3 + off, a3, b3, d3);
+                const float* xp = x + size_t(p_idx) * 64;
+                dot_q4_block_quad_f32(
+                    uint16_t(a0.x), (a0.x >> 16) | (a0.y << 16), (a0.y >> 16) | (a0.z << 16), (a0.z >> 16) | (a0.w << 16), (a0.w >> 16) | (b0.x << 16),
+                    uint16_t(a1.x), (a1.x >> 16) | (a1.y << 16), (a1.y >> 16) | (a1.z << 16), (a1.z >> 16) | (a1.w << 16), (a1.w >> 16) | (b1.x << 16),
+                    uint16_t(a2.x), (a2.x >> 16) | (a2.y << 16), (a2.y >> 16) | (a2.z << 16), (a2.z >> 16) | (a2.w << 16), (a2.w >> 16) | (b2.x << 16),
+                    uint16_t(a3.x), (a3.x >> 16) | (a3.y << 16), (a3.y >> 16) | (a3.z << 16), (a3.z >> 16) | (a3.w << 16), (a3.w >> 16) | (b3.x << 16),
+                    xp, acc0, acc1, acc2, acc3);
+                dot_q4_block_quad_f32(
+                    uint16_t(b0.x >> 16), b0.y, b0.z, b0.w, d0,
+                    uint16_t(b1.x >> 16), b1.y, b1.z, b1.w, d1,
+                    uint16_t(b2.x >> 16), b2.y, b2.z, b2.w, d2,
+                    uint16_t(b3.x >> 16), b3.y, b3.z, b3.w, d3,
+                    xp + 32, acc0, acc1, acc2, acc3);
+            }
+            acc0 = subwave_sum<32>(acc0);
+            acc1 = subwave_sum<32>(acc1);
+            acc2 = subwave_sum<32>(acc2);
+            acc3 = subwave_sum<32>(acc3);
+            if (lane == 0) {
+                y[row0 + 0] = acc0;
+                y[row0 + 1] = acc1;
+                y[row0 + 2] = acc2;
+                y[row0 + 3] = acc3;
+            }
+            return;
+        }
+    }
+    for (int r = row0; r < min(row0 + 4, M); ++r) {
+        const float v = row_dot_b1_u4<32, Aligned4, false>(
+            w + size_t(r) * row_bytes, x, blocks, lane);
+        if (lane == 0) y[r] = v;
+    }
+}
+
+// 4-block-unrolled uint4 single-row B=1 GEMV (SubWidth = 16 -> 16*36 = 576 B = 9.0 exact cache lines!).
+// Uses 1 row per subwave (8 rows/CTA at 128 threads) so VGPRs stay <= 64 -> 16 waves/SIMD max occupancy!
+template <int SubWidth, bool Aligned4>
+__global__ __launch_bounds__(128)
+void q4_gemv_b1_u4_kernel(const unsigned char* __restrict__ w,
+                          const float* __restrict__ x,
+                          float* __restrict__ y,
+                          int M, int K) {
+    constexpr int kSubPerWave = 32 / SubWidth;
+    constexpr int kRowsPerCTA = 4 * kSubPerWave;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int sub = lane / SubWidth;
+    const int k_lane = lane & (SubWidth - 1);
+    const int row = int(blockIdx.x) * kRowsPerCTA + wave * kSubPerWave + sub;
+    if (row >= M) return;
+
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+    const float v = row_dot_b1_u4<SubWidth, Aligned4, false>(
+        w + size_t(row) * row_bytes, x, blocks, k_lane);
+    if (k_lane == 0) y[row] = v;
+}
+
+struct QkvDescB1 {
+    const unsigned char* weights[3]{};
+    float* output[3]{};
+    int rows[3]{};
+    uint32_t tile_ends[3]{};
+    int count = 0;
+};
+
+template <int SubWidth, bool Aligned4>
+__global__ __launch_bounds__(128)
+void q4_qkv_b1_u4_kernel(QkvDescB1 desc, const float* __restrict__ x, int K) {
+    constexpr int kSubPerWave = 32 / SubWidth;
+    constexpr int kRowsPerCTA = 4 * kSubPerWave;
+    const uint32_t tile = blockIdx.x;
+    int p = 0;
+    uint32_t local_tile = tile;
+    if (tile >= desc.tile_ends[0]) {
+        if (desc.count > 2 && tile >= desc.tile_ends[1]) {
+            p = 2;
+            local_tile = tile - desc.tile_ends[1];
+        } else {
+            p = 1;
+            local_tile = tile - desc.tile_ends[0];
+        }
+    }
+    const int M = desc.rows[p];
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int sub = lane / SubWidth;
+    const int k_lane = lane & (SubWidth - 1);
+    const int row = int(local_tile) * kRowsPerCTA + wave * kSubPerWave + sub;
+    if (row >= M) return;
+
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+    const float v = row_dot_b1_u4<SubWidth, Aligned4, false>(
+        desc.weights[p] + size_t(row) * row_bytes, x, blocks, k_lane);
+    if (k_lane == 0) desc.output[p][row] = v;
+}
+
+template <int SubWidth, bool Aligned4>
+__global__ __launch_bounds__(128)
+void q4_gate_up_gelu_b1_u4_kernel(const unsigned char* __restrict__ w_gate,
+                                  const unsigned char* __restrict__ w_up,
+                                  const float* __restrict__ x,
+                                  float* __restrict__ y,
+                                  int M, int K) {
+    constexpr int kSubPerWave = 32 / SubWidth;
+    constexpr int kRowsPerCTA = 4 * kSubPerWave;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int sub = lane / SubWidth;
+    const int k_lane = lane & (SubWidth - 1);
+    const int row = int(blockIdx.x) * kRowsPerCTA + wave * kSubPerWave + sub;
+    if (row >= M) return;
+
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+    // Sequential 4-block-unrolled uint4 dots keep VGPRs <= 56 (16 waves/SIMD max occupancy!)
+    // while X (21 KiB for H=5376) stays 100% resident in L0 cache across gate & up.
+    const float g = row_dot_b1_u4<SubWidth, Aligned4, false>(
+        w_gate + size_t(row) * row_bytes, x, blocks, k_lane);
+    const float u = row_dot_b1_u4<SubWidth, Aligned4, false>(
+        w_up + size_t(row) * row_bytes, x, blocks, k_lane);
+    if (k_lane == 0) {
+        y[row] = gelu_tanh_b1(g) * u;
+    }
+}
+
+// ============================================================================
+// Fused Q4_0 LM Head + Warp/Block Argmax + Online Log-Sum-Exp MaxProb
+//   Fast-path LSE avoids 99.9% of expf calls; non-temporal streaming loads.
+// ============================================================================
+
+struct alignas(16) LmPartial31B {
+    float max_v;
+    int32_t best_id;
+    float sum_exp;
+    uint32_t bad;
+};
+
+constexpr int kLmHeadMaxBlocks = 1024;
+
+__device__ __forceinline__ void lse_combine(
+    float& mv, int32_t& bi, float& se, uint32_t& bad,
+    float omv, int32_t obi, float ose, uint32_t obad, bool compute_prob) {
+    bad |= obad;
+    if (obi < 0) return;
+    if (bi < 0) {
+        mv = omv;
+        bi = obi;
+        se = ose;
+        return;
+    }
+    const bool other_better = (omv > mv) || (omv == mv && obi < bi);
+    if (compute_prob) {
+        if (other_better) {
+            const float diff = mv - omv;
+            se = (diff > -24.0f ? se * __expf(diff) : 0.0f) + ose;
+            mv = omv;
+            bi = obi;
+        } else {
+            const float diff = omv - mv;
+            if (diff > -24.0f) {
+                se += ose * __expf(diff);
+            }
+        }
+    } else if (other_better) {
+        mv = omv;
+        bi = obi;
+    }
+}
+
+template <int SubWidth, bool Aligned4, bool NonTemporal, bool ComputeProb>
+__global__ __launch_bounds__(128)
+void q4_lm_head_argmax_stage1_kernel(const unsigned char* __restrict__ w_embd,
+                                     const float* __restrict__ x,
+                                     int vocab, int K,
+                                     float softcap,
+                                     float* __restrict__ out_logits,
+                                     LmPartial31B* __restrict__ partials) {
+    constexpr int kSubPerWave = 32 / SubWidth;
+    constexpr int kRowsPerCTA = 4 * kSubPerWave * 2;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int sub = lane / SubWidth;
+    const int k_lane = lane & (SubWidth - 1);
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+
+    float best_v = -INFINITY;
+    int32_t best_i = -1;
+    float sum_exp = 0.0f;
+    uint32_t bad = 0u;
+
+    auto absorb = [&](int row_id, float raw) {
+        if (__builtin_expect(!__builtin_isfinite(raw), 0)) {
+            bad = 1u;
+            if (out_logits) out_logits[row_id] = raw;
+            return;
+        }
+        const float val = (softcap > 0.0f) ? (softcap * tanhf(raw / softcap)) : raw;
+        if (out_logits) out_logits[row_id] = val;
+        if (__builtin_expect(best_i < 0, 0)) {
+            best_v = val;
+            best_i = row_id;
+            sum_exp = 1.0f;
+            return;
+        }
+        if (val > best_v || (val == best_v && row_id < best_i)) {
+            if constexpr (ComputeProb) {
+                const float diff = best_v - val;
+                sum_exp = (diff > -24.0f ? sum_exp * __expf(diff) : 0.0f) + 1.0f;
+            }
+            best_v = val;
+            best_i = row_id;
+        } else if constexpr (ComputeProb) {
+            const float diff = val - best_v;
+            if (diff > -24.0f) {
+                sum_exp += __expf(diff);
+            }
+        }
+    };
+
+    const int stride_rows = int(gridDim.x) * kRowsPerCTA;
+    const int sub_row_off = (wave * kSubPerWave + sub) * 2;
+    for (int base_row = int(blockIdx.x) * kRowsPerCTA + sub_row_off;
+         base_row < vocab; base_row += stride_rows) {
+        if (__builtin_expect(base_row + 1 < vocab, 1)) {
+            float v0, v1;
+            row2_dot_b1_u4<SubWidth, Aligned4, NonTemporal>(
+                w_embd + size_t(base_row) * row_bytes,
+                w_embd + size_t(base_row + 1) * row_bytes,
+                x, blocks, k_lane, v0, v1);
+            if (k_lane == 0) {
+                absorb(base_row, v0);
+                absorb(base_row + 1, v1);
+            }
+        } else {
+            const float v0 = row_dot_b1_u4<SubWidth, Aligned4, NonTemporal>(
+                w_embd + size_t(base_row) * row_bytes, x, blocks, k_lane);
+            if (k_lane == 0) {
+                absorb(base_row, v0);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best_v, off, 32);
+        const int32_t oi = __shfl_xor(best_i, off, 32);
+        const float ose = __shfl_xor(sum_exp, off, 32);
+        const uint32_t ob = __shfl_xor(bad, off, 32);
+        lse_combine(best_v, best_i, sum_exp, bad, ov, oi, ose, ob, ComputeProb);
+    }
+
+    __shared__ LmPartial31B s_w[4];
+    if (lane == 0) {
+        s_w[wave] = LmPartial31B{best_v, best_i, sum_exp, bad};
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        if (lane < 4) {
+            const LmPartial31B p = s_w[lane];
+            best_v = p.max_v;
+            best_i = p.best_id;
+            sum_exp = p.sum_exp;
+            bad = p.bad;
+        } else {
+            best_v = -INFINITY;
+            best_i = -1;
+            sum_exp = 0.0f;
+            bad = 0u;
+        }
+        #pragma unroll
+        for (int off = 2; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const int32_t oi = __shfl_xor(best_i, off, 32);
+            const float ose = __shfl_xor(sum_exp, off, 32);
+            const uint32_t ob = __shfl_xor(bad, off, 32);
+            lse_combine(best_v, best_i, sum_exp, bad, ov, oi, ose, ob, ComputeProb);
+        }
+        if (lane == 0) {
+            partials[blockIdx.x] = LmPartial31B{best_v, best_i, sum_exp, bad};
+        }
+    }
+}
+
+template <bool ComputeProb>
+__global__ __launch_bounds__(256)
+void q4_lm_head_argmax_stage2_kernel(const LmPartial31B* __restrict__ partials,
+                                     int num_partials,
+                                     int32_t* __restrict__ out_id,
+                                     float* __restrict__ out_max_logit,
+                                     float* __restrict__ out_max_prob) {
+    const int tid = threadIdx.x;
+    float best_v = -INFINITY;
+    int32_t best_i = -1;
+    float sum_exp = 0.0f;
+    uint32_t bad = 0u;
+
+    for (int i = tid; i < num_partials; i += 256) {
+        const LmPartial31B p = partials[i];
+        lse_combine(best_v, best_i, sum_exp, bad, p.max_v, p.best_id, p.sum_exp, p.bad, ComputeProb);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best_v, off, 32);
+        const int32_t oi = __shfl_xor(best_i, off, 32);
+        const float ose = __shfl_xor(sum_exp, off, 32);
+        const uint32_t ob = __shfl_xor(bad, off, 32);
+        lse_combine(best_v, best_i, sum_exp, bad, ov, oi, ose, ob, ComputeProb);
+    }
+
+    __shared__ LmPartial31B s_w[8];
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    if (lane == 0) {
+        s_w[wave] = LmPartial31B{best_v, best_i, sum_exp, bad};
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        if (lane < 8) {
+            const LmPartial31B p = s_w[lane];
+            best_v = p.max_v;
+            best_i = p.best_id;
+            sum_exp = p.sum_exp;
+            bad = p.bad;
+        } else {
+            best_v = -INFINITY;
+            best_i = -1;
+            sum_exp = 0.0f;
+            bad = 0u;
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const int32_t oi = __shfl_xor(best_i, off, 32);
+            const float ose = __shfl_xor(sum_exp, off, 32);
+            const uint32_t ob = __shfl_xor(bad, off, 32);
+            lse_combine(best_v, best_i, sum_exp, bad, ov, oi, ose, ob, ComputeProb);
+        }
+        if (lane == 0) {
+            if (bad || best_i < 0) {
+                out_id[0] = -1;
+                if (out_max_logit) out_max_logit[0] = NAN;
+                if (out_max_prob) out_max_prob[0] = NAN;
+            } else {
+                out_id[0] = best_i;
+                if (out_max_logit) out_max_logit[0] = best_v;
+                if (out_max_prob) {
+                    if constexpr (ComputeProb) {
+                        out_max_prob[0] = (sum_exp > 0.0f && __builtin_isfinite(sum_exp))
+                                              ? (1.0f / sum_exp)
+                                              : 0.0f;
+                    } else {
+                        out_max_prob[0] = 1.0f;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Internal Arch-Dispatched Launchers
+// ============================================================================
+
+template <bool TwoPass, int BM, int BN, bool Aligned4>
+void launch_prefill_gemm_arch(bool is_rdna4, const unsigned char* w, const float* x, float* y,
+                              int M, int N, int K, uint32_t* status, hipStream_t stream) {
+    constexpr int kThreads = (BM / 16) * 32;
+    const uint32_t tiles_m = static_cast<uint32_t>((M + BM - 1) / BM);
+    const uint32_t tiles_n = static_cast<uint32_t>((N + BN - 1) / BN);
+    const dim3 grid(tiles_m * tiles_n);
+    if (is_rdna4) {
+        hipLaunchKernelGGL((arch_gfx12::prefill_gemm_gfx12<TwoPass, BM, BN, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, w, x, y, M, N, K, status);
+    } else {
+        hipLaunchKernelGGL((arch_gfx11::prefill_gemm_gfx11<TwoPass, BM, BN, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, w, x, y, M, N, K, status);
+    }
+}
+
+template <bool TwoPass, int BM, int BN, bool Aligned4>
+void launch_prefill_gu_arch(bool is_rdna4, const unsigned char* wg, const unsigned char* wu,
+                            const float* x, float* y, int M, int N, int K,
+                            uint32_t* status, hipStream_t stream) {
+    constexpr int kThreads = (BM / 16) * 32;
+    const uint32_t tiles_m = static_cast<uint32_t>((M + BM - 1) / BM);
+    const uint32_t tiles_n = static_cast<uint32_t>((N + BN - 1) / BN);
+    const dim3 grid(tiles_m * tiles_n);
+    if (is_rdna4) {
+        hipLaunchKernelGGL((arch_gfx12::prefill_gate_up_gelu_gfx12<TwoPass, BM, BN, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, wg, wu, x, y, M, N, K, status);
+    } else {
+        hipLaunchKernelGGL((arch_gfx11::prefill_gate_up_gelu_gfx11<TwoPass, BM, BN, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, wg, wu, x, y, M, N, K, status);
+    }
+}
+
+template <bool TwoPass, int MWaves, int KWaves, bool Aligned4>
+void launch_verify_gemm_arch(bool is_rdna4, const unsigned char* w, const float* x, float* y,
+                             int M, int K, int B, uint32_t* status, hipStream_t stream) {
+    constexpr int BM = MWaves * 16;
+    constexpr int kThreads = MWaves * KWaves * 32;
+    const dim3 grid(static_cast<uint32_t>((M + BM - 1) / BM));
+    if (is_rdna4) {
+        hipLaunchKernelGGL((arch_gfx12::verify_gemm_gfx12<TwoPass, MWaves, KWaves, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, w, x, y, M, K, B, status);
+    } else {
+        hipLaunchKernelGGL((arch_gfx11::verify_gemm_gfx11<TwoPass, MWaves, KWaves, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, w, x, y, M, K, B, status);
+    }
+}
+
+template <bool TwoPass, int MWaves, int KWaves, bool Aligned4>
+void launch_verify_qkv_arch(bool is_rdna4, const QkvProj31B& qkv, int count,
+                            const float* x, int K, int B, size_t batch_off,
+                            uint32_t* status, hipStream_t stream) {
+    constexpr int BM = MWaves * 16;
+    constexpr int kThreads = MWaves * KWaves * 32;
+    const void* ws[3] = {qkv.w_q, qkv.w_k, qkv.w_v};
+    float* ys[3] = {qkv.y_q, qkv.y_k, qkv.y_v};
+    const int rs[3] = {qkv.rows_q, qkv.rows_k, qkv.rows_v};
+    uint32_t acc_tiles = 0;
+
+    if (is_rdna4) {
+        arch_gfx12::QkvDesc31B d{};
+        d.count = count;
+        for (int i = 0; i < count; ++i) {
+            d.weights[i] = static_cast<const unsigned char*>(ws[i]);
+            d.output[i] = ys[i] + batch_off * size_t(rs[i]);
+            d.rows[i] = rs[i];
+            acc_tiles += static_cast<uint32_t>((rs[i] + BM - 1) / BM);
+            d.tile_ends[i] = acc_tiles;
+        }
+        hipLaunchKernelGGL((arch_gfx12::verify_qkv_gfx12<TwoPass, MWaves, KWaves, Aligned4>),
+                           dim3(acc_tiles), dim3(kThreads), 0, stream, d, x, K, B, status);
+    } else {
+        arch_gfx11::QkvDesc31B d{};
+        d.count = count;
+        for (int i = 0; i < count; ++i) {
+            d.weights[i] = static_cast<const unsigned char*>(ws[i]);
+            d.output[i] = ys[i] + batch_off * size_t(rs[i]);
+            d.rows[i] = rs[i];
+            acc_tiles += static_cast<uint32_t>((rs[i] + BM - 1) / BM);
+            d.tile_ends[i] = acc_tiles;
+        }
+        hipLaunchKernelGGL((arch_gfx11::verify_qkv_gfx11<TwoPass, MWaves, KWaves, Aligned4>),
+                           dim3(acc_tiles), dim3(kThreads), 0, stream, d, x, K, B, status);
+    }
+}
+
+template <bool TwoPass, int MWaves, int KWaves, bool Aligned4>
+void launch_verify_gu_arch(bool is_rdna4, const unsigned char* wg, const unsigned char* wu,
+                           const float* x, float* y, int M, int K, int B,
+                           uint32_t* status, hipStream_t stream) {
+    constexpr int BM = MWaves * 16;
+    constexpr int kThreads = MWaves * KWaves * 32;
+    const dim3 grid(static_cast<uint32_t>((M + BM - 1) / BM));
+    if (is_rdna4) {
+        hipLaunchKernelGGL((arch_gfx12::verify_gate_up_gelu_gfx12<TwoPass, MWaves, KWaves, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, wg, wu, x, y, M, K, B, status);
+    } else {
+        hipLaunchKernelGGL((arch_gfx11::verify_gate_up_gelu_gfx11<TwoPass, MWaves, KWaves, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, wg, wu, x, y, M, K, B, status);
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// Public Runtime Architecture Helpers (per-active-device, mixed-GPU safe)
+// ============================================================================
+
+bool is_gfx11_device() noexcept {
+    return g4::gpu_arch::current_device_is_rdna3();
+}
+
+bool is_gfx12_device() noexcept {
+    return g4::gpu_arch::current_device_is_rdna4();
+}
+
+// ============================================================================
+// 1. 31B Prefill Fused Register-Dequant Q4_0 -> FP16 WMMA Public Entry Points
+// ============================================================================
+
+void q4_prefill_gemm_31b(const void* w, const float* x, float* y,
+                         int M, int N, int K,
+                         const Prefill31BOptions& opts,
+                         hipStream_t stream) {
+    require(w && x && y, "q4_prefill_gemm_31b: null pointer");
+    require(M > 0 && N >= 1 && K > 0 && (K % 32) == 0, "q4_prefill_gemm_31b: invalid shape");
+    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+    const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
+    const bool aligned4 = is_aligned4(w) && (((K >> 5) & 1) == 0);
+    const auto* wb = static_cast<const unsigned char*>(w);
+
+    auto dispatch_tile = [&](auto tp_tag, auto a4_tag) {
+        constexpr bool TP = decltype(tp_tag)::value;
+        constexpr bool A4 = decltype(a4_tag)::value;
+        // Dynamic tile selection based on runtime M and N to keep >= 168 CTAs across all WGPs
+        // while keeping 2-pass VGPR usage strictly spill-free (BN <= 64 for 2-pass).
+        if (N <= 16) {
+            if (M <= 8192) launch_prefill_gemm_arch<TP, 64, 16, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+            else launch_prefill_gemm_arch<TP, 128, 16, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+        } else if (N <= 32) {
+            if (M <= 8192) launch_prefill_gemm_arch<TP, 64, 32, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+            else launch_prefill_gemm_arch<TP, 128, 32, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+        } else if (N <= 64) {
+            if (M <= 8192) launch_prefill_gemm_arch<TP, 64, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+            else launch_prefill_gemm_arch<TP, 128, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+        } else if (M <= 8192 && N <= 256) {
+            launch_prefill_gemm_arch<TP, 64, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+        } else if constexpr (TP) {
+            // 2-pass stays strictly 0-spill at BM=128, BN=64 (166 VGPRs, 9 waves/SIMD on gfx11).
+            launch_prefill_gemm_arch<TP, 128, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+        } else {
+            launch_prefill_gemm_arch<TP, 128, 128, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+        }
+    };
+
+    if (two_pass) {
+        if (aligned4) dispatch_tile(std::true_type{}, std::true_type{});
+        else dispatch_tile(std::true_type{}, std::false_type{});
+    } else {
+        if (aligned4) dispatch_tile(std::false_type{}, std::true_type{});
+        else dispatch_tile(std::false_type{}, std::false_type{});
+    }
+    check_hip(hipGetLastError());
+}
+
+void q4_prefill_gate_up_gelu_31b(const void* w_gate, const void* w_up,
+                                 const float* x, float* y,
+                                 int M, int N, int K,
+                                 const Prefill31BOptions& opts,
+                                 hipStream_t stream) {
+    require(w_gate && w_up && x && y, "q4_prefill_gate_up_gelu_31b: null pointer");
+    require(M > 0 && N >= 1 && K > 0 && (K % 32) == 0, "q4_prefill_gate_up_gelu_31b: invalid shape");
+    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+    const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
+    const bool aligned4 = is_aligned4(w_gate) && is_aligned4(w_up) && (((K >> 5) & 1) == 0);
+    const auto* wg = static_cast<const unsigned char*>(w_gate);
+    const auto* wu = static_cast<const unsigned char*>(w_up);
+
+    auto dispatch_tile = [&](auto tp_tag, auto a4_tag) {
+        constexpr bool TP = decltype(tp_tag)::value;
+        constexpr bool A4 = decltype(a4_tag)::value;
+        if (N <= 16) {
+            if (M <= 8192) launch_prefill_gu_arch<TP, 64, 16, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
+            else launch_prefill_gu_arch<TP, 128, 16, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
+        } else if constexpr (TP) {
+            // 2-pass fused gate+up holds dual accumulators -> cap at BN=32 for strictly 0 spills!
+            if (M <= 8192) launch_prefill_gu_arch<TP, 64, 32, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
+            else launch_prefill_gu_arch<TP, 128, 32, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
+        } else if (N <= 32) {
+            if (M <= 8192) launch_prefill_gu_arch<TP, 64, 32, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
+            else launch_prefill_gu_arch<TP, 128, 32, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
+        } else {
+            if (M <= 8192 && N <= 128) launch_prefill_gu_arch<TP, 64, 64, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
+            else launch_prefill_gu_arch<TP, 128, 64, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
+        }
+    };
+
+    if (two_pass) {
+        if (aligned4) dispatch_tile(std::true_type{}, std::true_type{});
+        else dispatch_tile(std::true_type{}, std::false_type{});
+    } else {
+        if (aligned4) dispatch_tile(std::false_type{}, std::true_type{});
+        else dispatch_tile(std::false_type{}, std::false_type{});
+    }
+    check_hip(hipGetLastError());
+}
+
+// ============================================================================
+// 2. 31B MTP Verify Fused Register-Dequant Q4_0 -> FP16 WMMA (B = 2..8)
+// ============================================================================
+
+void q4_verify_gemm_31b(const void* w, const float* x, float* y,
+                        int M, int K, int B,
+                        const Verify31BOptions& opts,
+                        hipStream_t stream) {
+    require(w && x && y, "q4_verify_gemm_31b: null pointer");
+    require(M > 0 && K > 0 && (K % 32) == 0 && B >= 1, "q4_verify_gemm_31b: invalid shape");
+    if (B == 1) {
+        q4_gemv_b1_31b(w, x, y, M, K, stream);
+        return;
+    }
+    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+    const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
+    const bool aligned4 = is_aligned4(w) && (((K >> 5) & 1) == 0);
+    const auto* wb = static_cast<const unsigned char*>(w);
+
+    auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, float* yb, int cur_b) {
+        constexpr bool TP = decltype(tp_tag)::value;
+        constexpr bool A4 = decltype(a4_tag)::value;
+        // Runtime M-based tiling: MW1xKW4 (BM=16, 128T -> 336 CTAs for M=5376) saturates all 96 CUs
+        // on small-M / large-K projections (ffn_down, attn_output) with tiny LDS (~8 KiB) and 1 pair/wave!
+        if (M <= 8192 && K >= 8192) {
+            launch_verify_gemm_arch<TP, 1, 4, A4>(is_rdna4, wb, xb, yb, M, K, cur_b, opts.status, stream);
+        } else if (M <= 8192) {
+            launch_verify_gemm_arch<TP, 2, 2, A4>(is_rdna4, wb, xb, yb, M, K, cur_b, opts.status, stream);
+        } else {
+            launch_verify_gemm_arch<TP, 4, 1, A4>(is_rdna4, wb, xb, yb, M, K, cur_b, opts.status, stream);
+        }
+    };
+
+    for (int off = 0; off < B; off += 8) {
+        const int cur = std::min(8, B - off);
+        const float* xb = x + size_t(off) * K;
+        float* yb = y + size_t(off) * M;
+        if (two_pass) {
+            if (aligned4) dispatch_cfg(std::true_type{}, std::true_type{}, xb, yb, cur);
+            else dispatch_cfg(std::true_type{}, std::false_type{}, xb, yb, cur);
+        } else {
+            if (aligned4) dispatch_cfg(std::false_type{}, std::true_type{}, xb, yb, cur);
+            else dispatch_cfg(std::false_type{}, std::false_type{}, xb, yb, cur);
+        }
+    }
+    check_hip(hipGetLastError());
+}
+
+void q4_verify_qkv_31b(const QkvProj31B& qkv, const float* x,
+                       int K, int B,
+                       const Verify31BOptions& opts,
+                       hipStream_t stream) {
+    require(x && qkv.w_q && qkv.y_q && qkv.rows_q > 0, "q4_verify_qkv_31b: invalid Q projection");
+    require(qkv.w_k && qkv.y_k && qkv.rows_k > 0, "q4_verify_qkv_31b: invalid K projection");
+    const bool has_v = (qkv.rows_v > 0);
+    if (has_v) {
+        require(qkv.w_v && qkv.y_v, "q4_verify_qkv_31b: invalid V projection");
+    } else {
+        require(qkv.w_v == nullptr && qkv.y_v == nullptr, "q4_verify_qkv_31b: non-null V with rows_v == 0");
+    }
+    require(K > 0 && (K % 32) == 0 && B >= 1, "q4_verify_qkv_31b: invalid shape");
+    if (B == 1) {
+        q4_qkv_b1_31b(qkv, x, K, stream);
+        return;
+    }
+
+    const int count = has_v ? 3 : 2;
+    const int total_m = qkv.rows_q + qkv.rows_k + (has_v ? qkv.rows_v : 0);
+    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+    const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
+    const bool aligned4 = is_aligned4(qkv.w_q) && is_aligned4(qkv.w_k) &&
+                          (!has_v || is_aligned4(qkv.w_v)) && (((K >> 5) & 1) == 0);
+
+    auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, int cur_b, size_t off) {
+        constexpr bool TP = decltype(tp_tag)::value;
+        constexpr bool A4 = decltype(a4_tag)::value;
+        if (total_m <= 8192) {
+            launch_verify_qkv_arch<TP, 2, 2, A4>(is_rdna4, qkv, count, xb, K, cur_b, off, opts.status, stream);
+        } else {
+            launch_verify_qkv_arch<TP, 4, 1, A4>(is_rdna4, qkv, count, xb, K, cur_b, off, opts.status, stream);
+        }
+    };
+
+    for (int off = 0; off < B; off += 8) {
+        const int cur = std::min(8, B - off);
+        const float* xb = x + size_t(off) * K;
+        if (two_pass) {
+            if (aligned4) dispatch_cfg(std::true_type{}, std::true_type{}, xb, cur, size_t(off));
+            else dispatch_cfg(std::true_type{}, std::false_type{}, xb, cur, size_t(off));
+        } else {
+            if (aligned4) dispatch_cfg(std::false_type{}, std::true_type{}, xb, cur, size_t(off));
+            else dispatch_cfg(std::false_type{}, std::false_type{}, xb, cur, size_t(off));
+        }
+    }
+    check_hip(hipGetLastError());
+}
+
+void q4_verify_gate_up_gelu_31b(const void* w_gate, const void* w_up,
+                                const float* x, float* y,
+                                int M, int K, int B,
+                                const Verify31BOptions& opts,
+                                hipStream_t stream) {
+    require(w_gate && w_up && x && y, "q4_verify_gate_up_gelu_31b: null pointer");
+    require(M > 0 && K > 0 && (K % 32) == 0 && B >= 1, "q4_verify_gate_up_gelu_31b: invalid shape");
+    if (B == 1) {
+        q4_gate_up_gelu_b1_31b(w_gate, w_up, x, y, M, K, stream);
+        return;
+    }
+    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+    const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
+    const bool aligned4 = is_aligned4(w_gate) && is_aligned4(w_up) && (((K >> 5) & 1) == 0);
+    const auto* wg = static_cast<const unsigned char*>(w_gate);
+    const auto* wu = static_cast<const unsigned char*>(w_up);
+
+    auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, float* yb, int cur_b) {
+        constexpr bool TP = decltype(tp_tag)::value;
+        constexpr bool A4 = decltype(a4_tag)::value;
+        if (M <= 8192) {
+            launch_verify_gu_arch<TP, 2, 2, A4>(is_rdna4, wg, wu, xb, yb, M, K, cur_b, opts.status, stream);
+        } else {
+            launch_verify_gu_arch<TP, 4, 1, A4>(is_rdna4, wg, wu, xb, yb, M, K, cur_b, opts.status, stream);
+        }
+    };
+
+    for (int off = 0; off < B; off += 8) {
+        const int cur = std::min(8, B - off);
+        const float* xb = x + size_t(off) * K;
+        float* yb = y + size_t(off) * M;
+        if (two_pass) {
+            if (aligned4) dispatch_cfg(std::true_type{}, std::true_type{}, xb, yb, cur);
+            else dispatch_cfg(std::true_type{}, std::false_type{}, xb, yb, cur);
+        } else {
+            if (aligned4) dispatch_cfg(std::false_type{}, std::true_type{}, xb, yb, cur);
+            else dispatch_cfg(std::false_type{}, std::false_type{}, xb, yb, cur);
+        }
+    }
+    check_hip(hipGetLastError());
+}
+
+// ============================================================================
+// 3. High-BW Vectorized B = 1 GEMV, Fused QKV, Fused Gate+Up+GeGLU & LM Head
+// ============================================================================
+
+void q4_gemv_b1_31b(const void* w, const float* x, float* y,
+                    int M, int K, hipStream_t stream) {
+    require(w && x && y, "q4_gemv_b1_31b: null pointer");
+    require(M > 0 && K > 0 && (K % 32) == 0, "q4_gemv_b1_31b: invalid shape");
+    const bool aligned4 = is_aligned4(w) && (((K >> 5) & 1) == 0);
+    const auto* wb = static_cast<const unsigned char*>(w);
+    // Quad-row per wave (16 rows/CTA -> 336 CTAs for M=5376) when K >= 16384 && M <= 8192:
+    // X is 64-84 KiB (> 32 KiB L0 cache), so sharing each float4 of X across 4 rows cuts L0->L1 X traffic 4x!
+    if (K >= 16384 && M <= 8192) {
+        constexpr int kRowsPerCTA = 16;
+        const dim3 grid(static_cast<uint32_t>((M + kRowsPerCTA - 1) / kRowsPerCTA));
+        if (aligned4) {
+            hipLaunchKernelGGL((q4_gemv_b1_u4_quadrow_kernel<true>), grid, dim3(128), 0, stream, wb, x, y, M, K);
+        } else {
+            hipLaunchKernelGGL((q4_gemv_b1_u4_quadrow_kernel<false>), grid, dim3(128), 0, stream, wb, x, y, M, K);
+        }
+    } else {
+        constexpr int kRowsPerCTA = 8;
+        const dim3 grid(static_cast<uint32_t>((M + kRowsPerCTA - 1) / kRowsPerCTA));
+        if (aligned4) {
+            hipLaunchKernelGGL((q4_gemv_b1_u4_kernel<16, true>), grid, dim3(128), 0, stream, wb, x, y, M, K);
+        } else {
+            hipLaunchKernelGGL((q4_gemv_b1_u4_kernel<16, false>), grid, dim3(128), 0, stream, wb, x, y, M, K);
+        }
+    }
+    check_hip(hipGetLastError());
+}
+
+void q4_qkv_b1_31b(const QkvProj31B& qkv, const float* x,
+                   int K, hipStream_t stream) {
+    require(x && qkv.w_q && qkv.y_q && qkv.rows_q > 0, "q4_qkv_b1_31b: invalid Q projection");
+    require(qkv.w_k && qkv.y_k && qkv.rows_k > 0, "q4_qkv_b1_31b: invalid K projection");
+    const bool has_v = (qkv.rows_v > 0);
+    if (has_v) {
+        require(qkv.w_v && qkv.y_v, "q4_qkv_b1_31b: invalid V projection");
+    } else {
+        require(qkv.w_v == nullptr && qkv.y_v == nullptr, "q4_qkv_b1_31b: non-null V with rows_v == 0");
+    }
+    require(K > 0 && (K % 32) == 0, "q4_qkv_b1_31b: invalid K");
+
+    const int count = has_v ? 3 : 2;
+    const bool aligned4 = is_aligned4(qkv.w_q) && is_aligned4(qkv.w_k) &&
+                          (!has_v || is_aligned4(qkv.w_v)) && (((K >> 5) & 1) == 0);
+    const void* ws[3] = {qkv.w_q, qkv.w_k, qkv.w_v};
+    float* ys[3] = {qkv.y_q, qkv.y_k, qkv.y_v};
+    const int rs[3] = {qkv.rows_q, qkv.rows_k, qkv.rows_v};
+
+    constexpr int kSubWidth = 16;
+    constexpr int kRowsPerCTA = 8;
+    QkvDescB1 d{};
+    d.count = count;
+    uint32_t acc_tiles = 0;
+    for (int i = 0; i < count; ++i) {
+        d.weights[i] = static_cast<const unsigned char*>(ws[i]);
+        d.output[i] = ys[i];
+        d.rows[i] = rs[i];
+        acc_tiles += static_cast<uint32_t>((rs[i] + kRowsPerCTA - 1) / kRowsPerCTA);
+        d.tile_ends[i] = acc_tiles;
+    }
+    if (aligned4) {
+        hipLaunchKernelGGL((q4_qkv_b1_u4_kernel<kSubWidth, true>), dim3(acc_tiles), dim3(128), 0, stream, d, x, K);
+    } else {
+        hipLaunchKernelGGL((q4_qkv_b1_u4_kernel<kSubWidth, false>), dim3(acc_tiles), dim3(128), 0, stream, d, x, K);
+    }
+    check_hip(hipGetLastError());
+}
+
+void q4_gate_up_gelu_b1_31b(const void* w_gate, const void* w_up,
+                            const float* x, float* y,
+                            int M, int K, hipStream_t stream) {
+    require(w_gate && w_up && x && y, "q4_gate_up_gelu_b1_31b: null pointer");
+    require(M > 0 && K > 0 && (K % 32) == 0, "q4_gate_up_gelu_b1_31b: invalid shape");
+    const bool aligned4 = is_aligned4(w_gate) && is_aligned4(w_up) && (((K >> 5) & 1) == 0);
+    const auto* wg = static_cast<const unsigned char*>(w_gate);
+    const auto* wu = static_cast<const unsigned char*>(w_up);
+
+    constexpr int kSubWidth = 16;
+    constexpr int kRowsPerCTA = 8;
+    const dim3 grid(static_cast<uint32_t>((M + kRowsPerCTA - 1) / kRowsPerCTA));
+    if (aligned4) {
+        hipLaunchKernelGGL((q4_gate_up_gelu_b1_u4_kernel<kSubWidth, true>), grid, dim3(128), 0, stream, wg, wu, x, y, M, K);
+    } else {
+        hipLaunchKernelGGL((q4_gate_up_gelu_b1_u4_kernel<kSubWidth, false>), grid, dim3(128), 0, stream, wg, wu, x, y, M, K);
+    }
+    check_hip(hipGetLastError());
+}
+
+size_t q4_lm_head_argmax_31b_workspace_bytes(int vocab) {
+    require(vocab >= 1, "q4_lm_head_argmax_31b_workspace_bytes: vocab must be >= 1");
+    const int blocks = std::min(kLmHeadMaxBlocks, std::max(1, (vocab + 31) / 32));
+    return size_t(blocks) * sizeof(LmPartial31B);
+}
+
+void q4_lm_head_argmax_31b(const void* w_embd, const float* x,
+                           int vocab, int K,
+                           int32_t* out_id,
+                           float* out_max_logit,
+                           float* out_max_prob,
+                           void* workspace, size_t workspace_bytes,
+                           float softcap,
+                           bool nontemporal,
+                           float* out_logits,
+                           hipStream_t stream) {
+    require(w_embd && x && out_id && workspace, "q4_lm_head_argmax_31b: null pointer");
+    require(vocab >= 1 && K > 0 && (K % 32) == 0, "q4_lm_head_argmax_31b: invalid shape");
+    require(std::isfinite(softcap) && softcap >= 0.0f, "q4_lm_head_argmax_31b: invalid softcap");
+    const size_t need = q4_lm_head_argmax_31b_workspace_bytes(vocab);
+    require(workspace_bytes >= need, "q4_lm_head_argmax_31b: workspace too small");
+
+    const int num_blocks = std::min(kLmHeadMaxBlocks, std::max(1, (vocab + 31) / 32));
+    const bool aligned4 = is_aligned4(w_embd) && (((K >> 5) & 1) == 0);
+    const bool compute_prob = (out_max_prob != nullptr);
+    const auto* wb = static_cast<const unsigned char*>(w_embd);
+    auto* partials = static_cast<LmPartial31B*>(workspace);
+
+    auto launch_s1 = [&](auto a4_t, auto nt_t, auto cp_t) {
+        constexpr bool A4 = decltype(a4_t)::value;
+        constexpr bool NT = decltype(nt_t)::value;
+        constexpr bool CP = decltype(cp_t)::value;
+        // Dual-row SubWidth=16: 2x 576B = 18 exact cache lines in flight, 0 LDS (X stays in L0!), max occupancy!
+        hipLaunchKernelGGL((q4_lm_head_argmax_stage1_kernel<16, A4, NT, CP>),
+                           dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                           wb, x, vocab, K, softcap, out_logits, partials);
+    };
+
+    auto dispatch_cp = [&](auto a4_t, auto nt_t) {
+        if (compute_prob) launch_s1(a4_t, nt_t, std::true_type{});
+        else launch_s1(a4_t, nt_t, std::false_type{});
+    };
+
+    if (aligned4) {
+        if (nontemporal) dispatch_cp(std::true_type{}, std::true_type{});
+        else dispatch_cp(std::true_type{}, std::false_type{});
+    } else {
+        if (nontemporal) dispatch_cp(std::false_type{}, std::true_type{});
+        else dispatch_cp(std::false_type{}, std::false_type{});
+    }
+
+    if (compute_prob) {
+        hipLaunchKernelGGL((q4_lm_head_argmax_stage2_kernel<true>),
+                           dim3(1), dim3(256), 0, stream,
+                           partials, num_blocks, out_id, out_max_logit, out_max_prob);
+    } else {
+        hipLaunchKernelGGL((q4_lm_head_argmax_stage2_kernel<false>),
+                           dim3(1), dim3(256), 0, stream,
+                           partials, num_blocks, out_id, out_max_logit, out_max_prob);
+    }
+    check_hip(hipGetLastError());
+}
+
+} // namespace g4::gpu::m31b
