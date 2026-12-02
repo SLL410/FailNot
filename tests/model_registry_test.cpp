@@ -223,6 +223,38 @@ void test_shorthand_and_ambiguity() {
     require(reg.resolve_model("q4_0") == q4.lexically_normal(), "unique shorthand q4_0");
     require(reg.resolve_model("Q8_0") == q8.lexically_normal(), "unique shorthand Q8_0");
 
+    // Explicit .gguf filename must NOT substring-match a longer filename.
+    (void)expect_invalid_arg(
+        [&]() { (void)reg.resolve_model("q4_0.gguf"); },
+        "explicit .gguf filename does not substring-match");
+    require(reg.resolve_model("gemma-4-26b-a4b-q4_0.GGUF") == q4.lexically_normal(),
+            "exact CI basename with .GGUF still resolves");
+
+    // Exact CI stem takes precedence over substring match.
+    {
+        TempDir prec_root;
+        const auto exact_m = prec_root.write_file("model/Gemma-4.gguf", 100);
+        prec_root.write_file("model/Gemma-4-26B.gguf", 200);
+        g4::ModelRegistryConfig prec_cfg;
+        prec_cfg.cwd = prec_root.path;
+        prec_cfg.exe_dir = prec_root.path / "bin";
+        prec_cfg.allow_env = false;
+        g4::ModelRegistry prec_reg(prec_cfg);
+        require(prec_reg.resolve_model("GEMMA-4") == exact_m.lexically_normal(),
+                "exact CI stem takes precedence over substring");
+    }
+
+    // Missing absolute path /tmp/.../foo must NOT silently append .gguf and resolve /tmp/.../foo.gguf.
+    {
+        const auto abs_gguf = root.write_file("external/foo.gguf", 128);
+        const std::string abs_without_ext = (root.path / "external" / "foo").string();
+        (void)expect_invalid_arg(
+            [&]() { (void)reg.resolve_model(abs_without_ext); },
+            "missing absolute path must not resolve <abs>.gguf");
+        // Exact absolute path with .gguf still resolves via Step (a).
+        require(reg.resolve_model(abs_gguf.string()) == abs_gguf, "exact absolute .gguf resolves");
+    }
+
     // Ambiguous shorthand throws error listing candidates.
     const std::string err_amb = expect_invalid_arg(
         [&]() { (void)reg.resolve_model("gemma-4-26b"); }, "ambiguous shorthand stem");
@@ -313,9 +345,12 @@ void test_symlink_and_inventory_format() {
     std::filesystem::create_directories(root.path / "work" / "mmproj");
 #ifndef _WIN32
     std::filesystem::create_symlink(target, root.path / "work" / "model" / "linked-model.gguf");
+    std::filesystem::create_symlink(root.path / "external" / "does-not-exist.gguf",
+                                    root.path / "work" / "model" / "broken-link.gguf");
 #else
     root.write_file("work/model/linked-model.gguf", 1536);
 #endif
+    root.write_file("work/model/.gguf", 64); // Hidden ".gguf" file must be ignored & rejected.
     root.write_file("work/mmproj/vision-proj.gguf", 4096);
 
     g4::ModelRegistryConfig cfg;
@@ -326,9 +361,15 @@ void test_symlink_and_inventory_format() {
 
     const auto models = reg.list_models();
     require(models.size() == 1 && models[0].name == "linked-model.gguf" && models[0].size_bytes == 1536,
-            "symlinked .gguf discovered with target size");
+            "symlinked .gguf discovered with target size; broken symlink and .gguf ignored");
     require(reg.resolve_model("linked-model") == (root.path / "work" / "model" / "linked-model.gguf").lexically_normal(),
             "symlinked .gguf resolves by stem");
+    (void)expect_invalid_arg(
+        [&]() { (void)reg.resolve_model(".gguf"); },
+        "hidden .gguf file rejected in Step (b)");
+    (void)expect_invalid_arg(
+        [&]() { (void)reg.resolve_model("broken-link.gguf"); },
+        "broken symlink rejected");
 
     require(g4::format_byte_size(512) == "512 B", "format_byte_size bytes");
     require(g4::format_byte_size(1536) == "1.50 KiB", "format_byte_size KiB");

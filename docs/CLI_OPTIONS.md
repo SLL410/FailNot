@@ -131,7 +131,7 @@ Request-level JSON parameters override these server defaults per call.
 | `POST /v1/chat/completions` | OpenAI-compatible chat completions with SSE streaming (`stream: true`), `chat_template_kwargs.enable_thinking`, `tools`/`tool_calls`, and multimodal `image_url` (base64 data URI). |
 | `POST /v1/completions` | OpenAI-compatible text completions (streaming and non-streaming). |
 | `GET /v1/models` | Lists the loaded model ID. |
-| `GET /health` (or `GET /`) | Returns live JSON telemetry (active/queued requests, paged KV usage, Elastic VMM slab/eviction/promotion counters, prefix cache stats, and discovered local `model_dir` / `mmproj_dir` / `available_models` / `available_mmproj` inventories). Returns **HTTP `200 OK`** (`"status": "ok"`) when healthy, or **HTTP `503 Service Unavailable`** (`"status": "unavailable"`) if a fatal device VMM mapping corruption occurred. |
+| `GET /health` (or `GET /`) | Returns live JSON telemetry (active/queued requests, paged KV usage, Elastic VMM slab/eviction/promotion counters, prefix cache stats, and discovered local `available_models` / `available_mmproj` inventories). Returns **HTTP `200 OK`** (`"status": "ok"`) when healthy, or **HTTP `503 Service Unavailable`** (`"status": "unavailable"`) if a fatal device VMM mapping corruption occurred. |
 
 ---
 

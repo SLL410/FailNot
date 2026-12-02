@@ -1325,8 +1325,6 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                 }
                 return g4::JsonValue(std::move(arr));
             };
-            o["model_dir"] = cfg.registry->model_dir().string();
-            o["mmproj_dir"] = cfg.registry->mmproj_dir().string();
             o["available_models"] = entries_to_json(cfg.registry->list_models());
             o["available_mmproj"] = entries_to_json(cfg.registry->list_mmprojs());
         }

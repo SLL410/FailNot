@@ -273,7 +273,9 @@ std::filesystem::path ModelRegistry::resolve_required_in_dir(
     }
 
     // (b) Direct lookup inside <dir>: <dir>/<arg> and <dir>/<arg>.gguf.
-    if (!dir.empty()) {
+    // Only apply to bare names (no path separators) and reject hidden ".gguf" / "." / "..".
+    if (!dir.empty() && !has_path_separator(arg) &&
+        arg != "." && arg != ".." && lower_arg != ".gguf") {
         const std::filesystem::path direct = (dir / std::filesystem::path(arg)).lexically_normal();
         if (is_regular_file_noexcept(direct)) {
             return direct;
@@ -311,8 +313,8 @@ std::filesystem::path ModelRegistry::resolve_required_in_dir(
         throw std::invalid_argument(oss.str());
     }
 
-    // Shorthand stem substring match (only when argument does not look like a nested path).
-    if (!has_path_separator(arg) && !query_stem.empty()) {
+    // Shorthand stem substring match (only for bare stems without path separators or explicit ".gguf").
+    if (!has_path_separator(arg) && !ends_with_ci(arg, ".gguf") && !query_stem.empty()) {
         std::vector<ModelEntry> shorthand_matches;
         for (const auto& entry : entries) {
             const std::string stem_l = to_lower_ascii(entry.stem);
