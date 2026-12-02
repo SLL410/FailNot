@@ -42,7 +42,9 @@ __device__ __forceinline__ float block_sum_256(float v) {
         if (lane == 0) s_wave[0] = total;
     }
     __syncthreads();
-    return s_wave[0];
+    const float result = s_wave[0];
+    __syncthreads();
+    return result;
 }
 
 __device__ __forceinline__ uint32_t load_u32_unaligned2(const unsigned char* p) {

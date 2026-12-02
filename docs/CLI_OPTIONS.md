@@ -36,9 +36,19 @@ failnot-server [--model <PATH|NAME|auto>] [options]
 | `--kv-v-format <FMT>` | `--kv-format` | Independent Value KV format (`f16`, `q8_0`, `q4_0`, `f32`). |
 | `--paged-kv` | off | Enable 64-token shared paged global KV pool across sessions. |
 | `--kv-pool-tokens <N\|auto>` | — | Total shared global KV pool tokens (`auto` sizes to fit free VRAM); implies `--paged-kv`. |
+| `--no-keqv-kv` | off (`k_eq_v` on) | Disable single-tensor `k_eq_v` global KV sharing on Gemma 4 31B Dense (falls back to dual K/V buffers for A/B verification; `--keqv-kv` re-enables). |
 | `--prefix-cache` | on | Reuse warm idle-slot KV prefixes across requests (isolated per `Authorization` scope). |
 | `--no-prefix-cache` | off | Disable prefix cache reuse and immediately free slot KV after each request. |
 | `--shared-prefix-cache` | off | Allow anonymous prefix sharing across requests (**trusted single-tenant clients only**). |
+
+### Gemma 4 31B MTP Speculative Assistant (Opt-in)
+
+| Flag | Default | Description |
+|---|---|---|
+| `--mtp-model <PATH\|NAME>` | *(omitted)* | Attach a Gemma 4 31B MTP assistant checkpoint (`gemma4-assistant`, `~252 MiB` weights, `0 B` KV — shares target layers 58 & 59 KV). Accepts an explicit path or filename/shorthand stem in `<model-dir>`. |
+| `--mtp-draft-tokens <1..7>` | `6` | Number of speculative draft tokens `K` per verification round (`B_verify = K + 1 <= 8`). |
+| `--mtp-min-prob <F>` | `0.0` | Early-stop MTP drafting when max draft probability drops below `F` in `[0, 1]` (`0.0` disables early-stop and uses the 4-byte GPU argmax fast path). |
+| `--no-mtp-graph` | off (graph on) | Disable HIP Graph capture for the 1-step Q-only MTP draft pass (`--mtp-graph` re-enables). |
 
 ### VRAM Admission, Elastic VMM & Hybrid CPU-GPU Offload
 
@@ -131,7 +141,7 @@ Request-level JSON parameters override these server defaults per call.
 | `POST /v1/chat/completions` | OpenAI-compatible chat completions with SSE streaming (`stream: true`), `chat_template_kwargs.enable_thinking`, `tools`/`tool_calls`, and multimodal `image_url` (base64 data URI). |
 | `POST /v1/completions` | OpenAI-compatible text completions (streaming and non-streaming). |
 | `GET /v1/models` | Lists the loaded model ID. |
-| `GET /health` (or `GET /`) | Returns live JSON telemetry (active/queued requests, paged KV usage, Elastic VMM slab/eviction/promotion counters, prefix cache stats, and discovered local `available_models` / `available_mmproj` inventories). Returns **HTTP `200 OK`** (`"status": "ok"`) when healthy, or **HTTP `503 Service Unavailable`** (`"status": "unavailable"`) if a fatal device VMM mapping corruption occurred. |
+| `GET /health` (or `GET /`) | Returns live JSON telemetry (active/queued requests, paged KV usage, Elastic VMM slab/eviction/promotion counters, MTP speculative telemetry `mtp_attached` / `mtp_draft_tokens` / `mtp_rounds` / `mtp_acceptance_rate` / `mtp_avg_tokens_per_round` with no host paths, prefix cache stats, and discovered local `available_models` / `available_mmproj` inventories). Returns **HTTP `200 OK`** (`"status": "ok"`) when healthy, or **HTTP `503 Service Unavailable`** (`"status": "unavailable"`) if a fatal device VMM mapping corruption occurred. |
 
 ---
 

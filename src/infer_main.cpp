@@ -4,6 +4,7 @@
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/model_registry.hpp"
+#include "g4/models/gemma4_31b_mtp.hpp"
 #include "g4/tokenizer.hpp"
 #include "g4/vision.hpp"
 #include <hip/hip_runtime.h>
@@ -11,6 +12,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -56,8 +58,9 @@ std::string json_string(const std::string& s) { return g4::escape_json_string(s)
 
 int main(int argc, char** argv) {
     try {
-        std::string path, mmproj_path, model_dir, mmproj_dir, text, system_text, tools_json_path, dump_prefix;
+        std::string path, mtp_model_path, mmproj_path, model_dir, mmproj_dir, text, system_text, tools_json_path, dump_prefix;
         bool list_models = false;
+        g4::MtpOptions mtp_opts{};
         std::vector<std::string> image_paths;
         uint32_t vision_max_tokens = 280;
         uint32_t vision_batch_tokens = 0;
@@ -87,6 +90,20 @@ int main(int argc, char** argv) {
                 return std::string(argv[i]);
             };
             if (a == "--model" || a == "-m") path = value();
+            else if (a == "--mtp-model") mtp_model_path = value();
+            else if (a == "--mtp-draft-tokens") {
+                const uint32_t k = number(value());
+                if (k < 1u || k > 7u) throw std::invalid_argument("--mtp-draft-tokens must be 1..7");
+                mtp_opts.draft_tokens = k;
+            } else if (a == "--mtp-min-prob") {
+                const float p = real_number(value());
+                if (!std::isfinite(p) || p < 0.0f || p > 1.0f)
+                    throw std::invalid_argument("--mtp-min-prob must be in [0, 1]");
+                mtp_opts.min_prob = p;
+            } else if (a == "--no-mtp-graph") mtp_opts.use_graph = false;
+            else if (a == "--mtp-graph") mtp_opts.use_graph = true;
+            else if (a == "--no-keqv-kv") options.keqv_global_kv = false;
+            else if (a == "--keqv-kv") options.keqv_global_kv = true;
             else if (a == "--model-dir") model_dir = value();
             else if (a == "--mmproj") mmproj_path = value();
             else if (a == "--mmproj-dir") mmproj_dir = value();
@@ -203,6 +220,7 @@ int main(int argc, char** argv) {
                 while (in >> v) tokens.push_back(number(v));
             } else if (a == "--help" || a == "-h") {
                 std::cout << "[--model PATH|NAME|auto] [--model-dir DIR] [--mmproj PATH|NAME|auto] [--mmproj-dir DIR] [--list-models]\n"
+                          << "[--mtp-model PATH|NAME] [--mtp-draft-tokens 1..7] [--mtp-min-prob F] [--no-mtp-graph] [--no-keqv-kv]\n"
                           << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
                           << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..128] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"
@@ -226,6 +244,9 @@ int main(int argc, char** argv) {
         }
         if (options.prefill_backend == g4::PrefillBackend::ggml && !prefill_chunk_given) options.prefill_chunk = 512;
         path = registry.resolve_model(path).string();
+        if (!mtp_model_path.empty()) {
+            mtp_model_path = registry.resolve_model(mtp_model_path).string();
+        }
         if (!image_paths.empty() && mmproj_path.empty()) {
             throw std::invalid_argument("--image requires --mmproj PATH|NAME|auto");
         }
@@ -265,6 +286,13 @@ int main(int argc, char** argv) {
         g4::VisionOptions vision_options;
         vision_options.max_soft_tokens = vision_max_tokens;
         auto reader = std::make_unique<g4::GgufReader>(path);
+        std::unique_ptr<g4::GgufReader> mtp_reader;
+        std::optional<g4::MtpInspection31B> mtp_plan;
+        if (!mtp_model_path.empty()) {
+            mtp_reader = std::make_unique<g4::GgufReader>(mtp_model_path);
+            mtp_plan = g4::inspect_gemma4_31b_mtp(*mtp_reader);
+        }
+        const uint64_t mtp_reserve_bytes = mtp_plan ? (mtp_plan->weight_bytes + (4ull << 20)) : 0;
         const auto device_free_bytes = [] {
             size_t free_bytes = 0, total_bytes = 0;
             const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
@@ -308,19 +336,27 @@ int main(int argc, char** argv) {
             if (!kv_pool_auto) return;
             uint64_t free_bytes = device_free_bytes();
             if (options.vram_budget_bytes > 0) free_bytes = std::min(free_bytes, options.vram_budget_bytes);
-            const uint64_t avail_for_llm = estimate_vision_memory
-                ? free_bytes - std::min(free_bytes, vision_bytes) : free_bytes;
+            const uint64_t extra_bytes = (estimate_vision_memory ? vision_bytes : 0) + mtp_reserve_bytes;
+            const uint64_t avail_for_llm = free_bytes - std::min(free_bytes, extra_bytes);
             options.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(*reader, options, avail_for_llm);
         };
         const auto report_inspection = [&](bool estimated_vision_memory, const g4::ModelInspection* actual_plan = nullptr) {
             const auto computed_plan = actual_plan ? g4::ModelInspection{} : g4::inspect_model(*reader, options);
             const auto& plan = actual_plan ? *actual_plan : computed_plan;
             const uint64_t llm_required = plan.total_bytes();
+            const uint64_t mtp_total = (actual_plan && plan.mtp_weight_bytes > 0)
+                ? (plan.mtp_weight_bytes + plan.mtp_scratch_bytes)
+                : mtp_reserve_bytes;
+            const uint64_t extra_required = vision_bytes + mtp_total;
             const uint64_t combined_required =
-                (vision_bytes > std::numeric_limits<uint64_t>::max() - llm_required)
+                (extra_required > std::numeric_limits<uint64_t>::max() - llm_required)
                     ? std::numeric_limits<uint64_t>::max()
-                    : (llm_required + vision_bytes);
-            std::cout << "{\"kind\":\"inspection\",\"weight_bytes\":" << plan.weight_bytes
+                    : (llm_required + extra_required);
+            std::cout << "{\"kind\":\"inspection\",\"architecture\":" << json_string(plan.architecture)
+                      << ",\"size_label\":" << json_string(plan.size_label)
+                      << ",\"hidden_dim\":" << plan.hidden_dim
+                      << ",\"keqv_global_kv\":" << (plan.keqv_global_kv ? "true" : "false")
+                      << ",\"weight_bytes\":" << plan.weight_bytes
                       << ",\"kv_bytes\":" << plan.kv_bytes << ",\"workspace_bytes\":" << plan.workspace_bytes
                       << ",\"second_lane_bytes\":" << plan.second_lane_bytes
                       << ",\"required_bytes\":" << combined_required
@@ -330,6 +366,11 @@ int main(int argc, char** argv) {
                       << ",\"offload_dma_workspace_bytes\":" << plan.offload_dma_workspace_bytes
                       << ",\"cpu_isa\":" << json_string(plan.cpu_isa)
                       << ",\"cpu_threads\":" << plan.cpu_threads;
+            if (mtp_plan || plan.mtp_weight_bytes > 0) {
+                const uint64_t mw = plan.mtp_weight_bytes ? plan.mtp_weight_bytes : (mtp_plan ? mtp_plan->weight_bytes : 0);
+                std::cout << ",\"mtp_weight_bytes\":" << mw
+                          << ",\"mtp_scratch_bytes\":" << plan.mtp_scratch_bytes;
+            }
             if (vision_plan) {
                 std::cout << ",\"vision_weight_bytes\":" << vision_plan->weight_bytes
                           << ",\"vision_scratch_bytes\":" << vision_plan->scratch_bytes
@@ -436,11 +477,15 @@ int main(int argc, char** argv) {
         size_kv_pool(false);
         g4::gpu::set_linear_backend(backend);
         g4::Model model(*reader, options);
-        const auto resolved_plan = model.inspection();
-        report_inspection(false, &resolved_plan);
         // Release the GGUF file mapping immediately after Tokenizer and Model
         // construction so mapped pages do not remain pinned in host RAM.
         reader.reset();
+        if (mtp_reader) {
+            model.attach_mtp(*mtp_reader, mtp_opts);
+            mtp_reader.reset();
+        }
+        const auto resolved_plan = model.inspection();
+        report_inspection(false, &resolved_plan);
         if (vision && vision->inspection().projection_dim != model.hidden_dim()) {
             throw std::invalid_argument(
                 "mmproj projection_dim (" + std::to_string(vision->inspection().projection_dim) +
@@ -579,6 +624,8 @@ int main(int argc, char** argv) {
                   << ",\"parallel_ffn\":" << (options.parallel_ffn ? "true" : "false")
                   << ",\"fused_ffn_dag\":" << (options.fused_ffn_dag ? "true" : "false")
                   << ",\"repack_global_output\":" << (options.repack_global_output ? "true" : "false")
+                  << ",\"keqv_global_kv\":" << (resolved_plan.keqv_global_kv ? "true" : "false")
+                  << ",\"mtp_attached\":" << (model.has_mtp() ? "true" : "false")
                   << ",\"thinking\":" << (enable_thinking ? "true" : "false")
                   << ",\"thinking_budget\":" << thinking_budget
                   << ",\"diagnostic\":" << json_string(options.diagnostic_name) << "}\n";
@@ -616,7 +663,8 @@ int main(int argc, char** argv) {
                 write(".hidden.f32", hidden);
             }
             std::cout << "{\"kind\":\"diagnostic_reference_dump\",\"steps\":" << tokens.size()
-                      << ",\"logits_format\":\"raw_f32_native_endian_262144\",\"hidden_format\":\"post_output_norm_f32_2816\",\"reference_gate\":\"NOT_RUN\"}\n";
+                      << ",\"logits_format\":\"raw_f32_native_endian_262144\",\"hidden_format\":\"post_output_norm_f32_"
+                      << model.hidden_dim() << "\",\"reference_gate\":\"NOT_RUN\"}\n";
             return 0;
         }
 
@@ -695,11 +743,23 @@ int main(int argc, char** argv) {
                                                         prefill_backend == "wmma" ? "layerwise_hipblaslt_wmma_chunked" :
                                                         prefill_backend == "rocblas" ? "layerwise_rocblas_chunked" :
                                                         "chunked_sequential_last_head")
-                      << ",\"draft_enabled\":false,\"tokenizer_reference\":\"NOT_RUN\",\"numerical_reference\":\"NOT_RUN\",\"capacity_target\":\"NOT_RUN\""
+                      << ",\"draft_enabled\":" << (model.has_mtp() ? "true" : "false")
+                      << ",\"tokenizer_reference\":\"NOT_RUN\",\"numerical_reference\":\"NOT_RUN\",\"capacity_target\":\"NOT_RUN\""
                       << ",\"prefill_seconds\":" << r.prefill_seconds
                       << ",\"decode_seconds\":" << r.decode_seconds
-                      << ",\"decode_timed_steps\":" << (r.tokens.empty() ? 0 : r.tokens.size() - 1)
-                      << ",\"tokens\":[";
+                      << ",\"decode_timed_steps\":" << (r.tokens.empty() ? 0 : r.tokens.size() - 1);
+            if (model.has_mtp()) {
+                const auto ms = model.mtp_stats();
+                std::cout << ",\"mtp_attached\":true"
+                          << ",\"mtp_draft_tokens\":" << ms.draft_tokens
+                          << ",\"mtp_rounds\":" << ms.rounds
+                          << ",\"mtp_drafted_tokens\":" << ms.drafted_tokens
+                          << ",\"mtp_accepted_tokens\":" << ms.accepted_tokens
+                          << ",\"mtp_emitted_tokens\":" << ms.emitted_tokens
+                          << ",\"acceptance_rate\":" << ms.acceptance_rate
+                          << ",\"avg_tokens_per_round\":" << ms.avg_tokens_per_round;
+            }
+            std::cout << ",\"tokens\":[";
             for (size_t i = 0; i < r.tokens.size(); ++i) {
                 if (i) std::cout << ',';
                 std::cout << r.tokens[i];

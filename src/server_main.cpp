@@ -4,6 +4,7 @@
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/model_registry.hpp"
+#include "g4/models/gemma4_31b_mtp.hpp"
 #include "g4/tokenizer.hpp"
 #include "g4/vision.hpp"
 
@@ -31,6 +32,7 @@ inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) ::close(s); 
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdlib>
@@ -391,6 +393,8 @@ struct ServerConfig {
     std::string model_path;
     std::string model_name;
     std::string model_dir;
+    std::string mtp_model_path;
+    g4::MtpOptions mtp_opts{};
     std::string mmproj_path;
     std::string mmproj_dir;
     std::optional<g4::ModelRegistry> registry;
@@ -470,6 +474,7 @@ public:
         uint64_t cached_tokens_total = 0;
         g4::Model::PagedKvStats kv{};
         g4::Model::ElasticStats elastic{};
+        g4::MtpStats mtp{};
     };
 
     HealthSnapshot health() {
@@ -489,6 +494,7 @@ public:
         h.cached_tokens_total = cached_tokens_total_;
         h.kv = last_kv_stats_;
         h.elastic = last_elastic_stats_;
+        h.mtp = last_mtp_stats_;
         return h;
     }
 
@@ -542,6 +548,7 @@ private:
     uint64_t rebalance_count_ = 0;
     g4::Model::PagedKvStats last_kv_stats_{};
     g4::Model::ElasticStats last_elastic_stats_{};
+    g4::MtpStats last_mtp_stats_{};
     std::thread worker_;
 
     static uint32_t common_prefix_len(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
@@ -655,6 +662,7 @@ private:
         uint64_t cached_tok_res = 0;
         auto kv = model_.paged_kv_stats();
         auto el = model_.elastic_stats();
+        auto mtp = model_.mtp_stats();
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].job) {
                 ++act;
@@ -673,6 +681,7 @@ private:
         cached_tokens_resident_ = cached_tok_res;
         last_kv_stats_ = std::move(kv);
         last_elastic_stats_ = el;
+        last_mtp_stats_ = mtp;
     }
 
     void finish_slot(uint32_t idx, const std::string& reason, const std::string& err_msg = "") {
@@ -1129,7 +1138,9 @@ private:
                 if (model_.paged_kv_stats().enabled) {
                     const auto kv = model_.paged_kv_stats();
                     const uint32_t cur_pages = kv.session_pages[i];
-                    const uint32_t need_pages = g4::kv_pages_for_tokens(model_.position(i) + 1);
+                    const uint32_t max_step_tokens = model_.has_mtp() ? (cfg_.mtp_opts.draft_tokens + 1u) : 1u;
+                    const uint32_t need_pages = g4::kv_pages_for_tokens(
+                        std::min<uint32_t>(cfg_.model_opts.context, model_.position(i) + max_step_tokens));
                     const uint32_t extra = (need_pages > cur_pages) ? (need_pages - cur_pages) : 0;
                     if (extra > 0) {
                         while (model_.paged_kv_stats().free_pages < reserved_pages_in_batch + extra) {
@@ -1188,6 +1199,11 @@ private:
 
             try {
                 const auto nexts = model_.step_batch(batch);
+                if (model_.has_mtp()) {
+                    const auto ms = model_.mtp_stats();
+                    std::lock_guard<std::mutex> lk(stat_mu_);
+                    last_mtp_stats_ = ms;
+                }
                 for (size_t b = 0; b < batch.size(); ++b) {
                     auto& sc = slot_caches_[batch_slots[b]];
                     if (sc.scope && !sc.prompt_logits.empty()) {
@@ -1312,6 +1328,11 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         if (!cfg.mmproj_path.empty()) {
             o["vision_max_tokens"] = static_cast<int64_t>(cfg.vision_max_tokens);
         }
+        o["mtp_attached"] = h.mtp.attached;
+        o["mtp_draft_tokens"] = static_cast<int64_t>(h.mtp.draft_tokens);
+        o["mtp_rounds"] = static_cast<int64_t>(h.mtp.rounds);
+        o["mtp_acceptance_rate"] = h.mtp.acceptance_rate;
+        o["mtp_avg_tokens_per_round"] = h.mtp.avg_tokens_per_round;
         if (cfg.registry) {
             auto entries_to_json = [](const std::vector<g4::ModelEntry>& entries) {
                 g4::JsonValue::Array arr;
@@ -1709,6 +1730,11 @@ void print_help() {
         << "  --kv-v-format FMT            Independent Value KV format\n"
         << "  --paged-kv                   Enable 64-token shared paged global KV pool\n"
         << "  --kv-pool-tokens N|auto      Shared global KV pool size (implies --paged-kv)\n"
+        << "  --no-keqv-kv                 Disable single-tensor k_eq_v global KV sharing (dual K/V fallback)\n"
+        << "  --mtp-model PATH|NAME        Optional Gemma 4 31B MTP assistant GGUF (path or name/stem in model/)\n"
+        << "  --mtp-draft-tokens 1..7      Speculative tokens drafted per MTP round (default: 6)\n"
+        << "  --mtp-min-prob F             Early-stop MTP drafting below max draft prob F in [0,1] (default: 0.0)\n"
+        << "  --no-mtp-graph               Disable HIP Graph capture for 1-step MTP draft pass\n"
         << "  --thinking | --no-thinking   Default thinking mode (default: off)\n"
         << "  --thinking-budget N          Default max thinking tokens before force-closing (0=unlimited)\n"
         << "  --temp F                     Default temperature (default: 1.0, official Gemma 4)\n"
@@ -1768,6 +1794,20 @@ int main(int argc, char** argv) {
             };
             if (a == "--help" || a == "-h") { print_help(); return 0; }
             else if (a == "--model" || a == "-m") cfg.model_path = value();
+            else if (a == "--mtp-model") cfg.mtp_model_path = value();
+            else if (a == "--mtp-draft-tokens") {
+                const uint32_t k = parse_u32(value());
+                if (k < 1u || k > 7u) throw std::invalid_argument("--mtp-draft-tokens must be 1..7");
+                cfg.mtp_opts.draft_tokens = k;
+            } else if (a == "--mtp-min-prob") {
+                const float p = parse_f32(value());
+                if (!std::isfinite(p) || p < 0.0f || p > 1.0f)
+                    throw std::invalid_argument("--mtp-min-prob must be in [0, 1]");
+                cfg.mtp_opts.min_prob = p;
+            } else if (a == "--no-mtp-graph") cfg.mtp_opts.use_graph = false;
+            else if (a == "--mtp-graph") cfg.mtp_opts.use_graph = true;
+            else if (a == "--no-keqv-kv") cfg.model_opts.keqv_global_kv = false;
+            else if (a == "--keqv-kv") cfg.model_opts.keqv_global_kv = true;
             else if (a == "--model-dir") cfg.model_dir = value();
             else if (a == "--mmproj") cfg.mmproj_path = value();
             else if (a == "--mmproj-dir") cfg.mmproj_dir = value();
@@ -1897,12 +1937,22 @@ int main(int argc, char** argv) {
         }
 
         cfg.model_path = cfg.registry->resolve_model(cfg.model_path).string();
+        if (!cfg.mtp_model_path.empty()) {
+            cfg.mtp_model_path = cfg.registry->resolve_model(cfg.mtp_model_path).string();
+        }
         if (auto resolved_mmproj = cfg.registry->resolve_mmproj(cfg.mmproj_path)) {
             cfg.mmproj_path = resolved_mmproj->string();
         }
         if (cfg.model_name.empty()) cfg.model_name = basename_of(cfg.model_path);
 
         auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);
+        std::unique_ptr<g4::GgufReader> mtp_reader;
+        uint64_t mtp_reserve_bytes = 0;
+        if (!cfg.mtp_model_path.empty()) {
+            mtp_reader = std::make_unique<g4::GgufReader>(cfg.mtp_model_path);
+            const auto mtp_plan = g4::inspect_gemma4_31b_mtp(*mtp_reader);
+            mtp_reserve_bytes = mtp_plan.weight_bytes + (4ull << 20);
+        }
 
         // Opt-in vision encoder: validate projector width BEFORE GPU upload, and load BEFORE
         // auto paged-KV sizing so hipMemGetInfo reflects exact remaining VRAM after vision
@@ -1962,6 +2012,7 @@ int main(int argc, char** argv) {
             if (err != hipSuccess) throw std::runtime_error(std::string("hipMemGetInfo failed: ") + hipGetErrorString(err));
             uint64_t avail = uint64_t(free_bytes);
             if (cfg.model_opts.vram_budget_bytes > 0) avail = std::min(avail, cfg.model_opts.vram_budget_bytes);
+            avail -= std::min(avail, mtp_reserve_bytes);
             cfg.model_opts.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(*reader, cfg.model_opts, avail);
         }
 
@@ -1971,6 +2022,10 @@ int main(int argc, char** argv) {
         // Release the GGUF file mapping immediately after Tokenizer and Model
         // construction so mapped pages do not remain pinned in host RAM.
         reader.reset();
+        if (mtp_reader) {
+            model.attach_mtp(*mtp_reader, cfg.mtp_opts);
+            mtp_reader.reset();
+        }
         if (vision && vision->inspection().projection_dim != model.hidden_dim()) {
             throw std::invalid_argument(
                 "mmproj projection_dim (" + std::to_string(vision->inspection().projection_dim) +
@@ -1980,17 +2035,28 @@ int main(int argc, char** argv) {
         const auto kv_stats = model.paged_kv_stats();
 
         std::cerr << "failnot-server loaded model=" << cfg.model_name
+                  << " arch=" << plan.size_label
                   << " sessions=" << cfg.model_opts.sessions
                   << " context=" << cfg.model_opts.context
                   << " kv=" << g4::kv_format_name(cfg.model_opts.effective_kv_k_format())
                   << "/" << g4::kv_format_name(cfg.model_opts.effective_kv_v_format())
+                  << " keqv_kv=" << (plan.keqv_global_kv ? "on" : "off")
                   << " paged_kv=" << (kv_stats.enabled ? "true" : "false")
                   << " pages=" << kv_stats.total_pages
-                  << " required_mib=" << (plan.total_bytes() >> 20)
+                  << " required_mib=" << ((plan.total_bytes() + plan.mtp_weight_bytes + plan.mtp_scratch_bytes) >> 20)
                   << " second_lane_mib=" << (plan.second_lane_bytes >> 20)
                   << " prefix_cache=" << (cfg.prefix_cache ? "on" : "off")
                   << " thinking=" << (cfg.default_thinking ? "on" : "off")
                   << " thinking_budget=" << cfg.default_thinking_budget;
+        if (model.has_mtp()) {
+            const auto ms = model.mtp_stats();
+            std::cerr << " mtp=on(K=" << ms.draft_tokens
+                      << ",graph=" << (cfg.mtp_opts.use_graph ? "on" : "off")
+                      << ",weight_mib=" << (ms.weight_bytes >> 20)
+                      << ",scratch_mib=" << (ms.scratch_bytes >> 20) << ")";
+        } else {
+            std::cerr << " mtp=off";
+        }
         if (vision) {
             const auto& vplan = vision->inspection();
             std::cerr << " vision=on vision_max_tokens=" << cfg.vision_max_tokens

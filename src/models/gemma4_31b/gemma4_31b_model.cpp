@@ -561,7 +561,8 @@ public:
                                                      nullptr, false);
             const bool skip_lo = (options_.prefill_passes == 1) ||
                                  env_flag_31b("G4_31B_SKIP_LO", false) ||
-                                 (env_int_31b("G4_FAST_WMMA_SKIP_LO", 0, 0, 3) > 0);
+                                 (env_int_31b("G4_FAST_WMMA_SKIP_LO",
+                                              env_flag_31b("G4_ULTRA_FAST", false) ? 3 : 0, 0, 3) > 0);
             blas_->set_fast_mode(skip_lo);
             blas_local_attn_ = std::make_unique<gpu::BlasLocalAttn31B>(
                 int(pf_layout_.row_capacity), 1024, shared_ws, shared_ws_b, blas_->lt_handle());

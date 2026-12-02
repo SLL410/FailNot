@@ -578,6 +578,7 @@ void test_31b_admission_checks(const std::filesystem::path& model_path,
         g4::ModelOptions o{};
         o.sessions = sessions;
         o.context = ctx;
+        o.diagnostic_name = "mtp_admission";
         o.kv_format = fmt;
         o.keqv_global_kv = true;
         o.prefill_backend = g4::PrefillBackend::wmma;
@@ -607,8 +608,8 @@ void test_31b_admission_checks(const std::filesystem::path& model_path,
 // 3. Real 31B + MTP Integration Tests on GPU
 // ============================================================================
 
-std::vector<uint32_t> encode_u32(const g4::Tokenizer& tok, std::string_view text) {
-    const auto ids = tok.encode(text, /*add_bos=*/false);
+std::vector<uint32_t> encode_chat_u32(const g4::Tokenizer& tok, std::string_view text) {
+    const auto ids = tok.encode_chat_user(text);
     std::vector<uint32_t> out;
     out.reserve(ids.size());
     for (g4::TokenId id : ids) {
@@ -628,6 +629,7 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
     g4::ModelOptions opts{};
     opts.sessions = 1;
     opts.context = 4096;
+    opts.diagnostic_name = "mtp_integration";
     opts.kv_format = g4::KvFormat::f16;
     opts.keqv_global_kv = true;
     opts.prefill_backend = g4::PrefillBackend::wmma;
@@ -642,9 +644,9 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
 
     // 1. Short prompt (64-token greedy baseline vs MTP).
     const std::string short_text =
-        "<bos><|turn>user\nExplain the mathematical reason why speculative decoding with "
-        "rejection sampling produces the exact target distribution.<turn|>\n<|turn>model\n";
-    const auto short_prompt = encode_u32(tok, short_text);
+        "Explain the mathematical reason why speculative decoding with "
+        "rejection sampling produces the exact target distribution.";
+    const auto short_prompt = encode_chat_u32(tok, short_text);
     require(short_prompt.size() >= 16, "short prompt tokenized");
 
     constexpr uint32_t kGenTokens = 64;
@@ -680,13 +682,13 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
     const auto base_pen = model.generate(0, short_prompt, 32);
 
     // Build >1024-token prompt to force SWA ring wrap-around + rollback across wrap boundary.
-    std::string long_text = "<bos><|turn>user\n";
+    std::string long_text;
     for (int i = 0; i < 120; ++i) {
         long_text += "Section " + std::to_string(i) +
                      ": Sliding window attention wraps modulo ring capacity after 1024 tokens. ";
     }
-    long_text += "\nSummarize the key invariant in one clear paragraph.<turn|>\n<|turn>model\n";
-    const auto long_prompt = encode_u32(tok, long_text);
+    long_text += "\nSummarize the key invariant in one clear paragraph.";
+    const auto long_prompt = encode_chat_u32(tok, long_text);
     require(long_prompt.size() > 1100 && long_prompt.size() < 3500,
             "long prompt exceeds 1024-token SWA window");
 

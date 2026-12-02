@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -40,6 +41,14 @@ struct PrefGuard {
     PrefGuard() = default;
     PrefGuard(const PrefGuard&) = delete;
     PrefGuard& operator=(const PrefGuard&) = delete;
+};
+
+struct EventGuard31B {
+    hipEvent_t e = nullptr;
+    ~EventGuard31B() noexcept { if (e) (void)hipEventDestroy(e); }
+    EventGuard31B() = default;
+    EventGuard31B(const EventGuard31B&) = delete;
+    EventGuard31B& operator=(const EventGuard31B&) = delete;
 };
 
 struct LtPlan31B {
@@ -93,7 +102,13 @@ std::unique_ptr<LtPlan31B> build_gemm_plan(hipblasLtHandle_t handle,
                                            int batch,
                                            int64_t stride_a, int64_t stride_b, int64_t stride_c,
                                            size_t max_ws_bytes, bool need_corr,
-                                           const char* ctx) {
+                                           const char* ctx,
+                                           const hipblasLtMatmulAlgo_t* preferred_algo = nullptr,
+                                           const void* bench_a = nullptr,
+                                           const void* bench_b = nullptr,
+                                           void* bench_c = nullptr,
+                                           void* bench_ws = nullptr,
+                                           hipStream_t bench_stream = nullptr) {
     auto plan = std::make_unique<LtPlan31B>();
     lt_check(hipblasLtMatmulDescCreate(&plan->op, HIPBLAS_COMPUTE_32F, HIP_R_32F), ctx);
     lt_check(hipblasLtMatmulDescSetAttribute(plan->op, HIPBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)), ctx);
@@ -118,6 +133,15 @@ std::unique_ptr<LtPlan31B> build_gemm_plan(hipblasLtHandle_t handle,
         lt_check(hipblasLtMatrixLayoutSetAttribute(plan->c, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_c, sizeof(stride_c)), ctx);
     }
 
+    if (preferred_algo) {
+        size_t req = 0;
+        if (algo_supports_scalars(handle, *plan, *preferred_algo, max_ws_bytes, need_corr, req)) {
+            plan->algo = *preferred_algo;
+            plan->workspace = req;
+            return plan;
+        }
+    }
+
     PrefGuard pref;
     lt_check(hipblasLtMatmulPreferenceCreate(&pref.p), ctx);
     lt_check(hipblasLtMatmulPreferenceSetAttribute(
@@ -131,14 +155,55 @@ std::unique_ptr<LtPlan31B> build_gemm_plan(hipblasLtHandle_t handle,
         pref.p, kMaxCand, cands, &count), ctx);
 
     bool found = false;
-    for (int i = 0; i < count; ++i) {
-        if (cands[i].state != HIPBLAS_STATUS_SUCCESS) continue;
-        size_t req = 0;
-        if (algo_supports_scalars(handle, *plan, cands[i].algo, max_ws_bytes, need_corr, req)) {
-            plan->algo = cands[i].algo;
-            plan->workspace = req;
-            found = true;
-            break;
+    if (bench_a && bench_b && bench_c && count > 1) {
+        // Time top heuristic candidates once on this shape to avoid ROCm 10.2 slow rank-0 fallbacks.
+        EventGuard31B ev0, ev1;
+        hip_check(hipEventCreate(&ev0.e), ctx);
+        hip_check(hipEventCreate(&ev1.e), ctx);
+        const float one = 1.0f, zero = 0.0f;
+        float best_ms = std::numeric_limits<float>::infinity();
+        for (int i = 0; i < count; ++i) {
+            if (cands[i].state != HIPBLAS_STATUS_SUCCESS) continue;
+            size_t req = 0;
+            if (!algo_supports_scalars(handle, *plan, cands[i].algo, max_ws_bytes, need_corr, req)) continue;
+            auto run_one = [&]() {
+                return hipblasLtMatmul(handle, plan->op, &one,
+                                       bench_a, plan->a, bench_b, plan->b,
+                                       &zero, bench_c, plan->c, bench_c, plan->c,
+                                       &cands[i].algo, bench_ws, req, bench_stream);
+            };
+            if (run_one() != HIPBLAS_STATUS_SUCCESS) continue;
+            hip_check(hipEventRecord(ev0.e, bench_stream), ctx);
+            bool ok = true;
+            for (int t = 0; t < 2; ++t) {
+                if (run_one() != HIPBLAS_STATUS_SUCCESS) { ok = false; break; }
+            }
+            if (!ok) {
+                (void)hipStreamSynchronize(bench_stream);
+                continue;
+            }
+            hip_check(hipEventRecord(ev1.e, bench_stream), ctx);
+            hip_check(hipEventSynchronize(ev1.e), ctx);
+            float ms = 0.0f;
+            hip_check(hipEventElapsedTime(&ms, ev0.e, ev1.e), ctx);
+            if (ms < best_ms) {
+                best_ms = ms;
+                plan->algo = cands[i].algo;
+                plan->workspace = req;
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        for (int i = 0; i < count; ++i) {
+            if (cands[i].state != HIPBLAS_STATUS_SUCCESS) continue;
+            size_t req = 0;
+            if (algo_supports_scalars(handle, *plan, cands[i].algo, max_ws_bytes, need_corr, req)) {
+                plan->algo = cands[i].algo;
+                plan->workspace = req;
+                found = true;
+                break;
+            }
         }
     }
     if (!found) {
@@ -248,36 +313,48 @@ struct AttnBlasCore31B {
     float*  stats() const noexcept   { return reinterpret_cast<float*>(base() + layout.stats); }
     void*   blas_ws() const noexcept { return base() + layout.blas; }
 
-    LtPlan31B& get_qk_plan(int batch, int mq, int T, int D) {
+    LtPlan31B& get_qk_plan(int batch, int mq, int T, int D, hipStream_t stream) {
         const PlanKey key{0, batch, mq, T, D};
         auto it = plans.find(key);
         if (it != plans.end()) return *it->second;
         // Col-major: A = K_h(D, T)^T -> (T, D); B = Q_h(D, mq) -> (D, mq); C = Scores(T, mq).
+        const bool bench = (mq >= 64 && T >= 64);
         auto plan = build_gemm_plan(handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
                                     T, mq, D, D, D, T, batch,
                                     int64_t(T) * D, int64_t(mq) * D, int64_t(mq) * T,
-                                    blas_ws_bytes, false, "BlasAttn31B QK");
+                                    blas_ws_bytes, false, "BlasAttn31B QK", nullptr,
+                                    bench ? k_h() : nullptr,
+                                    bench ? q_h() : nullptr,
+                                    bench ? scores() : nullptr,
+                                    bench ? blas_ws() : nullptr,
+                                    bench ? stream : nullptr);
         auto* raw = plan.get();
         plans.emplace(key, std::move(plan));
         return *raw;
     }
 
-    LtPlan31B& get_pv_plan(int batch, int mq, int T, int D) {
+    LtPlan31B& get_pv_plan(int batch, int mq, int T, int D, bool first_tile, hipStream_t stream) {
         const PlanKey key{1, batch, mq, T, D};
         auto it = plans.find(key);
         if (it != plans.end()) return *it->second;
         // Col-major: A = V_h(D, T) -> (D, T); B = P_h(T, mq) -> (T, mq); C = Acc(D, mq).
+        const bool bench = (first_tile && mq >= 64 && T >= 64);
         auto plan = build_gemm_plan(handle, HIPBLAS_OP_N, HIPBLAS_OP_N,
                                     D, mq, T, D, T, D, batch,
                                     int64_t(T) * D, int64_t(mq) * T, int64_t(mq) * D,
-                                    blas_ws_bytes, false, "BlasAttn31B PV");
+                                    blas_ws_bytes, false, "BlasAttn31B PV", nullptr,
+                                    bench ? v_h() : nullptr,
+                                    bench ? p_h() : nullptr,
+                                    bench ? acc() : nullptr,
+                                    bench ? blas_ws() : nullptr,
+                                    bench ? stream : nullptr);
         auto* raw = plan.get();
         plans.emplace(key, std::move(plan));
         return *raw;
     }
 
     void run_qk(int mq, int T, hipStream_t stream) {
-        LtPlan31B& plan = get_qk_plan(kv_heads, mq, T, head_dim);
+        LtPlan31B& plan = get_qk_plan(kv_heads, mq, T, head_dim, stream);
         const float alpha = 1.0f, beta = 0.0f;
         lt_check(hipblasLtMatmul(handle, plan.op, &alpha,
                                  k_h(), plan.a, q_h(), plan.b,
@@ -287,7 +364,7 @@ struct AttnBlasCore31B {
     }
 
     void run_pv(int mq, int T, bool first_tile, hipStream_t stream) {
-        LtPlan31B& plan = get_pv_plan(kv_heads, mq, T, head_dim);
+        LtPlan31B& plan = get_pv_plan(kv_heads, mq, T, head_dim, first_tile, stream);
         const float alpha = 1.0f;
         const float beta = first_tile ? 0.0f : 1.0f;
         lt_check(hipblasLtMatmul(handle, plan.op, &alpha,
@@ -310,10 +387,44 @@ struct Q4Blas31B::Impl {
     void* scratch = nullptr;
     bool owns_scratch = false;
     bool skip_lo = false;
+    bool fast_algo_probed = false;
+    bool has_fast_algo = false;
+    hipblasLtMatmulAlgo_t fast_algo{};
 
     // Key: (m_tile, n_cur, k_tile, ldc)
     using GemmKey = std::tuple<int, int, int, int>;
     std::map<GemmKey, std::unique_ptr<LtPlan31B>> plans;
+
+    void discover_fast_algo(hipStream_t stream) {
+        if (fast_algo_probed) return;
+        fast_algo_probed = true;
+        // One-shot candidate timing on a representative 31B TN FP16->FP32 shape inside the
+        // existing 64 MiB scratch arena (zero extra hipMalloc). Heuristic rank 0 can be 4-8x
+        // slower than the fastest WMMA candidate on ROCm 10.2+.
+        constexpr int probe_m = 4096;
+        constexpr int probe_n = 512;
+        constexpr int probe_k = 2688;
+        constexpr size_t a_off = 0;               // 21.0 MiB
+        constexpr size_t b_off = 24ull << 20;     // 2.625 MiB
+        constexpr size_t c_off = 28ull << 20;     // 8.0 MiB
+        constexpr size_t clear_bytes = 36ull << 20;
+        static_assert(clear_bytes <= Q4Blas31B::tile_bytes);
+        auto* base = static_cast<unsigned char*>(scratch);
+        hip_check(hipMemsetAsync(base, 0, clear_bytes, stream), "Q4Blas31B probe clear");
+        try {
+            auto probe = build_gemm_plan(handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                         probe_m, probe_n, probe_k,
+                                         probe_k, probe_k, probe_m, 1, 0, 0, 0,
+                                         Q4Blas31B::blas_bytes, true, "Q4Blas31B probe",
+                                         nullptr,
+                                         base + a_off, base + b_off, base + c_off,
+                                         base + Q4Blas31B::tile_bytes, stream);
+            fast_algo = probe->algo;
+            has_fast_algo = true;
+        } catch (...) {
+            has_fast_algo = false;
+        }
+    }
 
     Impl(void* ext_ws, size_t ext_ws_bytes, void* shared_lt_handle, bool /*skip_warmup*/) {
         if (shared_lt_handle) {
@@ -353,7 +464,8 @@ struct Q4Blas31B::Impl {
         // Col-major: A = W_tile(k, m)^T -> (m, k); B = X_tile(k, n) -> (k, n); C = Y(m, n), ldc = M.
         auto plan = build_gemm_plan(handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
                                     m, n, k, k, k, ldc, 1, 0, 0, 0,
-                                    Q4Blas31B::blas_bytes, true, "Q4Blas31B");
+                                    Q4Blas31B::blas_bytes, true, "Q4Blas31B",
+                                    has_fast_algo ? &fast_algo : nullptr);
         auto* raw = plan.get();
         plans.emplace(key, std::move(plan));
         return *raw;
@@ -410,6 +522,10 @@ void Q4Blas31B::enqueue(const void* w, const float* x, float* y,
     constexpr size_t kMaxN = 512;
     const size_t k_step = impl_->choose_k_tile(K);
     const bool fast_1pass = impl_->skip_lo;
+
+    if (!impl_->fast_algo_probed && N >= 64) {
+        impl_->discover_fast_algo(stream);
+    }
 
     for (size_t n0 = 0; n0 < N; n0 += kMaxN) {
         const size_t n_cur = std::min(kMaxN, N - n0);

@@ -2,7 +2,7 @@
 
 [← Back to README](../README.md) · [CLI Options & Env Vars →](./CLI_OPTIONS.md)
 
-All measurements below were collected on real hardware using official Gemma 4 checkpoints with zero drafting (`draft_enabled: false`, `0` MTP tensors), all 30 layers, all 128 routed experts (`top-8`), and original `Q4_0` weights.
+All measurements below were collected on real hardware using official Gemma 4 checkpoints with original `Q4_0` weights (Sections 1–4: Gemma 4 26B-A4B MoE with zero drafting, `0` MTP tensors, all 30 layers and 128 routed experts; Section 5: Gemma 4 31B Dense QAT across all 60 layers with native single-tensor `k_eq_v` global KV and optional `gemma4-assistant` MTP self-drafting).
 
 ---
 
@@ -10,10 +10,10 @@ All measurements below were collected on real hardware using official Gemma 4 ch
 
 | Component | Specification |
 |---|---|
-| **GPU** | AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM, standalone compute) |
+| **GPU** | AMD Radeon RX 7900 XTX (`gfx1100`, 24,560 MiB VRAM, standalone compute); live Radeon AI PRO R9700 (`gfx1201`, 32 GiB) execution: **`NOT_RUN`** (offline `gfx1201`-only compile & `llvm-objdump` RDNA4 WMMA ISA verified) |
 | **CPU / Host RAM** | AMD Ryzen 5 9600X (6C / 12T, Zen 5, AVX-512 VNNI + AVX2), 30 GiB DDR5 |
 | **Toolchain** | ROCm 10.2 (`clang++`, `rocBLAS`, `hipBLASLt`) |
-| **LLM Checkpoint** | Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`Q4_0`, `0` MTP tensors) |
+| **LLM Checkpoints** | Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`Q4_0`, `0` MTP tensors); `gemma-4-31B-it-qat-UD-Q4_K_XL.gguf` (60-layer Dense `Q4_0`, `16.09 GiB`); `mtp-gemma-4-31B-it-Q4_0.gguf` (`gemma4-assistant`, `251.9 MiB`, `0 B` KV) |
 | **Vision Projector** | `gemma-4-26B-it-mmproj.gguf` (27-layer Gemma 4 ViT) |
 | **Methodology** | Warmup + 5-trial median unless noted; greedy parity checked token-for-token against 100% GPU-resident reference |
 
@@ -104,3 +104,51 @@ Measured on live `failnot-server --mmproj` (`1024×1024` PNGs, `--no-prefix-cach
 - **4 × 64 MP (`8000×8000` PNG) & SSE Abort Stress (`tests/track_a_stress_test.py`)**:
   - Peak live `VmRSS` delta across 609 samples (2 ms polling) with 256 MiB in-flight RGB semaphore: **`400.3 MiB`** (no multi-GiB spike).
   - Raw TCP SSE abort (`shutdown(SHUT_RDWR)` + `close()`): cancellation detected and slot released in **`51 ms`**, follow-up request returned exact reply cleanly.
+
+---
+
+## 5. Gemma 4 31B Dense QAT + Native `k_eq_v` & MTP Speculative Assistant
+
+All 31B measurements below were collected on live RX 7900 XTX (`gfx1100`, multi-arch `gfx1100;gfx1201` binary) using `gemma-4-31B-it-qat-UD-Q4_K_XL.gguf` (`16.09 GiB` `Q4_0`) and `mtp-gemma-4-31B-it-Q4_0.gguf` (`251.9 MiB` `Q4_0`, `0 B` KV — sharing target layers 58 & 59 KV). **Live Radeon AI PRO R9700 (`gfx1201`) execution is `NOT_RUN`** (offline `gfx1201`-only compilation and `llvm-objdump --mcpu=gfx1201` RDNA4 WMMA ISA verified).
+
+### A. Short-Context Decode & MTP K-Sweep (`failnot-server` & `gemma4_31b_mtp_test`, 5-Trial Median)
+
+Measured with `--decode-graph`, `--greedy`, `f16/f16` `k_eq_v` KV, `G4_31B_VERIFY_WMMA=0` (`packed_pair<B>` default; verified `1.35×–1.96×` faster than `G4_31B_VERIFY_WMMA=1` across `K=3..7` on real 31B weights). Every MTP row achieved **100% exact token-for-token greedy parity** with target-only 31B (including `>1024`-token SWA ring-wrap rollback and repeat/presence/frequency penalties).
+
+| Workload | Config | Median Decode (tok/s) | Speedup | Acceptance Rate (`α`) | Avg tok / round | Parity |
+|---|---|---:|---:|---:|---:|---|
+| Tech Explanation (`G=64`, `gemma4_31b_mtp_test`) | Target `B=1` (no MTP) | 36.67 | 1.00× | — | 1.00 | Reference |
+| Tech Explanation (`G=64`) | MTP `K=1` (HIP Graph) | 57.76 | 1.58× | 0.853 | 1.85 | **64/64 EXACT** |
+| Tech Explanation (`G=64`) | MTP `K=3` (HIP Graph) | **71.69** | **1.95×** | 0.689 | 3.00 | **64/64 EXACT** |
+| Tech Explanation (`G=64`) | MTP `K=5` (HIP Graph) | 61.98 | 1.69× | 0.473 | 3.32 | **64/64 EXACT** |
+| Tech Explanation (`G=64`) | MTP `K=6` (HIP Graph) | 51.05 | 1.39× | 0.469 | 3.71 | **64/64 EXACT** |
+| Tech Explanation (`G=64`) | MTP `K=7` (HIP Graph) | 46.55 | 1.27× | 0.407 | 3.71 | **64/64 EXACT** |
+| C++20 Coding (`G=128`, `failnot-server`) | Target `B=1` (no MTP) | 36.09 | 1.00× | — | 1.00 | Reference |
+| C++20 Coding (`G=128`, `failnot-server`) | MTP `K=3` | 67.68 | 1.88× | 0.652 | 2.95 | **EXACT** |
+| C++20 Coding (`G=128`, `failnot-server`) | MTP `K=5` | **72.87** | **2.02×** | 0.613 | 4.06 | **EXACT** |
+| C++20 Coding (`G=128`, `failnot-server`) | MTP `K=6` | 54.21 | 1.50× | 0.514 | 4.08 | **EXACT** |
+| C++20 Coding (`G=128`, `failnot-server`) | MTP `K=7` | 54.44 | 1.51× | 0.541 | 4.79 | **EXACT** |
+| EN→KO Translation (`G=128`, `failnot-server`) | Target `B=1` (no MTP) | 35.96 | 1.00× | — | 1.00 | Reference |
+| EN→KO Translation (`G=128`, `failnot-server`) | MTP `K=3` | **64.34** | **1.79×** | 0.619 | 2.86 | **EXACT** |
+| EN→KO Translation (`G=128`, `failnot-server`) | MTP `K=5` | 59.44 | 1.65× | 0.532 | 3.66 | **EXACT** |
+| EN→KO Translation (`G=128`, `failnot-server`) | MTP `K=6` | 45.22 | 1.26× | 0.469 | 3.82 | **EXACT** |
+| EN→KO Translation (`G=128`, `failnot-server`) | MTP `K=7` | 42.16 | 1.17× | 0.451 | 4.16 | **EXACT** |
+
+> **Verify Kernel A/B Note**: On `gemma4_31b_mtp_test` (`G=64`), `G4_31B_VERIFY_WMMA=1` (`q4_wmma_small_n_31b` for `B >= 4`) measured `36.54 tok/s` (`K=3`), `35.32 tok/s` (`K=5`), `37.81 tok/s` (`K=6`), and `37.24 tok/s` (`K=7`) vs `71.69 / 61.98 / 51.05 / 46.55 tok/s` for `G4_31B_VERIFY_WMMA=0` (`packed_pair<B>`) due to strided per-lane Q4 weight loads in the initial WMMA helper. Default remains `G4_31B_VERIFY_WMMA=0`.
+
+### B. Long-Context 31B (`14K`, `k_eq_v` FP16 & Q8_0, `failnot-server`, 5-Trial Median)
+
+Measured on `failnot-server` (`B=1`, `C=16K`, `P=14,036` tokens, `G=64`, `--no-prefix-cache --greedy`, `--prefill-chunk 512`).
+
+| Mode / KV Config | Warm Prefill (tok/s) | Warm Decode (tok/s) | Speedup | Acceptance (`α`) / Avg tok | Required VRAM | Parity |
+|---|---:|---:|---:|---|---:|---|
+| `f16/f16` (`k_eq_v`), `skip0`, Target `B=1` | 309.6 | 27.94 | 1.00× | — | 18,511 MiB | Reference |
+| `f16/f16` (`k_eq_v`), `skip0`, MTP `K=3` | 308.2 | **53.64** | **1.92×** | `0.902` / `3.71` | 18,766 MiB | **EXACT** |
+| `f16/f16` (`k_eq_v`), `skip0`, MTP `K=6` | 307.9 | 44.08 | 1.58× | `0.708` / `5.25` | 18,766 MiB | **EXACT** |
+| `f16/f16` (`k_eq_v`), `G4_ULTRA_FAST=1`, MTP `K=3` | **447.1** | **53.66** | **1.92×** | `0.902` / `3.71` | 18,766 MiB | **EXACT** |
+| `q8_0/q8_0` (`k_eq_v`), `G4_ULTRA_FAST=1`, Target `B=1` | **453.3** | 27.76 | 1.00× | — | 17,824 MiB | Reference |
+| `q8_0/q8_0` (`k_eq_v`), `G4_ULTRA_FAST=1`, MTP `K=3` | 451.7 | **52.97** | **1.91×** | `0.902` / `3.71` | 18,080 MiB | **EXACT** |
+
+> **Honest Hardware Prefill Roofline & Admission Scope**:
+> - **Prefill Roofline**: Gemma 4 31B Dense performs `61.39 GFLOPs/token` (`8.05×` 26B-A4B's `7.62 GFLOPs/token`). At RX 7900 XTX's theoretical `122.8 TFLOPS` FP16 WMMA silicon peak, the absolute zero-overhead physics ceiling is `2,000 tok/s` (realistic fused Q4→FP16 WMMA ceiling `~1,050–1,300 tok/s`). The current `Q4Blas31B` baseline dequantizes Q4 tiles to FP16 in VRAM before hipBLASLt GEMMs (`309.6 tok/s` lossless 2-pass `skip0`; `447.1–453.3 tok/s` 1-pass `G4_ULTRA_FAST=1` after one-shot hipBLASLt candidate discovery).
+> - **Long-Context Admission (`gemma4_31b_mtp_test`, inspected with `k_eq_v` + `252 MiB` MTP)**: `1×128K FP16` = `22.71 GiB` (fits 24 GiB RX 7900 XTX), `1×200K Q8_0` = `21.38 GiB` (fits 24 GiB RX 7900 XTX), `4×200K Q4_0` = `26.39 GiB` (fits 32 GiB R9700). Full live 128K/200K/4×200K end-to-end fill & decode on 31B is **`NOT_RUN`**; 26B-A4B multi-arch regression check (`failnot-server`, `P=13,134` FP16) verified `4,356.3 tok/s` (`skip0`) / `6,877.4 tok/s` (`G4_ULTRA_FAST=1`) prefill and `205.84 tok/s` decode (zero regression).

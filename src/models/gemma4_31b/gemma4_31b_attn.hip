@@ -53,7 +53,9 @@ __device__ __forceinline__ float block_sum_256(float v) {
         if (lane == 0) s_wave[0] = total;
     }
     __syncthreads();
-    return s_wave[0];
+    const float result = s_wave[0];
+    __syncthreads();
+    return result;
 }
 
 __device__ __forceinline__ float block_max_256(float v) {
@@ -70,7 +72,9 @@ __device__ __forceinline__ float block_max_256(float v) {
         if (lane == 0) s_wave[0] = total;
     }
     __syncthreads();
-    return s_wave[0];
+    const float result = s_wave[0];
+    __syncthreads();
+    return result;
 }
 
 // High-precision range-reduced sin/cos for positions up to 262144+.
