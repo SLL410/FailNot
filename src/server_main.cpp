@@ -1233,8 +1233,11 @@ private:
                     const uint32_t cur_pages = kv_stats.session_pages[i];
                     const uint32_t out_rem = (sl.job->max_tokens > sl.generated)
                         ? (sl.job->max_tokens - sl.generated) : 1u;
-                    const uint32_t max_step_tokens = (model_.has_mtp() && !sl.force_close_pending)
-                        ? std::min<uint32_t>(cfg_.mtp_opts.draft_tokens + 1u, out_rem) : 1u;
+                    const uint32_t max_step_tokens = (model_.has_mtp() && !sl.force_close_pending && out_rem >= 2u)
+                        ? (cfg_.mtp_opts.use_tree
+                               ? (cfg_.mtp_opts.draft_tokens + 1u)
+                               : std::min<uint32_t>(cfg_.mtp_opts.draft_tokens + 1u, out_rem))
+                        : 1u;
                     const uint32_t need_pages = g4::kv_pages_for_tokens(
                         std::min<uint32_t>(cfg_.model_opts.context, cur_pos + max_step_tokens));
                     const uint32_t extra = (need_pages > cur_pages) ? (need_pages - cur_pages) : 0;
@@ -1318,7 +1321,9 @@ private:
                     }
                     (void)consume_generated_burst(sidx, batch[0].token, pos0, burst);
                 } else {
-                    const auto nexts = model_.step_batch(batch);
+                    const auto nexts = (batch.size() == 1 && is_force_commit[0] && model_.has_mtp())
+                        ? model_.step_burst(batch[0].session, batch[0].token, 1u)
+                        : model_.step_batch(batch);
                     if (model_.has_mtp()) {
                         const auto ms = model_.mtp_stats();
                         std::lock_guard<std::mutex> lk(stat_mu_);
@@ -1364,7 +1369,9 @@ private:
                                         }
                                     }
                                 }
-                                const uint32_t after_close = model_.step(sidx, static_cast<uint32_t>(id_close_channel_));
+                                const uint32_t after_close = model_.has_mtp()
+                                    ? model_.step_burst(sidx, static_cast<uint32_t>(id_close_channel_), 1u)[0]
+                                    : model_.step(sidx, static_cast<uint32_t>(id_close_channel_));
                                 if (slot_caches_[sidx].scope && !slot_caches_[sidx].prompt_logits.empty()) {
                                     slot_caches_[sidx].tokens.push_back(static_cast<uint32_t>(id_close_channel_));
                                 }

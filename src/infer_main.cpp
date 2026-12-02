@@ -733,8 +733,10 @@ int main(int argc, char** argv) {
                     if (need_force_close) {
                         // Commit the last generated token, then force-close the thinking channel.
                         if (model.position(s) + 2 >= options.context) break;
-                        (void)model.step(s, next_tok);
-                        next_tok = model.step(s, uint32_t(id_close_channel));
+                        (void)(model.has_mtp() ? model.step_burst(s, next_tok, 1u)[0] : model.step(s, next_tok));
+                        next_tok = model.has_mtp()
+                            ? model.step_burst(s, uint32_t(id_close_channel), 1u)[0]
+                            : model.step(s, uint32_t(id_close_channel));
                         results[s].tokens.push_back(uint32_t(id_close_channel));
                         parser->push(id_close_channel);
                         continue;
@@ -781,8 +783,8 @@ int main(int argc, char** argv) {
                         }
                         if (force_close_mid) {
                             if (model.position(s) + 2 >= options.context) break;
-                            (void)model.step(s, next_tok);
-                            next_tok = model.step(s, uint32_t(id_close_channel));
+                            (void)model.step_burst(s, next_tok, 1u);
+                            next_tok = model.step_burst(s, uint32_t(id_close_channel), 1u)[0];
                             results[s].tokens.push_back(uint32_t(id_close_channel));
                             parser->push(id_close_channel);
                         }
