@@ -2211,16 +2211,22 @@ void test_phase4_wave4a() {
                                                      dcs_pag.ptr, nullptr, nullptr, sp);
             }
 
-            DevBuf<float> dout_pag(hq_raw.size());
+            DevBuf<float> dout_pag(hq_raw.size()), dout_blas(hq_raw.size());
             PrefillAttn31BParams pp{};
             pp.N = tc.N; pp.query_heads = tc.qh; pp.kv_heads = tc.kvh; pp.head_dim = D;
             pp.start_position = tc.pos_base; pp.kv_begin = kv_begin; pp.kv_end = kv_end;
             pp.capacity = kv_end + 64u; pp.window = 0; pp.ring = false; pp.keqv = true;
             pp.k_fmt = tc.fmt; pp.v_fmt = tc.fmt;
             pp.page_table = dpt.ptr;
+            // Test default hipBLASLt + 0-pow() + canonical algo cache path
+            unsetenv("G4_31B_FA2_GLOBAL");
+            blas_glob.enqueue(dq.ptr, dcs_pag.ptr, dkw.ptr, dfreqs.ptr, dout_blas.ptr, pp, nullptr);
+            // Test FA2 Global WMMA fastpath (opt-in via G4_31B_FA2_GLOBAL=1)
+            setenv("G4_31B_FA2_GLOBAL", "1", 1);
             blas_glob.enqueue(dq.ptr, dcs_pag.ptr, dkw.ptr, dfreqs.ptr, dout_pag.ptr, pp, nullptr);
-            hip_ok(hipDeviceSynchronize(), "10C FA2 global paged");
+            hip_ok(hipDeviceSynchronize(), "10C FA2+BLAS global paged");
             auto got_pag = dout_pag.download();
+            auto got_blas = dout_blas.download();
 
             if (tc.check_linear) {
                 const size_t lin_bytes = size_t(kv_end + 64u) * kv_token_bytes(tc.fmt, tc.kvh, D);
@@ -2238,6 +2244,7 @@ void test_phase4_wave4a() {
                 check_tol((std::string(tc.tag) + " paged==lin").c_str(),
                           max_abs_diff_f32(got_pag, dout_lin.download()), 0.0);
             }
+            unsetenv("G4_31B_FA2_GLOBAL");
 
             // FP64 oracle check
             auto hq_rot = dq.download();
@@ -2254,7 +2261,7 @@ void test_phase4_wave4a() {
                     cpu_rope_neox_f64(kp_d, D, pos, 1000000.0, hfreqs.data());
                 }
             }
-            double mx_err = 0.0;
+            double mx_err = 0.0, mx_err_blas = 0.0;
             const int row_step = (tc.N > 128) ? 17 : 1;
             for (int n = 0; n < tc.N; n += row_step) {
                 const uint32_t qpos = tc.pos_base + uint32_t(n);
@@ -2279,12 +2286,15 @@ void test_phase4_wave4a() {
                         for (int d = 0; d < D; ++d) acc[d] += w * vp[d];
                     }
                     const float* gp = got_pag.data() + (size_t(n) * tc.qh + qh) * D;
+                    const float* gb = got_blas.data() + (size_t(n) * tc.qh + qh) * D;
                     for (int d = 0; d < D; ++d) {
                         mx_err = std::max(mx_err, std::abs(double(gp[d]) - acc[d] / l));
+                        mx_err_blas = std::max(mx_err_blas, std::abs(double(gb[d]) - acc[d] / l));
                     }
                 }
             }
             check_tol(tc.tag, mx_err, tc.tol);
+            check_tol((std::string("BLAS ") + tc.tag).c_str(), mx_err_blas, tc.tol);
         }
     }
 

@@ -1170,12 +1170,13 @@ void decode_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
 
 // ============================================================================
 // 4 & 5. Global k_eq_v Verify wmma_nk16 (1-PASS across ALL B=2..16! 0 spills!):
-//   - MaxQ=32  (B=2..4):  256T (2x4, Q in VGPRs), 25.6 KB LDS -> 3-4 CTAs/WGP!
-//   - MaxQ=64  (B=5..8):  256T (4x2, 1-pass),     29.8 KB LDS -> 3 CTAs/WGP (144 CTAs)!
-//   - MaxQ=128 (B=9..16): 512T (8x2, 1-pass),     38.6 KB LDS -> strictly 1x KV HBM read!
+//   - MaxQ=32  (B=2..4):  256T (2x4, Q in VGPRs), 25.6 KB LDS -> 3 CTAs/WGP!
+//   - MaxQ=64  (B=5..8):  256T (4x2, 1-pass),     29.8 KB LDS -> 3 CTAs/WGP (splits=24 -> 96 CTAs)!
+//   - MaxQ=128 (B=9..16): 512T (8x2, 1-pass),     30.9 KB LDS <= 32 KB -> 2 CTAs/WGP (splits=24 -> 96 CTAs, strictly 1x KV read)!
 // ============================================================================
 template<KvFormat SFmt, bool UseTreeMask, int MaxQ>
 __global__ __launch_bounds__((MaxQ == 128) ? 512 : 256)
+__attribute__((amdgpu_waves_per_eu((MaxQ == 128) ? 8 : 4, 8)))
 void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__ q_eff,
                                                     const unsigned char* __restrict__ c_s,
                                                     const float* __restrict__ w_k_norm,
@@ -1199,6 +1200,7 @@ void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__
     constexpr int NK = 16;
     constexpr int kWaves = (MaxQ == 128) ? 16 : 8;
     constexpr bool kIsQInReg = (MaxQ == 32);
+    constexpr bool kSingleScoreBuf = (MaxQ == 128);
 
     const int sp = blockIdx.x;
     const int kh = blockIdx.y;
@@ -1222,7 +1224,8 @@ void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__
         _Float16 v_t[D][NK];            // 16,384 B (XOR-swizzled uint2 -> 0 bank conflicts!)
     } s_kv;
     alignas(16) __shared__ float s_scores0[MaxQ][NK];
-    alignas(16) __shared__ float s_scores1[MaxQ][NK];
+    alignas(16) __shared__ float s_scores1[kSingleScoreBuf ? 1 : MaxQ][NK];
+    __shared__ float s_alpha[kSingleScoreBuf ? MaxQ : 1];
     __shared__ float s_m[MaxQ];
     __shared__ float s_l[MaxQ];
     __shared__ uint32_t s_pos[kGemma4_31B_MaxBatch];
@@ -1314,11 +1317,11 @@ void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__
 
     const int j_rot = tid & 63;
     const int t_rot0 = tid >> 6; // 0..3 (256T) or 0..7 (512T)
-    const double inv2pi_my = kGlobalInv2PiOmega512[j_rot];
-    const float step_cs = (MaxQ == 128) ? kPropStep8Cs[j_rot] : kPropStep4Cs[j_rot];
-    const float step_sn = (MaxQ == 128) ? kPropStep8Sn[j_rot] : kPropStep4Sn[j_rot];
-    const float wk_lo_my = w_k_norm ? w_k_norm[j_rot] : 1.0f;
-    const float wk_hi_my = w_k_norm ? w_k_norm[256 + j_rot] : 1.0f;
+    const double inv2pi_my = kSingleScoreBuf ? 0.0 : kGlobalInv2PiOmega512[j_rot];
+    const float step_cs = kSingleScoreBuf ? 0.0f : kPropStep4Cs[j_rot];
+    const float step_sn = kSingleScoreBuf ? 0.0f : kPropStep4Sn[j_rot];
+    const float wk_lo_my = kSingleScoreBuf ? 0.0f : (w_k_norm ? w_k_norm[j_rot] : 1.0f);
+    const float wk_hi_my = kSingleScoreBuf ? 0.0f : (w_k_norm ? w_k_norm[256 + j_rot] : 1.0f);
 
     uint32_t common_start = 0u, common_end = 0xFFFFFFFFu;
     bool any_vc = false;
@@ -1365,59 +1368,77 @@ void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__
 
         float cur_cs = 1.0f, cur_sn = 0.0f;
         if (!is_tree_chunk) {
-            rope_sincos_fast_exact(p + uint32_t(t_rot0), inv2pi_my, cur_sn, cur_cs);
+            rope_sincos_fast_exact(p + uint32_t(t_rot0),
+                                   kSingleScoreBuf ? kGlobalInv2PiOmega512[j_rot] : inv2pi_my,
+                                   cur_sn, cur_cs);
         }
 
         for (uint32_t ptile = p; ptile < chunk_end; ptile += uint32_t(NK)) {
             const int tile_n = int(min(uint32_t(NK), chunk_end - ptile));
-            constexpr int kToksPerThr = (MaxQ == 128) ? 2 : 4;
-            uint4 v_reg[kToksPerThr];
+            constexpr int kToksPerThr = kSingleScoreBuf ? 2 : 4;
+            uint4 v_reg[kSingleScoreBuf ? 1 : 4];
 
             if (tile_n == NK) {
                 const unsigned char* base_t = s_chunk_ptr + size_t((ptile - p) + uint32_t(t_grp * kToksPerThr)) * kv_stride_bytes;
-                RawVec8<SFmt> raw[kToksPerThr];
-                #pragma unroll
-                for (int u = 0; u < kToksPerThr; ++u) {
-                    raw[u] = load_kv_raw8<SFmt, D, true>(base_t + size_t(u) * kv_stride_bytes, half_ld, lane_ld);
-                }
-                #pragma unroll
-                for (int u = 0; u < kToksPerThr; ++u) {
-                    v_reg[u] = pack_raw8_to_half8<SFmt>(raw[u]);
-                    *reinterpret_cast<uint4*>(&s_kv.qk.s[t_grp * kToksPerThr + u][d0_ld]) = v_reg[u];
+                if constexpr (kSingleScoreBuf) {
+                    #pragma unroll
+                    for (int u = 0; u < kToksPerThr; ++u) {
+                        const uint4 pv = pack_raw8_to_half8<SFmt>(
+                            load_kv_raw8<SFmt, D, true>(base_t + size_t(u) * kv_stride_bytes, half_ld, lane_ld));
+                        *reinterpret_cast<uint4*>(&s_kv.qk.s[t_grp * kToksPerThr + u][d0_ld]) = pv;
+                    }
+                } else {
+                    RawVec8<SFmt> raw[kToksPerThr];
+                    #pragma unroll
+                    for (int u = 0; u < kToksPerThr; ++u) {
+                        raw[u] = load_kv_raw8<SFmt, D, true>(base_t + size_t(u) * kv_stride_bytes, half_ld, lane_ld);
+                    }
+                    #pragma unroll
+                    for (int u = 0; u < kToksPerThr; ++u) {
+                        const uint4 pv = pack_raw8_to_half8<SFmt>(raw[u]);
+                        v_reg[u] = pv;
+                        *reinterpret_cast<uint4*>(&s_kv.qk.s[t_grp * kToksPerThr + u][d0_ld]) = pv;
+                    }
                 }
             } else {
                 #pragma unroll
                 for (int u = 0; u < kToksPerThr; ++u) {
                     const int t = t_grp * kToksPerThr + u;
+                    uint4 pv = make_uint4(0u, 0u, 0u, 0u);
                     if (t < tile_n) {
                         const unsigned char* row_ptr = s_chunk_ptr + size_t((ptile - p) + uint32_t(t)) * kv_stride_bytes;
-                        v_reg[u] = pack_raw8_to_half8<SFmt>(load_kv_raw8<SFmt, D, true>(row_ptr, half_ld, lane_ld));
-                    } else {
-                        v_reg[u] = make_uint4(0u, 0u, 0u, 0u);
+                        pv = pack_raw8_to_half8<SFmt>(load_kv_raw8<SFmt, D, true>(row_ptr, half_ld, lane_ld));
                     }
-                    *reinterpret_cast<uint4*>(&s_kv.qk.s[t][d0_ld]) = v_reg[u];
+                    if constexpr (!kSingleScoreBuf) v_reg[u] = pv;
+                    *reinterpret_cast<uint4*>(&s_kv.qk.s[t][d0_ld]) = pv;
                 }
             }
             __syncthreads();
 
-            constexpr int kRotIters = (MaxQ == 128) ? 2 : 4;
-            constexpr int kRotStride = (MaxQ == 128) ? 8 : 4;
+            constexpr int kRotIters = kSingleScoreBuf ? 2 : 4;
+            constexpr int kRotStride = kSingleScoreBuf ? 8 : 4;
+            const float wk_lo_cur = kSingleScoreBuf ? (w_k_norm ? w_k_norm[j_rot] : 1.0f) : wk_lo_my;
+            const float wk_hi_cur = kSingleScoreBuf ? (w_k_norm ? w_k_norm[256 + j_rot] : 1.0f) : wk_hi_my;
+            const float st_cs = kSingleScoreBuf ? kPropStep8Cs[j_rot] : step_cs;
+            const float st_sn = kSingleScoreBuf ? kPropStep8Sn[j_rot] : step_sn;
             #pragma unroll
             for (int u = 0; u < kRotIters; ++u) {
                 const int t = u * kRotStride + t_rot0;
                 if (t < tile_n) {
-                    const float a = float(s_kv.qk.s[t][j_rot]) * wk_lo_my;
-                    const float bv = float(s_kv.qk.s[t][256 + j_rot]) * wk_hi_my;
+                    const float a = float(s_kv.qk.s[t][j_rot]) * wk_lo_cur;
+                    const float bv = float(s_kv.qk.s[t][256 + j_rot]) * wk_hi_cur;
                     float cs, sn;
                     if (is_tree_chunk) {
                         const uint32_t j_node = (ptile + uint32_t(t)) - kv_base_eff;
                         const uint32_t rot_pos = (j_node < uint32_t(batch)) ? s_pos[j_node] : (ptile + uint32_t(t));
-                        rope_sincos_fast_exact(rot_pos, inv2pi_my, sn, cs);
+                        rope_sincos_fast_exact(rot_pos,
+                                               kSingleScoreBuf ? kGlobalInv2PiOmega512[j_rot] : inv2pi_my,
+                                               sn, cs);
                     } else {
                         cs = cur_cs;
                         sn = cur_sn;
-                        cur_cs = fmaf(cs, step_cs, -sn * step_sn);
-                        cur_sn = fmaf(sn, step_cs,  cs * step_sn);
+                        cur_cs = fmaf(cs, st_cs, -sn * st_sn);
+                        cur_sn = fmaf(sn, st_cs,  cs * st_sn);
                     }
                     s_kv.qk.krot[t][j_rot]      = static_cast<_Float16>(fmaf(a, cs, -bv * sn));
                     s_kv.qk.krot[t][64 + j_rot] = static_cast<_Float16>(fmaf(a, sn,  bv * cs));
@@ -1472,34 +1493,64 @@ void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__
                     }
                 }
             } else {
+                Float8 qk{};
                 if (wave_has_q) {
-                    Float8 qk{};
                     const int k_base = d_part * 256;
                     const int rot_off = d_part * 64;
-                    #pragma unroll 2
-                    for (int kk = 0; kk < 4; ++kk) {
-                        Half16 af{};
-                        if (q_eff_row) af = load_half16_u4(q_eff_row + k_base + kk * 16);
-                        qk = wmma_f16_gfx11(af, load_half16_u4(&s_kv.qk.krot[l16][rot_off + kk * 16]), qk);
-                    }
-                    #pragma unroll 2
-                    for (int kk = 4; kk < 16; ++kk) {
-                        Half16 af{};
-                        if (q_eff_row) af = load_half16_u4(q_eff_row + k_base + kk * 16);
-                        qk = wmma_f16_gfx11(af, load_half16_u4(&s_kv.qk.s[l16][k_base + kk * 16]), qk);
-                    }
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const int row = m_base + 2 * i + half_w;
-                        if (d_part == 0) s_scores0[row][l16] = qk[i];
-                        else             s_scores1[row][l16] = qk[i];
+                    if constexpr (kSingleScoreBuf) {
+                        #pragma unroll 1
+                        for (int kk = 0; kk < 4; ++kk) {
+                            Half16 af{};
+                            if (q_eff_row) af = load_half16_u4(q_eff_row + k_base + kk * 16);
+                            qk = wmma_f16_gfx11(af, load_half16_u4(&s_kv.qk.krot[l16][rot_off + kk * 16]), qk);
+                        }
+                        #pragma unroll 1
+                        for (int kk = 4; kk < 16; ++kk) {
+                            Half16 af{};
+                            if (q_eff_row) af = load_half16_u4(q_eff_row + k_base + kk * 16);
+                            qk = wmma_f16_gfx11(af, load_half16_u4(&s_kv.qk.s[l16][k_base + kk * 16]), qk);
+                        }
+                    } else {
+                        #pragma unroll 2
+                        for (int kk = 0; kk < 4; ++kk) {
+                            Half16 af{};
+                            if (q_eff_row) af = load_half16_u4(q_eff_row + k_base + kk * 16);
+                            qk = wmma_f16_gfx11(af, load_half16_u4(&s_kv.qk.krot[l16][rot_off + kk * 16]), qk);
+                        }
+                        #pragma unroll 2
+                        for (int kk = 4; kk < 16; ++kk) {
+                            Half16 af{};
+                            if (q_eff_row) af = load_half16_u4(q_eff_row + k_base + kk * 16);
+                            qk = wmma_f16_gfx11(af, load_half16_u4(&s_kv.qk.s[l16][k_base + kk * 16]), qk);
+                        }
                     }
                 }
-                __syncthreads();
+                if constexpr (kSingleScoreBuf) {
+                    if (wave_has_q && d_part == 0) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) s_scores0[m_base + 2 * i + half_w][l16] = qk[i];
+                    }
+                    __syncthreads();
+                    if (wave_has_q && d_part == 1) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) s_scores0[m_base + 2 * i + half_w][l16] += qk[i];
+                    }
+                    __syncthreads();
+                } else {
+                    if (wave_has_q) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const int row = m_base + 2 * i + half_w;
+                            if (d_part == 0) s_scores0[row][l16] = qk[i];
+                            else             s_scores1[row][l16] = qk[i];
+                        }
+                    }
+                    __syncthreads();
+                }
             }
 
             // Step 4 (SIMULTANEOUS): Transpose v_reg -> s_kv.v_t[512][16] + Fast DPP Softmax!
-            if constexpr (MaxQ != 128) {
+            if constexpr (!kSingleScoreBuf) {
                 union { uint4 u; uint16_t h[8]; } p0{v_reg[0]}, p1{v_reg[1]}, p2{v_reg[2]}, p3{v_reg[3]};
                 #pragma unroll
                 for (int c = 0; c < 8; ++c) {
@@ -1510,10 +1561,14 @@ void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__
                     pack4.y = uint32_t(p2.h[c]) | (uint32_t(p3.h[c]) << 16);
                     reinterpret_cast<uint2*>(&s_kv.v_t[col][0])[q_swiz] = pack4;
                 }
+                if constexpr (kIsQInReg) __syncthreads();
             } else {
+                const uint4 vr0 = *reinterpret_cast<const uint4*>(&s_kv.qk.s[t_grp * 2 + 0][d0_ld]);
+                const uint4 vr1 = *reinterpret_cast<const uint4*>(&s_kv.qk.s[t_grp * 2 + 1][d0_ld]);
+                __syncthreads();
                 const int q_idx = t_grp >> 1;
                 const int q_sub = t_grp & 1;
-                union { uint4 u; uint16_t h[8]; } p0{v_reg[0]}, p1{v_reg[1]};
+                union { uint4 u; uint16_t h[8]; } p0{vr0}, p1{vr1};
                 #pragma unroll
                 for (int c = 0; c < 8; ++c) {
                     const int col = d0_ld + c;
@@ -1522,7 +1577,6 @@ void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__
                     reinterpret_cast<uint32_t*>(&s_kv.v_t[col][0])[q_swiz * 2 + q_sub] = pack2;
                 }
             }
-            if constexpr (kIsQInReg) __syncthreads();
 
             const bool fully_unmasked = (tile_n == NK) &&
                                         (ptile >= common_start) &&
@@ -1546,13 +1600,18 @@ void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__
                             attend = (pk_t >= s_start[b]) && (pk_t < s_end[b]);
                         }
                     }
-                    if (attend) sc = s_scores0[row][l16] + s_scores1[row][l16];
+                    if (attend) {
+                        if constexpr (kSingleScoreBuf) sc = s_scores0[row][l16];
+                        else                           sc = s_scores0[row][l16] + s_scores1[row][l16];
+                    }
                 }
                 __builtin_amdgcn_wave_barrier();
                 const float m_tile_v = fast_half_wave_max_16(sc);
                 const float m_old = s_m[row];
                 const float l_old = s_l[row];
-                auto* p_row = reinterpret_cast<_Float16*>(&s_scores1[row][0]);
+                auto* p_row = kSingleScoreBuf
+                    ? reinterpret_cast<_Float16*>(&s_scores0[row][0])
+                    : reinterpret_cast<_Float16*>(&s_scores1[row][0]);
                 if (m_tile_v > -INFINITY) {
                     const float m_new = fmaxf(m_old, m_tile_v);
                     const float alpha = (l_old > 0.0f) ? fast_expf(m_old - m_new) : 0.0f;
@@ -1562,34 +1621,45 @@ void decode_attn_global_keqv_wmma_nk16_gfx11_kernel(const _Float16* __restrict__
                     if (l16 == 0) {
                         s_m[row] = m_new;
                         s_l[row] = l_old * alpha + l_tile;
-                        s_scores0[row][0] = alpha;
+                        if constexpr (kSingleScoreBuf) s_alpha[row] = alpha;
+                        else                           s_scores0[row][0] = alpha;
                     }
                 } else {
                     p_row[l16] = static_cast<_Float16>(0.0f);
-                    if (l16 == 0) s_scores0[row][0] = 1.0f;
+                    if (l16 == 0) {
+                        if constexpr (kSingleScoreBuf) s_alpha[row] = 1.0f;
+                        else                           s_scores0[row][0] = 1.0f;
+                    }
                 }
             }
             for (int row = total_q + wave * 2 + half_w; row < ((total_q + 15) & ~15); row += kWaves * 2) {
-                reinterpret_cast<_Float16*>(&s_scores1[row][0])[l16] = static_cast<_Float16>(0.0f);
+                if constexpr (kSingleScoreBuf) reinterpret_cast<_Float16*>(&s_scores0[row][0])[l16] = static_cast<_Float16>(0.0f);
+                else                           reinterpret_cast<_Float16*>(&s_scores1[row][0])[l16] = static_cast<_Float16>(0.0f);
             }
             __syncthreads();
 
-            // Step 5: PV WMMA (4-wide overlapped load_vt16_swiz + 0 spills!).
+            // Step 5: PV WMMA (overlapped load_vt16_swiz).
             if (wave_has_q) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int row = m_base + 2 * i + half_w;
-                    const float al = (row < total_q) ? s_scores0[row][0] : 1.0f;
+                    float al = 1.0f;
+                    if (row < total_q) {
+                        if constexpr (kSingleScoreBuf) al = s_alpha[row];
+                        else                           al = s_scores0[row][0];
+                    }
                     #pragma unroll
                     for (int dt = 0; dt < kOutTiles; ++dt) out_acc[dt][i] *= al;
                 }
                 const Half16 p_frag = load_half16_u4(
-                    reinterpret_cast<const _Float16*>(&s_scores1[m_base + l16][0]));
+                    kSingleScoreBuf
+                        ? reinterpret_cast<const _Float16*>(&s_scores0[m_base + l16][0])
+                        : reinterpret_cast<const _Float16*>(&s_scores1[m_base + l16][0]));
                 const int d_base = d_part * (kOutTiles * 16);
                 #pragma unroll
                 for (int dt = 0; dt < kOutTiles; ++dt) {
                     out_acc[dt] = wmma_f16_gfx11(p_frag, load_vt16_swiz(s_kv.v_t, d_base + dt * 16 + l16), out_acc[dt]);
-                    if (kIsQInReg ? ((dt & 1) == 1) : ((dt & 3) == 3)) __builtin_amdgcn_sched_barrier(0);
+                    if (kSingleScoreBuf || (kIsQInReg ? ((dt & 1) == 1) : ((dt & 3) == 3))) __builtin_amdgcn_sched_barrier(0);
                 }
             }
             __syncthreads();

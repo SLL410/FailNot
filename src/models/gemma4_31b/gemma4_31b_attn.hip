@@ -3886,10 +3886,10 @@ int decode_attn_31b_splits(const Attn31BParams& p) {
         const int capped = std::min(max_sp, std::max(1, 512 / std::max(1, p.batch)));
         return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
     }
-    // 512T wmma_nk16 (MaxQ=128, 38.6 KB LDS -> 1 CTA/WGP = 48 CTAs -> S=12 for KVH=4 = 48 CTAs exact!).
+    // 512T wmma_nk16 (MaxQ=128, 31.0 KB LDS <= 32 KB -> S=24 for KVH=4 = 96 CTAs = 100% CU fill, strictly 1x KV read!).
     const int max_sp = (p.kv_heads <= 1) ? 32
-                     : (p.kv_heads <= 2) ? 24
-                     : 12;
+                     : (p.kv_heads <= 2) ? 32
+                     : 24;
     const int capped = std::min(max_sp, std::max(1, 512 / std::max(1, p.batch)));
     return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
 }
