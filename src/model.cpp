@@ -1,4 +1,6 @@
 #include "g4/model.hpp"
+#include "g4/model_engine.hpp"
+#include "g4/models/gemma4_31b.hpp"
 #include "reference_fp16.hpp"
 #include "g4/kernels.hpp"
 #include "g4/batch_kernels.hpp"
@@ -551,6 +553,7 @@ uint64_t ModelInspection::total_bytes() const {
     return plus(plus(weight_bytes,kv_bytes),plus(workspace_bytes,reserve_bytes));
 }
 ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
+    if(is_gemma4_31b(r)) return inspect_gemma4_31b(r,o);
     if(!o.context || o.context>262144 || !o.sessions || o.sessions>4)
         throw std::invalid_argument("context must be 1..262144 and sessions 1..4");
     if(o.vision_max_tokens>262144)
@@ -710,6 +713,7 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
     (void)out.total_bytes();return out;
 }
 uint32_t recommend_paged_kv_pool_tokens(const GgufReader& r,const ModelOptions& o,uint64_t available) {
+    if(is_gemma4_31b(r)) return recommend_paged_kv_pool_tokens_31b(r,o,available);
     const uint64_t max_tokens=times(uint64_t(o.sessions),uint64_t(o.context));
     ModelOptions probe=o;
     probe.paged_kv=true;
@@ -736,7 +740,7 @@ void validate_request(uint32_t context,std::span<const uint32_t> p,uint32_t n) {
     for(auto t:p)if(t>=V)throw std::invalid_argument("token ID outside vocabulary");
 }
 
-struct Model::Impl {
+struct Gemma4_26B_Impl {
     ModelOptions options;
     ModelInspection plan;
     Buffer weights,work,cache,prefill_work;
@@ -1079,7 +1083,7 @@ struct Model::Impl {
             active=false;
         }
     } elastic;
-    ~Impl(){
+    ~Gemma4_26B_Impl(){
         if(execution_stream)(void)hipStreamSynchronize(execution_stream);
         if(dense_stream)(void)hipStreamSynchronize(dense_stream);
         offload.teardown();
@@ -1165,9 +1169,9 @@ struct Model::Impl {
         wmma_route_bytes=pf.wmma_route_bytes;
     }
     struct LaneGuard{
-        Impl& self;
+        Gemma4_26B_Impl& self;
         bool active;
-        LaneGuard(Impl& owner,bool alternate):self(owner),active(alternate){
+        LaneGuard(Gemma4_26B_Impl& owner,bool alternate):self(owner),active(alternate){
             if(active)self.swap_lane();
         }
         ~LaneGuard(){if(active)self.swap_lane();}
@@ -1262,7 +1266,7 @@ struct Model::Impl {
     std::array<float,4> host_pen_pp{};
     std::array<float,4> host_pen_fp{};
     bool active_dynamic_sampling=false;
-    explicit Impl(const GgufReader& r,ModelOptions o):options(std::move(o)),plan(inspect_model(r,options)) {
+    explicit Gemma4_26B_Impl(const GgufReader& r,ModelOptions o):options(std::move(o)),plan(inspect_model(r,options)) {
         session_sampling.assign(options.sessions,options.sampling);
         session_recent_tokens.resize(options.sessions);
         local_ring_valid_from.assign(options.sessions,0);
@@ -5120,177 +5124,251 @@ struct Model::Impl {
         positions[session]=new_position;valid_logits=false;batch_rows=0;
     }
 };
-Model::Model(const GgufReader& r,ModelOptions o):impl_(std::make_unique<Impl>(r,std::move(o))){}
+
+// Thin polymorphic wrapper around the untouched Gemma 4 26B-A4B MoE runtime.
+class Gemma4_26B_Engine final : public IModelEngine {
+public:
+    explicit Gemma4_26B_Engine(const GgufReader& r,ModelOptions o):impl_(r,std::move(o)){}
+    const ModelInspection& inspection() const override{return impl_.plan;}
+    bool healthy() const noexcept override{
+        return impl_.model_corrupted_reason.load(std::memory_order_acquire)==nullptr;
+    }
+    Model::PagedKvStats paged_kv_stats() const override{
+        Model::PagedKvStats st{};
+        st.enabled=impl_.use_paged_kv;
+        st.page_tokens=kKvPageTokens;
+        st.total_pages=impl_.global_pool_pages;
+        st.free_pages=uint32_t(impl_.free_global_pages.size());
+        if(impl_.elastic.active){
+            st.free_pages+=impl_.elastic.evictable_slabs_remaining()*impl_.elastic.geom.pages_per_slab;
+        }
+        st.session_pages.resize(impl_.options.sessions,0);
+        if(st.enabled)for(uint32_t s=0;s<impl_.options.sessions;++s)
+            st.session_pages[s]=uint32_t(impl_.session_global_pages[s].size());
+        return st;
+    }
+    Model::ElasticStats elastic_stats() const override{
+        Model::ElasticStats st{};
+        st.active=impl_.elastic.active;
+        if(!st.active)return st;
+        st.pre_mirrored=impl_.elastic.pre_mirrored;
+        st.total_slabs=impl_.elastic.total_phys_slabs;
+        st.expert_slabs=uint32_t(impl_.elastic.exp_slabs.size());
+        st.evicted_slabs=impl_.elastic.evicted_slabs;
+        st.active_offloaded_experts=impl_.offload.active_cold_count;
+        st.mapped_kv_pages=impl_.elastic.mapped_kv_slabs*impl_.elastic.geom.pages_per_slab;
+        st.max_kv_pages=impl_.global_pool_pages;
+        st.evictions=impl_.elastic.evictions;
+        st.promotions=impl_.elastic.promotions;
+        return st;
+    }
+    uint32_t reclaim_elastic_expert_slabs(bool force) override{
+        return impl_.reclaim_elastic_expert_slabs(force);
+    }
+    std::optional<std::chrono::steady_clock::time_point> elastic_reclaim_deadline() const noexcept override{
+        return impl_.elastic_reclaim_deadline();
+    }
+    void set_sampling(const SamplingOptions& s) override{
+        validate_sampling_options(s);
+        impl_.options.sampling=s;
+        for(auto& ss:impl_.session_sampling)ss=s;
+    }
+    void set_session_sampling(uint32_t session,const SamplingOptions& s) override{
+        if(session>=impl_.session_sampling.size())throw std::out_of_range("session ID");
+        validate_sampling_options(s);
+        impl_.session_sampling[session]=s;
+    }
+    SamplingOptions session_sampling(uint32_t session) const override{
+        return impl_.session_sampling.at(session);
+    }
+    void reset(uint32_t s) override{impl_.reset(s);}
+    uint32_t local_cache_capacity() const override{return local_capacity(impl_.options);}
+    uint32_t multimodal_staging_capacity() const noexcept override{return impl_.mm_staging_tokens;}
+    uint32_t hidden_dim() const noexcept override{return H;}
+    hipStream_t execution_stream() const noexcept override{return impl_.execution_stream;}
+    uint32_t rebalance_expert_cache() override{return impl_.rebalance_expert_cache();}
+    bool can_truncate(uint32_t s,uint32_t new_pos) const override{return impl_.can_truncate(s,new_pos);}
+    void truncate(uint32_t s,uint32_t new_pos,std::span<const uint32_t> retained_prefix_tail) override{
+        impl_.truncate(s,new_pos,retained_prefix_tail);
+    }
+    uint32_t position(uint32_t s) const override{return impl_.positions.at(s);}
+    bool is_stop(uint32_t t) const noexcept override{
+        return std::find(impl_.stop_ids.begin(),impl_.stop_ids.end(),t)!=impl_.stop_ids.end();
+    }
+    uint32_t step(uint32_t s,uint32_t t) override{return impl_.append(s,std::span<const uint32_t>(&t,1));}
+    std::vector<uint32_t> step_batch(std::span<const DecodeInput> inputs) override{return impl_.append_batch(inputs);}
+    std::vector<uint32_t> decode_fixed(uint32_t session,uint32_t token,uint32_t steps) override{
+        return impl_.decode_fixed(session,token,steps);
+    }
+    std::vector<float> batch_logits() const override{
+        if(!impl_.batch_rows)throw std::logic_error("no completed batch logits");
+        std::vector<float> result(size_t(impl_.batch_rows)*V);
+        check(hipMemcpy(result.data(),impl_.logit,result.size()*sizeof(float),hipMemcpyDeviceToHost));
+        return result;
+    }
+    uint32_t prefill(uint32_t s,std::span<const uint32_t> tokens,std::span<float> raw_logits={}) override{
+        return impl_.append(s,tokens,true,raw_logits);
+    }
+    uint32_t prefill_multimodal(uint32_t s,std::span<const uint32_t> tokens,
+                                std::span<const ImageEmbeddingSpan> image_spans,
+                                std::span<float> raw_logits={}) override{
+        return impl_.append_multimodal(s,tokens,image_spans,raw_logits);
+    }
+    uint32_t sample_prefill_logits(uint32_t s,std::span<const float> raw_logits) override{
+        return impl_.sample_prefill_logits(s,raw_logits);
+    }
+    GenerationResult generate(uint32_t s,std::span<const uint32_t> prompt,uint32_t n) override{
+        validate_request(impl_.options.context,prompt,n);reset(s);GenerationResult result;
+        if(!n)return result;
+        auto start=std::chrono::steady_clock::now();
+        uint32_t token=prefill(s,prompt);
+        auto prefilled=std::chrono::steady_clock::now();
+        result.prefill_seconds=std::chrono::duration<double>(prefilled-start).count();
+        for(uint32_t i=0;i<n;++i){
+            result.tokens.push_back(token);
+            if(is_stop(token)){result.stopped_eos=true;break;}
+            if(i+1<n)token=step(s,token);
+        }
+        result.decode_seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-prefilled).count();return result;
+    }
+    std::vector<GenerationResult> generate_batch(std::span<const GenerationRequest> requests) override{
+        if(requests.empty() || requests.size()>impl_.options.sessions)
+            throw std::invalid_argument("generation batch exceeds configured sessions");
+        std::array<bool,4> seen{};
+        std::array<size_t,4> result_index{};
+        for(size_t i=0;i<requests.size();++i){
+            const auto& request=requests[i];
+            if(request.session>=impl_.options.sessions || seen[request.session])
+                throw std::invalid_argument("invalid or duplicate generation session");
+            seen[request.session]=true;
+            result_index[request.session]=i;
+            validate_request(impl_.options.context,request.prompt,request.max_output);
+        }
+        if(requests.size()==1){
+            const auto& r=requests.front();
+            return {generate(r.session,r.prompt,r.max_output)};
+        }
+        using Clock=std::chrono::steady_clock;
+        std::vector<GenerationResult> results(requests.size());
+        std::vector<DecodeInput> active;
+        active.reserve(requests.size());
+        for(size_t i=0;i<requests.size();++i)reset(requests[i].session);
+        for(size_t i=0;i<requests.size();++i){
+            const auto& r=requests[i];
+            auto& result=results[i];
+            if(!r.max_output)continue;
+            result.tokens.reserve(r.max_output);
+            const auto start=Clock::now();
+            const uint32_t token=prefill(r.session,r.prompt);
+            result.prefill_seconds=std::chrono::duration<double>(Clock::now()-start).count();
+            result.tokens.push_back(token);
+            result.stopped_eos=is_stop(token);
+            if(!result.stopped_eos && r.max_output>1)active.push_back({r.session,token});
+        }
+        const auto start=Clock::now();
+        while(!active.empty()){
+            const auto tokens=step_batch(active);
+            const auto elapsed=std::chrono::duration<double>(Clock::now()-start).count();
+            size_t live=0;
+            for(size_t row=0;row<active.size();++row){
+                const auto session=active[row].session;
+                const auto i=result_index[session];
+                auto& result=results[i];
+                result.tokens.push_back(tokens[row]);
+                result.stopped_eos=is_stop(tokens[row]);
+                result.decode_seconds=elapsed;
+                if(!result.stopped_eos && result.tokens.size()<requests[i].max_output)
+                    active[live++]={session,tokens[row]};
+            }
+            active.resize(live);
+        }
+        return results;
+    }
+    std::vector<float> logits() const override{
+        if(!impl_.valid_logits)throw std::logic_error("no completed step logits");
+        std::vector<float> v(V);check(hipMemcpy(v.data(),impl_.logit,V*4,hipMemcpyDeviceToHost));return v;
+    }
+    std::vector<float> forward_logits(uint32_t session,uint32_t token) override{
+        step(session,token);return logits();
+    }
+    std::vector<float> final_hidden() const override{
+        if(!impl_.valid_logits)throw std::logic_error("no completed step hidden state");
+        std::vector<float> result(H);check(hipMemcpy(result.data(),impl_.norm,H*4,hipMemcpyDeviceToHost));return result;
+    }
+private:
+    Gemma4_26B_Impl impl_;
+};
+
+struct Model::Impl {
+    std::unique_ptr<IModelEngine> engine;
+    explicit Impl(std::unique_ptr<IModelEngine> e):engine(std::move(e)){}
+};
+
+Model::Model(const GgufReader& r,ModelOptions o)
+    : impl_(std::make_unique<Impl>(
+          is_gemma4_31b(r)
+              ? make_gemma4_31b_engine(r,std::move(o))
+              : std::unique_ptr<IModelEngine>(std::make_unique<Gemma4_26B_Engine>(r,std::move(o))))) {}
 Model::~Model()=default;
 Model::Model(Model&&) noexcept=default;
 Model& Model::operator=(Model&&) noexcept=default;
-const ModelInspection& Model::inspection() const{return impl_->plan;}
-Model::PagedKvStats Model::paged_kv_stats() const{
-    PagedKvStats st{};
-    st.enabled=impl_->use_paged_kv;
-    st.page_tokens=kKvPageTokens;
-    st.total_pages=impl_->global_pool_pages;
-    st.free_pages=uint32_t(impl_->free_global_pages.size());
-    if(impl_->elastic.active){
-        st.free_pages+=impl_->elastic.evictable_slabs_remaining()*impl_->elastic.geom.pages_per_slab;
-    }
-    st.session_pages.resize(impl_->options.sessions,0);
-    if(st.enabled)for(uint32_t s=0;s<impl_->options.sessions;++s)
-        st.session_pages[s]=uint32_t(impl_->session_global_pages[s].size());
-    return st;
-}
-Model::ElasticStats Model::elastic_stats() const{
-    ElasticStats st{};
-    st.active=impl_->elastic.active;
-    if(!st.active)return st;
-    st.pre_mirrored=impl_->elastic.pre_mirrored;
-    st.total_slabs=impl_->elastic.total_phys_slabs;
-    st.expert_slabs=uint32_t(impl_->elastic.exp_slabs.size());
-    st.evicted_slabs=impl_->elastic.evicted_slabs;
-    st.active_offloaded_experts=impl_->offload.active_cold_count;
-    st.mapped_kv_pages=impl_->elastic.mapped_kv_slabs*impl_->elastic.geom.pages_per_slab;
-    st.max_kv_pages=impl_->global_pool_pages;
-    st.evictions=impl_->elastic.evictions;
-    st.promotions=impl_->elastic.promotions;
-    return st;
-}
-uint32_t Model::reclaim_elastic_expert_slabs(bool force){
-    return impl_->reclaim_elastic_expert_slabs(force);
-}
+const ModelInspection& Model::inspection() const{return impl_->engine->inspection();}
+Model::PagedKvStats Model::paged_kv_stats() const{return impl_->engine->paged_kv_stats();}
+Model::ElasticStats Model::elastic_stats() const{return impl_->engine->elastic_stats();}
+uint32_t Model::reclaim_elastic_expert_slabs(bool force){return impl_->engine->reclaim_elastic_expert_slabs(force);}
 std::optional<std::chrono::steady_clock::time_point> Model::elastic_reclaim_deadline() const noexcept{
-    return impl_->elastic_reclaim_deadline();
+    return impl_->engine->elastic_reclaim_deadline();
 }
-bool Model::healthy() const noexcept{
-    return impl_->model_corrupted_reason.load(std::memory_order_acquire)==nullptr;
-}
-void Model::set_sampling(const SamplingOptions& s){
-    validate_sampling_options(s);
-    impl_->options.sampling=s;
-    for(auto& ss:impl_->session_sampling)ss=s;
-}
-void Model::set_session_sampling(uint32_t session,const SamplingOptions& s){
-    if(session>=impl_->session_sampling.size())throw std::out_of_range("session ID");
-    validate_sampling_options(s);
-    impl_->session_sampling[session]=s;
-}
-SamplingOptions Model::session_sampling(uint32_t session) const{
-    return impl_->session_sampling.at(session);
-}
-void Model::reset(uint32_t s){impl_->reset(s);}
-uint32_t Model::local_cache_capacity() const{return local_capacity(impl_->options);}
-uint32_t Model::multimodal_staging_capacity() const noexcept{return impl_->mm_staging_tokens;}
-uint32_t Model::hidden_dim() const noexcept{return H;}
-hipStream_t Model::execution_stream() const noexcept{return impl_->execution_stream;}
-uint32_t Model::rebalance_expert_cache(){return impl_->rebalance_expert_cache();}
+bool Model::healthy() const noexcept{return impl_->engine->healthy();}
+void Model::set_sampling(const SamplingOptions& s){impl_->engine->set_sampling(s);}
+void Model::set_session_sampling(uint32_t session,const SamplingOptions& s){impl_->engine->set_session_sampling(session,s);}
+SamplingOptions Model::session_sampling(uint32_t session) const{return impl_->engine->session_sampling(session);}
+void Model::reset(uint32_t s){impl_->engine->reset(s);}
+uint32_t Model::local_cache_capacity() const{return impl_->engine->local_cache_capacity();}
+uint32_t Model::multimodal_staging_capacity() const noexcept{return impl_->engine->multimodal_staging_capacity();}
+uint32_t Model::hidden_dim() const noexcept{return impl_->engine->hidden_dim();}
+void Model::attach_mtp(const GgufReader& mtp_gguf,const MtpOptions& opts){impl_->engine->attach_mtp(mtp_gguf,opts);}
+bool Model::has_mtp() const noexcept{return impl_->engine->has_mtp();}
+MtpStats Model::mtp_stats() const{return impl_->engine->mtp_stats();}
+hipStream_t Model::execution_stream() const noexcept{return impl_->engine->execution_stream();}
+uint32_t Model::rebalance_expert_cache(){return impl_->engine->rebalance_expert_cache();}
 bool Model::is_valid_image_boundary(uint32_t position,std::span<const std::pair<uint32_t,uint32_t>> image_spans) noexcept{
     for(const auto& [s,e]:image_spans)
         if(s<position && position<e)return false;
     return true;
 }
-bool Model::can_truncate(uint32_t s,uint32_t new_pos) const{return impl_->can_truncate(s,new_pos);}
+bool Model::can_truncate(uint32_t s,uint32_t new_pos) const{return impl_->engine->can_truncate(s,new_pos);}
 void Model::truncate(uint32_t s,uint32_t new_pos,std::span<const uint32_t> retained_prefix_tail){
-    impl_->truncate(s,new_pos,retained_prefix_tail);
+    impl_->engine->truncate(s,new_pos,retained_prefix_tail);
 }
-uint32_t Model::position(uint32_t s) const{return impl_->positions.at(s);}
-bool Model::is_stop(uint32_t t) const noexcept{
-    return std::find(impl_->stop_ids.begin(),impl_->stop_ids.end(),t)!=impl_->stop_ids.end();
+uint32_t Model::position(uint32_t s) const{return impl_->engine->position(s);}
+bool Model::is_stop(uint32_t t) const noexcept{return impl_->engine->is_stop(t);}
+uint32_t Model::step(uint32_t s,uint32_t t){return impl_->engine->step(s,t);}
+std::vector<uint32_t> Model::step_batch(std::span<const DecodeInput> inputs){return impl_->engine->step_batch(inputs);}
+std::vector<uint32_t> Model::decode_fixed(uint32_t session,uint32_t token,uint32_t steps){
+    return impl_->engine->decode_fixed(session,token,steps);
 }
-uint32_t Model::step(uint32_t s,uint32_t t){return impl_->append(s,std::span<const uint32_t>(&t,1));}
-std::vector<uint32_t> Model::step_batch(std::span<const DecodeInput> inputs){return impl_->append_batch(inputs);}
-std::vector<uint32_t> Model::decode_fixed(uint32_t session,uint32_t token,uint32_t steps){return impl_->decode_fixed(session,token,steps);}
-std::vector<float> Model::batch_logits() const {
-    if(!impl_->batch_rows)throw std::logic_error("no completed batch logits");
-    std::vector<float> result(size_t(impl_->batch_rows)*V);
-    check(hipMemcpy(result.data(),impl_->logit,result.size()*sizeof(float),hipMemcpyDeviceToHost));
-    return result;
-}
+std::vector<float> Model::batch_logits() const{return impl_->engine->batch_logits();}
 uint32_t Model::prefill(uint32_t s,std::span<const uint32_t> tokens,std::span<float> raw_logits){
-    return impl_->append(s,tokens,true,raw_logits);
+    return impl_->engine->prefill(s,tokens,raw_logits);
 }
 uint32_t Model::prefill_multimodal(uint32_t s,std::span<const uint32_t> tokens,
                                    std::span<const ImageEmbeddingSpan> image_spans,
                                    std::span<float> raw_logits){
-    return impl_->append_multimodal(s,tokens,image_spans,raw_logits);
+    return impl_->engine->prefill_multimodal(s,tokens,image_spans,raw_logits);
 }
 uint32_t Model::sample_prefill_logits(uint32_t s,std::span<const float> raw_logits){
-    return impl_->sample_prefill_logits(s,raw_logits);
+    return impl_->engine->sample_prefill_logits(s,raw_logits);
 }
 GenerationResult Model::generate(uint32_t s,std::span<const uint32_t> prompt,uint32_t n){
-    validate_request(impl_->options.context,prompt,n);reset(s);GenerationResult result;
-    if(!n)return result;
-    auto start=std::chrono::steady_clock::now();
-    uint32_t token=prefill(s,prompt);
-    auto prefilled=std::chrono::steady_clock::now();
-    result.prefill_seconds=std::chrono::duration<double>(prefilled-start).count();
-    for(uint32_t i=0;i<n;++i){
-        result.tokens.push_back(token);
-        if(is_stop(token)){result.stopped_eos=true;break;}
-        if(i+1<n)token=step(s,token);
-    }
-    result.decode_seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-prefilled).count();return result;
+    return impl_->engine->generate(s,prompt,n);
 }
-std::vector<GenerationResult> Model::generate_batch(std::span<const GenerationRequest> requests) {
-    if(requests.empty() || requests.size()>impl_->options.sessions)
-        throw std::invalid_argument("generation batch exceeds configured sessions");
-    std::array<bool,4> seen{};
-    std::array<size_t,4> result_index{};
-    for(size_t i=0;i<requests.size();++i){
-        const auto& request=requests[i];
-        if(request.session>=impl_->options.sessions || seen[request.session])
-            throw std::invalid_argument("invalid or duplicate generation session");
-        seen[request.session]=true;
-        result_index[request.session]=i;
-        validate_request(impl_->options.context,request.prompt,request.max_output);
-    }
-    if(requests.size()==1){
-        const auto& r=requests.front();
-        return {generate(r.session,r.prompt,r.max_output)};
-    }
-    using Clock=std::chrono::steady_clock;
-    std::vector<GenerationResult> results(requests.size());
-    std::vector<DecodeInput> active;
-    active.reserve(requests.size());
-    for(size_t i=0;i<requests.size();++i)reset(requests[i].session);
-    for(size_t i=0;i<requests.size();++i){
-        const auto& r=requests[i];
-        auto& result=results[i];
-        if(!r.max_output)continue;
-        result.tokens.reserve(r.max_output);
-        const auto start=Clock::now();
-        const uint32_t token=prefill(r.session,r.prompt);
-        result.prefill_seconds=std::chrono::duration<double>(Clock::now()-start).count();
-        result.tokens.push_back(token);
-        result.stopped_eos=is_stop(token);
-        if(!result.stopped_eos && r.max_output>1)active.push_back({r.session,token});
-    }
-    const auto start=Clock::now();
-    while(!active.empty()){
-        const auto tokens=step_batch(active);
-        const auto elapsed=std::chrono::duration<double>(Clock::now()-start).count();
-        size_t live=0;
-        for(size_t row=0;row<active.size();++row){
-            const auto session=active[row].session;
-            const auto i=result_index[session];
-            auto& result=results[i];
-            result.tokens.push_back(tokens[row]);
-            result.stopped_eos=is_stop(tokens[row]);
-            result.decode_seconds=elapsed;
-            if(!result.stopped_eos && result.tokens.size()<requests[i].max_output)
-                active[live++]={session,tokens[row]};
-        }
-        active.resize(live);
-    }
-    return results;
+std::vector<GenerationResult> Model::generate_batch(std::span<const GenerationRequest> requests){
+    return impl_->engine->generate_batch(requests);
 }
-std::vector<float> Model::logits() const {
-    if(!impl_->valid_logits)throw std::logic_error("no completed step logits");
-    std::vector<float> v(V);check(hipMemcpy(v.data(),impl_->logit,V*4,hipMemcpyDeviceToHost));return v;
+std::vector<float> Model::logits() const{return impl_->engine->logits();}
+std::vector<float> Model::forward_logits(uint32_t session,uint32_t token){
+    return impl_->engine->forward_logits(session,token);
 }
-std::vector<float> Model::forward_logits(uint32_t session,uint32_t token) {
-    step(session,token);return logits();
-}
-std::vector<float> Model::final_hidden() const {
-    if(!impl_->valid_logits)throw std::logic_error("no completed step hidden state");
-    std::vector<float> result(H);check(hipMemcpy(result.data(),impl_->norm,H*4,hipMemcpyDeviceToHost));return result;
-}
+std::vector<float> Model::final_hidden() const{return impl_->engine->final_hidden();}
 } // namespace g4

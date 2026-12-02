@@ -1,0 +1,74 @@
+#pragma once
+
+#include "g4/model.hpp"
+#include <stdexcept>
+
+namespace g4 {
+
+// Thin internal polymorphic engine interface separating per-model runtimes
+// (Gemma 4 26B-A4B MoE vs Gemma 4 31B Dense + MTP) behind the stable Model ABI.
+class IModelEngine {
+public:
+    virtual ~IModelEngine() = default;
+
+    virtual const ModelInspection& inspection() const = 0;
+    virtual bool healthy() const noexcept = 0;
+
+    virtual Model::PagedKvStats paged_kv_stats() const = 0;
+    virtual Model::ElasticStats elastic_stats() const { return {}; }
+    virtual uint32_t reclaim_elastic_expert_slabs(bool force = false) {
+        (void)force;
+        return 0;
+    }
+    virtual std::optional<std::chrono::steady_clock::time_point> elastic_reclaim_deadline() const noexcept {
+        return std::nullopt;
+    }
+
+    virtual void set_sampling(const SamplingOptions& sampling) = 0;
+    virtual void set_session_sampling(uint32_t session, const SamplingOptions& sampling) = 0;
+    virtual SamplingOptions session_sampling(uint32_t session) const = 0;
+
+    virtual void reset(uint32_t session) = 0;
+    virtual uint32_t local_cache_capacity() const = 0;
+    virtual uint32_t multimodal_staging_capacity() const noexcept = 0;
+    virtual uint32_t hidden_dim() const noexcept = 0;
+    virtual hipStream_t execution_stream() const noexcept = 0;
+    virtual uint32_t rebalance_expert_cache() { return 0; }
+
+    virtual bool can_truncate(uint32_t session, uint32_t new_position) const = 0;
+    virtual void truncate(uint32_t session, uint32_t new_position,
+                          std::span<const uint32_t> retained_prefix_tail = {}) = 0;
+    virtual uint32_t position(uint32_t session) const = 0;
+    virtual bool is_stop(uint32_t token) const noexcept = 0;
+
+    virtual uint32_t step(uint32_t session, uint32_t token) = 0;
+    virtual std::vector<uint32_t> step_batch(std::span<const DecodeInput> inputs) = 0;
+    virtual std::vector<uint32_t> decode_fixed(uint32_t session, uint32_t input_token, uint32_t steps) = 0;
+    virtual std::vector<float> batch_logits() const = 0;
+
+    virtual uint32_t prefill(uint32_t session, std::span<const uint32_t> tokens,
+                             std::span<float> raw_logits = {}) = 0;
+    virtual uint32_t prefill_multimodal(uint32_t session,
+                                        std::span<const uint32_t> tokens,
+                                        std::span<const ImageEmbeddingSpan> image_spans,
+                                        std::span<float> raw_logits = {}) = 0;
+    virtual uint32_t sample_prefill_logits(uint32_t session, std::span<const float> raw_logits) = 0;
+
+    virtual std::vector<GenerationResult> generate_batch(std::span<const GenerationRequest> requests) = 0;
+    virtual GenerationResult generate(uint32_t session, std::span<const uint32_t> prompt,
+                                      uint32_t max_output) = 0;
+
+    virtual std::vector<float> logits() const = 0;
+    virtual std::vector<float> forward_logits(uint32_t session, uint32_t token) = 0;
+    virtual std::vector<float> final_hidden() const = 0;
+
+    virtual void attach_mtp(const GgufReader& mtp_gguf, const MtpOptions& opts = {}) {
+        (void)mtp_gguf;
+        (void)opts;
+        throw std::logic_error("MTP assistant is not supported by this model engine");
+    }
+    virtual bool has_mtp() const noexcept { return false; }
+    virtual MtpStats mtp_stats() const { return {}; }
+};
+
+} // namespace g4
