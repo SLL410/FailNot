@@ -1,0 +1,802 @@
+#include "g4/gguf.hpp"
+#include "g4/model.hpp"
+#include "g4/models/gemma4_31b.hpp"
+#include "g4/models/gemma4_31b_mtp.hpp"
+#include "g4/tokenizer.hpp"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void require(bool cond, const char* msg) {
+    if (!cond) {
+        throw std::runtime_error(std::string("gemma4_31b_mtp_test failed: ") + msg);
+    }
+}
+
+template <class Fn>
+void require_throws(Fn&& fn, const char* msg) {
+    bool caught = false;
+    try {
+        fn();
+    } catch (const std::exception&) {
+        caught = true;
+    }
+    if (!caught) {
+        throw std::runtime_error(std::string("expected exception not thrown: ") + msg);
+    }
+}
+
+double median_of(std::vector<double> vals) {
+    require(!vals.empty(), "median_of empty");
+    std::sort(vals.begin(), vals.end());
+    const size_t n = vals.size();
+    return (n % 2 == 1) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+}
+
+// Deterministic synthetic target logit generator conditioned on last token and step index.
+std::vector<float> make_synthetic_logits(uint32_t vocab, uint32_t prev_tok, uint32_t step_idx) {
+    std::vector<float> logits(vocab, -4.0f);
+    uint64_t s = (uint64_t(prev_tok) + 17ull) * 0x9e3779b97f4a7c15ull ^
+                 (uint64_t(step_idx) + 3ull) * 0xbf58476d1ce4e5b9ull;
+    for (uint32_t i = 0; i < vocab; ++i) {
+        const float u = g4::mtp_next_uniform(s);
+        logits[i] = -3.0f + 8.0f * u;
+    }
+    // Create a few prominent logits so penalties can flip winners meaningfully.
+    const uint32_t top0 = (prev_tok * 7u + step_idx * 3u + 1u) % vocab;
+    const uint32_t top1 = (top0 + 5u) % vocab;
+    const uint32_t top2 = (top0 + 11u) % vocab;
+    logits[top0] = 6.2f;
+    logits[top1] = 5.9f;
+    logits[top2] = 5.4f;
+    return logits;
+}
+
+// ============================================================================
+// 1. Synthetic Unit Tests (Zero GPU / Zero Checkpoint Required)
+// ============================================================================
+
+void test_draft_greedy_min_prob() {
+    // Sharp peak: logit[3] = 20, others = 0 -> argmax = 3, max_prob ~ 1.0
+    std::vector<float> sharp(64, 0.0f);
+    sharp[3] = 20.0f;
+    auto pick = g4::mtp_pick_draft_greedy(sharp, true);
+    require(pick.token == 3, "sharp argmax");
+    require(pick.max_prob > 0.9999f, "sharp max_prob ~ 1");
+
+    // Uniform 8-way tie: earliest ID (0) must win, max_prob == 0.125
+    std::vector<float> flat(8, 2.5f);
+    auto pick_flat = g4::mtp_pick_draft_greedy(flat, true);
+    require(pick_flat.token == 0, "flat earliest-ID tie break");
+    require(std::abs(pick_flat.max_prob - 0.125f) < 1e-6f, "flat max_prob == 1/8");
+
+    // Nonfinite rejection.
+    sharp[17] = std::numeric_limits<float>::quiet_NaN();
+    require_throws([&] { (void)g4::mtp_pick_draft_greedy(sharp, false); }, "NaN draft logits");
+    sharp[17] = std::numeric_limits<float>::infinity();
+    require_throws([&] { (void)g4::mtp_pick_draft_greedy(sharp, true); }, "Inf draft logits");
+
+    std::cout << "[PASS] test_draft_greedy_min_prob\n";
+}
+
+void test_greedy_exact_parity_no_penalties() {
+    constexpr uint32_t V = 64;
+    constexpr uint32_t kStop = 1;
+    g4::SamplingOptions greedy{};
+    greedy.greedy = true;
+    uint64_t rng = 12345;
+    auto is_stop = [](uint32_t t) { return t == kStop || t == 50; };
+
+    // Case A: Softcap saturation earliest-ID tie break (1000.f vs 2000.f both saturate to 30.f -> ID 0 wins).
+    {
+        std::vector<float> raw(V, -10.0f);
+        raw[0] = 1000.0f;
+        raw[5] = 2000.0f;
+        auto dist = g4::mtp_build_distribution(raw, greedy, {}, 30.0f);
+        require(dist.count == 1 && dist.entries[0].id == 0,
+                "softcap saturation earliest-ID tie-break");
+    }
+
+    // Case B: All K=4 drafts accepted + bonus token emitted.
+    {
+        const std::vector<uint32_t> verify_toks{10, 20, 21, 22, 23}; // id_last=10, drafts=[20,21,22,23]
+        std::vector<float> raw(5 * V, -5.0f);
+        raw[0 * V + 20] = 9.0f; // accepts d_0=20
+        raw[1 * V + 21] = 9.0f; // accepts d_1=21
+        raw[2 * V + 22] = 9.0f; // accepts d_2=22
+        raw[3 * V + 23] = 9.0f; // accepts d_3=23
+        raw[4 * V + 44] = 9.0f; // bonus token = 44
+
+        auto dec = g4::mtp_verify_logits_cpu(raw, V, verify_toks, {}, greedy, {}, is_stop, rng, 30.0f);
+        require(dec.accepted_drafts == 4, "all 4 drafts accepted");
+        require(dec.h_row_index == 4, "h_row_index == 4");
+        require(!dec.stopped_eos, "bonus not stop");
+        const std::vector<uint32_t> exp{20, 21, 22, 23, 44};
+        require(dec.emitted == exp, "emitted all 4 + bonus");
+    }
+
+    // Case C: Partial acceptance (accept d_0, d_1; mismatch at d_2 -> emit correction t_2).
+    {
+        const std::vector<uint32_t> verify_toks{10, 20, 21, 22, 23};
+        std::vector<float> raw(5 * V, -5.0f);
+        raw[0 * V + 20] = 9.0f; // accepts d_0=20
+        raw[1 * V + 21] = 9.0f; // accepts d_1=21
+        raw[2 * V + 37] = 9.0f; // mismatch: target wants 37, draft had 22
+        raw[3 * V + 23] = 9.0f; // ignored
+        raw[4 * V + 44] = 9.0f; // ignored
+
+        auto dec = g4::mtp_verify_logits_cpu(raw, V, verify_toks, {}, greedy, {}, is_stop, rng, 30.0f);
+        require(dec.accepted_drafts == 2, "2 drafts accepted");
+        require(dec.h_row_index == 2, "h_row_index == 2 for rollback pos0 + 3");
+        require(!dec.stopped_eos, "correction not stop");
+        const std::vector<uint32_t> exp{20, 21, 37};
+        require(dec.emitted == exp, "emitted [20, 21, 37]");
+    }
+
+    // Case D: Immediate mismatch at i=0 (0 accepted -> emit t_0, h_row_index == 0).
+    {
+        const std::vector<uint32_t> verify_toks{10, 20, 21};
+        std::vector<float> raw(3 * V, -5.0f);
+        raw[0 * V + 15] = 9.0f; // mismatch at i=0
+        raw[1 * V + 21] = 9.0f;
+        raw[2 * V + 33] = 9.0f;
+
+        auto dec = g4::mtp_verify_logits_cpu(raw, V, verify_toks, {}, greedy, {}, is_stop, rng, 30.0f);
+        require(dec.accepted_drafts == 0, "0 drafts accepted");
+        require(dec.h_row_index == 0, "h_row_index == 0");
+        const std::vector<uint32_t> exp{15};
+        require(dec.emitted == exp, "emitted [15]");
+    }
+
+    // Case E: Stop token accepted mid-chain (must stop immediately and NOT emit subsequent tokens).
+    {
+        const std::vector<uint32_t> verify_toks{10, 20, kStop, 22};
+        std::vector<float> raw(4 * V, -5.0f);
+        raw[0 * V + 20] = 9.0f;
+        raw[1 * V + kStop] = 9.0f;
+        raw[2 * V + 22] = 9.0f;
+        raw[3 * V + 33] = 9.0f;
+
+        auto dec = g4::mtp_verify_logits_cpu(raw, V, verify_toks, {}, greedy, {}, is_stop, rng, 30.0f);
+        require(dec.accepted_drafts == 2, "accepted d_0 and stop d_1");
+        require(dec.stopped_eos, "stopped_eos true");
+        require(dec.h_row_index == 1, "h_row_index == 1 (KV excludes stop token)");
+        const std::vector<uint32_t> exp{20, kStop};
+        require(dec.emitted == exp, "emitted stops at EOS");
+    }
+
+    // Case F: Nonfinite target verify logits must throw.
+    {
+        const std::vector<uint32_t> verify_toks{10, 20};
+        std::vector<float> raw(2 * V, 0.0f);
+        raw[13] = std::numeric_limits<float>::quiet_NaN();
+        require_throws(
+            [&] { (void)g4::mtp_verify_logits_cpu(raw, V, verify_toks, {}, greedy, {}, is_stop, rng, 30.0f); },
+            "NaN target verify logits");
+    }
+
+    std::cout << "[PASS] test_greedy_exact_parity_no_penalties\n";
+}
+
+void test_greedy_incremental_penalties_parity() {
+    constexpr uint32_t V = 64;
+    constexpr uint32_t kTotalSteps = 64;
+    constexpr uint32_t kDraftK = 6;
+
+    g4::SamplingOptions sampling{};
+    sampling.greedy = true;
+    sampling.repeat_penalty = 1.18f;
+    sampling.presence_penalty = 0.45f;
+    sampling.frequency_penalty = 0.25f;
+    sampling.repeat_last_n = 24;
+
+    const std::vector<uint32_t> prompt{2, 5, 9, 13, 5, 2, 19, 23};
+    auto is_stop = [](uint32_t) { return false; };
+
+    // Reference: target-only 1-token-at-a-time greedy with penalties.
+    std::vector<uint32_t> ref_tokens;
+    std::vector<uint32_t> ref_recent = prompt;
+    uint32_t ref_cur = 7; // initial token after prefill
+    for (uint32_t step = 0; step < kTotalSteps; ++step) {
+        ref_recent.push_back(ref_cur);
+        const auto logits = make_synthetic_logits(V, ref_cur, step);
+        const auto dist = g4::mtp_build_distribution(logits, sampling, ref_recent, 30.0f);
+        const uint32_t next_tok = dist.entries[0].id;
+        ref_tokens.push_back(next_tok);
+        ref_cur = next_tok;
+    }
+
+    // Speculative: draft K=6 tokens (some matching target, some intentionally wrong) and verify in batches.
+    std::vector<uint32_t> spec_tokens;
+    std::vector<uint32_t> spec_recent = prompt;
+    uint32_t spec_cur = 7;
+    uint32_t step = 0;
+    uint64_t draft_rng = 777;
+    uint64_t verify_rng = 999;
+
+    while (step < kTotalSteps) {
+        const uint32_t k_eff = std::min(kDraftK, kTotalSteps - step - 1);
+        std::vector<uint32_t> verify_toks;
+        verify_toks.reserve(k_eff + 1);
+        verify_toks.push_back(spec_cur);
+
+        // Produce synthetic drafts that agree ~60% of the time and disagree ~40% of the time.
+        uint32_t d_prev = spec_cur;
+        std::vector<uint32_t> sim_recent = spec_recent;
+        for (uint32_t k = 0; k < k_eff; ++k) {
+            sim_recent.push_back(d_prev);
+            const auto true_logits = make_synthetic_logits(V, d_prev, step + k);
+            const uint32_t true_tok = g4::mtp_build_distribution(true_logits, sampling, sim_recent, 30.0f).entries[0].id;
+            const bool make_match = (g4::mtp_next_uniform(draft_rng) < 0.6f);
+            const uint32_t d_k = make_match ? true_tok : ((true_tok + 1u) % V);
+            verify_toks.push_back(d_k);
+            d_prev = d_k;
+        }
+
+        // Compute target raw logits for every row i = 0 .. k_eff.
+        std::vector<float> batch_logits((k_eff + 1) * V);
+        for (uint32_t i = 0; i <= k_eff; ++i) {
+            const auto row = make_synthetic_logits(V, verify_toks[i], step + i);
+            std::copy(row.begin(), row.end(), batch_logits.begin() + size_t(i) * V);
+        }
+
+        const auto dec = g4::mtp_verify_logits_cpu(
+            batch_logits, V, verify_toks, {}, sampling, spec_recent, is_stop, verify_rng, 30.0f);
+
+        const uint32_t m = static_cast<uint32_t>(dec.emitted.size());
+        require(m >= 1 && m <= k_eff + 1, "valid emitted count");
+        require(dec.h_row_index == m - 1, "h_row_index == m - 1");
+
+        // Commit ONLY [verify_toks[0 .. m-1]] into recent history (exact rollback contract).
+        spec_recent.insert(spec_recent.end(), verify_toks.begin(), verify_toks.begin() + m);
+        spec_tokens.insert(spec_tokens.end(), dec.emitted.begin(), dec.emitted.end());
+        spec_cur = dec.emitted.back();
+        step += m;
+    }
+
+    require(spec_tokens == ref_tokens,
+            "greedy speculative with incremental penalties must be 100% bit-identical to target-only");
+    require(spec_recent == ref_recent,
+            "committed recent token history must be 100% identical to target-only");
+
+    std::cout << "[PASS] test_greedy_incremental_penalties_parity (64/64 exact with penalties)\n";
+}
+
+void test_stochastic_rejection_sampling_unbiased() {
+    // Verify mathematical exactness of rejection sampling + residual norm(max(0, p - q)):
+    // Over N=200,000 single-draft trials with skewed/adversarial q, empirical distribution MUST equal p.
+    constexpr uint32_t V = 16;
+    constexpr uint64_t kTrials = 200000;
+
+    g4::SamplingOptions sampling{};
+    sampling.greedy = false;
+    sampling.temperature = 0.8f;
+    sampling.top_k = 12;
+    sampling.top_p = 0.95f;
+    sampling.min_p = 0.02f;
+
+    const std::vector<float> target_raw{
+        4.2f, 3.8f, 3.5f, 3.1f, 2.7f, 2.4f, 2.0f, 1.8f,
+        1.5f, 1.1f, 0.5f, 0.2f, -3.0f, -4.0f, -5.0f, -6.0f
+    };
+    // Deliberately skewed draft logits: over-weights tokens 1, 4, 12 (token 12 has p == 0!)
+    // and under-weights tokens 0, 2, 3 (and gives near-zero mass to token 5).
+    const std::vector<float> draft_raw{
+        1.5f, 5.5f, 1.0f, 0.8f, 4.8f, -9.0f, 2.1f, 2.5f,
+        0.3f, 0.9f, 0.1f, -2.0f, 4.0f, -5.0f, -5.0f, -5.0f
+    };
+
+    const g4::SparseDist31B p = g4::mtp_build_distribution(target_raw, sampling, {}, 30.0f);
+    const g4::SparseDist31B q = g4::mtp_build_distribution(draft_raw, sampling, {}, 0.0f);
+    require(p.count >= 6, "target distribution has broad support");
+    require(q.prob(12) > 0.01f && p.prob(12) == 0.0f, "draft includes out-of-support token 12");
+
+    std::array<uint64_t, V> counts{};
+    uint64_t rng = 0x123456789abcdef0ull;
+    auto no_stop = [](uint32_t) { return false; };
+
+    // Build 2-row verify logits where row 0 is target_raw (for testing d_0) and row 1 is dummy.
+    std::vector<float> two_rows(2 * V);
+    std::copy(target_raw.begin(), target_raw.end(), two_rows.begin());
+    std::copy(target_raw.begin(), target_raw.end(), two_rows.begin() + V);
+
+    uint64_t accepted_count = 0;
+    for (uint64_t t = 0; t < kTrials; ++t) {
+        const uint32_t d0 = g4::mtp_sample_sparse(q, g4::mtp_next_uniform(rng));
+        const std::array<uint32_t, 2> vtoks{0u, d0};
+        const std::array<g4::SparseDist31B, 1> q_arr{q};
+        const auto dec = g4::mtp_verify_logits_cpu(
+            two_rows, V, vtoks, q_arr, sampling, {}, no_stop, rng, 30.0f);
+        // The token emitted for position 0 is always dec.emitted[0] (either accepted d0 or residual t0).
+        const uint32_t emitted0 = dec.emitted[0];
+        require(emitted0 < V, "emitted token in range");
+        ++counts[emitted0];
+        accepted_count += dec.accepted_drafts;
+    }
+
+    // Verify zero mass on tokens outside supp(p) and chi-squared goodness-of-fit on supp(p).
+    double max_abs_err = 0.0;
+    double chi2 = 0.0;
+    uint32_t dof = 0;
+    for (uint32_t i = 0; i < V; ++i) {
+        const double expected_p = static_cast<double>(p.prob(i));
+        const double observed_p = static_cast<double>(counts[i]) / static_cast<double>(kTrials);
+        if (expected_p == 0.0) {
+            require(counts[i] == 0, "out-of-support token must have exact 0 empirical probability");
+        } else {
+            const double exp_cnt = expected_p * static_cast<double>(kTrials);
+            const double diff = static_cast<double>(counts[i]) - exp_cnt;
+            chi2 += (diff * diff) / exp_cnt;
+            ++dof;
+            max_abs_err = std::max(max_abs_err, std::abs(observed_p - expected_p));
+        }
+    }
+    // Expected theoretical acceptance rate = sum_x min(p(x), q(x)).
+    double expected_alpha = 0.0;
+    for (uint32_t i = 0; i < V; ++i) {
+        expected_alpha += std::min(double(p.prob(i)), double(q.prob(i)));
+    }
+    const double observed_alpha = double(accepted_count) / double(kTrials);
+    require(std::abs(observed_alpha - expected_alpha) < 0.006,
+            "empirical acceptance rate matches sum min(p, q)");
+    require(max_abs_err < 0.004, "empirical distribution matches exact target p");
+    // For dof <= 12, chi2 < 35.0 corresponds to p > 0.0005 (practically zero false failure rate).
+    require(chi2 < 40.0, "chi-squared goodness-of-fit passes");
+
+    std::cout << "[PASS] test_stochastic_rejection_sampling_unbiased"
+              << " (N=" << kTrials << ", max_abs_err=" << std::fixed << std::setprecision(5)
+              << max_abs_err << ", chi2=" << std::setprecision(2) << chi2
+              << ", dof=" << (dof > 0 ? dof - 1 : 0)
+              << ", alpha=" << std::setprecision(4) << observed_alpha
+              << " vs theory=" << expected_alpha << ")\n";
+}
+
+// ============================================================================
+// 2. Real MTP GGUF Validation & Admission Checks
+// ============================================================================
+
+void test_mtp_gguf_validation(const std::filesystem::path& mtp_path) {
+    g4::GgufReader r(mtp_path);
+    require(g4::is_gemma4_31b_mtp(r), "is_gemma4_31b_mtp returns true");
+    const auto insp = g4::inspect_gemma4_31b_mtp(r);
+    require(insp.block_count == 4, "MTP block_count == 4");
+    require(insp.hidden_dim == 1024, "MTP hidden_dim == 1024");
+    require(insp.backbone_hidden_dim == 5376, "MTP backbone_hidden_dim == 5376");
+    require(insp.ffn_dim == 8192, "MTP ffn_dim == 8192");
+    require(insp.query_heads == 32, "MTP query_heads == 32");
+    require(insp.vocab_size == 262144, "MTP vocab_size == 262144");
+    require(insp.tensor_count == 49, "MTP tensor_count == 49");
+    require(insp.kv_bytes == 0, "MTP has ZERO own KV cache");
+    require(insp.weight_bytes == 264169488ull, "MTP exact tensor weight bytes == 264,169,488");
+
+    std::cout << "[PASS] test_mtp_gguf_validation ("
+              << std::fixed << std::setprecision(2)
+              << double(insp.weight_bytes) / double(1ull << 20)
+              << " MiB, 49 tensors, 0 B KV)\n";
+}
+
+class MockMtpHost final : public g4::Gemma4_31B_MtpHost {
+public:
+    hipStream_t stream = nullptr;
+    void* dummy_embd = nullptr;
+    float* dummy_h = nullptr;
+    uint32_t pos = 0;
+    bool has_pending = false;
+    uint32_t single_step_calls = 0;
+    g4::SamplingOptions sampling{};
+    std::vector<uint32_t> recent;
+
+    MockMtpHost() {
+        require(hipStreamCreate(&stream) == hipSuccess, "hipStreamCreate");
+        require(hipMalloc(&dummy_embd, 256) == hipSuccess, "hipMalloc dummy_embd");
+        require(hipMalloc(&dummy_h, kHidden * sizeof(float)) == hipSuccess, "hipMalloc dummy_h");
+    }
+    ~MockMtpHost() override {
+        if (dummy_h) (void)hipFree(dummy_h);
+        if (dummy_embd) (void)hipFree(dummy_embd);
+        if (stream) (void)hipStreamDestroy(stream);
+    }
+
+    uint32_t context_length() const noexcept override { return 4096; }
+    uint32_t sessions() const noexcept override { return 1; }
+    uint32_t position(uint32_t) const override { return pos; }
+    bool is_stop(uint32_t t) const noexcept override { return t == 1 || t == 50 || t == 106; }
+    g4::SamplingOptions session_sampling(uint32_t) const override { return sampling; }
+    std::span<const uint32_t> recent_tokens(uint32_t) const override { return recent; }
+    void commit_recent_tokens(uint32_t, std::span<const uint32_t> toks) override {
+        recent.insert(recent.end(), toks.begin(), toks.end());
+    }
+    hipStream_t execution_stream() const noexcept override { return stream; }
+    const void* target_token_embd_q4() const noexcept override { return dummy_embd; }
+    const float* target_rope_freqs() const noexcept override { return nullptr; }
+    g4::KvLayerView31B kv_layer_view_58(uint32_t) const override { return {}; }
+    g4::KvLayerView31B kv_layer_view_59(uint32_t) const override { return {}; }
+    const float* pending_hidden_device(uint32_t) const override { return has_pending ? dummy_h : nullptr; }
+    void set_pending_hidden_device(uint32_t, const float*) override { has_pending = true; }
+    void invalidate_pending_hidden(uint32_t) noexcept override { has_pending = false; }
+    uint32_t step_target_single(uint32_t, uint32_t token) override {
+        ++single_step_calls;
+        recent.push_back(token);
+        ++pos;
+        has_pending = true;
+        return (token + 1u) % kVocab;
+    }
+    g4::VerifyResult31B step_verify(uint32_t, std::span<const uint32_t>) override {
+        throw std::logic_error("MockMtpHost::step_verify not expected in fallback test");
+    }
+    void rollback_kv(uint32_t, uint32_t new_pos) override { pos = new_pos; }
+};
+
+void test_mtp_gpu_load_and_mock_host(const std::filesystem::path& mtp_path) {
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count <= 0) {
+        std::cout << "[SKIP] test_mtp_gpu_load_and_mock_host (no HIP device visible)\n";
+        return;
+    }
+    g4::GgufReader mtp_r(mtp_path);
+    MockMtpHost host;
+
+    // Invalid MtpOptions must be rejected before GPU allocation.
+    {
+        g4::MtpOptions bad{};
+        bad.draft_tokens = 0;
+        require_throws([&] { (void)g4::make_mtp_assistant_31b(host, mtp_r, bad); }, "draft_tokens=0");
+        bad.draft_tokens = 9;
+        require_throws([&] { (void)g4::make_mtp_assistant_31b(host, mtp_r, bad); }, "draft_tokens=9");
+        bad.draft_tokens = 6;
+        bad.min_prob = -0.1f;
+        require_throws([&] { (void)g4::make_mtp_assistant_31b(host, mtp_r, bad); }, "min_prob<0");
+        bad.min_prob = 1.1f;
+        require_throws([&] { (void)g4::make_mtp_assistant_31b(host, mtp_r, bad); }, "min_prob>1");
+    }
+
+    size_t free_before = 0, total_mem = 0;
+    require(hipMemGetInfo(&free_before, &total_mem) == hipSuccess, "hipMemGetInfo before");
+
+    {
+        g4::MtpOptions opts{};
+        opts.draft_tokens = 6;
+        opts.min_prob = 0.0f;
+        opts.use_graph = true;
+        auto mtp = g4::make_mtp_assistant_31b(host, mtp_r, opts);
+        const auto st0 = mtp->stats();
+        require(st0.attached, "MTP stats attached");
+        require(st0.draft_tokens == 6, "MTP stats draft_tokens == 6");
+        require(st0.weight_bytes >= 264169488ull && st0.weight_bytes < (260ull << 20),
+                "MTP device weight slab ~252 MiB");
+        require(st0.scratch_bytes > 0 && st0.scratch_bytes < (16ull << 20),
+                "MTP device scratch slab < 16 MiB");
+
+        // Fallback 1: pending_hidden_device == nullptr -> delegates to step_target_single.
+        host.pos = 16;
+        host.has_pending = false;
+        auto out1 = mtp->speculative_step(0, 42, 10);
+        require(out1.size() == 1 && out1[0] == 43, "fallback when pending_h invalid");
+        require(host.single_step_calls == 1 && host.pos == 17 && host.has_pending,
+                "single step updated host pos and pending_h");
+
+        // Fallback 2: max_remaining == 1 -> delegates to step_target_single.
+        auto out2 = mtp->speculative_step(0, 43, 1);
+        require(out2.size() == 1 && out2[0] == 44, "fallback when max_remaining == 1");
+        require(host.single_step_calls == 2 && host.pos == 18, "single step count == 2");
+
+        // Fallback 3: pos0 == 0 -> delegates to step_target_single.
+        host.pos = 0;
+        auto out3 = mtp->speculative_step(0, 44, 10);
+        require(out3.size() == 1 && out3[0] == 45, "fallback when pos0 == 0");
+        require(host.single_step_calls == 3 && host.pos == 1, "single step count == 3");
+
+        const auto st1 = mtp->stats();
+        require(st1.rounds == 3 && st1.emitted_tokens == 3 && st1.drafted_tokens == 0,
+                "fallback stats accounting");
+        require(std::abs(st1.avg_tokens_per_round - 1.0) < 1e-9, "avg_tokens_per_round == 1.0");
+
+        mtp->reset_stats();
+        const auto st2 = mtp->stats();
+        require(st2.attached && st2.rounds == 0 && st2.emitted_tokens == 0 &&
+                    st2.weight_bytes == st0.weight_bytes,
+                "reset_stats preserves weight_bytes");
+        mtp->on_session_reset(0);
+    }
+
+    size_t free_after = 0;
+    require(hipMemGetInfo(&free_after, &total_mem) == hipSuccess, "hipMemGetInfo after");
+    std::cout << "[PASS] test_mtp_gpu_load_and_mock_host (real 252 MiB GPU upload + RAII free, "
+              << "free_before=" << std::fixed << std::setprecision(1)
+              << double(free_before) / double(1ull << 20)
+              << " MiB, free_after=" << double(free_after) / double(1ull << 20) << " MiB)\n";
+}
+
+void test_31b_admission_checks(const std::filesystem::path& model_path,
+                               const std::filesystem::path& mtp_path) {
+    g4::GgufReader model_r(model_path);
+    g4::GgufReader mtp_r(mtp_path);
+    require(g4::is_gemma4_31b(model_r), "target checkpoint is Gemma 4 31B Dense");
+    const auto mtp_insp = g4::inspect_gemma4_31b_mtp(mtp_r);
+    const uint64_t mtp_total_est = mtp_insp.weight_bytes + (8ull << 20); // ~252 MiB + ~8 MiB scratch
+
+    constexpr uint64_t k24GiBUsable = uint64_t(23.2 * double(1ull << 30));
+    constexpr uint64_t k32GiBUsable = uint64_t(31.2 * double(1ull << 30));
+
+    auto check_plan = [&](const char* label, uint32_t sessions, uint32_t ctx,
+                          g4::KvFormat fmt, uint64_t budget_bytes) {
+        g4::ModelOptions o{};
+        o.sessions = sessions;
+        o.context = ctx;
+        o.kv_format = fmt;
+        o.keqv_global_kv = true;
+        o.prefill_backend = g4::PrefillBackend::wmma;
+        o.prefill_chunk = 512;
+        const auto insp = g4::inspect_model(model_r, o);
+        const uint64_t combined = insp.total_bytes() + mtp_total_est;
+        std::cout << "  [Admission] " << label
+                  << ": 31B=" << std::fixed << std::setprecision(2)
+                  << double(insp.total_bytes()) / double(1ull << 30) << " GiB"
+                  << " (weights=" << double(insp.weight_bytes) / double(1ull << 30)
+                  << ", kv=" << double(insp.kv_bytes) / double(1ull << 30)
+                  << ", ws=" << double(insp.workspace_bytes) / double(1ull << 30) << ")"
+                  << " + MTP~" << double(mtp_total_est) / double(1ull << 20) << " MiB"
+                  << " = " << double(combined) / double(1ull << 30) << " GiB"
+                  << " (limit " << double(budget_bytes) / double(1ull << 30) << " GiB)\n";
+        require(insp.keqv_global_kv, "31B inspection enabled keqv_global_kv");
+        require(combined <= budget_bytes, "31B + MTP fits within target GPU VRAM budget");
+    };
+
+    check_plan("1x128K FP16 (24 GiB RX 7900 XTX)", 1, 131072, g4::KvFormat::f16, k24GiBUsable);
+    check_plan("1x200K Q8_0 (24 GiB RX 7900 XTX)", 1, 200000, g4::KvFormat::q8_0, k24GiBUsable);
+    check_plan("4x200K Q4_0 (32 GiB R9700)",       4, 200000, g4::KvFormat::q4_0, k32GiBUsable);
+    std::cout << "[PASS] test_31b_admission_checks\n";
+}
+
+// ============================================================================
+// 3. Real 31B + MTP Integration Tests on GPU
+// ============================================================================
+
+std::vector<uint32_t> encode_u32(const g4::Tokenizer& tok, std::string_view text) {
+    const auto ids = tok.encode(text, /*add_bos=*/false);
+    std::vector<uint32_t> out;
+    out.reserve(ids.size());
+    for (g4::TokenId id : ids) {
+        require(id >= 0, "negative token id");
+        out.push_back(static_cast<uint32_t>(id));
+    }
+    return out;
+}
+
+void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& model_path,
+                                                 const std::filesystem::path& mtp_path,
+                                                 bool run_bench) {
+    g4::GgufReader model_r(model_path);
+    g4::GgufReader mtp_r(mtp_path);
+    g4::Tokenizer tok(model_r);
+
+    g4::ModelOptions opts{};
+    opts.sessions = 1;
+    opts.context = 4096;
+    opts.kv_format = g4::KvFormat::f16;
+    opts.keqv_global_kv = true;
+    opts.prefill_backend = g4::PrefillBackend::wmma;
+    opts.prefill_chunk = 512;
+    opts.decode_graph = true;
+    opts.fast_attention = true;
+    opts.sampling.greedy = true;
+
+    std::cout << "Loading Gemma 4 31B Dense QAT...\n";
+    g4::Model model(model_r, opts);
+    require(!model.has_mtp(), "MTP initially detached");
+
+    // 1. Short prompt (64-token greedy baseline vs MTP).
+    const std::string short_text =
+        "<bos><|turn>user\nExplain the mathematical reason why speculative decoding with "
+        "rejection sampling produces the exact target distribution.<turn|>\n<|turn>model\n";
+    const auto short_prompt = encode_u32(tok, short_text);
+    require(short_prompt.size() >= 16, "short prompt tokenized");
+
+    constexpr uint32_t kGenTokens = 64;
+    const auto base_short = model.generate(0, short_prompt, kGenTokens);
+    require(base_short.tokens.size() == kGenTokens || base_short.stopped_eos,
+            "baseline short generation succeeded");
+    const double base_tok_s = (base_short.decode_seconds > 0.0 && base_short.tokens.size() > 1)
+                                  ? double(base_short.tokens.size() - 1) / base_short.decode_seconds
+                                  : 0.0;
+
+    // If benchmarking, measure 5-trial B=1 baseline BEFORE attaching MTP (never hold two 31B models).
+    constexpr int kTrials = 5;
+    double baseline_median = base_tok_s;
+    if (run_bench) {
+        std::vector<double> speeds;
+        speeds.reserve(kTrials);
+        for (int t = 0; t < kTrials; ++t) {
+            const auto r = model.generate(0, short_prompt, kGenTokens);
+            require(r.tokens == base_short.tokens, "baseline trial parity");
+            speeds.push_back(double(r.tokens.size() - 1) / r.decode_seconds);
+        }
+        baseline_median = median_of(speeds);
+    }
+
+    // Also record baseline WITH penalties (32 tokens).
+    g4::SamplingOptions pen_sampling{};
+    pen_sampling.greedy = true;
+    pen_sampling.repeat_penalty = 1.12f;
+    pen_sampling.presence_penalty = 0.25f;
+    pen_sampling.frequency_penalty = 0.15f;
+    pen_sampling.repeat_last_n = 64;
+    model.set_sampling(pen_sampling);
+    const auto base_pen = model.generate(0, short_prompt, 32);
+
+    // Build >1024-token prompt to force SWA ring wrap-around + rollback across wrap boundary.
+    std::string long_text = "<bos><|turn>user\n";
+    for (int i = 0; i < 120; ++i) {
+        long_text += "Section " + std::to_string(i) +
+                     ": Sliding window attention wraps modulo ring capacity after 1024 tokens. ";
+    }
+    long_text += "\nSummarize the key invariant in one clear paragraph.<turn|>\n<|turn>model\n";
+    const auto long_prompt = encode_u32(tok, long_text);
+    require(long_prompt.size() > 1100 && long_prompt.size() < 3500,
+            "long prompt exceeds 1024-token SWA window");
+
+    g4::SamplingOptions pure_greedy{};
+    pure_greedy.greedy = true;
+    model.set_sampling(pure_greedy);
+    const auto base_long = model.generate(0, long_prompt, kGenTokens);
+    require(base_long.tokens.size() == kGenTokens || base_long.stopped_eos,
+            "baseline >1024 ring-wrap generation succeeded");
+
+    // Reject invalid MtpOptions before valid attach.
+    {
+        g4::MtpOptions bad{};
+        bad.draft_tokens = 0;
+        require_throws([&] { model.attach_mtp(mtp_r, bad); }, "draft_tokens == 0 rejected");
+        bad.draft_tokens = 9;
+        require_throws([&] { model.attach_mtp(mtp_r, bad); }, "draft_tokens == 9 rejected");
+        bad.draft_tokens = 6;
+        bad.min_prob = 1.5f;
+        require_throws([&] { model.attach_mtp(mtp_r, bad); }, "min_prob > 1 rejected");
+    }
+
+    // Attach MTP assistant (K=6, HIP Graph enabled).
+    g4::MtpOptions mtp_opts{};
+    mtp_opts.draft_tokens = 6;
+    mtp_opts.min_prob = 0.0f;
+    mtp_opts.use_graph = true;
+    model.attach_mtp(mtp_r, mtp_opts);
+    require(model.has_mtp(), "MTP attached");
+
+    // 1a. Short prompt 64-tok 100% greedy parity!
+    const auto mtp_short = model.generate(0, short_prompt, kGenTokens);
+    require(mtp_short.tokens == base_short.tokens,
+            "short prompt 64-tok MTP greedy MUST be 100% bit-identical to target-only");
+    require(mtp_short.stopped_eos == base_short.stopped_eos, "short prompt stopped_eos matches");
+    const auto st_short = model.mtp_stats();
+    require(st_short.attached && st_short.rounds > 0 && st_short.drafted_tokens > 0,
+            "MTP telemetry recorded");
+    const double mtp_tok_s = (mtp_short.decode_seconds > 0.0 && mtp_short.tokens.size() > 1)
+                                 ? double(mtp_short.tokens.size() - 1) / mtp_short.decode_seconds
+                                 : 0.0;
+    std::cout << "[PASS] real_short_prompt_64tok_greedy_parity (" << mtp_short.tokens.size()
+              << "/" << base_short.tokens.size() << " exact, base=" << std::fixed << std::setprecision(1)
+              << base_tok_s << " tok/s, mtp(K=6)=" << mtp_tok_s << " tok/s, alpha="
+              << std::setprecision(3) << st_short.acceptance_rate
+              << ", avg_tok/rnd=" << std::setprecision(2) << st_short.avg_tokens_per_round << ")\n";
+
+    // 1b. Greedy WITH repeat/presence/frequency penalties parity!
+    model.set_sampling(pen_sampling);
+    const auto mtp_pen = model.generate(0, short_prompt, 32);
+    require(mtp_pen.tokens == base_pen.tokens,
+            "greedy with repeat/presence/frequency penalties MUST be 100% bit-identical to target-only");
+    std::cout << "[PASS] real_greedy_penalties_parity (" << mtp_pen.tokens.size() << "/32 exact)\n";
+
+    // 2. >1024-token SWA ring-wrap rollback parity!
+    model.set_sampling(pure_greedy);
+    const auto mtp_long = model.generate(0, long_prompt, kGenTokens);
+    require(mtp_long.tokens == base_long.tokens,
+            ">1024-token SWA ring-wrap MTP greedy MUST be 100% bit-identical to target-only");
+    require(mtp_long.stopped_eos == base_long.stopped_eos, "ring-wrap stopped_eos matches");
+    std::cout << "[PASS] real_swa_ring_wrap_rollback_parity (prompt=" << long_prompt.size()
+              << " tok, " << mtp_long.tokens.size() << "/" << base_long.tokens.size() << " exact)\n";
+
+    // 3. Optional 5-trial decode tok/s & acceptance rate alpha sweep over K = 1, 3, 5, 6, 7.
+    if (run_bench) {
+        std::cout << "\n=== 5-Trial Decode Benchmark & K-Sweep (64 output tokens, greedy) ===\n";
+        std::cout << "| Config | Median Decode tok/s | Speedup | Alpha | Avg tok/round |\n";
+        std::cout << "|---|---:|---:|---:|---:|\n";
+        std::cout << "| Target B=1 (no MTP) | " << std::fixed << std::setprecision(2)
+                  << baseline_median << " | 1.00x | - | 1.00 |\n";
+
+        for (uint32_t K : {1u, 3u, 5u, 6u, 7u}) {
+            g4::MtpOptions ko{};
+            ko.draft_tokens = K;
+            ko.min_prob = 0.0f;
+            ko.use_graph = true;
+            model.attach_mtp(mtp_r, ko);
+            (void)model.generate(0, short_prompt, kGenTokens); // 1 warmup (captures HIP graph)
+
+            std::vector<double> speeds;
+            double last_alpha = 0.0;
+            double last_avg = 0.0;
+            for (int t = 0; t < kTrials; ++t) {
+                const auto before = model.mtp_stats();
+                const auto r = model.generate(0, short_prompt, kGenTokens);
+                const auto after = model.mtp_stats();
+                require(r.tokens == base_short.tokens, "K-sweep 100% greedy parity");
+                speeds.push_back(double(r.tokens.size() - 1) / r.decode_seconds);
+                const uint64_t d_draft = after.drafted_tokens - before.drafted_tokens;
+                const uint64_t d_acc = after.accepted_tokens - before.accepted_tokens;
+                const uint64_t d_rnd = after.rounds - before.rounds;
+                const uint64_t d_emit = after.emitted_tokens - before.emitted_tokens;
+                last_alpha = d_draft ? double(d_acc) / double(d_draft) : 0.0;
+                last_avg = d_rnd ? double(d_emit) / double(d_rnd) : 0.0;
+            }
+            const double med = median_of(speeds);
+            std::cout << "| MTP K=" << K << " (HIP Graph) | " << std::fixed << std::setprecision(2)
+                      << med << " | " << std::setprecision(2) << (med / baseline_median) << "x | "
+                      << std::setprecision(3) << last_alpha << " | "
+                      << std::setprecision(2) << last_avg << " |\n";
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        // Always run CPU synthetic unit tests (greedy parity, incremental penalties, stochastic rejection).
+        test_draft_greedy_min_prob();
+        test_greedy_exact_parity_no_penalties();
+        test_greedy_incremental_penalties_parity();
+        test_stochastic_rejection_sampling_unbiased();
+
+        std::filesystem::path model_path;
+        std::filesystem::path mtp_path;
+        bool run_bench = false;
+
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--bench") {
+                run_bench = true;
+            } else if (model_path.empty()) {
+                model_path = arg;
+            } else if (mtp_path.empty()) {
+                mtp_path = arg;
+            }
+        }
+
+        // Support single-arg MTP GGUF validation + GPU load mode (`gemma4_31b_mtp_test <mtp.gguf>`).
+        if (!model_path.empty() && mtp_path.empty()) {
+            g4::GgufReader probe(model_path);
+            if (g4::is_gemma4_31b_mtp(probe)) {
+                test_mtp_gguf_validation(model_path);
+                test_mtp_gpu_load_and_mock_host(model_path);
+                std::cout << "ALL MTP UNIT + GGUF + GPU LOAD TESTS PASSED\n";
+                return 0;
+            }
+        }
+
+        if (!model_path.empty() && !mtp_path.empty()) {
+            test_mtp_gguf_validation(mtp_path);
+            test_31b_admission_checks(model_path, mtp_path);
+            test_real_short_prompt_and_ring_wrap_parity(model_path, mtp_path, run_bench);
+            std::cout << "ALL MTP UNIT + REAL 31B INTEGRATION TESTS PASSED\n";
+        } else {
+            std::cout << "ALL MTP SYNTHETIC UNIT TESTS PASSED "
+                      << "(pass <31b.gguf> <mtp.gguf> [--bench] for live GPU integration tests)\n";
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: " << e.what() << "\n";
+        return 1;
+    }
+}

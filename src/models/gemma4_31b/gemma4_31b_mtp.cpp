@@ -1,0 +1,1763 @@
+#include "g4/models/gemma4_31b_mtp.hpp"
+#include "g4/models/gemma4_31b_kernels.hpp"
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace g4 {
+namespace {
+
+constexpr uint32_t kGgmlTypeF32 = 0;
+constexpr uint32_t kGgmlTypeQ4_0 = 2;
+constexpr uint32_t kMaxPenaltyTokens = 512;
+constexpr size_t kRecentHistoryCap = 2048;
+constexpr size_t kDeviceAlign = 256;
+constexpr int kMtpLocalAttnSplits = 16;
+constexpr int kMtpGlobalAttnSplits = 32;
+
+inline size_t align_up(size_t n, size_t a = kDeviceAlign) noexcept {
+    return (n + a - 1) & ~(a - 1);
+}
+
+inline void hip_check(hipError_t err, const char* what) {
+    if (err != hipSuccess) {
+        throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(err));
+    }
+}
+
+struct DeviceSlab {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+
+    DeviceSlab() = default;
+    explicit DeviceSlab(size_t n) : bytes(n) {
+        if (n > 0) {
+            hip_check(hipMalloc(&ptr, n), "hipMalloc(mtp)");
+        }
+    }
+    ~DeviceSlab() {
+        if (ptr) {
+            (void)hipFree(ptr);
+        }
+    }
+    DeviceSlab(const DeviceSlab&) = delete;
+    DeviceSlab& operator=(const DeviceSlab&) = delete;
+    DeviceSlab(DeviceSlab&& o) noexcept : ptr(o.ptr), bytes(o.bytes) {
+        o.ptr = nullptr;
+        o.bytes = 0;
+    }
+    DeviceSlab& operator=(DeviceSlab&& o) noexcept {
+        if (this != &o) {
+            if (ptr) (void)hipFree(ptr);
+            ptr = o.ptr;
+            bytes = o.bytes;
+            o.ptr = nullptr;
+            o.bytes = 0;
+        }
+        return *this;
+    }
+};
+
+struct PinnedSlab {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+
+    PinnedSlab() = default;
+    explicit PinnedSlab(size_t n) : bytes(n) {
+        if (n > 0) {
+            hip_check(hipHostMalloc(&ptr, n), "hipHostMalloc(mtp)");
+        }
+    }
+    ~PinnedSlab() {
+        if (ptr) {
+            (void)hipHostFree(ptr);
+        }
+    }
+    PinnedSlab(const PinnedSlab&) = delete;
+    PinnedSlab& operator=(const PinnedSlab&) = delete;
+    PinnedSlab(PinnedSlab&& o) noexcept : ptr(o.ptr), bytes(o.bytes) {
+        o.ptr = nullptr;
+        o.bytes = 0;
+    }
+    PinnedSlab& operator=(PinnedSlab&& o) noexcept {
+        if (this != &o) {
+            if (ptr) (void)hipHostFree(ptr);
+            ptr = o.ptr;
+            bytes = o.bytes;
+            o.ptr = nullptr;
+            o.bytes = 0;
+        }
+        return *this;
+    }
+};
+
+struct ExpectedTensor {
+    std::string name;
+    uint32_t dtype;
+    std::vector<uint64_t> dims;
+};
+
+std::vector<ExpectedTensor> expected_mtp_tensors() {
+    std::vector<ExpectedTensor> out;
+    out.reserve(49);
+    out.push_back({"token_embd.weight", kGgmlTypeQ4_0, {kMtp31B_Hidden, kMtp31B_Vocab}});
+    out.push_back({"output_norm.weight", kGgmlTypeF32, {kMtp31B_Hidden}});
+    out.push_back({"rope_freqs.weight", kGgmlTypeF32, {kMtp31B_GlobalHeadDim / 2}});
+    out.push_back({"nextn.pre_projection.weight", kGgmlTypeQ4_0, {kMtp31B_PreProjIn, kMtp31B_Hidden}});
+    out.push_back({"nextn.post_projection.weight", kGgmlTypeQ4_0, {kMtp31B_Hidden, kMtp31B_BackboneHidden}});
+    for (uint32_t il = 0; il < kMtp31B_Layers; ++il) {
+        const bool full = (il == kMtp31B_Layers - 1);
+        const uint64_t head_dim = full ? kMtp31B_GlobalHeadDim : kMtp31B_LocalHeadDim;
+        const uint64_t q_dim = uint64_t(kMtp31B_QueryHeads) * head_dim;
+        const std::string p = "blk." + std::to_string(il) + ".";
+        out.push_back({p + "attn_norm.weight", kGgmlTypeF32, {kMtp31B_Hidden}});
+        out.push_back({p + "attn_q.weight", kGgmlTypeQ4_0, {kMtp31B_Hidden, q_dim}});
+        out.push_back({p + "attn_q_norm.weight", kGgmlTypeF32, {head_dim}});
+        out.push_back({p + "attn_output.weight", kGgmlTypeQ4_0, {q_dim, kMtp31B_Hidden}});
+        out.push_back({p + "post_attention_norm.weight", kGgmlTypeF32, {kMtp31B_Hidden}});
+        out.push_back({p + "ffn_norm.weight", kGgmlTypeF32, {kMtp31B_Hidden}});
+        out.push_back({p + "ffn_gate.weight", kGgmlTypeQ4_0, {kMtp31B_Hidden, kMtp31B_Ffn}});
+        out.push_back({p + "ffn_up.weight", kGgmlTypeQ4_0, {kMtp31B_Hidden, kMtp31B_Ffn}});
+        out.push_back({p + "ffn_down.weight", kGgmlTypeQ4_0, {kMtp31B_Ffn, kMtp31B_Hidden}});
+        out.push_back({p + "post_ffw_norm.weight", kGgmlTypeF32, {kMtp31B_Hidden}});
+        out.push_back({p + "layer_output_scale.weight", kGgmlTypeF32, {1}});
+    }
+    return out;
+}
+
+uint64_t extract_uint_scalar(const MetadataScalar& s, std::string_view key) {
+    uint64_t val = 0;
+    bool ok = false;
+    std::visit(
+        [&](const auto& v) {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t> ||
+                          std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>) {
+                val = static_cast<uint64_t>(v);
+                ok = true;
+            } else if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t> ||
+                                 std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
+                if (v >= 0) {
+                    val = static_cast<uint64_t>(v);
+                    ok = true;
+                }
+            }
+        },
+        s);
+    if (!ok) {
+        throw std::invalid_argument("MTP GGUF array element is not a non-negative integer for key: " +
+                                    std::string(key));
+    }
+    return val;
+}
+
+bool extract_bool_scalar(const MetadataScalar& s, std::string_view key) {
+    if (const auto* b = std::get_if<bool>(&s)) {
+        return *b;
+    }
+    throw std::invalid_argument("MTP GGUF array element is not a boolean for key: " + std::string(key));
+}
+
+void require_uint_key(const GgufReader& r, std::string_view key, uint64_t expected) {
+    const auto v = r.get_uint(key);
+    if (!v || *v != expected) {
+        throw std::invalid_argument("MTP GGUF key mismatch for " + std::string(key) +
+                                    " (expected " + std::to_string(expected) + ")");
+    }
+}
+
+void require_float_key(const GgufReader& r, std::string_view key, double expected, double tol) {
+    const auto v = r.get_float(key);
+    if (!v || !std::isfinite(*v) || std::abs(*v - expected) > tol) {
+        throw std::invalid_argument("MTP GGUF float key mismatch for " + std::string(key));
+    }
+}
+
+inline bool better_cand(float va, uint32_t ida, float vb, uint32_t idb) noexcept {
+    return (va > vb) || (va == vb && ida < idb);
+}
+
+inline float apply_softcap(float v, float cap) noexcept {
+    return (cap > 0.0f) ? (cap * std::tanh(v / cap)) : v;
+}
+
+struct TopEntry {
+    float value;
+    uint32_t id;
+};
+
+// Min-heap comparator for maintaining the k_limit BEST entries (worst sits at top).
+struct WorseEntryFirst {
+    bool operator()(const TopEntry& a, const TopEntry& b) const noexcept {
+        // Returns true if `a` is strictly BETTER than `b` so the WORST entry stays at heap front.
+        return better_cand(a.value, a.id, b.value, b.id);
+    }
+};
+
+inline float safe_raw_lower_bound(float cap_val, float softcap) noexcept {
+    if (softcap <= 0.0f) {
+        return cap_val;
+    }
+    if (cap_val > softcap) {
+        return std::numeric_limits<float>::infinity();
+    }
+    // For saturated values near +softcap, force exact tanhf evaluation for all raw >= 200.0f
+    // so earliest-ID tie-breaking is bit-exact with GPU kernels.
+    if (cap_val >= softcap - 1e-4f) {
+        return 200.0f;
+    }
+    if (cap_val <= -softcap + 1e-4f) {
+        return -std::numeric_limits<float>::infinity();
+    }
+    const double ratio = std::clamp(double(cap_val) / double(softcap), -0.9999999, 0.9999999);
+    const double inv = double(softcap) * std::atanh(ratio);
+    return static_cast<float>(inv - 1e-2);
+}
+
+void validate_mtp_options(const MtpOptions& opts) {
+    if (opts.draft_tokens == 0 || opts.draft_tokens > kMtp31B_MaxDraftK) {
+        throw std::invalid_argument("MtpOptions::draft_tokens must be in 1..8");
+    }
+    if (!std::isfinite(opts.min_prob) || opts.min_prob < 0.0f || opts.min_prob > 1.0f) {
+        throw std::invalid_argument("MtpOptions::min_prob must be finite in [0, 1]");
+    }
+}
+
+void validate_sampling_options(const SamplingOptions& s) {
+    if (!std::isfinite(s.repeat_penalty) || s.repeat_penalty <= 0.0f) {
+        throw std::invalid_argument("repeat_penalty must be finite and > 0");
+    }
+    if (!std::isfinite(s.presence_penalty) || s.presence_penalty < -2.0f || s.presence_penalty > 2.0f) {
+        throw std::invalid_argument("presence_penalty must be in [-2, 2]");
+    }
+    if (!std::isfinite(s.frequency_penalty) || s.frequency_penalty < -2.0f || s.frequency_penalty > 2.0f) {
+        throw std::invalid_argument("frequency_penalty must be in [-2, 2]");
+    }
+    if (!s.is_greedy()) {
+        if (!std::isfinite(s.temperature) || s.temperature <= 0.0f) {
+            throw std::invalid_argument("temperature must be finite and > 0");
+        }
+        if (s.top_k < 1) {
+            throw std::invalid_argument("top_k must be >= 1");
+        }
+        if (!std::isfinite(s.top_p) || s.top_p <= 0.0f || s.top_p > 1.0f) {
+            throw std::invalid_argument("top_p must be finite in (0, 1]");
+        }
+        if (!std::isfinite(s.min_p) || s.min_p < 0.0f || s.min_p > 1.0f) {
+            throw std::invalid_argument("min_p must be finite in [0, 1]");
+        }
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// GGUF Detection & Validation
+// ============================================================================
+
+bool is_gemma4_31b_mtp(const GgufReader& r) {
+    if (r.get_string("general.architecture") != "gemma4-assistant") return false;
+    const auto blocks = r.get_uint("gemma4-assistant.block_count");
+    const auto h_mtp = r.get_uint("gemma4-assistant.embedding_length");
+    const auto h_out = r.get_uint("gemma4-assistant.embedding_length_out");
+    return blocks && *blocks == kMtp31B_Layers &&
+           h_mtp && *h_mtp == kMtp31B_Hidden &&
+           h_out && *h_out == kMtp31B_BackboneHidden;
+}
+
+MtpInspection31B inspect_gemma4_31b_mtp(const GgufReader& r) {
+    const auto arch = r.get_string("general.architecture");
+    if (!arch || *arch != "gemma4-assistant") {
+        throw std::invalid_argument("MTP GGUF general.architecture must be \"gemma4-assistant\"");
+    }
+
+    require_uint_key(r, "gemma4-assistant.block_count", kMtp31B_Layers);
+    if (const auto nextn = r.get_uint("gemma4-assistant.nextn_predict_layers")) {
+        if (*nextn != kMtp31B_Layers) {
+            throw std::invalid_argument("MTP GGUF nextn_predict_layers must be 4");
+        }
+    }
+    require_uint_key(r, "gemma4-assistant.embedding_length", kMtp31B_Hidden);
+    require_uint_key(r, "gemma4-assistant.embedding_length_out", kMtp31B_BackboneHidden);
+    require_uint_key(r, "gemma4-assistant.feed_forward_length", kMtp31B_Ffn);
+    require_uint_key(r, "gemma4-assistant.attention.head_count", kMtp31B_QueryHeads);
+    require_uint_key(r, "gemma4-assistant.attention.sliding_window", kMtp31B_Window);
+    if (const auto shared = r.get_uint("gemma4-assistant.attention.shared_kv_layers")) {
+        if (*shared != kMtp31B_Layers) {
+            throw std::invalid_argument("MTP GGUF shared_kv_layers must be 4");
+        }
+    }
+    require_uint_key(r, "gemma4-assistant.attention.key_length", kMtp31B_GlobalHeadDim);
+    require_uint_key(r, "gemma4-assistant.attention.value_length", kMtp31B_GlobalHeadDim);
+    require_uint_key(r, "gemma4-assistant.attention.key_length_swa", kMtp31B_LocalHeadDim);
+    require_uint_key(r, "gemma4-assistant.attention.value_length_swa", kMtp31B_LocalHeadDim);
+    require_float_key(r, "gemma4-assistant.rope.freq_base", 1000000.0, 1.0);
+    require_float_key(r, "gemma4-assistant.rope.freq_base_swa", 10000.0, 1e-2);
+    require_float_key(r, "gemma4-assistant.attention.layer_norm_rms_epsilon", 1e-6, 1e-9);
+
+    if (const auto cap = r.get_float("gemma4-assistant.final_logit_softcapping")) {
+        if (*cap != 0.0) {
+            throw std::invalid_argument("Gemma 4 31B MTP must not have final_logit_softcapping");
+        }
+    }
+
+    // Validate head_count_kv == [16, 16, 16, 4] and sliding_window_pattern == [true, true, true, false].
+    const auto& meta = r.metadata();
+    {
+        const auto it = meta.find("gemma4-assistant.attention.head_count_kv");
+        if (it == meta.end()) {
+            throw std::invalid_argument("MTP GGUF missing gemma4-assistant.attention.head_count_kv");
+        }
+        const auto* arr = std::get_if<MetadataArray>(&it->second.value);
+        if (!arr || arr->values.size() != kMtp31B_Layers) {
+            throw std::invalid_argument("MTP GGUF head_count_kv must be a 4-element array");
+        }
+        const std::array<uint64_t, 4> expected_kvh{16, 16, 16, 4};
+        for (size_t i = 0; i < kMtp31B_Layers; ++i) {
+            if (extract_uint_scalar(arr->values[i], "head_count_kv") != expected_kvh[i]) {
+                throw std::invalid_argument("MTP GGUF head_count_kv mismatch at layer " + std::to_string(i));
+            }
+        }
+    }
+    {
+        const auto it = meta.find("gemma4-assistant.attention.sliding_window_pattern");
+        if (it == meta.end()) {
+            throw std::invalid_argument("MTP GGUF missing gemma4-assistant.attention.sliding_window_pattern");
+        }
+        const auto* arr = std::get_if<MetadataArray>(&it->second.value);
+        if (!arr || arr->values.size() != kMtp31B_Layers) {
+            throw std::invalid_argument("MTP GGUF sliding_window_pattern must be a 4-element array");
+        }
+        const std::array<bool, 4> expected_swa{true, true, true, false};
+        for (size_t i = 0; i < kMtp31B_Layers; ++i) {
+            if (extract_bool_scalar(arr->values[i], "sliding_window_pattern") != expected_swa[i]) {
+                throw std::invalid_argument("MTP GGUF sliding_window_pattern mismatch at layer " +
+                                            std::to_string(i));
+            }
+        }
+    }
+
+    // Reject unsupported masked embedding compression tensors.
+    if (r.find_tensor("masked_embedding.centroids.weight") ||
+        r.find_tensor("masked_embedding.token_ordering")) {
+        throw std::invalid_argument("MTP GGUF masked_embedding tensors are not supported");
+    }
+
+    const auto expected = expected_mtp_tensors();
+    if (r.tensors().size() != expected.size()) {
+        throw std::invalid_argument("MTP GGUF tensor count mismatch: expected " +
+                                    std::to_string(expected.size()) + ", got " +
+                                    std::to_string(r.tensors().size()));
+    }
+
+    uint64_t total_weight_bytes = 0;
+    for (const auto& exp : expected) {
+        const TensorInfo* info = r.find_tensor(exp.name);
+        if (!info) {
+            throw std::invalid_argument("MTP GGUF missing required tensor: " + exp.name);
+        }
+        if (info->dtype != exp.dtype) {
+            throw std::invalid_argument("MTP GGUF dtype mismatch for tensor: " + exp.name);
+        }
+        if (info->dimensions != exp.dims) {
+            throw std::invalid_argument("MTP GGUF shape mismatch for tensor: " + exp.name);
+        }
+        const auto data = r.tensor_data(exp.name);
+        if (data.size() != info->byte_size) {
+            throw std::runtime_error("MTP GGUF byte size mismatch for tensor: " + exp.name);
+        }
+        if (exp.dtype == kGgmlTypeF32) {
+            const bool require_positive = (exp.name == "rope_freqs.weight");
+            const size_t n = data.size() / sizeof(float);
+            for (size_t i = 0; i < n; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, data.data() + i * sizeof(float), sizeof(float));
+                if (!std::isfinite(v) || (require_positive && !(v > 0.0f))) {
+                    throw std::runtime_error("MTP GGUF invalid F32 tensor value in: " + exp.name);
+                }
+            }
+        }
+        total_weight_bytes += info->byte_size;
+    }
+
+    MtpInspection31B insp{};
+    insp.block_count = kMtp31B_Layers;
+    insp.hidden_dim = kMtp31B_Hidden;
+    insp.backbone_hidden_dim = kMtp31B_BackboneHidden;
+    insp.ffn_dim = kMtp31B_Ffn;
+    insp.query_heads = kMtp31B_QueryHeads;
+    insp.vocab_size = kMtp31B_Vocab;
+    insp.tensor_count = static_cast<uint32_t>(expected.size());
+    insp.weight_bytes = total_weight_bytes;
+    insp.kv_bytes = 0;
+    return insp;
+}
+
+// ============================================================================
+// Pure Lossless Speculative Sampling & Verification Primitives
+// ============================================================================
+
+float SparseDist31B::prob(uint32_t token_id) const noexcept {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (entries[i].id == token_id) {
+            return entries[i].prob;
+        }
+    }
+    return 0.0f;
+}
+
+float mtp_next_uniform(uint64_t& rng_state) noexcept {
+    rng_state += 0x9e3779b97f4a7c15ull;
+    uint64_t z = rng_state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z = z ^ (z >> 31);
+    return static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
+}
+
+DraftGreedyPick31B mtp_pick_draft_greedy(std::span<const float> raw_logits,
+                                         bool compute_max_prob) {
+    if (raw_logits.empty()) {
+        throw std::invalid_argument("empty logits span");
+    }
+    const size_t vocab = raw_logits.size();
+    float best_v = -std::numeric_limits<float>::infinity();
+    uint32_t best_id = 0;
+    bool have_any = false;
+    for (size_t i = 0; i < vocab; ++i) {
+        const float v = raw_logits[i];
+        if (!std::isfinite(v)) {
+            throw std::runtime_error("nonfinite MTP draft logits");
+        }
+        if (!have_any || better_cand(v, static_cast<uint32_t>(i), best_v, best_id)) {
+            best_v = v;
+            best_id = static_cast<uint32_t>(i);
+            have_any = true;
+        }
+    }
+    DraftGreedyPick31B out{best_id, 1.0f};
+    if (compute_max_prob) {
+        // Any logit below (best_v - 18.0f) contributes < 1.53e-8 to softmax denominator.
+        const float thresh = best_v - 18.0f;
+        double sum_exp = 0.0;
+        for (size_t i = 0; i < vocab; ++i) {
+            const float v = raw_logits[i];
+            if (v > thresh) {
+                sum_exp += std::exp(double(v) - double(best_v));
+            }
+        }
+        out.max_prob = (sum_exp > 0.0 && std::isfinite(sum_exp))
+                           ? static_cast<float>(1.0 / sum_exp)
+                           : 0.0f;
+    }
+    return out;
+}
+
+SparseDist31B mtp_build_distribution(std::span<const float> raw_logits,
+                                     const SamplingOptions& sampling,
+                                     std::span<const uint32_t> recent_tokens,
+                                     float softcap) {
+    validate_sampling_options(sampling);
+    if (raw_logits.empty()) {
+        throw std::invalid_argument("empty logits span");
+    }
+    const size_t vocab = raw_logits.size();
+    const bool greedy = sampling.is_greedy();
+    const uint32_t k_limit = greedy ? 1u : static_cast<uint32_t>(std::min(std::max(sampling.top_k, 1), 128));
+
+    // Build unique penalized token map (up to 512 unique tokens in recent window, matching model.cpp).
+    const bool has_pen = sampling.has_penalties() && !recent_tokens.empty();
+    std::unordered_map<uint32_t, uint32_t> pen_counts;
+    if (has_pen) {
+        const size_t win = (sampling.repeat_last_n > 0)
+                               ? std::min<size_t>(recent_tokens.size(), sampling.repeat_last_n)
+                               : recent_tokens.size();
+        const size_t start = recent_tokens.size() - win;
+        pen_counts.reserve(std::min<size_t>(win, kMaxPenaltyTokens));
+        // Scan newest-to-oldest when capping at kMaxPenaltyTokens so the most recent unique tokens win.
+        for (size_t idx = recent_tokens.size(); idx > start; --idx) {
+            const uint32_t tid = recent_tokens[idx - 1];
+            if (tid >= vocab) continue;
+            auto it = pen_counts.find(tid);
+            if (it != pen_counts.end()) {
+                ++it->second;
+            } else if (pen_counts.size() < kMaxPenaltyTokens) {
+                pen_counts.emplace(tid, 1u);
+            }
+        }
+    }
+
+    // Maintain min-heap of the k_limit best post-softcap candidates.
+    std::array<TopEntry, SparseDist31B::kMaxEntries> heap{};
+    uint32_t heap_sz = 0;
+    WorseEntryFirst cmp{};
+
+    auto push_cand = [&](float val, uint32_t id) {
+        if (heap_sz < k_limit) {
+            heap[heap_sz++] = TopEntry{val, id};
+            std::push_heap(heap.begin(), heap.begin() + heap_sz, cmp);
+        } else if (better_cand(val, id, heap[0].value, heap[0].id)) {
+            std::pop_heap(heap.begin(), heap.begin() + heap_sz, cmp);
+            heap[heap_sz - 1] = TopEntry{val, id};
+            std::push_heap(heap.begin(), heap.begin() + heap_sz, cmp);
+        }
+    };
+
+    float raw_cutoff = -std::numeric_limits<float>::infinity();
+    const bool have_pen_entries = !pen_counts.empty();
+
+    // First insert all penalized tokens with exact softcap + penalties so the heap starts strong.
+    if (have_pen_entries) {
+        const float rp = sampling.repeat_penalty;
+        const float pp = sampling.presence_penalty;
+        const float fp = sampling.frequency_penalty;
+        for (const auto& [tid, cnt] : pen_counts) {
+            const float raw = raw_logits[tid];
+            if (!std::isfinite(raw)) {
+                throw std::runtime_error("nonfinite target logits");
+            }
+            float v = apply_softcap(raw, softcap);
+            if (rp != 1.0f && rp > 0.0f) {
+                v = (v > 0.0f) ? (v / rp) : (v * rp);
+            }
+            v -= pp + fp * static_cast<float>(cnt);
+            push_cand(v, tid);
+        }
+        if (heap_sz == k_limit) {
+            raw_cutoff = safe_raw_lower_bound(heap[0].value, softcap);
+        }
+    }
+
+    // Single linear pass over all vocab logits: validates finiteness of EVERY entry,
+    // skips penalized IDs (already inserted), and computes exact softcap only for entries
+    // that can beat the k_limit-th candidate.
+    for (size_t i = 0; i < vocab; ++i) {
+        const float raw = raw_logits[i];
+        if (!std::isfinite(raw)) {
+            throw std::runtime_error("nonfinite target logits");
+        }
+        if (heap_sz == k_limit && raw < raw_cutoff) {
+            continue;
+        }
+        const uint32_t id = static_cast<uint32_t>(i);
+        if (have_pen_entries && pen_counts.find(id) != pen_counts.end()) {
+            continue;
+        }
+        const float v = apply_softcap(raw, softcap);
+        if (heap_sz < k_limit || better_cand(v, id, heap[0].value, heap[0].id)) {
+            push_cand(v, id);
+            if (heap_sz == k_limit) {
+                raw_cutoff = safe_raw_lower_bound(heap[0].value, softcap);
+            }
+        }
+    }
+
+    if (heap_sz == 0) {
+        throw std::runtime_error("no valid candidates in logits");
+    }
+
+    // Sort candidates descending by (value desc, id asc), matching fast_misc.hip s_top[0..n_found-1].
+    std::sort(heap.begin(), heap.begin() + heap_sz,
+              [](const TopEntry& a, const TopEntry& b) {
+                  return better_cand(a.value, a.id, b.value, b.id);
+              });
+
+    SparseDist31B dist{};
+    if (greedy || heap_sz == 1) {
+        dist.count = 1;
+        dist.max_prob = 1.0f;
+        dist.entries[0] = {heap[0].id, 1.0f};
+        return dist;
+    }
+
+    const float max_v = heap[0].value;
+    const float inv_t = 1.0f / sampling.temperature;
+    std::array<float, SparseDist31B::kMaxEntries> weights{};
+    uint32_t m = 0;
+    float sum_w = 0.0f;
+    for (uint32_t k = 0; k < heap_sz; ++k) {
+        const float wk = std::exp((heap[k].value - max_v) * inv_t);
+        if (k > 0 && sampling.min_p > 0.0f && wk < sampling.min_p) {
+            break;
+        }
+        weights[m++] = wk;
+        sum_w += wk;
+    }
+    if (m <= 1 || !(sum_w > 0.0f) || !std::isfinite(sum_w)) {
+        dist.count = 1;
+        dist.max_prob = 1.0f;
+        dist.entries[0] = {heap[0].id, 1.0f};
+        return dist;
+    }
+
+    uint32_t m_p = m;
+    float sum_p = sum_w;
+    if (sampling.top_p > 0.0f && sampling.top_p < 1.0f) {
+        float keep_sum = 0.0f;
+        m_p = 0;
+        for (uint32_t k = 0; k < m; ++k) {
+            keep_sum += weights[k];
+            const float cum = keep_sum / sum_w;
+            m_p = k + 1;
+            if (cum >= sampling.top_p) {
+                break;
+            }
+        }
+        sum_p = keep_sum;
+    }
+
+    const float inv_sum_p = 1.0f / sum_p;
+    dist.count = m_p;
+    for (uint32_t k = 0; k < m_p; ++k) {
+        dist.entries[k] = {heap[k].id, weights[k] * inv_sum_p};
+    }
+    dist.max_prob = dist.entries[0].prob;
+    return dist;
+}
+
+uint32_t mtp_sample_sparse(const SparseDist31B& dist, float u) noexcept {
+    if (dist.count == 0) return 0;
+    if (dist.count == 1) return dist.entries[0].id;
+    double cdf = 0.0;
+    for (uint32_t k = 0; k < dist.count; ++k) {
+        cdf += static_cast<double>(dist.entries[k].prob);
+        if (static_cast<double>(u) < cdf) {
+            return dist.entries[k].id;
+        }
+    }
+    return dist.entries[dist.count - 1].id;
+}
+
+uint32_t mtp_sample_residual(const SparseDist31B& target_p,
+                             const SparseDist31B& draft_q,
+                             float u) noexcept {
+    if (target_p.count == 0) return 0;
+    std::array<double, SparseDist31B::kMaxEntries> res{};
+    double sum_res = 0.0;
+    for (uint32_t k = 0; k < target_p.count; ++k) {
+        const double p_val = static_cast<double>(target_p.entries[k].prob);
+        const double q_val = static_cast<double>(draft_q.prob(target_p.entries[k].id));
+        const double r = std::max(0.0, p_val - q_val);
+        res[k] = r;
+        sum_res += r;
+    }
+    if (!(sum_res > 0.0) || !std::isfinite(sum_res)) {
+        return mtp_sample_sparse(target_p, u);
+    }
+    const double target_mass = static_cast<double>(u) * sum_res;
+    double acc = 0.0;
+    uint32_t last_nonzero = 0;
+    for (uint32_t k = 0; k < target_p.count; ++k) {
+        if (res[k] > 0.0) {
+            last_nonzero = k;
+            acc += res[k];
+            if (target_mass < acc) {
+                return target_p.entries[k].id;
+            }
+        }
+    }
+    return target_p.entries[last_nonzero].id;
+}
+
+VerifyDecision31B mtp_verify_logits_cpu(std::span<const float> target_raw_logits,
+                                        uint32_t vocab,
+                                        std::span<const uint32_t> verify_tokens,
+                                        std::span<const SparseDist31B> draft_dists,
+                                        const SamplingOptions& sampling,
+                                        std::span<const uint32_t> initial_recent_tokens,
+                                        const std::function<bool(uint32_t)>& is_stop,
+                                        uint64_t& rng_state,
+                                        float target_softcap) {
+    validate_sampling_options(sampling);
+    if (vocab == 0 || verify_tokens.empty()) {
+        throw std::invalid_argument("invalid vocab or empty verify_tokens");
+    }
+    const size_t batch = verify_tokens.size();
+    const size_t k_draft = batch - 1;
+    if (target_raw_logits.size() != batch * size_t(vocab)) {
+        throw std::invalid_argument("target_raw_logits size does not match batch * vocab");
+    }
+    const bool greedy = sampling.is_greedy();
+    if (!greedy && draft_dists.size() != k_draft) {
+        throw std::invalid_argument("stochastic verification requires draft_dists.size() == K");
+    }
+
+    // Build incremental rolling recent-token window (matching Model::record_recent_tokens).
+    std::vector<uint32_t> recent;
+    if (sampling.has_penalties()) {
+        const size_t keep = std::min(initial_recent_tokens.size(), kRecentHistoryCap);
+        recent.reserve(keep + batch);
+        recent.insert(recent.end(),
+                      initial_recent_tokens.end() - static_cast<std::ptrdiff_t>(keep),
+                      initial_recent_tokens.end());
+    }
+
+    auto advance_recent = [&](uint32_t consumed_tok) {
+        if (!sampling.has_penalties()) return;
+        recent.push_back(consumed_tok);
+        if (recent.size() > kRecentHistoryCap) {
+            recent.erase(recent.begin(),
+                         recent.begin() + static_cast<std::ptrdiff_t>(recent.size() - kRecentHistoryCap));
+        }
+    };
+
+    VerifyDecision31B decision{};
+    decision.emitted.reserve(batch);
+
+    for (size_t i = 0; i < k_draft; ++i) {
+        advance_recent(verify_tokens[i]);
+        const auto row_logits = target_raw_logits.subspan(i * size_t(vocab), vocab);
+        const uint32_t d_i = verify_tokens[i + 1];
+
+        if (greedy) {
+            const SparseDist31B p_i = mtp_build_distribution(row_logits, sampling, recent, target_softcap);
+            const uint32_t t_i = p_i.entries[0].id;
+            if (t_i == d_i) {
+                decision.emitted.push_back(d_i);
+                decision.accepted_drafts = static_cast<uint32_t>(i + 1);
+                if (is_stop && is_stop(d_i)) {
+                    decision.h_row_index = static_cast<uint32_t>(i);
+                    decision.stopped_eos = true;
+                    return decision;
+                }
+            } else {
+                decision.emitted.push_back(t_i);
+                decision.h_row_index = static_cast<uint32_t>(i);
+                decision.stopped_eos = (is_stop && is_stop(t_i));
+                return decision;
+            }
+        } else {
+            const SparseDist31B p_i = mtp_build_distribution(row_logits, sampling, recent, target_softcap);
+            const float p_d = p_i.prob(d_i);
+            const float q_d = draft_dists[i].prob(d_i);
+            const float u_accept = mtp_next_uniform(rng_state);
+            const bool accepted =
+                (q_d > 0.0f) && (static_cast<double>(u_accept) * static_cast<double>(q_d) <=
+                                 static_cast<double>(p_d));
+            if (accepted) {
+                decision.emitted.push_back(d_i);
+                decision.accepted_drafts = static_cast<uint32_t>(i + 1);
+                if (is_stop && is_stop(d_i)) {
+                    decision.h_row_index = static_cast<uint32_t>(i);
+                    decision.stopped_eos = true;
+                    return decision;
+                }
+            } else {
+                const float u_res = mtp_next_uniform(rng_state);
+                const uint32_t t_i = mtp_sample_residual(p_i, draft_dists[i], u_res);
+                decision.emitted.push_back(t_i);
+                decision.h_row_index = static_cast<uint32_t>(i);
+                decision.stopped_eos = (is_stop && is_stop(t_i));
+                return decision;
+            }
+        }
+    }
+
+    // All K drafted tokens accepted (or K == 0): emit bonus token from row k_draft.
+    advance_recent(verify_tokens[k_draft]);
+    const auto bonus_logits = target_raw_logits.subspan(k_draft * size_t(vocab), vocab);
+    const SparseDist31B p_bonus = mtp_build_distribution(bonus_logits, sampling, recent, target_softcap);
+    const uint32_t t_bonus = greedy
+                                 ? p_bonus.entries[0].id
+                                 : mtp_sample_sparse(p_bonus, mtp_next_uniform(rng_state));
+    decision.emitted.push_back(t_bonus);
+    decision.h_row_index = static_cast<uint32_t>(k_draft);
+    decision.stopped_eos = (is_stop && is_stop(t_bonus));
+    return decision;
+}
+
+// ============================================================================
+// MtpAssistant31B Implementation
+// ============================================================================
+
+struct MtpAssistant31B::Impl {
+    struct BlockWeights {
+        const float* attn_norm = nullptr;
+        const void* attn_q = nullptr;
+        const float* attn_q_norm = nullptr;
+        const void* attn_output = nullptr;
+        const float* post_attention_norm = nullptr;
+        const float* ffn_norm = nullptr;
+        const void* ffn_gate = nullptr;
+        const void* ffn_up = nullptr;
+        const void* ffn_down = nullptr;
+        const float* post_ffw_norm = nullptr;
+        const float* layer_output_scale = nullptr;
+    };
+
+    struct GraphKey {
+        const void* target_embd = nullptr;
+        const void* l58_k = nullptr;
+        const void* l58_v = nullptr;
+        KvFormat l58_k_fmt = KvFormat::f16;
+        KvFormat l58_v_fmt = KvFormat::f16;
+        uint32_t l58_cap = 0;
+        uint32_t l58_win = 0;
+        bool l58_ring = true;
+
+        const void* l59_k = nullptr;
+        const void* l59_v = nullptr;
+        const float* l59_w_k_norm = nullptr;
+        KvFormat l59_k_fmt = KvFormat::f16;
+        KvFormat l59_v_fmt = KvFormat::f16;
+        uint32_t l59_cap = 0;
+        bool l59_keqv = true;
+        bool l59_paged = false;
+        const int32_t* l59_page_table = nullptr;
+        uint32_t l59_page_table_stride = 0;
+        uint32_t session = 0;
+
+        bool operator==(const GraphKey&) const = default;
+    };
+
+    struct SessionGraph {
+        GraphKey key{};
+        bool valid = false;
+        bool capture_failed = false;
+        std::array<hipGraphExec_t, 2> exec{nullptr, nullptr};
+
+        void destroy() noexcept {
+            for (auto& e : exec) {
+                if (e) {
+                    (void)hipGraphExecDestroy(e);
+                    e = nullptr;
+                }
+            }
+            valid = false;
+        }
+        ~SessionGraph() { destroy(); }
+    };
+
+    struct SessionRng {
+        uint64_t state = 0;
+        uint64_t seed = 0;
+        bool seeded = false;
+    };
+
+    Gemma4_31B_MtpHost& host;
+    MtpOptions opts;
+    MtpInspection31B inspection{};
+
+    // Device weights (single contiguous slab, ~252 MiB, zero KV cache).
+    DeviceSlab weight_slab;
+    const void* w_token_embd = nullptr;
+    const float* w_output_norm = nullptr;
+    const float* w_rope_freqs = nullptr;
+    const void* w_pre_proj = nullptr;
+    const void* w_post_proj = nullptr;
+    std::array<BlockWeights, kMtp31B_Layers> blk{};
+
+    // Device scratch (single contiguous slab, ~3 MiB).
+    DeviceSlab scratch_slab;
+    uint32_t* d_tok = nullptr;
+    uint32_t* d_pos0 = nullptr;
+    std::array<float*, 2> d_h_buf{nullptr, nullptr};
+    float* d_xh = nullptr;
+    float* d_cur = nullptr;
+    float* d_norm = nullptr;
+    float* d_res = nullptr;
+    float* d_ffn_in = nullptr;
+    float* d_q = nullptr;
+    float* d_att_out = nullptr;
+    float* d_att_proj = nullptr;
+    float* d_ffn_act = nullptr;
+    float* d_ffn_raw = nullptr;
+    float* d_logits = nullptr;
+    int32_t* d_argmax_id = nullptr;
+    float* d_argmax_val = nullptr;
+    int32_t* d_verify_ids = nullptr;
+    void* d_attn_ws = nullptr;
+    size_t attn_ws_bytes = 0;
+    void* d_argmax_ws = nullptr;
+    size_t argmax_ws_bytes = 0;
+
+    // Pinned host staging for zero-overhead small DMA transfers.
+    PinnedSlab host_small_slab;
+    uint32_t* h_tok = nullptr;
+    uint32_t* h_pos0 = nullptr;
+    int32_t* h_argmax_id = nullptr;
+    float* h_argmax_val = nullptr;
+    int32_t* h_verify_ids = nullptr;
+
+    // Lazily allocated pinned host buffers for full logits D2H (only when needed).
+    PinnedSlab host_draft_logits_slab;
+    PinnedSlab host_verify_logits_slab;
+
+    // Per-session captured 1-step draft graphs (ping-pong parity 0 and 1) and PRNG state.
+    std::vector<SessionGraph> session_graphs;
+    std::vector<SessionRng> session_rngs;
+
+    // Telemetry.
+    uint64_t stat_rounds = 0;
+    uint64_t stat_drafted = 0;
+    uint64_t stat_accepted = 0;
+    uint64_t stat_emitted = 0;
+
+    Impl(Gemma4_31B_MtpHost& h, const GgufReader& gguf, const MtpOptions& o)
+        : host(h), opts(o) {
+        validate_mtp_options(opts);
+        inspection = inspect_gemma4_31b_mtp(gguf);
+
+        if (host.sessions() == 0) {
+            throw std::invalid_argument("MtpAssistant31B host must have >= 1 session");
+        }
+        if (host.target_token_embd_q4() == nullptr) {
+            throw std::invalid_argument("MtpAssistant31B host target_token_embd_q4() is null");
+        }
+
+        upload_weights(gguf);
+        allocate_scratch();
+
+        session_graphs.resize(host.sessions());
+        session_rngs.resize(host.sessions());
+    }
+
+    ~Impl() {
+        const hipStream_t stream = host.execution_stream();
+        if (stream) {
+            (void)hipStreamSynchronize(stream);
+        }
+        for (auto& g : session_graphs) {
+            g.destroy();
+        }
+    }
+
+    void upload_weights(const GgufReader& gguf) {
+        const auto expected = expected_mtp_tensors();
+        size_t total_aligned = 0;
+        for (const auto& exp : expected) {
+            const auto data = gguf.tensor_data(exp.name);
+            total_aligned += align_up(data.size());
+        }
+
+        weight_slab = DeviceSlab(total_aligned);
+        auto* base = static_cast<uint8_t*>(weight_slab.ptr);
+        const hipStream_t stream = host.execution_stream();
+
+        size_t off = 0;
+        auto upload_tensor = [&](std::string_view name) -> const void* {
+            const auto data = gguf.tensor_data(name);
+            void* dst = base + off;
+            hip_check(hipMemcpyAsync(dst, data.data(), data.size(), hipMemcpyHostToDevice, stream),
+                      "hipMemcpyAsync(mtp weights)");
+            off += align_up(data.size());
+            return dst;
+        };
+
+        w_token_embd = upload_tensor("token_embd.weight");
+        w_output_norm = static_cast<const float*>(upload_tensor("output_norm.weight"));
+        w_rope_freqs = static_cast<const float*>(upload_tensor("rope_freqs.weight"));
+        w_pre_proj = upload_tensor("nextn.pre_projection.weight");
+        w_post_proj = upload_tensor("nextn.post_projection.weight");
+
+        for (uint32_t il = 0; il < kMtp31B_Layers; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            auto& b = blk[il];
+            b.attn_norm = static_cast<const float*>(upload_tensor(p + "attn_norm.weight"));
+            b.attn_q = upload_tensor(p + "attn_q.weight");
+            b.attn_q_norm = static_cast<const float*>(upload_tensor(p + "attn_q_norm.weight"));
+            b.attn_output = upload_tensor(p + "attn_output.weight");
+            b.post_attention_norm = static_cast<const float*>(upload_tensor(p + "post_attention_norm.weight"));
+            b.ffn_norm = static_cast<const float*>(upload_tensor(p + "ffn_norm.weight"));
+            b.ffn_gate = upload_tensor(p + "ffn_gate.weight");
+            b.ffn_up = upload_tensor(p + "ffn_up.weight");
+            b.ffn_down = upload_tensor(p + "ffn_down.weight");
+            b.post_ffw_norm = static_cast<const float*>(upload_tensor(p + "post_ffw_norm.weight"));
+            b.layer_output_scale = static_cast<const float*>(upload_tensor(p + "layer_output_scale.weight"));
+        }
+
+        hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(mtp weights)");
+    }
+
+    void allocate_scratch() {
+        gpu::Attn31BParams local_p{};
+        local_p.batch = 1;
+        local_p.query_heads = kMtp31B_QueryHeads;
+        local_p.kv_heads = kMtp31B_LocalKvHeads;
+        local_p.head_dim = kMtp31B_LocalHeadDim;
+        local_p.window = kMtp31B_Window;
+        local_p.ring = true;
+        local_p.exclusive_kv_end = true;
+        local_p.splits = kMtpLocalAttnSplits;
+
+        gpu::Attn31BParams global_p{};
+        global_p.batch = 1;
+        global_p.query_heads = kMtp31B_QueryHeads;
+        global_p.kv_heads = kMtp31B_GlobalKvHeads;
+        global_p.head_dim = kMtp31B_GlobalHeadDim;
+        global_p.window = 0;
+        global_p.ring = false;
+        global_p.exclusive_kv_end = true;
+        global_p.keqv = true;
+        global_p.splits = kMtpGlobalAttnSplits;
+
+        attn_ws_bytes = std::max(gpu::decode_attn_31b_workspace_bytes(local_p),
+                                 gpu::decode_attn_31b_workspace_bytes(global_p));
+        argmax_ws_bytes = gpu::argmax_batch_31b_workspace_bytes(
+            static_cast<int>(kMtp31B_Vocab),
+            static_cast<int>(Gemma4_31B_MtpHost::kMaxVerifyBatch));
+
+        size_t total = 0;
+        auto reserve = [&](size_t bytes) -> size_t {
+            const size_t o = total;
+            total += align_up(bytes);
+            return o;
+        };
+
+        const size_t o_tok = reserve(sizeof(uint32_t));
+        const size_t o_pos0 = reserve(sizeof(uint32_t));
+        const size_t o_h0 = reserve(size_t(kMtp31B_BackboneHidden) * sizeof(float));
+        const size_t o_h1 = reserve(size_t(kMtp31B_BackboneHidden) * sizeof(float));
+        const size_t o_xh = reserve(size_t(kMtp31B_PreProjIn) * sizeof(float));
+        const size_t o_cur = reserve(size_t(kMtp31B_Hidden) * sizeof(float));
+        const size_t o_norm = reserve(size_t(kMtp31B_Hidden) * sizeof(float));
+        const size_t o_res = reserve(size_t(kMtp31B_Hidden) * sizeof(float));
+        const size_t o_ffn_in = reserve(size_t(kMtp31B_Hidden) * sizeof(float));
+        const size_t o_q = reserve(size_t(kMtp31B_QueryHeads) * kMtp31B_GlobalHeadDim * sizeof(float));
+        const size_t o_att_out = reserve(size_t(kMtp31B_QueryHeads) * kMtp31B_GlobalHeadDim * sizeof(float));
+        const size_t o_att_proj = reserve(size_t(kMtp31B_Hidden) * sizeof(float));
+        const size_t o_ffn_act = reserve(size_t(kMtp31B_Ffn) * sizeof(float));
+        const size_t o_ffn_raw = reserve(size_t(kMtp31B_Hidden) * sizeof(float));
+        const size_t o_logits = reserve(size_t(kMtp31B_Vocab) * sizeof(float));
+        const size_t o_argmax_id = reserve(sizeof(int32_t));
+        const size_t o_argmax_val = reserve(sizeof(float));
+        const size_t o_verify_ids = reserve(Gemma4_31B_MtpHost::kMaxVerifyBatch * sizeof(int32_t));
+        const size_t o_attn_ws = reserve(attn_ws_bytes);
+        const size_t o_argmax_ws = reserve(argmax_ws_bytes);
+
+        scratch_slab = DeviceSlab(total);
+        auto* base = static_cast<uint8_t*>(scratch_slab.ptr);
+        d_tok = reinterpret_cast<uint32_t*>(base + o_tok);
+        d_pos0 = reinterpret_cast<uint32_t*>(base + o_pos0);
+        d_h_buf[0] = reinterpret_cast<float*>(base + o_h0);
+        d_h_buf[1] = reinterpret_cast<float*>(base + o_h1);
+        d_xh = reinterpret_cast<float*>(base + o_xh);
+        d_cur = reinterpret_cast<float*>(base + o_cur);
+        d_norm = reinterpret_cast<float*>(base + o_norm);
+        d_res = reinterpret_cast<float*>(base + o_res);
+        d_ffn_in = reinterpret_cast<float*>(base + o_ffn_in);
+        d_q = reinterpret_cast<float*>(base + o_q);
+        d_att_out = reinterpret_cast<float*>(base + o_att_out);
+        d_att_proj = reinterpret_cast<float*>(base + o_att_proj);
+        d_ffn_act = reinterpret_cast<float*>(base + o_ffn_act);
+        d_ffn_raw = reinterpret_cast<float*>(base + o_ffn_raw);
+        d_logits = reinterpret_cast<float*>(base + o_logits);
+        d_argmax_id = reinterpret_cast<int32_t*>(base + o_argmax_id);
+        d_argmax_val = reinterpret_cast<float*>(base + o_argmax_val);
+        d_verify_ids = reinterpret_cast<int32_t*>(base + o_verify_ids);
+        d_attn_ws = base + o_attn_ws;
+        d_argmax_ws = base + o_argmax_ws;
+
+        // Small pinned host staging block (64-byte aligned slots).
+        host_small_slab = PinnedSlab(256);
+        auto* hbase = static_cast<uint8_t*>(host_small_slab.ptr);
+        h_tok = reinterpret_cast<uint32_t*>(hbase + 0);
+        h_pos0 = reinterpret_cast<uint32_t*>(hbase + 16);
+        h_argmax_id = reinterpret_cast<int32_t*>(hbase + 32);
+        h_argmax_val = reinterpret_cast<float*>(hbase + 48);
+        h_verify_ids = reinterpret_cast<int32_t*>(hbase + 64);
+    }
+
+    float* ensure_host_draft_logits() {
+        if (!host_draft_logits_slab.ptr) {
+            host_draft_logits_slab = PinnedSlab(size_t(kMtp31B_Vocab) * sizeof(float));
+        }
+        return static_cast<float*>(host_draft_logits_slab.ptr);
+    }
+
+    float* ensure_host_verify_logits() {
+        if (!host_verify_logits_slab.ptr) {
+            host_verify_logits_slab =
+                PinnedSlab(size_t(Gemma4_31B_MtpHost::kMaxVerifyBatch) * kMtp31B_Vocab * sizeof(float));
+        }
+        return static_cast<float*>(host_verify_logits_slab.ptr);
+    }
+
+    uint64_t& session_rng(uint32_t session, uint64_t seed) {
+        auto& r = session_rngs.at(session);
+        if (!r.seeded || r.seed != seed) {
+            r.seed = seed;
+            r.state = seed ^ ((uint64_t(session) + 1ull) * 0x9e3779b97f4a7c15ull);
+            r.seeded = true;
+        }
+        return r.state;
+    }
+
+    GraphKey make_graph_key(uint32_t session,
+                            const KvLayerView31B& v58,
+                            const KvLayerView31B& v59) const noexcept {
+        GraphKey k{};
+        k.target_embd = host.target_token_embd_q4();
+        k.l58_k = v58.cache_k;
+        k.l58_v = v58.cache_v;
+        k.l58_k_fmt = v58.k_fmt;
+        k.l58_v_fmt = v58.v_fmt;
+        k.l58_cap = v58.capacity;
+        k.l58_win = v58.window;
+        k.l58_ring = v58.ring;
+
+        k.l59_k = v59.cache_k;
+        k.l59_v = v59.cache_v;
+        k.l59_w_k_norm = v59.w_k_norm;
+        k.l59_k_fmt = v59.k_fmt;
+        k.l59_v_fmt = v59.v_fmt;
+        k.l59_cap = v59.capacity;
+        k.l59_keqv = v59.keqv;
+        k.l59_paged = v59.paged;
+        k.l59_page_table = v59.page_table;
+        k.l59_page_table_stride = v59.page_table_stride;
+        k.session = session;
+        return k;
+    }
+
+    void validate_kv_views(const KvLayerView31B& v58, const KvLayerView31B& v59) const {
+        if (v58.is_global || v58.kv_heads != int(kMtp31B_LocalKvHeads) ||
+            v58.head_dim != int(kMtp31B_LocalHeadDim) || !v58.cache_k || !v58.cache_v ||
+            v58.capacity == 0) {
+            throw std::runtime_error("Invalid target layer 58 local KV view for MTP");
+        }
+        if (!v59.is_global || v59.kv_heads != int(kMtp31B_GlobalKvHeads) ||
+            v59.head_dim != int(kMtp31B_GlobalHeadDim) || !v59.cache_k || v59.capacity == 0) {
+            throw std::runtime_error("Invalid target layer 59 global KV view for MTP");
+        }
+        if (v59.keqv && !v59.w_k_norm) {
+            throw std::runtime_error("Target layer 59 k_eq_v view missing w_k_norm");
+        }
+        if (!v59.keqv && !v59.cache_v) {
+            throw std::runtime_error("Target layer 59 dual-KV view missing cache_v");
+        }
+        if (v59.paged && (!v59.page_table || v59.page_table_stride == 0)) {
+            throw std::runtime_error("Target layer 59 paged view missing page_table");
+        }
+    }
+
+    void enqueue_draft_step_kernels(const KvLayerView31B& v58,
+                                    const KvLayerView31B& v59,
+                                    const float* d_h_in_ptr,
+                                    float* d_h_out_ptr,
+                                    hipStream_t stream) const {
+        // Step A: Target 31B token_embd lookup * sqrt(5376) concat with h_in[5376] -> [10752] -> [1024].
+        const float emb_scale = std::sqrt(static_cast<float>(kMtp31B_BackboneHidden));
+        gpu::embed_concat_31b(host.target_token_embd_q4(), d_tok, d_h_in_ptr, d_xh, emb_scale, stream);
+        gpu::q4_matvec_batch_31b(w_pre_proj, d_xh, d_cur,
+                                 static_cast<int>(kMtp31B_Hidden),
+                                 static_cast<int>(kMtp31B_PreProjIn), 1, stream);
+
+        // First block pre-attention RMSNorm.
+        gpu::rms_norm_31b(d_cur, blk[0].attn_norm, d_norm, 1,
+                          static_cast<int>(kMtp31B_Hidden), kMtp31B_RmsEps, stream);
+
+        // Local attention params (shared by blk.0..2, reading target layer 58 with exclusive_kv_end = pos0).
+        gpu::Attn31BParams local_p{};
+        local_p.batch = 1;
+        local_p.query_heads = static_cast<int>(kMtp31B_QueryHeads);
+        local_p.kv_heads = v58.kv_heads;
+        local_p.head_dim = v58.head_dim;
+        local_p.capacity = v58.capacity;
+        local_p.kv_begin = 0;
+        local_p.window = v58.window;
+        local_p.ring = v58.ring;
+        local_p.separate_caches = false;
+        local_p.exclusive_kv_end = true;
+        local_p.keqv = false;
+        local_p.splits = kMtpLocalAttnSplits;
+        local_p.rope_base = v58.rope_base;
+        local_p.sessions[0] = v58.session;
+
+        // Global attention params (blk.3, reading target layer 59 with exclusive_kv_end = pos0).
+        gpu::Attn31BParams global_p{};
+        global_p.batch = 1;
+        global_p.query_heads = static_cast<int>(kMtp31B_QueryHeads);
+        global_p.kv_heads = v59.kv_heads;
+        global_p.head_dim = v59.head_dim;
+        global_p.capacity = v59.capacity;
+        global_p.kv_begin = 0;
+        global_p.window = 0;
+        global_p.ring = v59.ring;
+        global_p.separate_caches = false;
+        global_p.exclusive_kv_end = true;
+        global_p.keqv = v59.keqv;
+        global_p.splits = kMtpGlobalAttnSplits;
+        global_p.rope_base = v59.rope_base;
+        global_p.page_table = v59.paged ? v59.page_table : nullptr;
+        global_p.page_table_stride = v59.paged ? v59.page_table_stride : 0;
+        global_p.sessions[0] = v59.session;
+
+        // Step B: 4 Q-only blocks (blk.0..2 SWA, blk.3 Global). Zero KV writes.
+        for (uint32_t il = 0; il < kMtp31B_Layers; ++il) {
+            const bool full = (il == kMtp31B_Layers - 1);
+            const int head_dim = full ? static_cast<int>(kMtp31B_GlobalHeadDim)
+                                      : static_cast<int>(kMtp31B_LocalHeadDim);
+            const int q_dim = static_cast<int>(kMtp31B_QueryHeads) * head_dim;
+            const auto& b = blk[il];
+
+            gpu::q4_matvec_batch_31b(b.attn_q, d_norm, d_q, q_dim,
+                                     static_cast<int>(kMtp31B_Hidden), 1, stream);
+
+            gpu::q_norm_rope_mtp_31b(d_q, b.attn_q_norm,
+                                     full ? w_rope_freqs : nullptr,
+                                     d_pos0, 1,
+                                     static_cast<int>(kMtp31B_QueryHeads), head_dim,
+                                     kMtp31B_RmsEps,
+                                     full ? v59.rope_base : v58.rope_base,
+                                     stream);
+
+            if (!full) {
+                gpu::decode_attn_local_31b(d_q, v58.cache_k, v58.cache_v,
+                                           v58.k_fmt, v58.v_fmt, d_pos0,
+                                           d_att_out, d_attn_ws, attn_ws_bytes,
+                                           local_p, stream);
+            } else {
+                gpu::decode_attn_global_keqv_31b(d_q, v59.cache_k, v59.w_k_norm,
+                                                 v59.k_fmt, d_pos0,
+                                                 d_att_out, d_attn_ws, attn_ws_bytes,
+                                                 global_p, stream,
+                                                 v59.keqv ? nullptr : v59.cache_v,
+                                                 v59.v_fmt);
+            }
+
+            gpu::q4_matvec_batch_31b(b.attn_output, d_att_out, d_att_proj,
+                                     static_cast<int>(kMtp31B_Hidden), q_dim, 1, stream);
+
+            gpu::post_attn_norm_dense_31b(d_att_proj, b.post_attention_norm, d_cur, b.ffn_norm,
+                                          d_res, d_ffn_in, 1,
+                                          static_cast<int>(kMtp31B_Hidden), kMtp31B_RmsEps, stream);
+
+            gpu::q4_gate_up_gelu_31b(b.ffn_gate, b.ffn_up, d_ffn_in, d_ffn_act,
+                                     static_cast<int>(kMtp31B_Ffn),
+                                     static_cast<int>(kMtp31B_Hidden), 1, stream);
+
+            gpu::q4_matvec_batch_31b(b.ffn_down, d_ffn_act, d_ffn_raw,
+                                     static_cast<int>(kMtp31B_Hidden),
+                                     static_cast<int>(kMtp31B_Ffn), 1, stream);
+
+            // Fuse final layer finish directly with next block's attn_norm or final output_norm.
+            const float* next_norm_w = full ? w_output_norm : blk[il + 1].attn_norm;
+            gpu::ffn_finish_dense_31b(d_ffn_raw, b.post_ffw_norm, d_res, b.layer_output_scale,
+                                      next_norm_w, d_cur, d_norm, 1,
+                                      static_cast<int>(kMtp31B_Hidden), kMtp31B_RmsEps, stream);
+        }
+
+        // Step C: Fused independent output heads (LM head via MTP token_embd [NO softcap!] + nextn.post_proj).
+        const gpu::Q4Proj31B out_projs[2] = {
+            {w_token_embd, d_logits, static_cast<int>(kMtp31B_Vocab)},
+            {w_post_proj, d_h_out_ptr, static_cast<int>(kMtp31B_BackboneHidden)},
+        };
+        gpu::q4_multi_proj_31b(out_projs, 2, d_norm, static_cast<int>(kMtp31B_Hidden), 1, stream);
+
+        // Checked argmax (softcap == 0.0f) inside the graph: validates finiteness of all 262,144 logits
+        // and allows 4-byte D2H in greedy no-min_prob mode.
+        gpu::argmax_batch_31b(d_logits, static_cast<int>(kMtp31B_Vocab), d_argmax_id, 1,
+                              d_argmax_ws, argmax_ws_bytes, d_argmax_val, 0.0f, stream);
+    }
+
+    void launch_draft_step(uint32_t session,
+                           const KvLayerView31B& v58,
+                           const KvLayerView31B& v59,
+                           int parity,
+                           hipStream_t stream) {
+        const float* h_in = d_h_buf[parity];
+        float* h_out = d_h_buf[1 - parity];
+
+        auto& sg = session_graphs.at(session);
+        if (!opts.use_graph || sg.capture_failed) {
+            enqueue_draft_step_kernels(v58, v59, h_in, h_out, stream);
+            return;
+        }
+
+        const GraphKey key = make_graph_key(session, v58, v59);
+        if (!sg.valid || !(sg.key == key)) {
+            sg.destroy();
+            sg.key = key;
+            sg.valid = true;
+        }
+
+        if (!sg.exec[parity]) {
+            hipGraph_t graph = nullptr;
+            hipError_t begin_err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+            if (begin_err != hipSuccess) {
+                (void)hipGetLastError();
+                sg.capture_failed = true;
+                enqueue_draft_step_kernels(v58, v59, h_in, h_out, stream);
+                return;
+            }
+            bool threw = false;
+            try {
+                enqueue_draft_step_kernels(v58, v59, h_in, h_out, stream);
+            } catch (...) {
+                threw = true;
+                hipGraph_t aborted = nullptr;
+                (void)hipStreamEndCapture(stream, &aborted);
+                if (aborted) (void)hipGraphDestroy(aborted);
+                (void)hipGetLastError();
+                throw;
+            }
+            (void)threw;
+            hipError_t end_err = hipStreamEndCapture(stream, &graph);
+            if (end_err != hipSuccess || !graph) {
+                if (graph) (void)hipGraphDestroy(graph);
+                (void)hipGetLastError();
+                sg.capture_failed = true;
+                enqueue_draft_step_kernels(v58, v59, h_in, h_out, stream);
+                return;
+            }
+            hipError_t inst_err = hipGraphInstantiate(&sg.exec[parity], graph, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(graph);
+            if (inst_err != hipSuccess || !sg.exec[parity]) {
+                (void)hipGetLastError();
+                sg.exec[parity] = nullptr;
+                sg.capture_failed = true;
+                enqueue_draft_step_kernels(v58, v59, h_in, h_out, stream);
+                return;
+            }
+        }
+
+        hip_check(hipGraphLaunch(sg.exec[parity], stream), "hipGraphLaunch(mtp draft)");
+    }
+
+    uint32_t draft_one_step(uint32_t session,
+                            uint32_t tok_in,
+                            uint32_t pos0,
+                            const float* d_h_in,
+                            float* d_h_out,
+                            std::span<float> h_logits_out) {
+        if (session >= host.sessions()) {
+            throw std::out_of_range("MTP draft_one_step session out of range");
+        }
+        if (tok_in >= kMtp31B_Vocab) {
+            throw std::invalid_argument("MTP draft_one_step token out of range");
+        }
+        if (pos0 == 0 || pos0 >= host.context_length()) {
+            throw std::invalid_argument("MTP draft_one_step requires 1 <= pos0 < context_length");
+        }
+        if (!d_h_in || !d_h_out) {
+            throw std::invalid_argument("MTP draft_one_step requires non-null d_h_in and d_h_out");
+        }
+        if (!h_logits_out.empty() && h_logits_out.size() != kMtp31B_Vocab) {
+            throw std::invalid_argument("MTP draft_one_step h_logits_out size must equal 262144");
+        }
+
+        const KvLayerView31B v58 = host.kv_layer_view_58(session);
+        const KvLayerView31B v59 = host.kv_layer_view_59(session);
+        validate_kv_views(v58, v59);
+
+        const hipStream_t stream = host.execution_stream();
+        *h_tok = tok_in;
+        *h_pos0 = pos0;
+        hip_check(hipMemcpyAsync(d_tok, h_tok, sizeof(uint32_t), hipMemcpyHostToDevice, stream),
+                  "hipMemcpyAsync(mtp tok)");
+        hip_check(hipMemcpyAsync(d_pos0, h_pos0, sizeof(uint32_t), hipMemcpyHostToDevice, stream),
+                  "hipMemcpyAsync(mtp pos0)");
+        hip_check(hipMemcpyAsync(d_h_buf[0], d_h_in, size_t(kMtp31B_BackboneHidden) * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream),
+                  "hipMemcpyAsync(mtp h_in)");
+
+        launch_draft_step(session, v58, v59, 0, stream);
+
+        hip_check(hipMemcpyAsync(d_h_out, d_h_buf[1], size_t(kMtp31B_BackboneHidden) * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream),
+                  "hipMemcpyAsync(mtp h_out)");
+        hip_check(hipMemcpyAsync(h_argmax_id, d_argmax_id, sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, stream),
+                  "hipMemcpyAsync(mtp argmax_id)");
+        if (!h_logits_out.empty()) {
+            float* pinned = ensure_host_draft_logits();
+            hip_check(hipMemcpyAsync(pinned, d_logits, size_t(kMtp31B_Vocab) * sizeof(float),
+                                     hipMemcpyDeviceToHost, stream),
+                      "hipMemcpyAsync(mtp logits)");
+        }
+        hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(mtp draft_one_step)");
+
+        if (!h_logits_out.empty()) {
+            std::memcpy(h_logits_out.data(), host_draft_logits_slab.ptr,
+                        size_t(kMtp31B_Vocab) * sizeof(float));
+        }
+
+        const int32_t chosen = *h_argmax_id;
+        if (chosen < 0 || chosen >= static_cast<int32_t>(kMtp31B_Vocab)) {
+            throw std::runtime_error("nonfinite MTP draft logits");
+        }
+        return static_cast<uint32_t>(chosen);
+    }
+
+    std::vector<uint32_t> speculative_step(uint32_t session,
+                                           uint32_t input_token,
+                                           uint32_t max_remaining) {
+        if (session >= host.sessions()) {
+            throw std::out_of_range("MTP speculative_step session out of range");
+        }
+        if (input_token >= kMtp31B_Vocab) {
+            throw std::invalid_argument("MTP speculative_step input_token out of range");
+        }
+        if (max_remaining == 0) {
+            throw std::invalid_argument("MTP speculative_step requires max_remaining >= 1");
+        }
+
+        const uint32_t pos0 = host.position(session);
+        const uint32_t ctx = host.context_length();
+        if (pos0 >= ctx) {
+            throw std::invalid_argument("MTP speculative_step exceeds context_length");
+        }
+
+        const float* d_pending_h = host.pending_hidden_device(session);
+        const uint32_t max_host_draft = Gemma4_31B_MtpHost::kMaxVerifyBatch - 1;
+        const uint32_t k_budget = std::min({
+            opts.draft_tokens,
+            max_host_draft,
+            (ctx > pos0 + 1) ? (ctx - pos0 - 1) : 0u,
+            max_remaining - 1,
+        });
+
+        // Fall back to standard single-token target decode when no pending hidden state is
+        // available (e.g. immediately after reset/truncate), KV is empty (pos0 == 0), or
+        // only 1 output token remains.
+        if (!d_pending_h || pos0 == 0 || k_budget == 0) {
+            const uint32_t tok = host.step_target_single(session, input_token);
+            ++stat_rounds;
+            ++stat_emitted;
+            return {tok};
+        }
+
+        const SamplingOptions sampling = host.session_sampling(session);
+        validate_sampling_options(sampling);
+        const bool greedy = sampling.is_greedy();
+        const bool need_draft_logits = (!greedy) || (opts.min_prob > 0.0f);
+
+        const KvLayerView31B v58 = host.kv_layer_view_58(session);
+        const KvLayerView31B v59 = host.kv_layer_view_59(session);
+        validate_kv_views(v58, v59);
+
+        const hipStream_t stream = host.execution_stream();
+
+        // --------------------------------------------------------------------
+        // Phase 1: Autoregressively draft up to k_budget tokens at FIXED pos0.
+        // --------------------------------------------------------------------
+        std::vector<uint32_t> verify_tokens;
+        verify_tokens.reserve(k_budget + 1);
+        verify_tokens.push_back(input_token);
+
+        std::vector<SparseDist31B> draft_dists;
+        if (!greedy) {
+            draft_dists.reserve(k_budget);
+        }
+
+        *h_pos0 = pos0;
+        hip_check(hipMemcpyAsync(d_pos0, h_pos0, sizeof(uint32_t), hipMemcpyHostToDevice, stream),
+                  "hipMemcpyAsync(mtp pos0)");
+        hip_check(hipMemcpyAsync(d_h_buf[0], d_pending_h,
+                                 size_t(kMtp31B_BackboneHidden) * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream),
+                  "hipMemcpyAsync(mtp pending_h)");
+
+        uint32_t cur_tok = input_token;
+        float* pinned_draft_logits = need_draft_logits ? ensure_host_draft_logits() : nullptr;
+
+        for (uint32_t k = 0; k < k_budget; ++k) {
+            const int parity = static_cast<int>(k & 1u);
+            *h_tok = cur_tok;
+            hip_check(hipMemcpyAsync(d_tok, h_tok, sizeof(uint32_t), hipMemcpyHostToDevice, stream),
+                      "hipMemcpyAsync(mtp draft tok)");
+
+            launch_draft_step(session, v58, v59, parity, stream);
+
+            hip_check(hipMemcpyAsync(h_argmax_id, d_argmax_id, sizeof(int32_t),
+                                     hipMemcpyDeviceToHost, stream),
+                      "hipMemcpyAsync(mtp draft argmax_id)");
+            if (need_draft_logits) {
+                hip_check(hipMemcpyAsync(h_argmax_val, d_argmax_val, sizeof(float),
+                                         hipMemcpyDeviceToHost, stream),
+                          "hipMemcpyAsync(mtp draft argmax_val)");
+                hip_check(hipMemcpyAsync(pinned_draft_logits, d_logits,
+                                         size_t(kMtp31B_Vocab) * sizeof(float),
+                                         hipMemcpyDeviceToHost, stream),
+                          "hipMemcpyAsync(mtp draft logits)");
+            }
+            hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(mtp draft step)");
+
+            const int32_t argmax_id = *h_argmax_id;
+            if (argmax_id < 0 || argmax_id >= static_cast<int32_t>(kMtp31B_Vocab)) {
+                throw std::runtime_error("nonfinite MTP draft logits");
+            }
+
+            uint32_t d_k = static_cast<uint32_t>(argmax_id);
+            if (greedy) {
+                if (opts.min_prob > 0.0f) {
+                    const float max_v = *h_argmax_val;
+                    const float thresh = max_v - 18.0f;
+                    double sum_exp = 0.0;
+                    for (size_t v = 0; v < kMtp31B_Vocab; ++v) {
+                        const float lv = pinned_draft_logits[v];
+                        if (lv > thresh) {
+                            sum_exp += std::exp(double(lv) - double(max_v));
+                        }
+                    }
+                    const float p_max = (sum_exp > 0.0 && std::isfinite(sum_exp))
+                                            ? static_cast<float>(1.0 / sum_exp)
+                                            : 0.0f;
+                    if (p_max < opts.min_prob) {
+                        break;
+                    }
+                }
+            } else {
+                // Stochastic drafting: build exact sparse draft distribution (NO softcap, NO penalties).
+                SamplingOptions draft_sampling = sampling;
+                draft_sampling.repeat_penalty = 1.0f;
+                draft_sampling.presence_penalty = 0.0f;
+                draft_sampling.frequency_penalty = 0.0f;
+                const SparseDist31B q_k = mtp_build_distribution(
+                    std::span<const float>(pinned_draft_logits, kMtp31B_Vocab),
+                    draft_sampling, {}, /*softcap=*/0.0f);
+                if (opts.min_prob > 0.0f && q_k.max_prob < opts.min_prob) {
+                    break;
+                }
+                auto& rng = session_rng(session, sampling.seed);
+                d_k = mtp_sample_sparse(q_k, mtp_next_uniform(rng));
+                if (host.is_stop(d_k)) {
+                    // Stop drafting before EOS: row k of step_verify already evaluates this position
+                    // as the bonus token without writing EOS into target KV.
+                    break;
+                }
+                draft_dists.push_back(q_k);
+                verify_tokens.push_back(d_k);
+                cur_tok = d_k;
+                continue;
+            }
+
+            if (host.is_stop(d_k)) {
+                // Same EOS optimization in greedy mode.
+                break;
+            }
+            verify_tokens.push_back(d_k);
+            cur_tok = d_k;
+        }
+
+        const uint32_t k_drafted = static_cast<uint32_t>(verify_tokens.size() - 1);
+
+        // If drafting early-stopped at k == 0 (e.g. p_max < min_prob or immediate EOS draft),
+        // delegate directly to target B=1 single step (avoids target verify logits overhead).
+        if (k_drafted == 0) {
+            const uint32_t tok = host.step_target_single(session, input_token);
+            ++stat_rounds;
+            ++stat_emitted;
+            return {tok};
+        }
+
+        // --------------------------------------------------------------------
+        // Phase 2: Target 31B single-session causal batch verification.
+        // --------------------------------------------------------------------
+        const VerifyResult31B vr = host.step_verify(session, verify_tokens);
+        if (vr.batch != verify_tokens.size() || !vr.d_logits || !vr.d_hidden) {
+            throw std::runtime_error("MTP host step_verify returned invalid VerifyResult31B");
+        }
+
+        VerifyDecision31B decision{};
+        try {
+            // Fast GPU argmax path for pure greedy without penalties:
+            // Zero 8 MiB D2H copy and 100% bit-identical to target-only greedy (softcap 30.0f + earliest ID).
+            if (greedy && !sampling.has_penalties()) {
+                gpu::argmax_batch_31b(vr.d_logits,
+                                      static_cast<int>(kMtp31B_Vocab),
+                                      d_verify_ids,
+                                      static_cast<int>(vr.batch),
+                                      d_argmax_ws,
+                                      argmax_ws_bytes,
+                                      nullptr,
+                                      kMtp31B_TargetSoftcap,
+                                      stream);
+                hip_check(hipMemcpyAsync(h_verify_ids, d_verify_ids,
+                                         size_t(vr.batch) * sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, stream),
+                          "hipMemcpyAsync(mtp verify_ids)");
+                hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(mtp verify argmax)");
+
+                for (uint32_t i = 0; i < vr.batch; ++i) {
+                    if (h_verify_ids[i] < 0 || h_verify_ids[i] >= static_cast<int32_t>(kMtp31B_Vocab)) {
+                        throw std::runtime_error("nonfinite target verify logits");
+                    }
+                }
+
+                decision.emitted.reserve(vr.batch);
+                bool mismatched_or_stopped = false;
+                for (uint32_t i = 0; i < k_drafted; ++i) {
+                    const uint32_t t_i = static_cast<uint32_t>(h_verify_ids[i]);
+                    const uint32_t d_i = verify_tokens[i + 1];
+                    if (t_i == d_i) {
+                        decision.emitted.push_back(d_i);
+                        decision.accepted_drafts = i + 1;
+                        if (host.is_stop(d_i)) {
+                            decision.h_row_index = i;
+                            decision.stopped_eos = true;
+                            mismatched_or_stopped = true;
+                            break;
+                        }
+                    } else {
+                        decision.emitted.push_back(t_i);
+                        decision.h_row_index = i;
+                        decision.stopped_eos = host.is_stop(t_i);
+                        mismatched_or_stopped = true;
+                        break;
+                    }
+                }
+                if (!mismatched_or_stopped) {
+                    const uint32_t t_bonus = static_cast<uint32_t>(h_verify_ids[k_drafted]);
+                    decision.emitted.push_back(t_bonus);
+                    decision.h_row_index = k_drafted;
+                    decision.stopped_eos = host.is_stop(t_bonus);
+                }
+            } else {
+                // Exact CPU verification path for greedy-with-penalties OR stochastic rejection sampling.
+                float* pinned_verify = ensure_host_verify_logits();
+                const size_t total_floats = size_t(vr.batch) * kMtp31B_Vocab;
+                hip_check(hipMemcpyAsync(pinned_verify, vr.d_logits,
+                                         total_floats * sizeof(float),
+                                         hipMemcpyDeviceToHost, stream),
+                          "hipMemcpyAsync(mtp verify logits)");
+                hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(mtp verify logits)");
+
+                auto& rng = session_rng(session, sampling.seed);
+                const auto initial_recent = host.recent_tokens(session);
+                decision = mtp_verify_logits_cpu(
+                    std::span<const float>(pinned_verify, total_floats),
+                    kMtp31B_Vocab,
+                    verify_tokens,
+                    draft_dists,
+                    sampling,
+                    initial_recent,
+                    [this](uint32_t tok) { return host.is_stop(tok); },
+                    rng,
+                    kMtp31B_TargetSoftcap);
+            }
+        } catch (...) {
+            host.invalidate_pending_hidden(session);
+            (void)hipStreamSynchronize(stream);
+            throw;
+        }
+
+        // --------------------------------------------------------------------
+        // Phase 3: Commit pending_h, O(1) KV rollback, commit accepted penalties & stats.
+        // --------------------------------------------------------------------
+        const uint32_t m = static_cast<uint32_t>(decision.emitted.size());
+        // Save post-output_norm h_verify[m - 1] before rolling back KV.
+        host.set_pending_hidden_device(
+            session,
+            vr.d_hidden + size_t(decision.h_row_index) * kMtp31B_BackboneHidden);
+
+        const uint32_t new_pos = pos0 + m;
+        if (new_pos < pos0 + vr.batch) {
+            host.rollback_kv(session, new_pos);
+        }
+
+        // Commit ONLY the tokens remaining in KV: [input_token, e_0 .. e_{m-2}].
+        host.commit_recent_tokens(session, std::span<const uint32_t>(verify_tokens.data(), m));
+
+        ++stat_rounds;
+        stat_drafted += k_drafted;
+        stat_accepted += decision.accepted_drafts;
+        stat_emitted += m;
+
+        return decision.emitted;
+    }
+
+    MtpStats stats() const noexcept {
+        MtpStats s{};
+        s.attached = true;
+        s.draft_tokens = opts.draft_tokens;
+        s.weight_bytes = weight_slab.bytes;
+        s.scratch_bytes = scratch_slab.bytes;
+        s.rounds = stat_rounds;
+        s.drafted_tokens = stat_drafted;
+        s.accepted_tokens = stat_accepted;
+        s.emitted_tokens = stat_emitted;
+        s.acceptance_rate = (stat_drafted > 0)
+                                ? static_cast<double>(stat_accepted) / static_cast<double>(stat_drafted)
+                                : 0.0;
+        s.avg_tokens_per_round = (stat_rounds > 0)
+                                     ? static_cast<double>(stat_emitted) / static_cast<double>(stat_rounds)
+                                     : 0.0;
+        return s;
+    }
+
+    void reset_stats() noexcept {
+        stat_rounds = 0;
+        stat_drafted = 0;
+        stat_accepted = 0;
+        stat_emitted = 0;
+    }
+
+    void on_session_reset(uint32_t session) noexcept {
+        if (session < session_graphs.size()) {
+            session_graphs[session].destroy();
+        }
+        if (session < session_rngs.size()) {
+            session_rngs[session].seeded = false;
+        }
+    }
+};
+
+MtpAssistant31B::MtpAssistant31B(Gemma4_31B_MtpHost& host,
+                                 const GgufReader& mtp_gguf,
+                                 const MtpOptions& opts)
+    : impl_(std::make_unique<Impl>(host, mtp_gguf, opts)) {}
+
+MtpAssistant31B::~MtpAssistant31B() = default;
+
+const MtpOptions& MtpAssistant31B::options() const noexcept {
+    return impl_->opts;
+}
+
+MtpStats MtpAssistant31B::stats() const noexcept {
+    return impl_->stats();
+}
+
+void MtpAssistant31B::reset_stats() noexcept {
+    impl_->reset_stats();
+}
+
+void MtpAssistant31B::on_session_reset(uint32_t session) noexcept {
+    impl_->on_session_reset(session);
+}
+
+std::vector<uint32_t> MtpAssistant31B::speculative_step(uint32_t session,
+                                                        uint32_t input_token,
+                                                        uint32_t max_remaining) {
+    return impl_->speculative_step(session, input_token, max_remaining);
+}
+
+uint32_t MtpAssistant31B::draft_one_step(uint32_t session,
+                                         uint32_t tok_in,
+                                         uint32_t pos0,
+                                         const float* d_h_in,
+                                         float* d_h_out,
+                                         std::span<float> h_logits_out) {
+    return impl_->draft_one_step(session, tok_in, pos0, d_h_in, d_h_out, h_logits_out);
+}
+
+uint64_t MtpAssistant31B::weight_bytes() const noexcept {
+    return impl_->weight_slab.bytes;
+}
+
+uint64_t MtpAssistant31B::scratch_bytes() const noexcept {
+    return impl_->scratch_slab.bytes;
+}
+
+std::unique_ptr<IMtpAssistant31B> make_mtp_assistant_31b(Gemma4_31B_MtpHost& host,
+                                                         const GgufReader& mtp_gguf,
+                                                         const MtpOptions& opts) {
+    return std::make_unique<MtpAssistant31B>(host, mtp_gguf, opts);
+}
+
+} // namespace g4
