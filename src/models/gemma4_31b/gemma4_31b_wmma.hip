@@ -10,9 +10,10 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
-// Dedicated Gemma 4 31B WMMA runtime dispatch + high-BW B=1 vectorized GEMV / QKV /
-// Gate+Up+GeGLU / Fused LM-Head+Argmax+MaxProb kernels.
+// Dedicated Gemma 4 31B WMMA runtime dispatch + high-BW B=1..4 vectorized GEMV / QKV /
+// Gate+Up+GeGLU / Fused Verify LM-Head+Argmax & Batched Top-2 Softmax kernels.
 // Strictly isolated from 26B; all dimensions (M, N, K) are runtime-parameterized.
 // Dispatch checks active HIP device per call (safe for heterogeneous RDNA3+RDNA4 processes).
 namespace g4::gpu::m31b {
@@ -43,8 +44,8 @@ inline bool is_aligned4(const void* p) noexcept {
 }
 
 // ============================================================================
-// High-BW Vectorized B = 1 Q4_0 Helpers (RDNA3 & RDNA4 portable HIP)
-//   Lean VGPR footprint (<= 64 VGPRs -> 16 waves/SIMD max occupancy!)
+// High-BW Vectorized B = 1..4 Q4_0 Helpers (RDNA3 & RDNA4 portable HIP)
+//   Lean VGPR footprint (<= 64 VGPRs -> high occupancy, 0 LDS!)
 // ============================================================================
 
 using u32x4_a4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
@@ -174,6 +175,75 @@ __device__ __forceinline__ float dot_q4_single_unaligned_f32(
     return dot_q4_block_f32(sc, qw.x, qw.y, qw.z, qw.w, xp);
 }
 
+// Multi-batch (BN = 2..4) register-resident Q4_0 block dot product:
+// Unpacks each 8-weight group ONCE and FMAs against all BN activation vectors in registers.
+template <int BN, bool UseFp16X>
+__device__ __forceinline__ void dot_q4_block_bn_f32(
+    uint16_t scale_bits, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    const float* __restrict__ x, const _Float16* __restrict__ x_fp16,
+    int K, size_t k_off, float acc[BN]) {
+    const float d = __half2float(__ushort_as_half(scale_bits));
+    float s[BN][2];
+    #pragma unroll
+    for (int b = 0; b < BN; ++b) { s[b][0] = 0.0f; s[b][1] = 0.0f; }
+    const uint32_t ws[4] = {w0, w1, w2, w3};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t qs = ws[j] ^ 0x88888888u;
+        const float q0 = float(int32_t(qs << 28) >> 28);
+        const float q1 = float(int32_t(qs << 20) >> 28);
+        const float q2 = float(int32_t(qs << 12) >> 28);
+        const float q3 = float(int32_t(qs << 4)  >> 28);
+        const float q4 = float(int32_t(qs << 24) >> 28);
+        const float q5 = float(int32_t(qs << 16) >> 28);
+        const float q6 = float(int32_t(qs << 8)  >> 28);
+        const float q7 = float(int32_t(qs)       >> 28);
+        #pragma unroll
+        for (int b = 0; b < BN; ++b) {
+            float4 lo, hi;
+            if constexpr (UseFp16X) {
+                const _Float16* xp = x_fp16 + size_t(b) * K + k_off;
+                _Float16 hlo[4], hhi[4];
+                __builtin_memcpy(hlo, xp + j * 4, 8);
+                __builtin_memcpy(hhi, xp + 16 + j * 4, 8);
+                lo = {float(hlo[0]), float(hlo[1]), float(hlo[2]), float(hlo[3])};
+                hi = {float(hhi[0]), float(hhi[1]), float(hhi[2]), float(hhi[3])};
+            } else {
+                const float* xp = x + size_t(b) * K + k_off;
+                __builtin_memcpy(&lo, xp + j * 4, 16);
+                __builtin_memcpy(&hi, xp + 16 + j * 4, 16);
+            }
+            s[b][0] = __builtin_fmaf(q0, lo.x, s[b][0]);
+            s[b][1] = __builtin_fmaf(q1, lo.y, s[b][1]);
+            s[b][0] = __builtin_fmaf(q2, lo.z, s[b][0]);
+            s[b][1] = __builtin_fmaf(q3, lo.w, s[b][1]);
+            s[b][0] = __builtin_fmaf(q4, hi.x, s[b][0]);
+            s[b][1] = __builtin_fmaf(q5, hi.y, s[b][1]);
+            s[b][0] = __builtin_fmaf(q6, hi.z, s[b][0]);
+            s[b][1] = __builtin_fmaf(q7, hi.w, s[b][1]);
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < BN; ++b) {
+        acc[b] = __builtin_fmaf(d, s[b][0] + s[b][1], acc[b]);
+    }
+}
+
+template <int BN, bool UseFp16X>
+__device__ __forceinline__ void dot_q4_pair_bn_f32(
+    uint4 v0, uint4 v1, uint32_t d8,
+    const float* __restrict__ x, const _Float16* __restrict__ x_fp16,
+    int K, size_t k_off, float acc[BN]) {
+    const uint16_t sc0 = uint16_t(v0.x);
+    const uint32_t w0 = (v0.x >> 16) | (v0.y << 16);
+    const uint32_t w1 = (v0.y >> 16) | (v0.z << 16);
+    const uint32_t w2 = (v0.z >> 16) | (v0.w << 16);
+    const uint32_t w3 = (v0.w >> 16) | (v1.x << 16);
+    dot_q4_block_bn_f32<BN, UseFp16X>(sc0, w0, w1, w2, w3, x, x_fp16, K, k_off, acc);
+    const uint16_t sc1 = uint16_t(v1.x >> 16);
+    dot_q4_block_bn_f32<BN, UseFp16X>(sc1, v1.y, v1.z, v1.w, d8, x, x_fp16, K, k_off + 32, acc);
+}
+
 template <int SubWidth>
 __device__ __forceinline__ float subwave_sum(float v) {
     #pragma unroll
@@ -214,9 +284,42 @@ __device__ __forceinline__ float row_dot_b1_u4(
     return subwave_sum<SubWidth>(acc);
 }
 
-// 4-block (2 rows x 2 blocks = 72 B = 4x uint4 + 2x uint32) dual-row B=1 dot product!
-// Keeps VGPRs <= 64 (16 waves/SIMD max occupancy on gfx1100!) while issuing 4x uint4 loads
-// simultaneously per iteration and sharing every loaded float4 of X across BOTH rows.
+// Multi-batch BN in {2, 3, 4} register-resident SubWidth=16 dot product (1x weight read, 0 LDS!).
+template <int BN, int SubWidth, bool Aligned4, bool NonTemporal, bool UseFp16X = false>
+__device__ __forceinline__ void row_dot_bn_u4(
+    const unsigned char* __restrict__ row_ptr,
+    const float* __restrict__ x, const _Float16* __restrict__ x_fp16,
+    int K, int blocks, int k_lane, float out[BN]) {
+    float acc[BN];
+    #pragma unroll
+    for (int b = 0; b < BN; ++b) acc[b] = 0.0f;
+
+    if constexpr (Aligned4) {
+        const int pairs = blocks >> 1;
+        #pragma unroll 1
+        for (int p_idx = k_lane; p_idx < pairs; p_idx += SubWidth) {
+            uint4 a0, a1;
+            uint32_t ad8;
+            load_q4_pair_36b<NonTemporal>(row_ptr + size_t(p_idx) * 36, a0, a1, ad8);
+            dot_q4_pair_bn_f32<BN, UseFp16X>(a0, a1, ad8, x, x_fp16, K, size_t(p_idx) * 64, acc);
+        }
+    } else {
+        for (int qb = k_lane; qb < blocks; qb += SubWidth) {
+            const unsigned char* p = row_ptr + size_t(qb) * 18;
+            uint16_t sc;
+            uint4 qw;
+            __builtin_memcpy(&sc, p, 2);
+            __builtin_memcpy(&qw, p + 2, 16);
+            dot_q4_block_bn_f32<BN, UseFp16X>(sc, qw.x, qw.y, qw.z, qw.w, x, x_fp16, K, size_t(qb) * 32, acc);
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < BN; ++b) {
+        out[b] = subwave_sum<SubWidth>(acc[b]);
+    }
+}
+
+// 4-block dual-row B=1 dot product (keeps VGPRs <= 64, shares X across 2 rows).
 template <int SubWidth, bool Aligned4, bool NonTemporal>
 __device__ __forceinline__ void row2_dot_b1_u4(
     const unsigned char* __restrict__ row0_ptr,
@@ -292,8 +395,6 @@ __device__ __forceinline__ void dot_q4_block_quad_f32(
     out3 += __half2float(__ushort_as_half(s3)) * (a3 + b3);
 }
 
-// 4-row-per-wave B=1 GEMV for large K (K >= 16384 where X > 32 KiB L0 cache):
-// Shares every loaded float4 of X across 4 weight rows in registers (4x less L0->L1 X traffic!).
 template <bool Aligned4>
 __global__ __launch_bounds__(128)
 void q4_gemv_b1_u4_quadrow_kernel(const unsigned char* __restrict__ w,
@@ -314,7 +415,6 @@ void q4_gemv_b1_u4_quadrow_kernel(const unsigned char* __restrict__ w,
             const unsigned char* p2 = p1 + row_bytes;
             const unsigned char* p3 = p2 + row_bytes;
             const int pairs = blocks >> 1;
-            // Stagger starting K-pair across CTAs to prevent GDDR6 channel camp-on at 9 KiB row strides (K=16384).
             const int num_chunks = (pairs + 31) >> 5;
             const int chunk_shift = (num_chunks > 1) ? (int(blockIdx.x) % num_chunks) : 0;
             float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
@@ -364,8 +464,6 @@ void q4_gemv_b1_u4_quadrow_kernel(const unsigned char* __restrict__ w,
     }
 }
 
-// 4-block-unrolled uint4 single-row B=1 GEMV (SubWidth = 16 -> 16*36 = 576 B = 9.0 exact cache lines!).
-// Uses 1 row per subwave (8 rows/CTA at 128 threads) so VGPRs stay <= 64 -> 16 waves/SIMD max occupancy!
 template <int SubWidth, bool Aligned4>
 __global__ __launch_bounds__(128)
 void q4_gemv_b1_u4_kernel(const unsigned char* __restrict__ w,
@@ -434,6 +532,7 @@ void q4_gate_up_gelu_b1_u4_kernel(const unsigned char* __restrict__ w_gate,
                                   const unsigned char* __restrict__ w_up,
                                   const float* __restrict__ x,
                                   float* __restrict__ y,
+                                  _Float16* __restrict__ out_fp16,
                                   int M, int K) {
     constexpr int kSubPerWave = 32 / SubWidth;
     constexpr int kRowsPerCTA = 4 * kSubPerWave;
@@ -446,20 +545,130 @@ void q4_gate_up_gelu_b1_u4_kernel(const unsigned char* __restrict__ w_gate,
 
     const int blocks = K >> 5;
     const size_t row_bytes = size_t(blocks) * 18;
-    // Sequential 4-block-unrolled uint4 dots keep VGPRs <= 56 (16 waves/SIMD max occupancy!)
-    // while X (21 KiB for H=5376) stays 100% resident in L0 cache across gate & up.
     const float g = row_dot_b1_u4<SubWidth, Aligned4, false>(
         w_gate + size_t(row) * row_bytes, x, blocks, k_lane);
     const float u = row_dot_b1_u4<SubWidth, Aligned4, false>(
         w_up + size_t(row) * row_bytes, x, blocks, k_lane);
     if (k_lane == 0) {
-        y[row] = gelu_tanh_b1(g) * u;
+        const float v = gelu_tanh_b1(g) * u;
+        if (y) y[row] = v;
+        if (out_fp16) out_fp16[row] = _Float16(v);
     }
 }
 
 // ============================================================================
-// Fused Q4_0 LM Head + Warp/Block Argmax + Online Log-Sum-Exp MaxProb
-//   Fast-path LSE avoids 99.9% of expf calls; non-temporal streaming loads.
+// Register-Resident B = 2..4 GEMV / QKV / Gate+Up+GeGLU (SubWidth=16, 0 LDS!)
+//   64 threads/CTA (4 rows/CTA -> 256 CTAs for M=1024, saturating all 96 CUs!)
+// ============================================================================
+
+template <int BN, int SubWidth, bool Aligned4, bool UseFp16X>
+__global__ __launch_bounds__(64)
+void q4_gemv_bn_u4_kernel(const unsigned char* __restrict__ w,
+                          const float* __restrict__ x,
+                          const _Float16* __restrict__ x_fp16,
+                          float* __restrict__ y,
+                          int M, int K) {
+    constexpr int kSubPerWave = 32 / SubWidth;
+    constexpr int kRowsPerCTA = 2 * kSubPerWave; // 64 threads = 2 waves -> 4 rows/CTA
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int sub = lane / SubWidth;
+    const int k_lane = lane & (SubWidth - 1);
+    const int row = int(blockIdx.x) * kRowsPerCTA + wave * kSubPerWave + sub;
+    if (row >= M) return;
+
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+    float out[BN];
+    row_dot_bn_u4<BN, SubWidth, Aligned4, false, UseFp16X>(
+        w + size_t(row) * row_bytes, x, x_fp16, K, blocks, k_lane, out);
+    if (k_lane == 0) {
+        #pragma unroll
+        for (int b = 0; b < BN; ++b) {
+            y[size_t(b) * M + row] = out[b];
+        }
+    }
+}
+
+template <int BN, int SubWidth, bool Aligned4, bool UseFp16X>
+__global__ __launch_bounds__(64)
+void q4_qkv_bn_u4_kernel(QkvDescB1 desc,
+                         const float* __restrict__ x,
+                         const _Float16* __restrict__ x_fp16,
+                         int K) {
+    constexpr int kSubPerWave = 32 / SubWidth;
+    constexpr int kRowsPerCTA = 2 * kSubPerWave;
+    const uint32_t tile = blockIdx.x;
+    int p = 0;
+    uint32_t local_tile = tile;
+    if (tile >= desc.tile_ends[0]) {
+        if (desc.count > 2 && tile >= desc.tile_ends[1]) {
+            p = 2;
+            local_tile = tile - desc.tile_ends[1];
+        } else {
+            p = 1;
+            local_tile = tile - desc.tile_ends[0];
+        }
+    }
+    const int M = desc.rows[p];
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int sub = lane / SubWidth;
+    const int k_lane = lane & (SubWidth - 1);
+    const int row = int(local_tile) * kRowsPerCTA + wave * kSubPerWave + sub;
+    if (row >= M) return;
+
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+    float out[BN];
+    row_dot_bn_u4<BN, SubWidth, Aligned4, false, UseFp16X>(
+        desc.weights[p] + size_t(row) * row_bytes, x, x_fp16, K, blocks, k_lane, out);
+    if (k_lane == 0) {
+        #pragma unroll
+        for (int b = 0; b < BN; ++b) {
+            desc.output[p][size_t(b) * M + row] = out[b];
+        }
+    }
+}
+
+template <int BN, int SubWidth, bool Aligned4, bool UseFp16X>
+__global__ __launch_bounds__(64)
+void q4_gate_up_gelu_bn_u4_kernel(const unsigned char* __restrict__ w_gate,
+                                  const unsigned char* __restrict__ w_up,
+                                  const float* __restrict__ x,
+                                  const _Float16* __restrict__ x_fp16,
+                                  float* __restrict__ y,
+                                  _Float16* __restrict__ out_fp16,
+                                  int M, int K) {
+    constexpr int kSubPerWave = 32 / SubWidth;
+    constexpr int kRowsPerCTA = 2 * kSubPerWave;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int sub = lane / SubWidth;
+    const int k_lane = lane & (SubWidth - 1);
+    const int row = int(blockIdx.x) * kRowsPerCTA + wave * kSubPerWave + sub;
+    if (row >= M) return;
+
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+    float g[BN], u[BN];
+    row_dot_bn_u4<BN, SubWidth, Aligned4, false, UseFp16X>(
+        w_gate + size_t(row) * row_bytes, x, x_fp16, K, blocks, k_lane, g);
+    row_dot_bn_u4<BN, SubWidth, Aligned4, false, UseFp16X>(
+        w_up + size_t(row) * row_bytes, x, x_fp16, K, blocks, k_lane, u);
+    if (k_lane == 0) {
+        #pragma unroll
+        for (int b = 0; b < BN; ++b) {
+            const float v = gelu_tanh_b1(g[b]) * u[b];
+            const size_t out_idx = size_t(b) * M + row;
+            if (y) y[out_idx] = v;
+            if (out_fp16) out_fp16[out_idx] = _Float16(v);
+        }
+    }
+}
+
+// ============================================================================
+// Fused Q4_0 LM Head + Argmax + Online Log-Sum-Exp MaxProb (B=1)
 // ============================================================================
 
 struct alignas(16) LmPartial31B {
@@ -468,6 +677,37 @@ struct alignas(16) LmPartial31B {
     float sum_exp;
     uint32_t bad;
 };
+
+struct alignas(16) LmArgmaxPartialLocal31B {
+    float max_v;
+    int32_t best_id;
+    uint32_t bad;
+    uint32_t pad;
+};
+static_assert(sizeof(LmArgmaxPartialLocal31B) == sizeof(arch_gfx11::LmArgmaxPartial31B));
+static_assert(sizeof(LmArgmaxPartialLocal31B) == sizeof(arch_gfx12::LmArgmaxPartial31B));
+
+struct alignas(16) LmTop2Partial31B {
+    float v0;
+    int32_t i0;
+    float v1;
+    int32_t i1;
+    float sum_exp;
+    uint32_t bad;
+    uint32_t pad[2];
+};
+static_assert(sizeof(LmTop2Partial31B) == 32);
+
+// Exact binary layout matching g4::gpu::Top2Prob31B.
+struct alignas(16) Top2ProbOut31B {
+    int32_t id0;
+    float prob0;
+    int32_t id1;
+    float prob1;
+    uint32_t bad;
+    uint32_t pad[3];
+};
+static_assert(sizeof(Top2ProbOut31B) == 32);
 
 constexpr int kLmHeadMaxBlocks = 1024;
 
@@ -697,6 +937,412 @@ void q4_lm_head_argmax_stage2_kernel(const LmPartial31B* __restrict__ partials,
 }
 
 // ============================================================================
+// Batched Fused Verify LM Head + Softcap + Tie-Safe Argmax (B = 2..4 GEMV & Stage 2)
+// ============================================================================
+
+template <int BN, int SubWidth, bool Aligned4, bool NonTemporal>
+__global__ __launch_bounds__(128)
+void q4_verify_lm_head_argmax_bn_stage1_kernel(
+    const unsigned char* __restrict__ w_embd,
+    const float* __restrict__ x,
+    int vocab, int K,
+    float softcap,
+    LmArgmaxPartialLocal31B* __restrict__ partials) {
+    constexpr int kSubPerWave = 32 / SubWidth;
+    constexpr int kRowsPerCTA = 4 * kSubPerWave;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int sub = lane / SubWidth;
+    const int k_lane = lane & (SubWidth - 1);
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+
+    float best_v[BN];
+    int32_t best_i[BN];
+    uint32_t bad[BN];
+    #pragma unroll
+    for (int b = 0; b < BN; ++b) {
+        best_v[b] = -INFINITY;
+        best_i[b] = -1;
+        bad[b] = 0u;
+    }
+
+    const int stride_rows = int(gridDim.x) * kRowsPerCTA;
+    const int row_off = wave * kSubPerWave + sub;
+    for (int row = int(blockIdx.x) * kRowsPerCTA + row_off; row < vocab; row += stride_rows) {
+        float vals[BN];
+        row_dot_bn_u4<BN, SubWidth, Aligned4, NonTemporal, false>(
+            w_embd + size_t(row) * row_bytes, x, nullptr, K, blocks, k_lane, vals);
+        if (k_lane == 0) {
+            #pragma unroll
+            for (int b = 0; b < BN; ++b) {
+                const float raw = vals[b];
+                if (__builtin_expect(!__builtin_isfinite(raw), 0)) {
+                    bad[b] = 1u;
+                } else {
+                    const float val = (softcap > 0.0f) ? (softcap * tanhf(raw / softcap)) : raw;
+                    if (best_i[b] < 0 || val > best_v[b] || (val == best_v[b] && row < best_i[b])) {
+                        best_v[b] = val;
+                        best_i[b] = row;
+                    }
+                }
+            }
+        }
+    }
+
+    __shared__ LmArgmaxPartialLocal31B s_w[4][BN];
+    #pragma unroll
+    for (int b = 0; b < BN; ++b) {
+        float bv = best_v[b];
+        int32_t bi = best_i[b];
+        uint32_t bd = bad[b];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(bv, off, 32);
+            const int32_t oi = __shfl_xor(bi, off, 32);
+            const uint32_t ob = __shfl_xor(bd, off, 32);
+            bd |= ob;
+            if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_w[wave][b] = LmArgmaxPartialLocal31B{bv, bi, bd, 0u};
+        }
+    }
+    __syncthreads();
+
+    if (tid < BN) {
+        LmArgmaxPartialLocal31B acc = s_w[0][tid];
+        #pragma unroll
+        for (int wv = 1; wv < 4; ++wv) {
+            const LmArgmaxPartialLocal31B o = s_w[wv][tid];
+            acc.bad |= o.bad;
+            if (o.best_id >= 0 &&
+                (acc.best_id < 0 || o.max_v > acc.max_v ||
+                 (o.max_v == acc.max_v && o.best_id < acc.best_id))) {
+                acc.max_v = o.max_v;
+                acc.best_id = o.best_id;
+            }
+        }
+        partials[size_t(tid) * gridDim.x + blockIdx.x] = acc;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void q4_verify_lm_head_argmax_stage2_kernel(
+    const LmArgmaxPartialLocal31B* __restrict__ partials,
+    int num_partials,
+    int32_t* __restrict__ out_ids) {
+    const int b = int(blockIdx.x);
+    const int tid = threadIdx.x;
+    const LmArgmaxPartialLocal31B* row = partials + size_t(b) * num_partials;
+
+    float best_v = -INFINITY;
+    int32_t best_i = -1;
+    uint32_t bad = 0u;
+    for (int i = tid; i < num_partials; i += 256) {
+        const LmArgmaxPartialLocal31B p = row[i];
+        bad |= p.bad;
+        if (p.best_id >= 0 &&
+            (best_i < 0 || p.max_v > best_v || (p.max_v == best_v && p.best_id < best_i))) {
+            best_v = p.max_v;
+            best_i = p.best_id;
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best_v, off, 32);
+        const int32_t oi = __shfl_xor(best_i, off, 32);
+        const uint32_t ob = __shfl_xor(bad, off, 32);
+        bad |= ob;
+        if (oi >= 0 && (best_i < 0 || ov > best_v || (ov == best_v && oi < best_i))) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ LmArgmaxPartialLocal31B s_w[8];
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    if (lane == 0) s_w[wave] = LmArgmaxPartialLocal31B{best_v, best_i, bad, 0u};
+    __syncthreads();
+
+    if (wave == 0) {
+        if (lane < 8) {
+            const LmArgmaxPartialLocal31B p = s_w[lane];
+            best_v = p.max_v; best_i = p.best_id; bad = p.bad;
+        } else {
+            best_v = -INFINITY; best_i = -1; bad = 0u;
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const int32_t oi = __shfl_xor(best_i, off, 32);
+            const uint32_t ob = __shfl_xor(bad, off, 32);
+            bad |= ob;
+            if (oi >= 0 && (best_i < 0 || ov > best_v || (ov == best_v && oi < best_i))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            out_ids[b] = (bad || best_i < 0) ? -1 : best_i;
+        }
+    }
+}
+
+// ============================================================================
+// Batched Fused Q4_0 LM Head + Exact Top-2 Softmax Probabilities (B = 1..4+)
+//   Matches g4::gpu::top2_softmax_batch_31b semantics & 32-byte Top2Prob31B layout!
+// ============================================================================
+
+__device__ __forceinline__ bool top2_better_31b(float va, int32_t ia, float vb, int32_t ib) {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ void top2_insert_31b(
+    float& v0, int32_t& i0, float& v1, int32_t& i1, float v, int32_t id) {
+    if (id < 0 || id == i0 || id == i1) return;
+    if (top2_better_31b(v, id, v0, i0)) {
+        v1 = v0; i1 = i0;
+        v0 = v;  i0 = id;
+    } else if (top2_better_31b(v, id, v1, i1)) {
+        v1 = v;  i1 = id;
+    }
+}
+
+__device__ __forceinline__ void top2_merge_31b(
+    float& v0, int32_t& i0, float& v1, int32_t& i1, float& se, uint32_t& bad,
+    float ov0, int32_t oi0, float ov1, int32_t oi1, float ose, uint32_t obad) {
+    bad |= obad;
+    if (oi0 < 0) return;
+    if (i0 < 0) {
+        v0 = ov0; i0 = oi0; v1 = ov1; i1 = oi1; se = ose;
+        return;
+    }
+    const bool other_wins = top2_better_31b(ov0, oi0, v0, i0);
+    if (other_wins) {
+        const float diff = v0 - ov0;
+        se = (diff > -30.0f ? se * __expf(diff) : 0.0f) + ose;
+    } else {
+        const float diff = ov0 - v0;
+        if (diff > -30.0f) {
+            se += ose * __expf(diff);
+        }
+    }
+    top2_insert_31b(v0, i0, v1, i1, ov0, oi0);
+    top2_insert_31b(v0, i0, v1, i1, ov1, oi1);
+}
+
+template <int BN, int SubWidth, bool Aligned4, bool NonTemporal>
+__global__ __launch_bounds__(128)
+void q4_lm_head_top2_stage1_kernel(const unsigned char* __restrict__ w_embd,
+                                   const float* __restrict__ x,
+                                   int vocab, int K,
+                                   LmTop2Partial31B* __restrict__ partials) {
+    constexpr int kSubPerWave = 32 / SubWidth;
+    constexpr int kRowsPerCTA = (BN == 1) ? (4 * kSubPerWave * 2) : (4 * kSubPerWave);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int sub = lane / SubWidth;
+    const int k_lane = lane & (SubWidth - 1);
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18;
+
+    float v0[BN], v1[BN], se[BN];
+    int32_t i0[BN], i1[BN];
+    uint32_t bad[BN];
+    #pragma unroll
+    for (int b = 0; b < BN; ++b) {
+        v0[b] = -INFINITY; i0[b] = -1;
+        v1[b] = -INFINITY; i1[b] = -1;
+        se[b] = 0.0f; bad[b] = 0u;
+    }
+
+    auto absorb_b = [&](int b, int row_id, float val) {
+        if (__builtin_expect(!__builtin_isfinite(val), 0)) {
+            bad[b] = 1u;
+            return;
+        }
+        if (__builtin_expect(i0[b] < 0, 0)) {
+            v0[b] = val; i0[b] = row_id; se[b] = 1.0f;
+            return;
+        }
+        if (top2_better_31b(val, row_id, v0[b], i0[b])) {
+            const float diff = v0[b] - val;
+            se[b] = (diff > -30.0f ? se[b] * __expf(diff) : 0.0f) + 1.0f;
+            v1[b] = v0[b]; i1[b] = i0[b];
+            v0[b] = val;   i0[b] = row_id;
+        } else {
+            const float diff = val - v0[b];
+            if (diff > -30.0f) {
+                se[b] += __expf(diff);
+            }
+            if (top2_better_31b(val, row_id, v1[b], i1[b])) {
+                v1[b] = val; i1[b] = row_id;
+            }
+        }
+    };
+
+    const int stride_rows = int(gridDim.x) * kRowsPerCTA;
+    if constexpr (BN == 1) {
+        const int sub_row_off = (wave * kSubPerWave + sub) * 2;
+        for (int base_row = int(blockIdx.x) * kRowsPerCTA + sub_row_off;
+             base_row < vocab; base_row += stride_rows) {
+            if (__builtin_expect(base_row + 1 < vocab, 1)) {
+                float r0, r1;
+                row2_dot_b1_u4<SubWidth, Aligned4, NonTemporal>(
+                    w_embd + size_t(base_row) * row_bytes,
+                    w_embd + size_t(base_row + 1) * row_bytes,
+                    x, blocks, k_lane, r0, r1);
+                if (k_lane == 0) {
+                    absorb_b(0, base_row, r0);
+                    absorb_b(0, base_row + 1, r1);
+                }
+            } else {
+                const float r0 = row_dot_b1_u4<SubWidth, Aligned4, NonTemporal>(
+                    w_embd + size_t(base_row) * row_bytes, x, blocks, k_lane);
+                if (k_lane == 0) absorb_b(0, base_row, r0);
+            }
+        }
+    } else {
+        const int row_off = wave * kSubPerWave + sub;
+        for (int row = int(blockIdx.x) * kRowsPerCTA + row_off; row < vocab; row += stride_rows) {
+            float vals[BN];
+            row_dot_bn_u4<BN, SubWidth, Aligned4, NonTemporal, false>(
+                w_embd + size_t(row) * row_bytes, x, nullptr, K, blocks, k_lane, vals);
+            if (k_lane == 0) {
+                #pragma unroll
+                for (int b = 0; b < BN; ++b) absorb_b(b, row, vals[b]);
+            }
+        }
+    }
+
+    __shared__ LmTop2Partial31B s_w[4][BN];
+    #pragma unroll
+    for (int b = 0; b < BN; ++b) {
+        float lv0 = v0[b], lv1 = v1[b], lse = se[b];
+        int32_t li0 = i0[b], li1 = i1[b];
+        uint32_t lbad = bad[b];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov0 = __shfl_xor(lv0, off, 32);
+            const int32_t oi0 = __shfl_xor(li0, off, 32);
+            const float ov1 = __shfl_xor(lv1, off, 32);
+            const int32_t oi1 = __shfl_xor(li1, off, 32);
+            const float ose = __shfl_xor(lse, off, 32);
+            const uint32_t obad = __shfl_xor(lbad, off, 32);
+            top2_merge_31b(lv0, li0, lv1, li1, lse, lbad, ov0, oi0, ov1, oi1, ose, obad);
+        }
+        if (lane == 0) {
+            s_w[wave][b] = LmTop2Partial31B{lv0, li0, lv1, li1, lse, lbad, {0u, 0u}};
+        }
+    }
+    __syncthreads();
+
+    if (tid < BN) {
+        LmTop2Partial31B acc = s_w[0][tid];
+        #pragma unroll
+        for (int wv = 1; wv < 4; ++wv) {
+            const LmTop2Partial31B o = s_w[wv][tid];
+            top2_merge_31b(acc.v0, acc.i0, acc.v1, acc.i1, acc.sum_exp, acc.bad,
+                           o.v0, o.i0, o.v1, o.i1, o.sum_exp, o.bad);
+        }
+        partials[size_t(tid) * gridDim.x + blockIdx.x] = acc;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void q4_lm_head_top2_stage2_kernel(const LmTop2Partial31B* __restrict__ partials,
+                                   int num_partials,
+                                   Top2ProbOut31B* __restrict__ out) {
+    const int b = int(blockIdx.x);
+    const int tid = threadIdx.x;
+    const LmTop2Partial31B* row = partials + size_t(b) * num_partials;
+
+    float v0 = -INFINITY;
+    int32_t i0 = -1;
+    float v1 = -INFINITY;
+    int32_t i1 = -1;
+    float se = 0.0f;
+    uint32_t bad = 0u;
+
+    for (int i = tid; i < num_partials; i += 256) {
+        const LmTop2Partial31B p = row[i];
+        top2_merge_31b(v0, i0, v1, i1, se, bad, p.v0, p.i0, p.v1, p.i1, p.sum_exp, p.bad);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov0 = __shfl_xor(v0, off, 32);
+        const int32_t oi0 = __shfl_xor(i0, off, 32);
+        const float ov1 = __shfl_xor(v1, off, 32);
+        const int32_t oi1 = __shfl_xor(i1, off, 32);
+        const float ose = __shfl_xor(se, off, 32);
+        const uint32_t obad = __shfl_xor(bad, off, 32);
+        top2_merge_31b(v0, i0, v1, i1, se, bad, ov0, oi0, ov1, oi1, ose, obad);
+    }
+
+    __shared__ LmTop2Partial31B s_w[8];
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    if (lane == 0) {
+        s_w[wave] = LmTop2Partial31B{v0, i0, v1, i1, se, bad, {0u, 0u}};
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        if (lane < 8) {
+            const LmTop2Partial31B p = s_w[lane];
+            v0 = p.v0; i0 = p.i0; v1 = p.v1; i1 = p.i1; se = p.sum_exp; bad = p.bad;
+        } else {
+            v0 = -INFINITY; i0 = -1; v1 = -INFINITY; i1 = -1; se = 0.0f; bad = 0u;
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov0 = __shfl_xor(v0, off, 32);
+            const int32_t oi0 = __shfl_xor(i0, off, 32);
+            const float ov1 = __shfl_xor(v1, off, 32);
+            const int32_t oi1 = __shfl_xor(i1, off, 32);
+            const float ose = __shfl_xor(se, off, 32);
+            const uint32_t obad = __shfl_xor(bad, off, 32);
+            top2_merge_31b(v0, i0, v1, i1, se, bad, ov0, oi0, ov1, oi1, ose, obad);
+        }
+        if (lane == 0) {
+            Top2ProbOut31B res{};
+            res.pad[0] = 0u; res.pad[1] = 0u; res.pad[2] = 0u;
+            if (bad || i0 < 0) {
+                res.id0 = -1;
+                res.prob0 = NAN;
+                res.id1 = -1;
+                res.prob1 = NAN;
+                res.bad = 1u;
+            } else {
+                const bool ok_se = (se > 0.0f && __builtin_isfinite(se));
+                res.id0 = i0;
+                res.prob0 = ok_se ? (1.0f / se) : 0.0f;
+                res.id1 = i1;
+                if (i1 >= 0 && ok_se) {
+                    const float diff = v1 - v0;
+                    res.prob1 = (diff > -30.0f) ? (__expf(diff) / se) : 0.0f;
+                } else {
+                    res.prob1 = 0.0f;
+                }
+                res.bad = 0u;
+            }
+            out[b] = res;
+        }
+    }
+}
+
+// ============================================================================
 // Internal Arch-Dispatched Launchers
 // ============================================================================
 
@@ -717,6 +1363,46 @@ void launch_prefill_gemm_arch(bool is_rdna4, const unsigned char* w, const float
 }
 
 template <bool TwoPass, int BM, int BN, bool Aligned4>
+void launch_prefill_qkv_arch(bool is_rdna4, const QkvProj31B& qkv, int count,
+                             const float* x, int N, int K,
+                             uint32_t* status, hipStream_t stream) {
+    constexpr int kThreads = (BM / 16) * 32;
+    const void* ws[3] = {qkv.w_q, qkv.w_k, qkv.w_v};
+    float* ys[3] = {qkv.y_q, qkv.y_k, qkv.y_v};
+    const int rs[3] = {qkv.rows_q, qkv.rows_k, qkv.rows_v};
+    const uint32_t tiles_n = static_cast<uint32_t>((N + BN - 1) / BN);
+    uint32_t acc_m_tiles = 0;
+
+    if (is_rdna4) {
+        arch_gfx12::QkvDesc31B d{};
+        d.count = count;
+        for (int i = 0; i < count; ++i) {
+            d.weights[i] = static_cast<const unsigned char*>(ws[i]);
+            d.output[i] = ys[i];
+            d.rows[i] = rs[i];
+            acc_m_tiles += static_cast<uint32_t>((rs[i] + BM - 1) / BM);
+            d.tile_ends[i] = acc_m_tiles;
+        }
+        hipLaunchKernelGGL((arch_gfx12::prefill_qkv_gfx12<TwoPass, BM, BN, Aligned4>),
+                           dim3(acc_m_tiles * tiles_n), dim3(kThreads), 0, stream,
+                           d, x, N, K, status);
+    } else {
+        arch_gfx11::QkvDesc31B d{};
+        d.count = count;
+        for (int i = 0; i < count; ++i) {
+            d.weights[i] = static_cast<const unsigned char*>(ws[i]);
+            d.output[i] = ys[i];
+            d.rows[i] = rs[i];
+            acc_m_tiles += static_cast<uint32_t>((rs[i] + BM - 1) / BM);
+            d.tile_ends[i] = acc_m_tiles;
+        }
+        hipLaunchKernelGGL((arch_gfx11::prefill_qkv_gfx11<TwoPass, BM, BN, Aligned4>),
+                           dim3(acc_m_tiles * tiles_n), dim3(kThreads), 0, stream,
+                           d, x, N, K, status);
+    }
+}
+
+template <bool TwoPass, int BM, int BN, bool Aligned4>
 void launch_prefill_gu_arch(bool is_rdna4, const unsigned char* wg, const unsigned char* wu,
                             const float* x, float* y, int M, int N, int K,
                             uint32_t* status, hipStream_t stream) {
@@ -733,24 +1419,26 @@ void launch_prefill_gu_arch(bool is_rdna4, const unsigned char* wg, const unsign
     }
 }
 
-template <bool TwoPass, int MWaves, int KWaves, bool Aligned4>
-void launch_verify_gemm_arch(bool is_rdna4, const unsigned char* w, const float* x, float* y,
+template <bool TwoPass, int MWaves, int KWaves, int TileBlocks, int MaxB, bool Aligned4>
+void launch_verify_gemm_arch(bool is_rdna4, const unsigned char* w,
+                             const float* x, const _Float16* x_fp16, float* y,
                              int M, int K, int B, uint32_t* status, hipStream_t stream) {
     constexpr int BM = MWaves * 16;
     constexpr int kThreads = MWaves * KWaves * 32;
     const dim3 grid(static_cast<uint32_t>((M + BM - 1) / BM));
     if (is_rdna4) {
-        hipLaunchKernelGGL((arch_gfx12::verify_gemm_gfx12<TwoPass, MWaves, KWaves, Aligned4>),
-                           grid, dim3(kThreads), 0, stream, w, x, y, M, K, B, status);
+        hipLaunchKernelGGL((arch_gfx12::verify_gemm_gfx12<TwoPass, MWaves, KWaves, TileBlocks, MaxB, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, w, x, x_fp16, y, M, K, B, status);
     } else {
-        hipLaunchKernelGGL((arch_gfx11::verify_gemm_gfx11<TwoPass, MWaves, KWaves, Aligned4>),
-                           grid, dim3(kThreads), 0, stream, w, x, y, M, K, B, status);
+        hipLaunchKernelGGL((arch_gfx11::verify_gemm_gfx11<TwoPass, MWaves, KWaves, TileBlocks, MaxB, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, w, x, x_fp16, y, M, K, B, status);
     }
 }
 
-template <bool TwoPass, int MWaves, int KWaves, bool Aligned4>
+template <bool TwoPass, int MWaves, int KWaves, int TileBlocks, int MaxB, bool Aligned4>
 void launch_verify_qkv_arch(bool is_rdna4, const QkvProj31B& qkv, int count,
-                            const float* x, int K, int B, size_t batch_off,
+                            const float* x, const _Float16* x_fp16,
+                            int K, int B, size_t batch_off,
                             uint32_t* status, hipStream_t stream) {
     constexpr int BM = MWaves * 16;
     constexpr int kThreads = MWaves * KWaves * 32;
@@ -769,8 +1457,8 @@ void launch_verify_qkv_arch(bool is_rdna4, const QkvProj31B& qkv, int count,
             acc_tiles += static_cast<uint32_t>((rs[i] + BM - 1) / BM);
             d.tile_ends[i] = acc_tiles;
         }
-        hipLaunchKernelGGL((arch_gfx12::verify_qkv_gfx12<TwoPass, MWaves, KWaves, Aligned4>),
-                           dim3(acc_tiles), dim3(kThreads), 0, stream, d, x, K, B, status);
+        hipLaunchKernelGGL((arch_gfx12::verify_qkv_gfx12<TwoPass, MWaves, KWaves, TileBlocks, MaxB, Aligned4>),
+                           dim3(acc_tiles), dim3(kThreads), 0, stream, d, x, x_fp16, K, B, status);
     } else {
         arch_gfx11::QkvDesc31B d{};
         d.count = count;
@@ -781,25 +1469,142 @@ void launch_verify_qkv_arch(bool is_rdna4, const QkvProj31B& qkv, int count,
             acc_tiles += static_cast<uint32_t>((rs[i] + BM - 1) / BM);
             d.tile_ends[i] = acc_tiles;
         }
-        hipLaunchKernelGGL((arch_gfx11::verify_qkv_gfx11<TwoPass, MWaves, KWaves, Aligned4>),
-                           dim3(acc_tiles), dim3(kThreads), 0, stream, d, x, K, B, status);
+        hipLaunchKernelGGL((arch_gfx11::verify_qkv_gfx11<TwoPass, MWaves, KWaves, TileBlocks, MaxB, Aligned4>),
+                           dim3(acc_tiles), dim3(kThreads), 0, stream, d, x, x_fp16, K, B, status);
     }
 }
 
-template <bool TwoPass, int MWaves, int KWaves, bool Aligned4>
+template <bool TwoPass, int MWaves, int KWaves, int TileBlocks, int MaxB, bool Aligned4>
 void launch_verify_gu_arch(bool is_rdna4, const unsigned char* wg, const unsigned char* wu,
-                           const float* x, float* y, int M, int K, int B,
+                           const float* x, const _Float16* x_fp16,
+                           float* y, _Float16* out_fp16,
+                           int M, int K, int B,
                            uint32_t* status, hipStream_t stream) {
     constexpr int BM = MWaves * 16;
     constexpr int kThreads = MWaves * KWaves * 32;
     const dim3 grid(static_cast<uint32_t>((M + BM - 1) / BM));
     if (is_rdna4) {
-        hipLaunchKernelGGL((arch_gfx12::verify_gate_up_gelu_gfx12<TwoPass, MWaves, KWaves, Aligned4>),
-                           grid, dim3(kThreads), 0, stream, wg, wu, x, y, M, K, B, status);
+        hipLaunchKernelGGL((arch_gfx12::verify_gate_up_gelu_gfx12<TwoPass, MWaves, KWaves, TileBlocks, MaxB, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, wg, wu, x, x_fp16, y, out_fp16, M, K, B, status);
     } else {
-        hipLaunchKernelGGL((arch_gfx11::verify_gate_up_gelu_gfx11<TwoPass, MWaves, KWaves, Aligned4>),
-                           grid, dim3(kThreads), 0, stream, wg, wu, x, y, M, K, B, status);
+        hipLaunchKernelGGL((arch_gfx11::verify_gate_up_gelu_gfx11<TwoPass, MWaves, KWaves, TileBlocks, MaxB, Aligned4>),
+                           grid, dim3(kThreads), 0, stream, wg, wu, x, x_fp16, y, out_fp16, M, K, B, status);
     }
+}
+
+template <int MWaves, int KWaves, int TileBlocks, bool UseFp16X>
+void launch_verify_gemm_fast_dx_arch(bool is_rdna4, const unsigned char* w,
+                                     const float* x, const _Float16* x_fp16, float* y,
+                                     int M, int K, int B, uint32_t* status, hipStream_t stream) {
+    constexpr int BM = MWaves * 16;
+    constexpr int kThreads = MWaves * KWaves * 32;
+    const dim3 grid(static_cast<uint32_t>((M + BM - 1) / BM));
+    if (is_rdna4) {
+        hipLaunchKernelGGL((arch_gfx12::verify_gemm_fast_dx_gfx12<MWaves, KWaves, TileBlocks, UseFp16X>),
+                           grid, dim3(kThreads), 0, stream, w, x, x_fp16, y, M, K, B, status);
+    } else {
+        hipLaunchKernelGGL((arch_gfx11::verify_gemm_fast_dx_gfx11<MWaves, KWaves, TileBlocks, UseFp16X>),
+                           grid, dim3(kThreads), 0, stream, w, x, x_fp16, y, M, K, B, status);
+    }
+}
+
+template <int MWaves, int KWaves, int TileBlocks, bool UseFp16X>
+void launch_verify_qkv_fast_dx_arch(bool is_rdna4, const QkvProj31B& qkv, int count,
+                                    const float* x, const _Float16* x_fp16,
+                                    int K, int B, size_t batch_off,
+                                    uint32_t* status, hipStream_t stream) {
+    constexpr int BM = MWaves * 16;
+    constexpr int kThreads = MWaves * KWaves * 32;
+    const void* ws[3] = {qkv.w_q, qkv.w_k, qkv.w_v};
+    float* ys[3] = {qkv.y_q, qkv.y_k, qkv.y_v};
+    const int rs[3] = {qkv.rows_q, qkv.rows_k, qkv.rows_v};
+    uint32_t acc_tiles = 0;
+
+    if (is_rdna4) {
+        arch_gfx12::QkvDesc31B d{};
+        d.count = count;
+        for (int i = 0; i < count; ++i) {
+            d.weights[i] = static_cast<const unsigned char*>(ws[i]);
+            d.output[i] = ys[i] + batch_off * size_t(rs[i]);
+            d.rows[i] = rs[i];
+            acc_tiles += static_cast<uint32_t>((rs[i] + BM - 1) / BM);
+            d.tile_ends[i] = acc_tiles;
+        }
+        hipLaunchKernelGGL((arch_gfx12::verify_qkv_fast_dx_gfx12<MWaves, KWaves, TileBlocks, UseFp16X>),
+                           dim3(acc_tiles), dim3(kThreads), 0, stream, d, x, x_fp16, K, B, status);
+    } else {
+        arch_gfx11::QkvDesc31B d{};
+        d.count = count;
+        for (int i = 0; i < count; ++i) {
+            d.weights[i] = static_cast<const unsigned char*>(ws[i]);
+            d.output[i] = ys[i] + batch_off * size_t(rs[i]);
+            d.rows[i] = rs[i];
+            acc_tiles += static_cast<uint32_t>((rs[i] + BM - 1) / BM);
+            d.tile_ends[i] = acc_tiles;
+        }
+        hipLaunchKernelGGL((arch_gfx11::verify_qkv_fast_dx_gfx11<MWaves, KWaves, TileBlocks, UseFp16X>),
+                           dim3(acc_tiles), dim3(kThreads), 0, stream, d, x, x_fp16, K, B, status);
+    }
+}
+
+template <int MWaves, int KWaves, int TileBlocks, bool UseFp16X>
+void launch_verify_gu_fast_dx_arch(bool is_rdna4, const unsigned char* wg, const unsigned char* wu,
+                                   const float* x, const _Float16* x_fp16,
+                                   float* y, _Float16* out_fp16,
+                                   int M, int K, int B,
+                                   uint32_t* status, hipStream_t stream) {
+    constexpr int BM = MWaves * 16;
+    constexpr int kThreads = MWaves * KWaves * 32;
+    const dim3 grid(static_cast<uint32_t>((M + BM - 1) / BM));
+    if (is_rdna4) {
+        hipLaunchKernelGGL((arch_gfx12::verify_gate_up_gelu_fast_dx_gfx12<MWaves, KWaves, TileBlocks, UseFp16X>),
+                           grid, dim3(kThreads), 0, stream, wg, wu, x, x_fp16, y, out_fp16, M, K, B, status);
+    } else {
+        hipLaunchKernelGGL((arch_gfx11::verify_gate_up_gelu_fast_dx_gfx11<MWaves, KWaves, TileBlocks, UseFp16X>),
+                           grid, dim3(kThreads), 0, stream, wg, wu, x, x_fp16, y, out_fp16, M, K, B, status);
+    }
+}
+
+template <int BN, bool Aligned4, bool UseFp16X>
+void launch_gemv_bn_kernel(const unsigned char* wb, const float* x, const _Float16* x_fp16,
+                           float* y, int M, int K, hipStream_t stream) {
+    constexpr int kRowsPerCTA = 4; // 64T, SubWidth=16 -> 4 rows/CTA
+    const dim3 grid(static_cast<uint32_t>((M + kRowsPerCTA - 1) / kRowsPerCTA));
+    hipLaunchKernelGGL((q4_gemv_bn_u4_kernel<BN, 16, Aligned4, UseFp16X>),
+                       grid, dim3(64), 0, stream, wb, x, x_fp16, y, M, K);
+}
+
+template <int BN, bool Aligned4, bool UseFp16X>
+void launch_qkv_bn_kernel(const QkvProj31B& qkv, int count,
+                          const float* x, const _Float16* x_fp16,
+                          int K, size_t batch_off, hipStream_t stream) {
+    constexpr int kRowsPerCTA = 4;
+    const void* ws[3] = {qkv.w_q, qkv.w_k, qkv.w_v};
+    float* ys[3] = {qkv.y_q, qkv.y_k, qkv.y_v};
+    const int rs[3] = {qkv.rows_q, qkv.rows_k, qkv.rows_v};
+    QkvDescB1 d{};
+    d.count = count;
+    uint32_t acc_tiles = 0;
+    for (int i = 0; i < count; ++i) {
+        d.weights[i] = static_cast<const unsigned char*>(ws[i]);
+        d.output[i] = ys[i] + batch_off * size_t(rs[i]);
+        d.rows[i] = rs[i];
+        acc_tiles += static_cast<uint32_t>((rs[i] + kRowsPerCTA - 1) / kRowsPerCTA);
+        d.tile_ends[i] = acc_tiles;
+    }
+    hipLaunchKernelGGL((q4_qkv_bn_u4_kernel<BN, 16, Aligned4, UseFp16X>),
+                       dim3(acc_tiles), dim3(64), 0, stream, d, x, x_fp16, K);
+}
+
+template <int BN, bool Aligned4, bool UseFp16X>
+void launch_gu_bn_kernel(const unsigned char* wg, const unsigned char* wu,
+                         const float* x, const _Float16* x_fp16,
+                         float* y, _Float16* out_fp16,
+                         int M, int K, hipStream_t stream) {
+    constexpr int kRowsPerCTA = 4;
+    const dim3 grid(static_cast<uint32_t>((M + kRowsPerCTA - 1) / kRowsPerCTA));
+    hipLaunchKernelGGL((q4_gate_up_gelu_bn_u4_kernel<BN, 16, Aligned4, UseFp16X>),
+                       grid, dim3(64), 0, stream, wg, wu, x, x_fp16, y, out_fp16, M, K);
 }
 
 } // namespace
@@ -834,8 +1639,6 @@ void q4_prefill_gemm_31b(const void* w, const float* x, float* y,
     auto dispatch_tile = [&](auto tp_tag, auto a4_tag) {
         constexpr bool TP = decltype(tp_tag)::value;
         constexpr bool A4 = decltype(a4_tag)::value;
-        // Dynamic tile selection based on runtime M and N to keep >= 168 CTAs across all WGPs
-        // while keeping 2-pass VGPR usage strictly spill-free (BN <= 64 for 2-pass).
         if (N <= 16) {
             if (M <= 8192) launch_prefill_gemm_arch<TP, 64, 16, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
             else launch_prefill_gemm_arch<TP, 128, 16, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
@@ -845,13 +1648,77 @@ void q4_prefill_gemm_31b(const void* w, const float* x, float* y,
         } else if (N <= 64) {
             if (M <= 8192) launch_prefill_gemm_arch<TP, 64, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
             else launch_prefill_gemm_arch<TP, 128, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
-        } else if (M <= 8192 && N <= 256) {
-            launch_prefill_gemm_arch<TP, 64, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+        } else if (M <= 8192 && N <= 512) {
+            if constexpr (TP) {
+                launch_prefill_gemm_arch<TP, 64, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+            } else if (N <= 128) {
+                launch_prefill_gemm_arch<TP, 64, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+            } else {
+                // For PF_down [5376, N=256..512, 21504] 1-pass: BM=64, BN=128 gives 336 CTAs & 2x weight reuse!
+                launch_prefill_gemm_arch<TP, 64, 128, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+            }
         } else if constexpr (TP) {
-            // 2-pass stays strictly 0-spill at BM=128, BN=64 (166 VGPRs, 9 waves/SIMD on gfx11).
             launch_prefill_gemm_arch<TP, 128, 64, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
         } else {
             launch_prefill_gemm_arch<TP, 128, 128, A4>(is_rdna4, wb, x, y, M, N, K, opts.status, stream);
+        }
+    };
+
+    if (two_pass) {
+        if (aligned4) dispatch_tile(std::true_type{}, std::true_type{});
+        else dispatch_tile(std::true_type{}, std::false_type{});
+    } else {
+        if (aligned4) dispatch_tile(std::false_type{}, std::true_type{});
+        else dispatch_tile(std::false_type{}, std::false_type{});
+    }
+    check_hip(hipGetLastError());
+}
+
+void q4_prefill_qkv_31b(const QkvProj31B& proj, const float* x,
+                        int N, int K,
+                        const Prefill31BOptions& opt,
+                        hipStream_t stream) {
+    require(x && proj.w_q && proj.y_q && proj.rows_q > 0, "q4_prefill_qkv_31b: invalid Q projection");
+    require(proj.w_k && proj.y_k && proj.rows_k > 0, "q4_prefill_qkv_31b: invalid K projection");
+    const bool has_v = (proj.rows_v > 0);
+    if (has_v) {
+        require(proj.w_v && proj.y_v, "q4_prefill_qkv_31b: invalid V projection");
+    } else {
+        require(proj.w_v == nullptr && proj.y_v == nullptr, "q4_prefill_qkv_31b: non-null V with rows_v == 0");
+    }
+    require(N >= 1 && K > 0 && (K % 32) == 0, "q4_prefill_qkv_31b: invalid shape");
+
+    const int count = has_v ? 3 : 2;
+    const int total_m = proj.rows_q + proj.rows_k + (has_v ? proj.rows_v : 0);
+    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+    const bool two_pass = (opt.precision == WmmaPrecision31B::two_pass);
+    const bool aligned4 = is_aligned4(proj.w_q) && is_aligned4(proj.w_k) &&
+                          (!has_v || is_aligned4(proj.w_v)) && (((K >> 5) & 1) == 0);
+
+    auto dispatch_tile = [&](auto tp_tag, auto a4_tag) {
+        constexpr bool TP = decltype(tp_tag)::value;
+        constexpr bool A4 = decltype(a4_tag)::value;
+        if (N <= 16) {
+            if (total_m <= 8192) launch_prefill_qkv_arch<TP, 64, 16, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+            else launch_prefill_qkv_arch<TP, 128, 16, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+        } else if (N <= 32) {
+            if (total_m <= 8192) launch_prefill_qkv_arch<TP, 64, 32, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+            else launch_prefill_qkv_arch<TP, 128, 32, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+        } else if (N <= 64) {
+            if (total_m <= 8192) launch_prefill_qkv_arch<TP, 64, 64, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+            else launch_prefill_qkv_arch<TP, 128, 64, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+        } else if (total_m <= 8192) {
+            if constexpr (TP) {
+                launch_prefill_qkv_arch<TP, 64, 64, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+            } else if (N <= 512) {
+                launch_prefill_qkv_arch<TP, 64, 64, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+            } else {
+                launch_prefill_qkv_arch<TP, 64, 128, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+            }
+        } else if constexpr (TP) {
+            launch_prefill_qkv_arch<TP, 128, 64, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
+        } else {
+            launch_prefill_qkv_arch<TP, 128, 128, A4>(is_rdna4, proj, count, x, N, K, opt.status, stream);
         }
     };
 
@@ -884,11 +1751,10 @@ void q4_prefill_gate_up_gelu_31b(const void* w_gate, const void* w_up,
         if (N <= 16) {
             if (M <= 8192) launch_prefill_gu_arch<TP, 64, 16, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
             else launch_prefill_gu_arch<TP, 128, 16, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
-        } else if constexpr (TP) {
-            // 2-pass fused gate+up holds dual accumulators -> cap at BN=32 for strictly 0 spills!
+        } else if (N <= 32) {
             if (M <= 8192) launch_prefill_gu_arch<TP, 64, 32, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
             else launch_prefill_gu_arch<TP, 128, 32, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
-        } else if (N <= 32) {
+        } else if constexpr (TP) {
             if (M <= 8192) launch_prefill_gu_arch<TP, 64, 32, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
             else launch_prefill_gu_arch<TP, 128, 32, A4>(is_rdna4, wg, wu, x, y, M, N, K, opts.status, stream);
         } else {
@@ -908,48 +1774,131 @@ void q4_prefill_gate_up_gelu_31b(const void* w_gate, const void* w_up,
 }
 
 // ============================================================================
-// 2. 31B MTP Verify Fused Register-Dequant Q4_0 -> FP16 WMMA (B = 2..8)
+// 2. 31B MTP Verify Fused Register-Dequant Q4_0 -> FP16 WMMA (B = 1..16+)
 // ============================================================================
+
+void q4_gemv_bn_31b(const void* w, const float* x, float* y,
+                    int M, int K, int B,
+                    hipStream_t stream,
+                    const _Float16* x_fp16) {
+    require(w && (x || x_fp16) && y, "q4_gemv_bn_31b: null pointer");
+    require(M > 0 && K > 0 && (K % 32) == 0 && B >= 1, "q4_gemv_bn_31b: invalid shape");
+    if (B == 1 && x != nullptr) {
+        q4_gemv_b1_31b(w, x, y, M, K, stream);
+        return;
+    }
+    const bool aligned4 = is_aligned4(w) && (((K >> 5) & 1) == 0);
+    const bool use_fp16x = (x == nullptr && x_fp16 != nullptr);
+    const auto* wb = static_cast<const unsigned char*>(w);
+
+    auto launch_slice = [&](int cur, size_t off) {
+        const float* xb = x ? (x + off * size_t(K)) : nullptr;
+        const _Float16* xhb = x_fp16 ? (x_fp16 + off * size_t(K)) : nullptr;
+        float* yb = y + off * size_t(M);
+        auto disp = [&](auto a4_t, auto fp16_t) {
+            constexpr bool A4 = decltype(a4_t)::value;
+            constexpr bool FP16X = decltype(fp16_t)::value;
+            switch (cur) {
+                case 1: launch_gemv_bn_kernel<1, A4, FP16X>(wb, xb, xhb, yb, M, K, stream); break;
+                case 2: launch_gemv_bn_kernel<2, A4, FP16X>(wb, xb, xhb, yb, M, K, stream); break;
+                case 3: launch_gemv_bn_kernel<3, A4, FP16X>(wb, xb, xhb, yb, M, K, stream); break;
+                default: launch_gemv_bn_kernel<4, A4, FP16X>(wb, xb, xhb, yb, M, K, stream); break;
+            }
+        };
+        if (aligned4) {
+            if (use_fp16x) disp(std::true_type{}, std::true_type{});
+            else disp(std::true_type{}, std::false_type{});
+        } else {
+            if (use_fp16x) disp(std::false_type{}, std::true_type{});
+            else disp(std::false_type{}, std::false_type{});
+        }
+    };
+
+    for (int off = 0; off < B; off += 4) {
+        launch_slice(std::min(4, B - off), size_t(off));
+    }
+    check_hip(hipGetLastError());
+}
 
 void q4_verify_gemm_31b(const void* w, const float* x, float* y,
                         int M, int K, int B,
                         const Verify31BOptions& opts,
-                        hipStream_t stream) {
-    require(w && x && y, "q4_verify_gemm_31b: null pointer");
+                        hipStream_t stream,
+                        const _Float16* x_fp16) {
+    const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
+    const bool have_x = two_pass ? (x != nullptr) : (x != nullptr || x_fp16 != nullptr);
+    require(w && have_x && y, "q4_verify_gemm_31b: null pointer");
     require(M > 0 && K > 0 && (K % 32) == 0 && B >= 1, "q4_verify_gemm_31b: invalid shape");
     if (B == 1) {
-        q4_gemv_b1_31b(w, x, y, M, K, stream);
+        if (x != nullptr) {
+            q4_gemv_b1_31b(w, x, y, M, K, stream);
+        } else {
+            q4_gemv_bn_31b(w, nullptr, y, M, K, 1, stream, x_fp16);
+        }
         return;
     }
+
+    // Auto-dispatch register-resident SubWidth=16 0-LDS GEMV when measured faster:
+    // - MTP/small-M (M <= 4096): wins across B = 2..4 (256 CTAs vs 32 CTAs on M=1024!).
+    // - Large M (M > 4096): wins at B == 2 (25.6 ms vs 36 ms WMMA); at B >= 3 WMMA wins!
+    if (B <= 4 && opts.status == nullptr && (M <= 4096 || (B == 2 && (two_pass || x_fp16 == nullptr)))) {
+        const bool use_fp16x = (!two_pass && x_fp16 != nullptr);
+        q4_gemv_bn_31b(w, use_fp16x ? nullptr : x, y, M, K, B, stream, use_fp16x ? x_fp16 : nullptr);
+        return;
+    }
+
     const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
-    const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
     const bool aligned4 = is_aligned4(w) && (((K >> 5) & 1) == 0);
     const auto* wb = static_cast<const unsigned char*>(w);
 
-    auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, float* yb, int cur_b) {
+    auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, const _Float16* xhb, float* yb, int cur_b) {
         constexpr bool TP = decltype(tp_tag)::value;
         constexpr bool A4 = decltype(a4_tag)::value;
-        // Runtime M-based tiling: MW1xKW4 (BM=16, 128T -> 336 CTAs for M=5376) saturates all 96 CUs
-        // on small-M / large-K projections (ffn_down, attn_output) with tiny LDS (~8 KiB) and 1 pair/wave!
-        if (M <= 8192 && K >= 8192) {
-            launch_verify_gemm_arch<TP, 1, 4, A4>(is_rdna4, wb, xb, yb, M, K, cur_b, opts.status, stream);
-        } else if (M <= 8192) {
-            launch_verify_gemm_arch<TP, 2, 2, A4>(is_rdna4, wb, xb, yb, M, K, cur_b, opts.status, stream);
+        if constexpr (!TP) {
+            if (xhb != nullptr) {
+                if (K >= 1024) {
+                    launch_verify_gemm_fast_dx_arch<1, 8, 32, true>(is_rdna4, wb, xb, xhb, yb, M, K, cur_b, opts.status, stream);
+                } else {
+                    launch_verify_gemm_fast_dx_arch<1, 4, 16, true>(is_rdna4, wb, xb, xhb, yb, M, K, cur_b, opts.status, stream);
+                }
+                return;
+            }
+            if (K >= 1024 && cur_b <= 8) {
+                launch_verify_gemm_fast_dx_arch<1, 8, 32, false>(is_rdna4, wb, xb, nullptr, yb, M, K, cur_b, opts.status, stream);
+                return;
+            }
+        }
+        // High-occupancy 128-thread (4 waves/CTA) coalesced s_w + s_xh (+ s_xl) WMMA configs:
+        if (cur_b <= 8) {
+            if (M <= 8192 && K >= 8192) {
+                launch_verify_gemm_arch<TP, 1, 4, 16, 8, A4>(is_rdna4, wb, xb, xhb, yb, M, K, cur_b, opts.status, stream);
+            } else if (M <= 8192) {
+                launch_verify_gemm_arch<TP, 2, 2, 8, 8, A4>(is_rdna4, wb, xb, xhb, yb, M, K, cur_b, opts.status, stream);
+            } else {
+                launch_verify_gemm_arch<TP, 4, 1, 8, 8, A4>(is_rdna4, wb, xb, xhb, yb, M, K, cur_b, opts.status, stream);
+            }
         } else {
-            launch_verify_gemm_arch<TP, 4, 1, A4>(is_rdna4, wb, xb, yb, M, K, cur_b, opts.status, stream);
+            if (M <= 8192 && K >= 8192) {
+                launch_verify_gemm_arch<TP, 1, 4, 8, 16, A4>(is_rdna4, wb, xb, xhb, yb, M, K, cur_b, opts.status, stream);
+            } else if (M <= 8192) {
+                launch_verify_gemm_arch<TP, 2, 2, 8, 16, A4>(is_rdna4, wb, xb, xhb, yb, M, K, cur_b, opts.status, stream);
+            } else {
+                launch_verify_gemm_arch<TP, 4, 1, 8, 16, A4>(is_rdna4, wb, xb, xhb, yb, M, K, cur_b, opts.status, stream);
+            }
         }
     };
 
-    for (int off = 0; off < B; off += 8) {
-        const int cur = std::min(8, B - off);
-        const float* xb = x + size_t(off) * K;
+    for (int off = 0; off < B; off += 16) {
+        const int cur = std::min(16, B - off);
+        const float* xb = x ? (x + size_t(off) * K) : nullptr;
+        const _Float16* xhb = x_fp16 ? (x_fp16 + size_t(off) * K) : nullptr;
         float* yb = y + size_t(off) * M;
         if (two_pass) {
-            if (aligned4) dispatch_cfg(std::true_type{}, std::true_type{}, xb, yb, cur);
-            else dispatch_cfg(std::true_type{}, std::false_type{}, xb, yb, cur);
+            if (aligned4) dispatch_cfg(std::true_type{}, std::true_type{}, xb, nullptr, yb, cur);
+            else dispatch_cfg(std::true_type{}, std::false_type{}, xb, nullptr, yb, cur);
         } else {
-            if (aligned4) dispatch_cfg(std::false_type{}, std::true_type{}, xb, yb, cur);
-            else dispatch_cfg(std::false_type{}, std::false_type{}, xb, yb, cur);
+            if (aligned4) dispatch_cfg(std::false_type{}, std::true_type{}, xb, xhb, yb, cur);
+            else dispatch_cfg(std::false_type{}, std::false_type{}, xb, xhb, yb, cur);
         }
     }
     check_hip(hipGetLastError());
@@ -958,8 +1907,11 @@ void q4_verify_gemm_31b(const void* w, const float* x, float* y,
 void q4_verify_qkv_31b(const QkvProj31B& qkv, const float* x,
                        int K, int B,
                        const Verify31BOptions& opts,
-                       hipStream_t stream) {
-    require(x && qkv.w_q && qkv.y_q && qkv.rows_q > 0, "q4_verify_qkv_31b: invalid Q projection");
+                       hipStream_t stream,
+                       const _Float16* x_fp16) {
+    const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
+    const bool have_x = two_pass ? (x != nullptr) : (x != nullptr || x_fp16 != nullptr);
+    require(have_x && qkv.w_q && qkv.y_q && qkv.rows_q > 0, "q4_verify_qkv_31b: invalid Q projection");
     require(qkv.w_k && qkv.y_k && qkv.rows_k > 0, "q4_verify_qkv_31b: invalid K projection");
     const bool has_v = (qkv.rows_v > 0);
     if (has_v) {
@@ -968,37 +1920,83 @@ void q4_verify_qkv_31b(const QkvProj31B& qkv, const float* x,
         require(qkv.w_v == nullptr && qkv.y_v == nullptr, "q4_verify_qkv_31b: non-null V with rows_v == 0");
     }
     require(K > 0 && (K % 32) == 0 && B >= 1, "q4_verify_qkv_31b: invalid shape");
-    if (B == 1) {
+    if (B == 1 && x != nullptr) {
         q4_qkv_b1_31b(qkv, x, K, stream);
         return;
     }
 
     const int count = has_v ? 3 : 2;
     const int total_m = qkv.rows_q + qkv.rows_k + (has_v ? qkv.rows_v : 0);
-    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
-    const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
     const bool aligned4 = is_aligned4(qkv.w_q) && is_aligned4(qkv.w_k) &&
                           (!has_v || is_aligned4(qkv.w_v)) && (((K >> 5) & 1) == 0);
 
-    auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, int cur_b, size_t off) {
+    if (B <= 4 && opts.status == nullptr && (total_m <= 4096 || (B == 2 && (two_pass || x_fp16 == nullptr)))) {
+        const bool use_fp16x = (!two_pass && x_fp16 != nullptr);
+        auto disp = [&](auto a4_t, auto fp16_t) {
+            constexpr bool A4 = decltype(a4_t)::value;
+            constexpr bool FP16X = decltype(fp16_t)::value;
+            switch (B) {
+                case 1: launch_qkv_bn_kernel<1, A4, FP16X>(qkv, count, x, x_fp16, K, 0, stream); break;
+                case 2: launch_qkv_bn_kernel<2, A4, FP16X>(qkv, count, x, x_fp16, K, 0, stream); break;
+                case 3: launch_qkv_bn_kernel<3, A4, FP16X>(qkv, count, x, x_fp16, K, 0, stream); break;
+                default: launch_qkv_bn_kernel<4, A4, FP16X>(qkv, count, x, x_fp16, K, 0, stream); break;
+            }
+        };
+        if (aligned4) {
+            if (use_fp16x) disp(std::true_type{}, std::true_type{});
+            else disp(std::true_type{}, std::false_type{});
+        } else {
+            if (use_fp16x) disp(std::false_type{}, std::true_type{});
+            else disp(std::false_type{}, std::false_type{});
+        }
+        check_hip(hipGetLastError());
+        return;
+    }
+
+    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+
+    auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, const _Float16* xhb, int cur_b, size_t off) {
         constexpr bool TP = decltype(tp_tag)::value;
         constexpr bool A4 = decltype(a4_tag)::value;
-        if (total_m <= 8192) {
-            launch_verify_qkv_arch<TP, 2, 2, A4>(is_rdna4, qkv, count, xb, K, cur_b, off, opts.status, stream);
+        if constexpr (!TP) {
+            if (xhb != nullptr) {
+                if (K >= 1024) {
+                    launch_verify_qkv_fast_dx_arch<1, 8, 32, true>(is_rdna4, qkv, count, xb, xhb, K, cur_b, off, opts.status, stream);
+                } else {
+                    launch_verify_qkv_fast_dx_arch<1, 4, 16, true>(is_rdna4, qkv, count, xb, xhb, K, cur_b, off, opts.status, stream);
+                }
+                return;
+            }
+            if (K >= 1024 && cur_b <= 8) {
+                launch_verify_qkv_fast_dx_arch<1, 8, 32, false>(is_rdna4, qkv, count, xb, nullptr, K, cur_b, off, opts.status, stream);
+                return;
+            }
+        }
+        if (cur_b <= 8) {
+            if (total_m <= 8192) {
+                launch_verify_qkv_arch<TP, 2, 2, 8, 8, A4>(is_rdna4, qkv, count, xb, xhb, K, cur_b, off, opts.status, stream);
+            } else {
+                launch_verify_qkv_arch<TP, 4, 1, 8, 8, A4>(is_rdna4, qkv, count, xb, xhb, K, cur_b, off, opts.status, stream);
+            }
         } else {
-            launch_verify_qkv_arch<TP, 4, 1, A4>(is_rdna4, qkv, count, xb, K, cur_b, off, opts.status, stream);
+            if (total_m <= 8192) {
+                launch_verify_qkv_arch<TP, 2, 2, 8, 16, A4>(is_rdna4, qkv, count, xb, xhb, K, cur_b, off, opts.status, stream);
+            } else {
+                launch_verify_qkv_arch<TP, 4, 1, 8, 16, A4>(is_rdna4, qkv, count, xb, xhb, K, cur_b, off, opts.status, stream);
+            }
         }
     };
 
-    for (int off = 0; off < B; off += 8) {
-        const int cur = std::min(8, B - off);
-        const float* xb = x + size_t(off) * K;
+    for (int off = 0; off < B; off += 16) {
+        const int cur = std::min(16, B - off);
+        const float* xb = x ? (x + size_t(off) * K) : nullptr;
+        const _Float16* xhb = x_fp16 ? (x_fp16 + size_t(off) * K) : nullptr;
         if (two_pass) {
-            if (aligned4) dispatch_cfg(std::true_type{}, std::true_type{}, xb, cur, size_t(off));
-            else dispatch_cfg(std::true_type{}, std::false_type{}, xb, cur, size_t(off));
+            if (aligned4) dispatch_cfg(std::true_type{}, std::true_type{}, xb, nullptr, cur, size_t(off));
+            else dispatch_cfg(std::true_type{}, std::false_type{}, xb, nullptr, cur, size_t(off));
         } else {
-            if (aligned4) dispatch_cfg(std::false_type{}, std::true_type{}, xb, cur, size_t(off));
-            else dispatch_cfg(std::false_type{}, std::false_type{}, xb, cur, size_t(off));
+            if (aligned4) dispatch_cfg(std::false_type{}, std::true_type{}, xb, xhb, cur, size_t(off));
+            else dispatch_cfg(std::false_type{}, std::false_type{}, xb, xhb, cur, size_t(off));
         }
     }
     check_hip(hipGetLastError());
@@ -1008,39 +2006,103 @@ void q4_verify_gate_up_gelu_31b(const void* w_gate, const void* w_up,
                                 const float* x, float* y,
                                 int M, int K, int B,
                                 const Verify31BOptions& opts,
-                                hipStream_t stream) {
-    require(w_gate && w_up && x && y, "q4_verify_gate_up_gelu_31b: null pointer");
-    require(M > 0 && K > 0 && (K % 32) == 0 && B >= 1, "q4_verify_gate_up_gelu_31b: invalid shape");
-    if (B == 1) {
-        q4_gate_up_gelu_b1_31b(w_gate, w_up, x, y, M, K, stream);
-        return;
-    }
-    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+                                hipStream_t stream,
+                                const _Float16* x_fp16,
+                                _Float16* out_fp16) {
     const bool two_pass = (opts.precision == WmmaPrecision31B::two_pass);
+    const bool have_x = two_pass ? (x != nullptr) : (x != nullptr || x_fp16 != nullptr);
+    require(w_gate && w_up && have_x && (y || out_fp16), "q4_verify_gate_up_gelu_31b: null pointer");
+    require(M > 0 && K > 0 && (K % 32) == 0 && B >= 1, "q4_verify_gate_up_gelu_31b: invalid shape");
     const bool aligned4 = is_aligned4(w_gate) && is_aligned4(w_up) && (((K >> 5) & 1) == 0);
     const auto* wg = static_cast<const unsigned char*>(w_gate);
     const auto* wu = static_cast<const unsigned char*>(w_up);
 
-    auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, float* yb, int cur_b) {
+    if (B == 1 && x != nullptr) {
+        constexpr int kRowsPerCTA = 8;
+        const dim3 grid(static_cast<uint32_t>((M + kRowsPerCTA - 1) / kRowsPerCTA));
+        if (aligned4) {
+            hipLaunchKernelGGL((q4_gate_up_gelu_b1_u4_kernel<16, true>), grid, dim3(128), 0, stream,
+                               wg, wu, x, y, out_fp16, M, K);
+        } else {
+            hipLaunchKernelGGL((q4_gate_up_gelu_b1_u4_kernel<16, false>), grid, dim3(128), 0, stream,
+                               wg, wu, x, y, out_fp16, M, K);
+        }
+        check_hip(hipGetLastError());
+        return;
+    }
+
+    if (B <= 4 && opts.status == nullptr && (M <= 4096 || (B == 2 && (two_pass || x_fp16 == nullptr)))) {
+        const bool use_fp16x = (!two_pass && x_fp16 != nullptr);
+        auto disp = [&](auto a4_t, auto fp16_t) {
+            constexpr bool A4 = decltype(a4_t)::value;
+            constexpr bool FP16X = decltype(fp16_t)::value;
+            switch (B) {
+                case 1: launch_gu_bn_kernel<1, A4, FP16X>(wg, wu, x, x_fp16, y, out_fp16, M, K, stream); break;
+                case 2: launch_gu_bn_kernel<2, A4, FP16X>(wg, wu, x, x_fp16, y, out_fp16, M, K, stream); break;
+                case 3: launch_gu_bn_kernel<3, A4, FP16X>(wg, wu, x, x_fp16, y, out_fp16, M, K, stream); break;
+                default: launch_gu_bn_kernel<4, A4, FP16X>(wg, wu, x, x_fp16, y, out_fp16, M, K, stream); break;
+            }
+        };
+        if (aligned4) {
+            if (use_fp16x) disp(std::true_type{}, std::true_type{});
+            else disp(std::true_type{}, std::false_type{});
+        } else {
+            if (use_fp16x) disp(std::false_type{}, std::true_type{});
+            else disp(std::false_type{}, std::false_type{});
+        }
+        check_hip(hipGetLastError());
+        return;
+    }
+
+    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+
+    auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, const _Float16* xhb,
+                            float* yb, _Float16* yhb, int cur_b) {
         constexpr bool TP = decltype(tp_tag)::value;
         constexpr bool A4 = decltype(a4_tag)::value;
-        if (M <= 8192) {
-            launch_verify_gu_arch<TP, 2, 2, A4>(is_rdna4, wg, wu, xb, yb, M, K, cur_b, opts.status, stream);
+        if constexpr (!TP) {
+            if (xhb != nullptr) {
+                if (K >= 512) {
+                    launch_verify_gu_fast_dx_arch<1, 8, 16, true>(is_rdna4, wg, wu, xb, xhb, yb, yhb, M, K, cur_b, opts.status, stream);
+                } else {
+                    launch_verify_gu_fast_dx_arch<1, 4, 8, true>(is_rdna4, wg, wu, xb, xhb, yb, yhb, M, K, cur_b, opts.status, stream);
+                }
+                return;
+            }
+            if (K >= 512) {
+                launch_verify_gu_fast_dx_arch<1, 8, 16, false>(is_rdna4, wg, wu, xb, nullptr, yb, yhb, M, K, cur_b, opts.status, stream);
+            } else {
+                launch_verify_gu_fast_dx_arch<1, 4, 8, false>(is_rdna4, wg, wu, xb, nullptr, yb, yhb, M, K, cur_b, opts.status, stream);
+            }
+            return;
+        }
+        if (cur_b <= 8) {
+            if (M <= 8192) {
+                launch_verify_gu_arch<TP, 2, 2, 8, 8, A4>(is_rdna4, wg, wu, xb, xhb, yb, yhb, M, K, cur_b, opts.status, stream);
+            } else {
+                launch_verify_gu_arch<TP, 4, 1, 8, 8, A4>(is_rdna4, wg, wu, xb, xhb, yb, yhb, M, K, cur_b, opts.status, stream);
+            }
         } else {
-            launch_verify_gu_arch<TP, 4, 1, A4>(is_rdna4, wg, wu, xb, yb, M, K, cur_b, opts.status, stream);
+            if (M <= 8192) {
+                launch_verify_gu_arch<TP, 2, 2, 8, 16, A4>(is_rdna4, wg, wu, xb, xhb, yb, yhb, M, K, cur_b, opts.status, stream);
+            } else {
+                launch_verify_gu_arch<TP, 4, 1, 8, 16, A4>(is_rdna4, wg, wu, xb, xhb, yb, yhb, M, K, cur_b, opts.status, stream);
+            }
         }
     };
 
-    for (int off = 0; off < B; off += 8) {
-        const int cur = std::min(8, B - off);
-        const float* xb = x + size_t(off) * K;
-        float* yb = y + size_t(off) * M;
+    for (int off = 0; off < B; off += 16) {
+        const int cur = std::min(16, B - off);
+        const float* xb = x ? (x + size_t(off) * K) : nullptr;
+        const _Float16* xhb = x_fp16 ? (x_fp16 + size_t(off) * K) : nullptr;
+        float* yb = y ? (y + size_t(off) * M) : nullptr;
+        _Float16* yhb = out_fp16 ? (out_fp16 + size_t(off) * M) : nullptr;
         if (two_pass) {
-            if (aligned4) dispatch_cfg(std::true_type{}, std::true_type{}, xb, yb, cur);
-            else dispatch_cfg(std::true_type{}, std::false_type{}, xb, yb, cur);
+            if (aligned4) dispatch_cfg(std::true_type{}, std::true_type{}, xb, nullptr, yb, yhb, cur);
+            else dispatch_cfg(std::true_type{}, std::false_type{}, xb, nullptr, yb, yhb, cur);
         } else {
-            if (aligned4) dispatch_cfg(std::false_type{}, std::true_type{}, xb, yb, cur);
-            else dispatch_cfg(std::false_type{}, std::false_type{}, xb, yb, cur);
+            if (aligned4) dispatch_cfg(std::false_type{}, std::true_type{}, xb, xhb, yb, yhb, cur);
+            else dispatch_cfg(std::false_type{}, std::false_type{}, xb, xhb, yb, yhb, cur);
         }
     }
     check_hip(hipGetLastError());
@@ -1056,9 +2118,7 @@ void q4_gemv_b1_31b(const void* w, const float* x, float* y,
     require(M > 0 && K > 0 && (K % 32) == 0, "q4_gemv_b1_31b: invalid shape");
     const bool aligned4 = is_aligned4(w) && (((K >> 5) & 1) == 0);
     const auto* wb = static_cast<const unsigned char*>(w);
-    // Quad-row per wave (16 rows/CTA -> 336 CTAs for M=5376) when K >= 16384 && M <= 8192:
-    // X is 64-84 KiB (> 32 KiB L0 cache), so sharing each float4 of X across 4 rows cuts L0->L1 X traffic 4x!
-    if (K >= 16384 && M <= 8192) {
+    if (K >= 8192 && M <= 8192) {
         constexpr int kRowsPerCTA = 16;
         const dim3 grid(static_cast<uint32_t>((M + kRowsPerCTA - 1) / kRowsPerCTA));
         if (aligned4) {
@@ -1130,9 +2190,11 @@ void q4_gate_up_gelu_b1_31b(const void* w_gate, const void* w_up,
     constexpr int kRowsPerCTA = 8;
     const dim3 grid(static_cast<uint32_t>((M + kRowsPerCTA - 1) / kRowsPerCTA));
     if (aligned4) {
-        hipLaunchKernelGGL((q4_gate_up_gelu_b1_u4_kernel<kSubWidth, true>), grid, dim3(128), 0, stream, wg, wu, x, y, M, K);
+        hipLaunchKernelGGL((q4_gate_up_gelu_b1_u4_kernel<kSubWidth, true>), grid, dim3(128), 0, stream,
+                           wg, wu, x, y, nullptr, M, K);
     } else {
-        hipLaunchKernelGGL((q4_gate_up_gelu_b1_u4_kernel<kSubWidth, false>), grid, dim3(128), 0, stream, wg, wu, x, y, M, K);
+        hipLaunchKernelGGL((q4_gate_up_gelu_b1_u4_kernel<kSubWidth, false>), grid, dim3(128), 0, stream,
+                           wg, wu, x, y, nullptr, M, K);
     }
     check_hip(hipGetLastError());
 }
@@ -1169,7 +2231,6 @@ void q4_lm_head_argmax_31b(const void* w_embd, const float* x,
         constexpr bool A4 = decltype(a4_t)::value;
         constexpr bool NT = decltype(nt_t)::value;
         constexpr bool CP = decltype(cp_t)::value;
-        // Dual-row SubWidth=16: 2x 576B = 18 exact cache lines in flight, 0 LDS (X stays in L0!), max occupancy!
         hipLaunchKernelGGL((q4_lm_head_argmax_stage1_kernel<16, A4, NT, CP>),
                            dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
                            wb, x, vocab, K, softcap, out_logits, partials);
@@ -1196,6 +2257,189 @@ void q4_lm_head_argmax_31b(const void* w_embd, const float* x,
         hipLaunchKernelGGL((q4_lm_head_argmax_stage2_kernel<false>),
                            dim3(1), dim3(256), 0, stream,
                            partials, num_blocks, out_id, out_max_logit, out_max_prob);
+    }
+    check_hip(hipGetLastError());
+}
+
+// ============================================================================
+// 4. Batched Fused Verify LM Head Argmax (B=1..16+) & Top-2 Softmax (B=1..4+)
+// ============================================================================
+
+size_t q4_verify_lm_head_ws_bytes_31b(int vocab, int B) {
+    require(vocab >= 1 && B >= 1, "q4_verify_lm_head_ws_bytes_31b: invalid shape");
+    const int blocks = std::min(kLmHeadMaxBlocks, std::max(1, (vocab + 31) / 32));
+    const int chunk_b = std::min(B, 16);
+    return size_t(chunk_b) * size_t(blocks) * sizeof(LmArgmaxPartialLocal31B);
+}
+
+void q4_verify_lm_head_argmax_31b(const void* w_embd, const float* x,
+                                  int vocab, int K, int B,
+                                  int32_t* out_ids,
+                                  void* ws, size_t ws_bytes,
+                                  float softcap,
+                                  bool nontemporal,
+                                  hipStream_t stream) {
+    require(w_embd && x && out_ids && ws, "q4_verify_lm_head_argmax_31b: null pointer");
+    require(vocab >= 1 && K > 0 && (K % 32) == 0 && B >= 1, "q4_verify_lm_head_argmax_31b: invalid shape");
+    require(std::isfinite(softcap) && softcap >= 0.0f, "q4_verify_lm_head_argmax_31b: invalid softcap");
+    const size_t need = q4_verify_lm_head_ws_bytes_31b(vocab, B);
+    require(ws_bytes >= need, "q4_verify_lm_head_argmax_31b: workspace too small");
+
+    if (B == 1) {
+        q4_lm_head_argmax_31b(w_embd, x, vocab, K, out_ids, nullptr, nullptr,
+                              ws, ws_bytes, softcap, nontemporal, nullptr, stream);
+        return;
+    }
+
+    const bool aligned4 = is_aligned4(w_embd) && (((K >> 5) & 1) == 0);
+    const auto* wb = static_cast<const unsigned char*>(w_embd);
+    auto* partials = static_cast<LmArgmaxPartialLocal31B*>(ws);
+    const int num_blocks = std::min(kLmHeadMaxBlocks, std::max(1, (vocab + 31) / 32));
+
+    if (B <= 4) {
+        auto launch_bn = [&](auto a4_t, auto nt_t) {
+            constexpr bool A4 = decltype(a4_t)::value;
+            constexpr bool NT = decltype(nt_t)::value;
+            switch (B) {
+                case 2:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_bn_stage1_kernel<2, 16, A4, NT>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, x, vocab, K, softcap, partials);
+                    break;
+                case 3:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_bn_stage1_kernel<3, 16, A4, NT>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, x, vocab, K, softcap, partials);
+                    break;
+                default:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_bn_stage1_kernel<4, 16, A4, NT>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, x, vocab, K, softcap, partials);
+                    break;
+            }
+        };
+        if (aligned4) {
+            if (nontemporal) launch_bn(std::true_type{}, std::true_type{});
+            else launch_bn(std::true_type{}, std::false_type{});
+        } else {
+            if (nontemporal) launch_bn(std::false_type{}, std::true_type{});
+            else launch_bn(std::false_type{}, std::false_type{});
+        }
+        hipLaunchKernelGGL(q4_verify_lm_head_argmax_stage2_kernel,
+                           dim3(static_cast<uint32_t>(B)), dim3(256), 0, stream,
+                           partials, num_blocks, out_ids);
+        check_hip(hipGetLastError());
+        return;
+    }
+
+    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+    const int lm_blocks = std::min(kLmHeadMaxBlocks, std::max(1, (vocab + 63) / 64));
+    for (int off = 0; off < B; off += 16) {
+        const int cur = std::min(16, B - off);
+        const float* xb = x + size_t(off) * K;
+        int32_t* outb = out_ids + off;
+
+        auto launch_wmma = [&](auto maxb_t, auto a4_t, auto nt_t) {
+            constexpr int MaxB = decltype(maxb_t)::value;
+            constexpr bool A4 = decltype(a4_t)::value;
+            constexpr bool NT = decltype(nt_t)::value;
+            if (is_rdna4) {
+                hipLaunchKernelGGL((arch_gfx12::verify_lm_head_argmax_stage1_gfx12<MaxB, A4, NT>),
+                                   dim3(static_cast<uint32_t>(lm_blocks)), dim3(128), 0, stream,
+                                   wb, xb, vocab, K, cur, softcap,
+                                   reinterpret_cast<arch_gfx12::LmArgmaxPartial31B*>(partials));
+            } else {
+                hipLaunchKernelGGL((arch_gfx11::verify_lm_head_argmax_stage1_gfx11<MaxB, A4, NT>),
+                                   dim3(static_cast<uint32_t>(lm_blocks)), dim3(128), 0, stream,
+                                   wb, xb, vocab, K, cur, softcap,
+                                   reinterpret_cast<arch_gfx11::LmArgmaxPartial31B*>(partials));
+            }
+        };
+        auto dispatch_mb = [&](auto a4_t, auto nt_t) {
+            if (cur <= 8) launch_wmma(std::integral_constant<int, 8>{}, a4_t, nt_t);
+            else launch_wmma(std::integral_constant<int, 16>{}, a4_t, nt_t);
+        };
+        if (aligned4) {
+            if (nontemporal) dispatch_mb(std::true_type{}, std::true_type{});
+            else dispatch_mb(std::true_type{}, std::false_type{});
+        } else {
+            if (nontemporal) dispatch_mb(std::false_type{}, std::true_type{});
+            else dispatch_mb(std::false_type{}, std::false_type{});
+        }
+        hipLaunchKernelGGL(q4_verify_lm_head_argmax_stage2_kernel,
+                           dim3(static_cast<uint32_t>(cur)), dim3(256), 0, stream,
+                           partials, lm_blocks, outb);
+    }
+    check_hip(hipGetLastError());
+}
+
+size_t q4_lm_head_top2_batch_ws_bytes_31b(int vocab, int B) {
+    require(vocab >= 1 && B >= 1, "q4_lm_head_top2_batch_ws_bytes_31b: invalid shape");
+    const int blocks = std::min(kLmHeadMaxBlocks, std::max(1, (vocab + 31) / 32));
+    const int chunk_b = std::min(B, 4);
+    return size_t(chunk_b) * size_t(blocks) * sizeof(LmTop2Partial31B);
+}
+
+void q4_lm_head_top2_batch_31b(const void* w_embd, const float* x,
+                               int vocab, int K, int B,
+                               void* out_top2_prob31b,
+                               void* ws, size_t ws_bytes,
+                               bool nontemporal,
+                               hipStream_t stream) {
+    require(w_embd && x && out_top2_prob31b && ws, "q4_lm_head_top2_batch_31b: null pointer");
+    require(vocab >= 1 && K > 0 && (K % 32) == 0 && B >= 1, "q4_lm_head_top2_batch_31b: invalid shape");
+    const size_t need = q4_lm_head_top2_batch_ws_bytes_31b(vocab, B);
+    require(ws_bytes >= need, "q4_lm_head_top2_batch_31b: workspace too small");
+
+    const bool aligned4 = is_aligned4(w_embd) && (((K >> 5) & 1) == 0);
+    const auto* wb = static_cast<const unsigned char*>(w_embd);
+    auto* partials = static_cast<LmTop2Partial31B*>(ws);
+    auto* out = static_cast<Top2ProbOut31B*>(out_top2_prob31b);
+    const int num_blocks = std::min(kLmHeadMaxBlocks, std::max(1, (vocab + 31) / 32));
+
+    for (int off = 0; off < B; off += 4) {
+        const int cur = std::min(4, B - off);
+        const float* xb = x + size_t(off) * K;
+        Top2ProbOut31B* outb = out + off;
+
+        auto launch_s1 = [&](auto a4_t, auto nt_t) {
+            constexpr bool A4 = decltype(a4_t)::value;
+            constexpr bool NT = decltype(nt_t)::value;
+            switch (cur) {
+                case 1:
+                    hipLaunchKernelGGL((q4_lm_head_top2_stage1_kernel<1, 16, A4, NT>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, K, partials);
+                    break;
+                case 2:
+                    hipLaunchKernelGGL((q4_lm_head_top2_stage1_kernel<2, 16, A4, NT>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, K, partials);
+                    break;
+                case 3:
+                    hipLaunchKernelGGL((q4_lm_head_top2_stage1_kernel<3, 16, A4, NT>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, K, partials);
+                    break;
+                default:
+                    hipLaunchKernelGGL((q4_lm_head_top2_stage1_kernel<4, 16, A4, NT>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, K, partials);
+                    break;
+            }
+        };
+
+        if (aligned4) {
+            if (nontemporal) launch_s1(std::true_type{}, std::true_type{});
+            else launch_s1(std::true_type{}, std::false_type{});
+        } else {
+            if (nontemporal) launch_s1(std::false_type{}, std::true_type{});
+            else launch_s1(std::false_type{}, std::false_type{});
+        }
+
+        hipLaunchKernelGGL(q4_lm_head_top2_stage2_kernel,
+                           dim3(static_cast<uint32_t>(cur)), dim3(256), 0, stream,
+                           partials, num_blocks, outb);
     }
     check_hip(hipGetLastError());
 }

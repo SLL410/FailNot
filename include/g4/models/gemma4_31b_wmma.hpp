@@ -76,6 +76,14 @@ void q4_prefill_gemm_31b(const void* w, const float* x, float* y,
                          const Prefill31BOptions& opts = {},
                          hipStream_t stream = nullptr);
 
+// Fused Prefill QKV (3-projection local) or QK (2-projection global k_eq_v when w_v==nullptr).
+// Shares input X in L2/LDS across projections and eliminates small-M K/V wave quantization.
+// Requirements: N >= 1, K > 0, K % 32 == 0, rows_q > 0, rows_k > 0.
+void q4_prefill_qkv_31b(const QkvProj31B& proj, const float* x,
+                        int N, int K,
+                        const Prefill31BOptions& opt = {},
+                        hipStream_t stream = nullptr);
+
 // Fused Prefill Gate + Up + exact tanh-GeGLU in registers:
 //   Y[n, m] = gelu_tanh((X[n] . W_gate[m])) * (X[n] . W_up[m])
 // Eliminates intermediate [N, M] gate/up VRAM writes and reads.
@@ -87,35 +95,53 @@ void q4_prefill_gate_up_gelu_31b(const void* w_gate, const void* w_up,
                                  hipStream_t stream = nullptr);
 
 // ============================================================================
-// 2. 31B MTP Verify Fused Register-Dequant Q4_0 -> FP16 WMMA (B = 2..8)
+// 2. 31B MTP Verify Fused Register-Dequant Q4_0 -> FP16 WMMA (B = 1..16+)
 // ============================================================================
 
-// Single-weight-read fused WMMA verify GEMM for B = 2..8 tokens.
-// Automatically dispatches to high-BW q4_gemv_b1_31b for B == 1 and chunks if B > 8.
+// Single-weight-read fused WMMA verify GEMM for B = 1..16 (single 16x16x16 WMMA tile;
+// automatically dispatches to high-BW q4_gemv_b1_31b for B == 1, register-resident
+// q4_gemv_bn_31b for small B when faster, and chunks by 16 if B > 16).
+// Optional x_fp16 ([B, K] row-major _Float16): when non-null in fast_fp16 mode, reads
+// pre-packed FP16 activations directly from L2/L0 without FP32->FP16 conversion.
 // Requirements: M > 0, K > 0, K % 32 == 0, B >= 1. HIP-Graph capture safe.
 void q4_verify_gemm_31b(const void* w, const float* x, float* y,
                         int M, int K, int B,
                         const Verify31BOptions& opts = {},
-                        hipStream_t stream = nullptr);
+                        hipStream_t stream = nullptr,
+                        const _Float16* x_fp16 = nullptr);
 
 // Fused QKV (or QK for global k_eq_v) verify WMMA sharing input x across projections.
-// Dispatches to q4_qkv_b1_31b for B == 1 and chunks if B > 8. HIP-Graph capture safe.
+// Handles B <= 16 in one WMMA tile (chunks by 16 if B > 16). HIP-Graph capture safe.
 void q4_verify_qkv_31b(const QkvProj31B& qkv, const float* x,
                        int K, int B,
                        const Verify31BOptions& opts = {},
-                       hipStream_t stream = nullptr);
+                       hipStream_t stream = nullptr,
+                       const _Float16* x_fp16 = nullptr);
 
 // Fused Gate + Up + exact tanh-GeGLU verify WMMA in registers (zero [B, M] intermediate traffic).
-// Dispatches to q4_gate_up_gelu_b1_31b for B == 1 and chunks if B > 8. HIP-Graph capture safe.
+// Handles B <= 16 in one WMMA tile (chunks by 16 if B > 16).
+// Optional out_fp16 ([B, M] row-major _Float16): when non-null, also writes FP16 activations
+// so the subsequent Down projection can consume x_fp16 directly with 0 extra launches.
+// HIP-Graph capture safe.
 void q4_verify_gate_up_gelu_31b(const void* w_gate, const void* w_up,
                                 const float* x, float* y,
                                 int M, int K, int B,
                                 const Verify31BOptions& opts = {},
-                                hipStream_t stream = nullptr);
+                                hipStream_t stream = nullptr,
+                                const _Float16* x_fp16 = nullptr,
+                                _Float16* out_fp16 = nullptr);
 
 // ============================================================================
-// 3. High-BW Vectorized B = 1 GEMV, Fused QKV, Fused Gate+Up+GeGLU & LM Head
+// 3. High-BW Vectorized B = 1..4 GEMV, Fused QKV, Fused Gate+Up+GeGLU & LM Head
 // ============================================================================
+
+// Register-resident SubWidth=16 0-LDS Q4_0 GEMV for small batches B = 2..4 (chunks if B > 4,
+// dispatches to q4_gemv_b1_31b for B == 1). Exact FP32 FMA accumulation (~1e-7 accuracy).
+// Requirements: M > 0, K > 0, K % 32 == 0, B >= 1. HIP-Graph capture safe.
+void q4_gemv_bn_31b(const void* w, const float* x, float* y,
+                    int M, int K, int B,
+                    hipStream_t stream = nullptr,
+                    const _Float16* x_fp16 = nullptr);
 
 // 4-block unrolled uint4 high-BW B=1 Q4_0 GEMV: Y[M] = W[M, K] * X[K].
 // Requirements: M > 0, K > 0, K % 32 == 0. HIP-Graph capture safe.
@@ -156,5 +182,37 @@ void q4_lm_head_argmax_31b(const void* w_embd, const float* x,
                            bool nontemporal = true,
                            float* out_logits = nullptr,
                            hipStream_t stream = nullptr);
+
+// Workspace bytes required for q4_verify_lm_head_argmax_31b.
+size_t q4_verify_lm_head_ws_bytes_31b(int vocab, int B);
+
+// Fused Batched Q4_0 LM Head + Softcap + Tie-Safe Greedy Argmax for B = 1..16 (chunks if B > 16).
+// Streams w_embd with non-temporal loads when nontemporal=true (preserving Infinity Cache),
+// applies exact softcap * tanhf(v / softcap) when softcap > 0, resolves ties to the lowest token id,
+// and writes -1 for any batch row containing a non-finite logit. Zero [B, vocab] logit materialization.
+// HIP-Graph capture safe (0 host syncs).
+void q4_verify_lm_head_argmax_31b(const void* w_embd, const float* x,
+                                  int vocab, int K, int B,
+                                  int32_t* out_ids,
+                                  void* ws, size_t ws_bytes,
+                                  float softcap = 0.0f,
+                                  bool nontemporal = true,
+                                  hipStream_t stream = nullptr);
+
+// Workspace bytes required for q4_lm_head_top2_batch_31b.
+size_t q4_lm_head_top2_batch_ws_bytes_31b(int vocab, int B);
+
+// Fused Batched Q4_0 LM Head + Exact Top-2 Softmax Probabilities (online max + sum_exp over vocab).
+// Writes B x 32-byte records matching Top2Prob31B layout:
+//   { int32_t id0; float prob0; int32_t id1; float prob1; uint32_t bad; uint32_t pad[3]; }
+// Sets bad=1 (and id0=id1=-1, prob0=prob1=NaN) if any logit in that batch row is NaN/Inf.
+// Optimized single-weight-read streaming for B = 1..4 (chunks automatically for general B > 4).
+// HIP-Graph capture safe (0 host syncs).
+void q4_lm_head_top2_batch_31b(const void* w_embd, const float* x,
+                               int vocab, int K, int B,
+                               void* out_top2_prob31b,
+                               void* ws, size_t ws_bytes,
+                               bool nontemporal = true,
+                               hipStream_t stream = nullptr);
 
 } // namespace g4::gpu::m31b
