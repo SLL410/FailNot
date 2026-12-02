@@ -1,4 +1,5 @@
 #include "g4/decode_gqa.hpp"
+#include "g4/gpu_arch.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -187,7 +188,8 @@ int main(int argc, char** argv) {
         host_cases();
         if (!gpu) { std::cout << "GPU=NOT_RUN; pass --run-gpu\n"; return 0; }
         hipDeviceProp_t props{}; check(hipGetDeviceProperties(&props, 0));
-        require(std::string(props.gcnArchName).find("gfx1100") == 0, "packed GQA requires gfx1100");
+        require(props.warpSize == 32 && g4::gpu_arch::is_supported_wmma_arch(props.gcnArchName),
+                "packed GQA requires RDNA3/RDNA4 wave32");
         for (int batch : {1, 2, 4}) for (uint32_t n : {65u, 2049u}) packed_case(batch, n, 1.25f, true, n == 2049u);
         for (float scale : {0.f, 32.f}) packed_case(2, 257, scale);
         for (int batch : {2, 4}) packed_case(batch, 129, 1.25f, false);

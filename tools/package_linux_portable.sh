@@ -48,7 +48,9 @@ if [[ -z "$ROCM_ROOT" || -z "$HIP_COMPILER" ]]; then
   exit 1
 fi
 
+# Accept single arch (gfx1100, gfx1200, gfx1201) or semicolon/comma-separated multi-arch ("gfx1100;gfx1201").
 HIP_ARCH="${HIP_ARCH:-gfx1100}"
+HIP_ARCH="${HIP_ARCH//,/;}"
 BUILD_DIR="${G4_PORTABLE_BUILD_DIR:-build-linux-portable}"
 BUNDLE_NAME="${G4_BUNDLE_NAME:-gemma4-26b-a4b-linux-x64-portable}"
 DIST_ROOT="${G4_DIST_DIR:-dist}"
@@ -122,11 +124,51 @@ if [[ -d "$ROCM_ROOT/lib/hipblaslt/library" ]]; then
   cp -aL "$ROCM_ROOT/lib/hipblaslt/library" "$STAGE_DIR/lib/hipblaslt/library"
 fi
 
-# Bundle kpack device code archive for target arch (ROCm kpack SDKs).
-if [[ -f "$ROCM_ROOT/.kpack/blas_lib_${HIP_ARCH}.kpack" ]]; then
-  mkdir -p "$STAGE_DIR/.kpack"
-  cp -L "$ROCM_ROOT/.kpack/blas_lib_${HIP_ARCH}.kpack" "$STAGE_DIR/.kpack/"
+# Bundle kpack device code archives for all targeted architectures (ROCm kpack SDKs).
+IFS=';' read -r -a TARGET_ARCHES <<< "$HIP_ARCH"
+for raw_arch in "${TARGET_ARCHES[@]}"; do
+  base_arch="${raw_arch%%:*}"
+  [[ -n "$base_arch" ]] || continue
+  if [[ -f "$ROCM_ROOT/.kpack/blas_lib_${base_arch}.kpack" ]]; then
+    mkdir -p "$STAGE_DIR/.kpack"
+    cp -L "$ROCM_ROOT/.kpack/blas_lib_${base_arch}.kpack" "$STAGE_DIR/.kpack/"
+  fi
+done
+
+# Write shared runtime environment resolver used by wrapper scripts (supports single & multi-arch bundles).
+cat > "$STAGE_DIR/lib/resolve_rocm_env.sh" << 'EOF'
+# Sourced by launcher scripts to configure LD_LIBRARY_PATH and Tensile library paths
+# cleanly for both single-arch (gfx1100 / gfx1200 / gfx1201) and multi-arch bundles.
+export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export ROCBLAS_TENSILE_LIBPATH="${ROCBLAS_TENSILE_LIBPATH:-$ROOT/lib/rocblas/library}"
+if [[ -z "${HIPBLASLT_TENSILE_LIBPATH:-}" ]]; then
+  _lt_root="$ROOT/lib/hipblaslt/library"
+  _detected_arch=""
+  if [[ -x "$ROOT/g4_device_probe" ]]; then
+    _probe_out="$("$ROOT/g4_device_probe" 2>/dev/null || true)"
+    if [[ "$_probe_out" =~ \"gfx_target\":\"([^\":]+) ]]; then
+      _detected_arch="${BASH_REMATCH[1]}"
+    fi
+  fi
+  if [[ -n "$_detected_arch" && -d "$_lt_root/$_detected_arch" ]]; then
+    export HIPBLASLT_TENSILE_LIBPATH="$_lt_root/$_detected_arch"
+  else
+    _arch_dirs=()
+    if [[ -d "$_lt_root" ]]; then
+      for _d in "$_lt_root"/gfx*; do
+        [[ -d "$_d" ]] && _arch_dirs+=("$_d")
+      done
+    fi
+    if [[ "${#_arch_dirs[@]}" -eq 1 ]]; then
+      export HIPBLASLT_TENSILE_LIBPATH="${_arch_dirs[0]}"
+    else
+      export HIPBLASLT_TENSILE_LIBPATH="$_lt_root"
+    fi
+  fi
+  unset _lt_root _detected_arch _probe_out _arch_dirs _d
 fi
+EOF
+chmod 644 "$STAGE_DIR/lib/resolve_rocm_env.sh"
 
 # Bundle amdgpu.ids if provided by rocm_sysdeps.
 if [[ -f "$ROCM_ROOT/lib/rocm_sysdeps/share/libdrm/amdgpu.ids" ]]; then
@@ -139,13 +181,7 @@ cat > "$STAGE_DIR/run_gemma4.sh" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export ROCBLAS_TENSILE_LIBPATH="$ROOT/lib/rocblas/library"
-if [[ -d "$ROOT/lib/hipblaslt/library/gfx1100" ]]; then
-  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library/gfx1100"
-else
-  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library"
-fi
+source "$ROOT/lib/resolve_rocm_env.sh"
 
 if [[ $# -lt 1 || "$1" == "--help" || "$1" == "-h" ]]; then
   cat << 'USAGE'
@@ -191,13 +227,7 @@ cat > "$STAGE_DIR/bench_gemma4.sh" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export ROCBLAS_TENSILE_LIBPATH="$ROOT/lib/rocblas/library"
-if [[ -d "$ROOT/lib/hipblaslt/library/gfx1100" ]]; then
-  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library/gfx1100"
-else
-  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library"
-fi
+source "$ROOT/lib/resolve_rocm_env.sh"
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: ./bench_gemma4.sh <path/to/model.gguf> [extra g4_engine_bench args...]"
@@ -220,13 +250,7 @@ cat > "$STAGE_DIR/serve_gemma4.sh" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export ROCBLAS_TENSILE_LIBPATH="$ROOT/lib/rocblas/library"
-if [[ -d "$ROOT/lib/hipblaslt/library/gfx1100" ]]; then
-  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library/gfx1100"
-else
-  export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library"
-fi
+source "$ROOT/lib/resolve_rocm_env.sh"
 
 if [[ $# -ge 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
   cat << 'USAGE'

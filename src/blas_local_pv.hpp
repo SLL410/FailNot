@@ -1,9 +1,11 @@
 #pragma once
 
+#include "g4/gpu_arch.hpp"
 #include <hip/hip_runtime.h>
+#ifdef G4_HAS_GFX1100_LOCAL_PV
 #include "local_pv_image.hpp"
 #include "local_qk_image.hpp"
-#include <cstring>
+#endif
 #include <stdexcept>
 #include <string>
 
@@ -19,13 +21,14 @@ public:
     LocalPvModule& operator=(const LocalPvModule&) = delete;
 
     void load_supported(bool pv = true, bool qk = true) {
+#ifdef G4_HAS_GFX1100_LOCAL_PV
         // Embedded g4_local_d256_pv / g4_local_d256_qk are self-contained gfx1100 HSACOs.
+        // Never load or execute them on RDNA4 (gfx12*) or other architectures.
         int device = -1;
         hipDeviceProp_t prop{};
         if (hipGetDevice(&device) != hipSuccess ||
             hipGetDeviceProperties(&prop, device) != hipSuccess ||
-            std::strncmp(prop.gcnArchName, "gfx1100", 7) != 0 ||
-            (prop.gcnArchName[7] != '\0' && prop.gcnArchName[7] != ':'))
+            !g4::gpu_arch::is_gfx1100(prop.gcnArchName))
             return;
         if (pv) {
             check(hipModuleLoadData(&module_, local_pv_image));
@@ -35,6 +38,10 @@ public:
             check(hipModuleLoadData(&qk_module_, local_qk_image));
             check(hipModuleGetFunction(&qk_function_, qk_module_, "g4_local_d256_qk"));
         }
+#else
+        (void)pv;
+        (void)qk;
+#endif
     }
 
     hipFunction_t function() const { return function_; }

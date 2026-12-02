@@ -1,4 +1,5 @@
 #include "g4/fast_attention.hpp"
+#include "g4/gpu_arch.hpp"
 #include "g4/decode_gqa.hpp"
 #include "g4/decode_qkv.hpp"
 #include "g4/fast_misc.hpp"
@@ -800,8 +801,8 @@ int main(int argc, char** argv) {
         const bool bench = (argc == 2 && std::strcmp(argv[1], "--bench-persistent") == 0);
         require(argc == 1 || bench, "usage: fast_attention_test [--host-only | --bench-persistent]");
         hipDeviceProp_t props{}; check(hipGetDeviceProperties(&props, 0));
-        require(props.warpSize == 32 && std::strncmp(props.gcnArchName, "gfx1100", 7) == 0,
-                "fast_attention_test requires gfx1100/wave32");
+        require(props.warpSize == 32 && g4::gpu_arch::is_supported_wmma_arch(props.gcnArchName),
+                "fast_attention_test requires RDNA3/RDNA4 wave32");
         check(hipSetDevice(0));
         if (bench) {
             bench_persistent();

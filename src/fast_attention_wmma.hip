@@ -1,4 +1,6 @@
 #include "g4/fast_attention.hpp"
+#include "g4/gpu_arch.hpp"
+#include "arch/gfx12/fast_attention_wmma_gfx12.hpp"
 #include <cmath>
 #include <stdexcept>
 
@@ -260,13 +262,23 @@ void fast_attention_wmma(const float *q, const __half *k, const __half *v,
     throw std::invalid_argument("attention WMMA: null buffer or misaligned status");
   const dim3 grid(a.query_heads, (a.queries + M - 1) / M);
   const int block_threads = a.value_dim == 512 ? 256 : threads;
-  if (a.key_dim == 256 && a.value_dim == 256)
-    attention_wmma_tile<256, 256><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
-  else if (a.key_dim == 256)
-    attention_wmma_tile<256, 512><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
-  else if (a.value_dim == 256)
-    attention_wmma_tile<512, 256><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
-  else attention_wmma_tile<512, 512><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
+  if (g4::gpu_arch::current_device_is_rdna4()) {
+    if (a.key_dim == 256 && a.value_dim == 256)
+      arch_gfx12::attention_wmma_tile_gfx12<256, 256><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
+    else if (a.key_dim == 256)
+      arch_gfx12::attention_wmma_tile_gfx12<256, 512><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
+    else if (a.value_dim == 256)
+      arch_gfx12::attention_wmma_tile_gfx12<512, 256><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
+    else arch_gfx12::attention_wmma_tile_gfx12<512, 512><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
+  } else {
+    if (a.key_dim == 256 && a.value_dim == 256)
+      attention_wmma_tile<256, 256><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
+    else if (a.key_dim == 256)
+      attention_wmma_tile<256, 512><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
+    else if (a.value_dim == 256)
+      attention_wmma_tile<512, 256><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
+    else attention_wmma_tile<512, 512><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status);
+  }
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
 }
@@ -291,13 +303,23 @@ void fast_attention_wmma(const float *q, const __half *k, const __half *v,
   if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
   const dim3 grid(a.query_heads, (a.queries + M - 1) / M);
   const int block_threads = a.value_dim == 512 ? 256 : threads;
-  if (a.key_dim == 256 && a.value_dim == 256)
-    attention_wmma_tile<256, 256, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
-  else if (a.key_dim == 256)
-    attention_wmma_tile<256, 512, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
-  else if (a.value_dim == 256)
-    attention_wmma_tile<512, 256, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
-  else attention_wmma_tile<512, 512, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
+  if (g4::gpu_arch::current_device_is_rdna4()) {
+    if (a.key_dim == 256 && a.value_dim == 256)
+      arch_gfx12::attention_wmma_tile_gfx12<256, 256, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
+    else if (a.key_dim == 256)
+      arch_gfx12::attention_wmma_tile_gfx12<256, 512, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
+    else if (a.value_dim == 256)
+      arch_gfx12::attention_wmma_tile_gfx12<512, 256, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
+    else arch_gfx12::attention_wmma_tile_gfx12<512, 512, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
+  } else {
+    if (a.key_dim == 256 && a.value_dim == 256)
+      attention_wmma_tile<256, 256, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
+    else if (a.key_dim == 256)
+      attention_wmma_tile<256, 512, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
+    else if (a.value_dim == 256)
+      attention_wmma_tile<512, 256, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
+    else attention_wmma_tile<512, 512, true><<<grid, block_threads, 0, stream>>>(q, k, v, positions, out, a, status, hi, lo, bad);
+  }
   e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
 }

@@ -1,4 +1,5 @@
 #include "g4/decode_qkv.hpp"
+#include "g4/gpu_arch.hpp"
 #include "g4/fast_misc.hpp"
 #include "g4/kernels.hpp"
 #include <algorithm>
@@ -175,7 +176,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::strcmp(argv[1], "--host-only") == 0) return 0;
     require(argc == 1, "usage: decode_qkv_test [--host-only]");
     hipDeviceProp_t props; check(hipGetDeviceProperties(&props, 0));
-    require(props.warpSize == 32 && std::strncmp(props.gcnArchName, "gfx1100", 7) == 0, "requires gfx1100/wave32");
+    require(props.warpSize == 32 && g4::gpu_arch::is_supported_wmma_arch(props.gcnArchName), "requires RDNA3/RDNA4 wave32");
     check(hipSetDevice(0));
     correctness<__half>(); correctness<float>(); graph_replay();
     std::puts("decode QKV PASS; real_model=NOT_RUN"); return 0;
