@@ -30,6 +30,23 @@ struct SamplingOptions {
         return repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
     }
 };
+struct MtpOptions {
+    uint32_t draft_tokens = 6;     // K drafted tokens per verification round (1..7 default; B_verify = K + 1).
+    float min_prob = 0.0f;         // Early-stop drafting when max draft probability < min_prob (0 = disabled).
+    bool use_graph = true;         // Capture 1-step MTP draft forward pass into a HIP Graph.
+};
+struct MtpStats {
+    bool attached = false;
+    uint32_t draft_tokens = 0;         // Configured K.
+    uint64_t weight_bytes = 0;         // Device weight bytes of attached MTP assistant.
+    uint64_t scratch_bytes = 0;        // Device scratch bytes of attached MTP assistant.
+    uint64_t rounds = 0;               // Total speculative draft+verify rounds executed.
+    uint64_t drafted_tokens = 0;       // Total tokens drafted across all rounds.
+    uint64_t accepted_tokens = 0;      // Total drafted tokens accepted by target verifier.
+    uint64_t emitted_tokens = 0;       // Total output tokens produced across MTP rounds.
+    double acceptance_rate = 0.0;      // accepted_tokens / drafted_tokens (0 when drafted_tokens == 0).
+    double avg_tokens_per_round = 0.0; // emitted_tokens / rounds (0 when rounds == 0).
+};
 struct ModelOptions {
     uint32_t context = 200000;
     uint32_t sessions = 4;
@@ -47,6 +64,10 @@ struct ModelOptions {
     bool paged_kv = false;
     uint32_t kv_pool_tokens = 0;
     bool effective_paged_kv() const { return paged_kv || kv_pool_tokens > 0; }
+    // Use native single-tensor k_eq_v global KV storage on architectures where global
+    // layers share K and V (e.g. Gemma 4 31B Dense: 50% global KV VRAM & BW reduction).
+    // Set false (--no-keqv-kv) to store dual K/V buffers for A/B verification.
+    bool keqv_global_kv = true;
     PrefillBackend prefill_backend = PrefillBackend::sequential;
     uint32_t prefill_chunk = 128; // rocBLAS <=128; WMMA <=1024; GGML <=1024 (opt-in).
     int prefill_passes = 3;
@@ -101,6 +122,14 @@ struct ModelInspection {
     std::string elastic_host_mirror_mode;
     std::string cpu_isa;
     uint32_t cpu_threads = 0;
+    std::string architecture = "gemma4";
+    std::string size_label = "26B-A4B";
+    uint32_t block_count = 30;
+    uint32_t hidden_dim = 2816;
+    uint32_t expert_count = 128;
+    bool keqv_global_kv = false;
+    uint64_t mtp_weight_bytes = 0;
+    uint64_t mtp_scratch_bytes = 0;
 };
 // Host inspection returns the minimum admitted plan. Model::inspection() includes
 // a second prefill lane when the device can hold it in addition to the reserve.
@@ -182,8 +211,13 @@ public:
     uint32_t local_cache_capacity() const;
     // Preallocated multimodal atomic staging capacity in tokens (0 when direct-only).
     uint32_t multimodal_staging_capacity() const noexcept;
-    // Model hidden dimension (embedding width, 2816 for Gemma 4 26B-A4B).
+    // Model hidden dimension (embedding width: 2816 for Gemma 4 26B-A4B, 5376 for Gemma 4 31B Dense).
     uint32_t hidden_dim() const noexcept;
+    // Attaches a compatible MTP speculative assistant checkpoint (e.g. gemma4-assistant
+    // for Gemma 4 31B Dense). Throws std::logic_error on models that do not support MTP.
+    void attach_mtp(const GgufReader& mtp_gguf, const MtpOptions& opts = {});
+    bool has_mtp() const noexcept;
+    MtpStats mtp_stats() const;
     // Primary HIP execution stream used by prefill/decode (for zero-copy device handoff).
     hipStream_t execution_stream() const noexcept;
     // Safe quiescent-point expert cache rebalance: synchronizes all streams and promotes
