@@ -1235,7 +1235,7 @@ private:
                         ? (sl.job->max_tokens - sl.generated) : 1u;
                     const uint32_t max_step_tokens = (model_.has_mtp() && !sl.force_close_pending && out_rem >= 2u)
                         ? (cfg_.mtp_opts.use_tree
-                               ? (cfg_.mtp_opts.draft_tokens + 1u)
+                               ? std::max<uint32_t>(cfg_.mtp_opts.draft_tokens + 1u, 16u)
                                : std::min<uint32_t>(cfg_.mtp_opts.draft_tokens + 1u, out_rem))
                         : 1u;
                     const uint32_t need_pages = g4::kv_pages_for_tokens(
@@ -1863,10 +1863,10 @@ void print_help() {
         << "  --kv-pool-tokens N|auto      Shared global KV pool size (implies --paged-kv)\n"
         << "  --no-keqv-kv                 Disable single-tensor k_eq_v global KV sharing (dual K/V fallback)\n"
         << "  --mtp-model PATH|NAME        Optional Gemma 4 31B MTP assistant GGUF (path or name/stem in model/)\n"
-        << "  --mtp-draft-tokens 1..7      Speculative tokens drafted per MTP round (default: 6)\n"
+        << "  --mtp-draft-tokens 1..15     Speculative tokens drafted per MTP round (default: 6)\n"
         << "  --mtp-min-prob F             Early-stop MTP drafting below max draft prob F in [0,1] (default: 0.0)\n"
         << "  --no-mtp-graph               Disable HIP Graph capture for MTP draft passes\n"
-        << "  --mtp-tree | --no-mtp-tree   Enable/disable batch=2 Top-2 speculative tree drafting (or G4_MTP_TREE=0|1)\n"
+        << "  --mtp-tree | --no-mtp-tree   Enable/disable 0-sync SpineTree16 (B=16) speculative tree drafting (or G4_MTP_TREE=0|1)\n"
         << "  --thinking | --no-thinking   Default thinking mode (default: off)\n"
         << "  --thinking-budget N          Default max thinking tokens before force-closing (0=unlimited)\n"
         << "  --temp F                     Default temperature (default: 1.0, official Gemma 4)\n"
@@ -1932,7 +1932,7 @@ int main(int argc, char** argv) {
             else if (a == "--mtp-model") cfg.mtp_model_path = value();
             else if (a == "--mtp-draft-tokens") {
                 const uint32_t k = parse_u32(value());
-                if (k < 1u || k > 7u) throw std::invalid_argument("--mtp-draft-tokens must be 1..7");
+                if (k < 1u || k > 15u) throw std::invalid_argument("--mtp-draft-tokens must be 1..15");
                 cfg.mtp_opts.draft_tokens = k;
             } else if (a == "--mtp-min-prob") {
                 const float p = parse_f32(value());

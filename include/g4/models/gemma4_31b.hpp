@@ -63,25 +63,37 @@ struct KvLayerView31B {
     double rope_base = 10000.0;          // 10000.0 (layer 58) or 1000000.0 (layer 59)
 };
 
-// Descriptor for single-session speculative tree verification (1 <= count <= 8 nodes).
+// Descriptor for single-session speculative tree verification (1 <= count <= 16 nodes).
 // Node 0 is always the root token at depth 0 (positions[0] == pos0, attention_mask[0] == 1).
 // Node i writes its KV to logical slot (pos0 + i) using RoPE position positions[i] == pos0 + depth[i],
 // and attends to prefix [0 .. pos0) plus tree slot j iff ((attention_mask[i] >> j) & 1u) != 0.
 struct TreeVerifyBatch31B {
-    static constexpr uint32_t kMaxNodes = 8;
+    static constexpr uint32_t kMaxNodes = 16;
     uint32_t count = 0;
     std::array<uint32_t, kMaxNodes> tokens{};
     std::array<uint32_t, kMaxNodes> positions{};
-    std::array<uint8_t, kMaxNodes> attention_mask{};
+    std::array<uint16_t, kMaxNodes> attention_mask{};
+};
+
+// Device-resident descriptor for zero-sync GPU-chained speculative tree verification (1..16 nodes).
+// All pointers are stable device addresses populated on execution_stream() (e.g. SpineTree16State31B).
+struct DeviceTreeVerify31B {
+    uint32_t count = 0;
+    const uint32_t* d_tokens = nullptr;
+    const uint32_t* d_positions = nullptr;
+    const uint16_t* d_tree_mask = nullptr;
+    const uint32_t* d_tree_kv_base = nullptr;
+    uint32_t max_depth = 0;
 };
 
 // Output view of Gemma4_31B_MtpHost::step_verify() / step_verify_tree().
 // Device buffers remain valid on execution_stream() until the next engine forward/reset call.
 struct VerifyResult31B {
-    const float* d_logits = nullptr; // device FP32 [batch, 262144] raw target logits (before softcap/penalties)
-    const float* d_hidden = nullptr; // device FP32 [batch, 5376] post-output_norm hidden states h_verify[0..batch-1]
-    uint32_t batch = 0;              // == tokens.size() (1..8)
-    uint32_t start_pos = 0;          // session position before step_verify (KV now holds [0 .. start_pos + batch))
+    const float* d_logits = nullptr;       // device FP32 [batch, 262144] raw target logits (nullptr if fused_argmax)
+    const int32_t* d_greedy_ids = nullptr; // device int32_t[batch] post-softcap greedy argmax IDs (when fused_argmax)
+    const float* d_hidden = nullptr;       // device FP32 [batch, 5376] post-output_norm hidden states h_verify[0..batch-1]
+    uint32_t batch = 0;                    // == tokens.size() (1..16)
+    uint32_t start_pos = 0;                // session position before step_verify (KV now holds [0 .. start_pos + batch))
 };
 
 // Host interface implemented by Gemma4_31B_Engine and consumed by MtpAssistant31B.
@@ -91,7 +103,7 @@ public:
 
     static constexpr uint32_t kHidden = 5376;
     static constexpr uint32_t kVocab = 262144;
-    static constexpr uint32_t kMaxVerifyBatch = 8;
+    static constexpr uint32_t kMaxVerifyBatch = 16;
 
     virtual uint32_t context_length() const noexcept = 0;
     virtual uint32_t sessions() const noexcept = 0;
@@ -122,14 +134,26 @@ public:
     // recent_tokens, updates pending_hidden_device(session), returns sampled successor).
     virtual uint32_t step_target_single(uint32_t session, uint32_t token) = 0;
 
-    // Single-session causal target verification on tokens[0..B-1] (1 <= B <= 8) at
+    // Single-session causal target verification on tokens[0..B-1] (1 <= B <= 16) at
     // [pos0 .. pos0 + B - 1], advancing KV to pos0 + B. Does NOT mutate recent_tokens.
-    virtual VerifyResult31B step_verify(uint32_t session, std::span<const uint32_t> tokens) = 0;
+    // When fused_greedy_argmax == true, runs non-temporal fused LM head + softcap argmax
+    // inside the captured verify HIP Graph and populates VerifyResult31B::d_greedy_ids.
+    virtual VerifyResult31B step_verify(uint32_t session,
+                                        std::span<const uint32_t> tokens,
+                                        bool fused_greedy_argmax = false) = 0;
 
-    // Single-session speculative tree verification on batch.count (1..8) nodes.
+    // Single-session speculative tree verification on batch.count (1..16) nodes.
     // Writes node i to KV logical slot (pos0 + i) with RoPE position batch.positions[i],
     // advancing KV to pos0 + batch.count. Does NOT mutate recent_tokens.
-    virtual VerifyResult31B step_verify_tree(uint32_t session, const TreeVerifyBatch31B& batch) = 0;
+    virtual VerifyResult31B step_verify_tree(uint32_t session,
+                                             const TreeVerifyBatch31B& batch,
+                                             bool fused_greedy_argmax = false) = 0;
+
+    // Zero-sync device-driven speculative tree verification reading tokens/positions/tree_mask/
+    // kv_base directly from device memory (e.g. SpineTree16State31B) inside a captured HIP Graph.
+    virtual VerifyResult31B step_verify_tree_device(uint32_t session,
+                                                    const DeviceTreeVerify31B& batch,
+                                                    bool fused_greedy_argmax = false) = 0;
 
     // O(1) KV compaction after step_verify_tree: moves accepted tree slots
     // (pos0 + accepted_node_indices[k]) -> (pos0 + k) in ascending order across all

@@ -645,11 +645,14 @@ public:
         has_pending = true;
         return (token + 1u) % kVocab;
     }
-    g4::VerifyResult31B step_verify(uint32_t, std::span<const uint32_t>) override {
+    g4::VerifyResult31B step_verify(uint32_t, std::span<const uint32_t>, bool = false) override {
         throw std::logic_error("MockMtpHost::step_verify not expected in fallback test");
     }
-    g4::VerifyResult31B step_verify_tree(uint32_t, const g4::TreeVerifyBatch31B&) override {
+    g4::VerifyResult31B step_verify_tree(uint32_t, const g4::TreeVerifyBatch31B&, bool = false) override {
         throw std::logic_error("MockMtpHost::step_verify_tree not expected in fallback test");
+    }
+    g4::VerifyResult31B step_verify_tree_device(uint32_t, const g4::DeviceTreeVerify31B&, bool = false) override {
+        throw std::logic_error("MockMtpHost::step_verify_tree_device not expected in fallback test");
     }
     void compact_tree_kv(uint32_t, uint32_t pos0, std::span<const uint32_t> accepted_node_indices) override {
         pos = pos0 + static_cast<uint32_t>(accepted_node_indices.size());
@@ -671,8 +674,8 @@ void test_mtp_gpu_load_and_mock_host(const std::filesystem::path& mtp_path) {
         g4::MtpOptions bad{};
         bad.draft_tokens = 0;
         require_throws([&] { (void)g4::make_mtp_assistant_31b(host, mtp_r, bad); }, "draft_tokens=0");
-        bad.draft_tokens = 9;
-        require_throws([&] { (void)g4::make_mtp_assistant_31b(host, mtp_r, bad); }, "draft_tokens=9");
+        bad.draft_tokens = 16;
+        require_throws([&] { (void)g4::make_mtp_assistant_31b(host, mtp_r, bad); }, "draft_tokens=16");
         bad.draft_tokens = 6;
         bad.min_prob = -0.1f;
         require_throws([&] { (void)g4::make_mtp_assistant_31b(host, mtp_r, bad); }, "min_prob<0");
@@ -906,8 +909,8 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
         g4::MtpOptions bad{};
         bad.draft_tokens = 0;
         require_throws([&] { model.attach_mtp(mtp_r, bad); }, "draft_tokens == 0 rejected");
-        bad.draft_tokens = 9;
-        require_throws([&] { model.attach_mtp(mtp_r, bad); }, "draft_tokens == 9 rejected");
+        bad.draft_tokens = 16;
+        require_throws([&] { model.attach_mtp(mtp_r, bad); }, "draft_tokens == 16 rejected");
         bad.draft_tokens = 6;
         bad.min_prob = 1.5f;
         require_throws([&] { model.attach_mtp(mtp_r, bad); }, "min_prob > 1 rejected");
@@ -1004,7 +1007,7 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
     std::cout << "[PASS] real_swa_ring_wrap_rollback_parity (prompt=" << long_prompt.size()
               << " tok, " << mtp_long.tokens.size() << "/" << base_long.tokens.size() << " exact)\n";
 
-    // 2b. Lossless Speculative Tree MTP (B_verify = 8, step_verify_tree + compact_tree_kv) parity!
+    // 2b. Lossless 0-Sync SpineTree16 (B_verify = 16, step_verify_tree_device + compact_tree_kv) parity!
     {
         g4::MtpOptions tree_opts{};
         tree_opts.draft_tokens = 7;
@@ -1016,33 +1019,75 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
         model.set_sampling(pure_greedy);
         const auto tree_short = model.generate(0, short_prompt, kGenTokens);
         require(tree_short.tokens == base_short.tokens,
-                "short prompt 64-tok Tree MTP greedy MUST be 100% bit-identical to target-only");
+                "short prompt 64-tok SpineTree16 greedy MUST be 100% bit-identical to target-only");
         require(tree_short.stopped_eos == base_short.stopped_eos, "tree short stopped_eos matches");
         const auto st_tree = model.mtp_stats();
         const double tree_tok_s = (tree_short.decode_seconds > 0.0 && tree_short.tokens.size() > 1)
                                       ? double(tree_short.tokens.size() - 1) / tree_short.decode_seconds
                                       : 0.0;
-        std::cout << "[PASS] real_tree_short_64tok_greedy_parity (" << tree_short.tokens.size()
-                  << "/" << base_short.tokens.size() << " exact, tree(B=8)=" << std::fixed << std::setprecision(1)
-                  << tree_tok_s << " tok/s, avg_tok/rnd=" << std::setprecision(2)
+        std::cout << "[PASS] real_spinetree16_short_64tok_greedy_parity (" << tree_short.tokens.size()
+                  << "/" << base_short.tokens.size() << " exact, SpineTree16(B=16)=" << std::fixed
+                  << std::setprecision(1) << tree_tok_s << " tok/s, avg_tok/rnd=" << std::setprecision(2)
                   << st_tree.avg_tokens_per_round << ")\n";
+
+        // Sequential reset graph reuse parity for SpineTree16 + step_burst edge cases (rem=1,2,3,17,64).
+        const auto tree_short_r2 = model.generate(0, short_prompt, kGenTokens);
+        require(tree_short_r2.tokens == base_short.tokens,
+                "SpineTree16 sequential reset graph reuse MUST be 100% bit-identical");
+        for (uint32_t L : {1u, 2u, 3u, 17u, kGenTokens}) {
+            model.reset(0);
+            std::vector<uint32_t> out;
+            out.reserve(L);
+            uint32_t t = model.prefill(0, short_prompt);
+            out.push_back(t);
+            while (out.size() < L && !model.is_stop(t)) {
+                const uint32_t rem = L - uint32_t(out.size());
+                auto burst = model.step_burst(0, t, rem);
+                require(!burst.empty() && burst.size() <= rem, "SpineTree16 step_burst valid length");
+                for (uint32_t tok_i : burst) {
+                    out.push_back(tok_i);
+                    t = tok_i;
+                    if (model.is_stop(tok_i) || out.size() >= L) break;
+                }
+            }
+            const uint32_t exp_len = std::min<uint32_t>(L, uint32_t(base_short.tokens.size()));
+            require(out.size() == exp_len, "SpineTree16 step_burst exact length");
+            for (uint32_t i = 0; i < exp_len; ++i) {
+                require(out[i] == base_short.tokens[i], "SpineTree16 step_burst exact parity");
+            }
+        }
+        std::cout << "[PASS] real_spinetree16_reset_reuse_and_step_burst_parity\n";
 
         model.set_sampling(pen_sampling);
         const auto tree_pen = model.generate(0, short_prompt, 32);
         require(tree_pen.tokens == base_pen.tokens,
-                "Tree MTP greedy with repeat/presence/frequency penalties MUST be 100% bit-identical");
-        std::cout << "[PASS] real_tree_greedy_penalties_parity (" << tree_pen.tokens.size() << "/32 exact)\n";
+                "SpineTree16 greedy with repeat/presence/frequency penalties MUST be 100% bit-identical");
+        std::cout << "[PASS] real_spinetree16_greedy_penalties_parity (" << tree_pen.tokens.size() << "/32 exact)\n";
 
         model.set_sampling(pure_greedy);
         const auto tree_long = model.generate(0, long_prompt, kGenTokens);
         require(tree_long.tokens == base_long.tokens,
-                ">1024-token SWA ring-wrap Tree MTP + compact_tree_kv MUST be 100% bit-identical");
+                ">1024-token SWA ring-wrap SpineTree16 + compact_tree_kv MUST be 100% bit-identical");
         require(tree_long.stopped_eos == base_long.stopped_eos, "tree ring-wrap stopped_eos matches");
-        std::cout << "[PASS] real_tree_swa_ring_wrap_compaction_parity (prompt=" << long_prompt.size()
+        std::cout << "[PASS] real_spinetree16_swa_ring_wrap_compaction_parity (prompt=" << long_prompt.size()
                   << " tok, " << tree_long.tokens.size() << "/" << base_long.tokens.size() << " exact)\n";
+
+        // 2c. Linear K=11 & K=15 (B=12 & B=16 single-tile verify) exact parity!
+        for (uint32_t K : {11u, 15u}) {
+            g4::MtpOptions lin_wide{};
+            lin_wide.draft_tokens = K;
+            lin_wide.min_prob = 0.0f;
+            lin_wide.use_graph = true;
+            lin_wide.use_tree = false;
+            model.attach_mtp(mtp_r, lin_wide);
+            const auto wide_res = model.generate(0, short_prompt, kGenTokens);
+            require(wide_res.tokens == base_short.tokens,
+                    "Linear K=11/15 (B<=16) MUST be 100% bit-identical to target-only");
+        }
+        std::cout << "[PASS] real_linear_k11_k15_b16_parity\n";
     }
 
-    // 3. Optional 5-trial decode tok/s & acceptance rate alpha sweep over Linear K=1,3,5,6,7 + Tree B=8.
+    // 3. Optional 5-trial decode tok/s & acceptance rate alpha sweep over Linear K=1..15 + SpineTree16.
     if (run_bench) {
         std::cout << "\n=== 5-Trial Decode Benchmark & K-Sweep (64 output tokens, greedy) ===\n";
         std::cout << "| Config | Median Decode tok/s | Speedup | Alpha | Avg tok/round |\n";
@@ -1077,7 +1122,7 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
                       << std::setprecision(2) << last_avg << " |\n";
         };
 
-        for (uint32_t K : {1u, 3u, 5u, 6u, 7u}) {
+        for (uint32_t K : {1u, 3u, 5u, 6u, 7u, 11u, 15u}) {
             g4::MtpOptions ko{};
             ko.draft_tokens = K;
             ko.min_prob = 0.0f;
@@ -1091,9 +1136,52 @@ void test_real_short_prompt_and_ring_wrap_parity(const std::filesystem::path& mo
             ko.min_prob = 0.0f;
             ko.use_graph = true;
             ko.use_tree = true;
-            bench_cfg("MTP Tree B=8 (Batch-2 Top-2)", ko);
+            bench_cfg("MTP SpineTree16 (0-Sync B=16)", ko);
         }
     }
+}
+
+void test_spinetree16_paged_kv_boundary(const std::filesystem::path& model_path,
+                                        const std::filesystem::path& mtp_path) {
+    g4::GgufReader model_r(model_path);
+    g4::GgufReader mtp_r(mtp_path);
+    g4::Tokenizer tok(model_r);
+    const auto short_prompt = encode_chat_u32(
+        tok, "Explain in two concise paragraphs how sliding window attention reduces KV cache memory.");
+    // Context size crosses a 64-token page boundary AND leaves ctx - pos0 < 16 on the tail rounds!
+    const uint32_t gen_n = 48u;
+    const uint32_t ctx_len = uint32_t(short_prompt.size()) + gen_n;
+
+    g4::ModelOptions paged_opts{};
+    paged_opts.sessions = 1;
+    paged_opts.context = ctx_len;
+    paged_opts.diagnostic_name = "mtp_31b_paged_tree16";
+    paged_opts.kv_format = g4::KvFormat::f16;
+    paged_opts.keqv_global_kv = true;
+    paged_opts.paged_kv = true;
+    paged_opts.kv_pool_tokens = ctx_len;
+    paged_opts.prefill_backend = g4::PrefillBackend::wmma;
+    paged_opts.prefill_chunk = 512;
+    paged_opts.decode_graph = true;
+    paged_opts.sampling.greedy = true;
+
+    g4::Model pmodel(model_r, paged_opts);
+    const auto ref = pmodel.generate(0, short_prompt, gen_n);
+
+    g4::MtpOptions tree_opts{};
+    tree_opts.draft_tokens = 7;
+    tree_opts.min_prob = 0.0f;
+    tree_opts.use_graph = true;
+    tree_opts.use_tree = true;
+    pmodel.attach_mtp(mtp_r, tree_opts);
+
+    const auto pres = pmodel.generate(0, short_prompt, gen_n);
+    require(pres.tokens == ref.tokens,
+            "paged SpineTree16 across 64-tok page boundary & ctx-pos0<16 MUST be 100% exact");
+    require(pres.stopped_eos == ref.stopped_eos, "paged SpineTree16 stopped_eos matches");
+    std::cout << "[PASS] real_spinetree16_paged_kv_boundary_and_short_ctx_parity (prompt="
+              << short_prompt.size() << ", ctx=" << ctx_len << ", "
+              << pres.tokens.size() << "/" << ref.tokens.size() << " exact)\n";
 }
 
 void test_prefill_chunk1024_and_l59_skip_parity(const std::filesystem::path& model_path) {
@@ -1248,6 +1336,7 @@ int main(int argc, char** argv) {
             test_mtp_gguf_validation(mtp_path);
             test_31b_admission_checks(model_path, mtp_path);
             test_real_short_prompt_and_ring_wrap_parity(model_path, mtp_path, run_bench);
+            test_spinetree16_paged_kv_boundary(model_path, mtp_path);
             test_prefill_chunk1024_and_l59_skip_parity(model_path);
             std::cout << "ALL MTP UNIT + REAL 31B INTEGRATION TESTS PASSED\n";
         } else {

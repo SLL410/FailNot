@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
             else if (a == "--mtp-model") mtp_model_path = value();
             else if (a == "--mtp-draft-tokens") {
                 const uint32_t k = number(value());
-                if (k < 1u || k > 7u) throw std::invalid_argument("--mtp-draft-tokens must be 1..7");
+                if (k < 1u || k > 15u) throw std::invalid_argument("--mtp-draft-tokens must be 1..15");
                 mtp_opts.draft_tokens = k;
             } else if (a == "--mtp-min-prob") {
                 const float p = real_number(value());
@@ -226,7 +226,7 @@ int main(int argc, char** argv) {
                 while (in >> v) tokens.push_back(number(v));
             } else if (a == "--help" || a == "-h") {
                 std::cout << "[--model PATH|NAME|auto] [--model-dir DIR] [--mmproj PATH|NAME|auto] [--mmproj-dir DIR] [--list-models]\n"
-                          << "[--mtp-model PATH|NAME] [--mtp-draft-tokens 1..7] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--no-keqv-kv]\n"
+                          << "[--mtp-model PATH|NAME] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--no-keqv-kv]\n"
                           << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
                           << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..128] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"

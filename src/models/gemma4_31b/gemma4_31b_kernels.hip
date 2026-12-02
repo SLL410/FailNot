@@ -1320,6 +1320,41 @@ void mtp_spine_tree16_step_kernel(SpineTree16State31B* __restrict__ st,
 }
 
 __global__ __launch_bounds__(256)
+void mtp_spine_tree16_embed_concat_kernel(const unsigned char* __restrict__ embd_q4,
+                                          const SpineTree16State31B* __restrict__ st,
+                                          const float* __restrict__ d_h_prev_pair,
+                                          float* __restrict__ out_xh,
+                                          int vocab, int cols, float scale) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int32_t tok_i = st->frontier_tokens[b];
+    const uint32_t tok = (tok_i >= 0 && tok_i < vocab) ? static_cast<uint32_t>(tok_i) : 0u;
+    int h_slot = 0;
+    if (b == 1) {
+        const int32_t f0 = st->frontier_idx[0];
+        const int32_t f1 = st->frontier_idx[1];
+        const bool same_parent = (f0 >= 0 && f0 < 16 && f1 >= 0 && f1 < 16) &&
+                                 (st->parents[f1] == st->parents[f0]);
+        h_slot = same_parent ? 0 : 1;
+    }
+    const int blocks = cols >> 5;
+    const unsigned char* row_ptr = embd_q4 + size_t(tok) * size_t(blocks) * 18;
+    const float* h_row = d_h_prev_pair + size_t(h_slot) * size_t(cols);
+    float* xh_row = out_xh + size_t(b) * size_t(cols) * 2;
+
+    for (int c = tid; c < cols; c += 256) {
+        const int qb = c >> 5;
+        const int rem = c & 31;
+        const unsigned char* bp = row_ptr + size_t(qb) * 18;
+        const float d = load_q4_scale(bp);
+        const uint8_t packed = bp[2 + (rem & 15)];
+        const int q = ((rem < 16) ? int(packed & 0xFu) : int(packed >> 4)) - 8;
+        xh_row[c] = (d * float(q)) * scale;
+        xh_row[cols + c] = h_row[c];
+    }
+}
+
+__global__ __launch_bounds__(256)
 void gelu_gate_31b_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                           float* __restrict__ out, size_t n) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1925,6 +1960,21 @@ void mtp_spine_tree16_step_31b(SpineTree16State31B* st,
     require(!final_depth || depth == 6, "mtp_spine_tree16_step_31b: final_depth requires depth == 6");
     hipLaunchKernelGGL(mtp_spine_tree16_step_kernel, dim3(1), dim3(1), 0, stream,
                        st, depth, d_top2_pair, final_depth);
+    check_hip(hipGetLastError());
+}
+
+void mtp_spine_tree16_embed_concat_31b(const void* target_embd_q4,
+                                       const SpineTree16State31B* st,
+                                       const float* d_h_prev_pair,
+                                       float* out_xh,
+                                       float scale,
+                                       hipStream_t stream) {
+    require(target_embd_q4 && st && d_h_prev_pair && out_xh,
+            "mtp_spine_tree16_embed_concat_31b: null pointer");
+    hipLaunchKernelGGL(mtp_spine_tree16_embed_concat_kernel, dim3(2), dim3(256), 0, stream,
+                       static_cast<const unsigned char*>(target_embd_q4),
+                       st, d_h_prev_pair, out_xh,
+                       kGemma4_31B_Vocab, kGemma4_31B_Hidden, scale);
     check_hip(hipGetLastError());
 }
 
