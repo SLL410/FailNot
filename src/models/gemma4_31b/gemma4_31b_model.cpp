@@ -208,7 +208,7 @@ DecodeWorkspaceLayout31B make_decode_layout_31b(const ModelOptions& o) {
     ap_local.capacity = local_capacity_31b(o);
     ap_local.window = kWindow;
     ap_local.ring = true;
-    ap_local.splits = std::max(o.local_attention_splits, 16);
+    ap_local.splits = 16;
 
     gpu::Attn31BParams ap_global{};
     ap_global.batch = int(kMaxBatch);
@@ -220,7 +220,7 @@ DecodeWorkspaceLayout31B make_decode_layout_31b(const ModelOptions& o) {
     ap_global.window = 0;
     ap_global.ring = false;
     ap_global.keqv = o.keqv_global_kv;
-    ap_global.splits = std::max(o.global_attention_splits, 64);
+    ap_global.splits = 64;
 
     const size_t attn_local_b = gpu::decode_attn_31b_workspace_bytes(ap_local);
     const size_t attn_global_b = gpu::decode_attn_31b_workspace_bytes(ap_global);
@@ -923,7 +923,8 @@ public:
             auto run_text_seg = [&](size_t seg_begin, size_t seg_end, bool is_final_seg) {
                 if (seg_begin >= seg_end) return;
                 const auto seg = tokens.subspan(seg_begin, seg_end - seg_begin);
-                run_text_tokens_internal(session, start + uint32_t(seg_begin), seg, is_final_seg,
+                run_text_tokens_internal(session, start + uint32_t(seg_begin), seg,
+                                         host_starts.data() + seg_begin, is_final_seg,
                                          is_final_seg ? raw_logits : std::span<float>{});
             };
 
@@ -2431,6 +2432,7 @@ private:
 
     void run_text_tokens_internal(uint32_t session, uint32_t start_pos,
                                   std::span<const uint32_t> tokens,
+                                  const uint32_t* host_positions,
                                   bool compute_final_logits,
                                   std::span<float> raw_logits) {
         if (pf_layout_.row_capacity > 0) {
@@ -2440,15 +2442,13 @@ private:
                 const bool want = compute_final_logits && (off + count == tokens.size());
                 // For very small text tiles (N <= 8), single-weight-read Q4 matvec avoids
                 // Q4Blas31B full-weight FP16 dequant traffic (~14x faster on short prompts).
+                // Reads directly from caller-retained tokens/host_positions so back-to-back
+                // short segments in prefill_multimodal never overwrite in-flight H2D buffers.
                 if (count <= kMaxBatch && options_.dump_dir.empty()) {
                     const uint32_t sub_start = start_pos + uint32_t(off);
-                    for (size_t i = 0; i < count; ++i) {
-                        host_verify_tokens_[i] = tokens[off + i];
-                        host_verify_positions_[i] = sub_start + uint32_t(i);
-                    }
-                    hip_check(hipMemcpyAsync(d_tokens_, host_verify_tokens_.data(),
+                    hip_check(hipMemcpyAsync(d_tokens_, tokens.data() + off,
                                              count * sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
-                    hip_check(hipMemcpyAsync(d_positions_, host_verify_positions_.data(),
+                    hip_check(hipMemcpyAsync(d_positions_, host_positions + off,
                                              count * sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
                     run_verify_layers(session, int(count), sub_start + uint32_t(count), false, false);
                     if (want) {
@@ -2513,13 +2513,19 @@ private:
         pending_h_valid_[session] = false;
         record_recent_tokens(session, tokens);
 
+        std::vector<uint32_t> host_starts;
+        if (pf_layout_.row_capacity > 0) {
+            host_starts.resize(tokens.size());
+            for (size_t i = 0; i < tokens.size(); ++i) host_starts[i] = start + uint32_t(i);
+        }
+
         try {
             const uint32_t one_session = session;
             (void)prepare_sampling_rows(std::span<const uint32_t>(&one_session, 1));
             if (pf_layout_.row_capacity > 0 && pf_status_) {
                 hip_check(hipMemsetAsync(pf_status_, 0, sizeof(uint32_t), stream_));
             }
-            run_text_tokens_internal(session, start, tokens, true, raw_logits);
+            run_text_tokens_internal(session, start, tokens, host_starts.data(), true, raw_logits);
 
             int32_t chosen = -1;
             hip_check(hipMemcpyAsync(&chosen, d_next_, sizeof(chosen), hipMemcpyDeviceToHost, stream_));
