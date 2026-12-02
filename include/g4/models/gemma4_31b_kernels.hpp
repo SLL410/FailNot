@@ -177,6 +177,11 @@ struct KvStore31BParams {
     const int32_t* page_table = nullptr;
     uint32_t page_table_stride = 0;
     uint32_t sessions[kGemma4_31B_MaxBatch] = {0, 1, 2, 3, 4, 5, 6, 7};
+    // Optional separate KV slot addressing for speculative tree nodes:
+    // when true, RoPE uses d_positions[row] (tree depth), while KV writes to
+    // logical slot (kv_slot_base + row) (ring/linear/paged).
+    bool separate_kv_slot_pos = false;
+    uint32_t kv_slot_base = 0;
 };
 
 // Local SWA Q/K/V norm + NeoX RoPE (base 1e4) + KV ring/linear store (FP16/F32/Q8_0/Q4_0).
@@ -226,7 +231,7 @@ struct Attn31BParams {
     bool separate_caches = false;        // true: multi-session decode; false: single-session decode/verify
     bool exclusive_kv_end = false;       // false: attend [begin, pos] inclusive; true: [begin, pos) for MTP
     bool keqv = true;                    // global only: true = single-tensor S + on-the-fly w_k_norm & 64-pair RoPE
-    int splits = 0;                      // 0 = automatic; explicit 1..64 (fixed for HIP Graph capture)
+    int splits = 0;                      // 0 = automatic; explicit 1..128 (fixed for HIP Graph capture)
     double rope_base = 1000000.0;        // global k_eq_v on-the-fly RoPE base
     int64_t cache_k_byte_offsets[kGemma4_31B_MaxBatch] = {};
     int64_t cache_v_byte_offsets[kGemma4_31B_MaxBatch] = {};
@@ -234,6 +239,14 @@ struct Attn31BParams {
     const int32_t* page_table = nullptr;
     uint32_t page_table_stride = 0;
     uint32_t sessions[kGemma4_31B_MaxBatch] = {0, 1, 2, 3, 4, 5, 6, 7};
+    // Optional 8-bit speculative tree attention mask (batch <= 8, !separate_caches, !exclusive_kv_end).
+    // Prefix tokens < tree_kv_base are attended normally (respecting kv_begin and window);
+    // tree KV entries sit at logical slots [tree_kv_base .. tree_kv_base + batch - 1]
+    // (with per-node RoPE depth positions in d_pos[0..batch-1]), and query i attends to
+    // tree KV entry j iff ((tree_mask[i] >> j) & 1u) != 0.
+    bool use_tree_mask = false;
+    uint8_t tree_mask[kGemma4_31B_MaxBatch] = {};
+    uint32_t tree_kv_base = 0;
 };
 
 int decode_attn_31b_splits(const Attn31BParams& p);
