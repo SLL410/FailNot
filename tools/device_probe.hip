@@ -1,3 +1,4 @@
+#include "g4/gpu_arch.hpp"
 #include "g4/json.hpp"
 #include <hip/hip_runtime.h>
 #include <iostream>
@@ -21,10 +22,14 @@ int main() {
             check(hipMemGetInfo(&free, &total));
             char pci[64]{};
             check(hipDeviceGetPCIBusId(pci, sizeof(pci), i));
+            const char* family = g4::gpu_arch::arch_family_name(p.gcnArchName);
+            const bool wmma_ok = g4::gpu_arch::is_supported_wmma_arch(p.gcnArchName) && (p.warpSize == 32);
             if (i) std::cout << ',';
             std::cout << "{\"index\":" << i << ",\"name\":";
             g4::json_string(std::cout, p.name);
             std::cout << ",\"gfx_target\":"; g4::json_string(std::cout, p.gcnArchName);
+            std::cout << ",\"arch_family\":"; g4::json_string(std::cout, family);
+            std::cout << ",\"wmma_supported\":" << (wmma_ok ? "true" : "false");
             std::cout << ",\"pci\":"; g4::json_string(std::cout, pci);
             std::cout << ",\"total_bytes\":" << total << ",\"free_bytes\":" << free
                       << ",\"compute_units\":" << p.multiProcessorCount

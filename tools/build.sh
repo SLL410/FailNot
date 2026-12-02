@@ -47,8 +47,11 @@ if [[ -z "$ROCM_ROOT" || -z "$HIP_COMPILER" ]]; then
   exit 1
 fi
 
+# Target GPU architectures: single arch (gfx1100, gfx1200, gfx1201) or semicolon/comma-separated
+# multi-arch fat binary (e.g. HIP_ARCH="gfx1100;gfx1201").
 BUILD_DIR="${G4_BUILD_DIR:-build}"
 HIP_ARCH="${HIP_ARCH:-gfx1100}"
+HIP_ARCH="${HIP_ARCH//,/;}"
 JOBS="${G4_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 CMAKE_ARGS=(

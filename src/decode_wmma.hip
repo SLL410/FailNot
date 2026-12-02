@@ -1,5 +1,7 @@
 #include "g4/decode_wmma.hpp"
+#include "g4/gpu_arch.hpp"
 #include "g4/q4_exact_unpack.hpp"
+#include "arch/gfx12/decode_wmma_gfx12.hpp"
 #include <hip/hip_fp16.h>
 #include <cmath>
 #include <limits>
@@ -1509,8 +1511,15 @@ void decode_q4_wmma_vector(const void* w,const float* x,float* out,int rows,int 
         size_t(rows)>max/4/size_t(batch) ||
         (batch>1 && stride>(max/4-size_t(cols))/size_t(batch-1)))
         throw std::invalid_argument("decode WMMA extent overflow");
-    wmma_vector<<<dim3((uint64_t(rows)+63)/64,batch),Threads,0,stream>>>(
-        static_cast<const unsigned char*>(w),x,out,rows,cols,ids,experts,stride,status);checked();
+    const dim3 grid((uint64_t(rows)+63)/64,batch);
+    if (g4::gpu_arch::current_device_is_rdna4()) {
+        arch_gfx12::wmma_vector_gfx12<<<grid,Threads,0,stream>>>(
+            static_cast<const unsigned char*>(w),x,out,rows,cols,ids,experts,stride,status);
+    } else {
+        wmma_vector<<<grid,Threads,0,stream>>>(
+            static_cast<const unsigned char*>(w),x,out,rows,cols,ids,experts,stride,status);
+    }
+    checked();
 }
 void decode_q4_expert_gate_up(const void* w,const float* x,const int32_t* ids,float* out,
                              int experts,int selected,int hidden,int cols,hipStream_t stream) {

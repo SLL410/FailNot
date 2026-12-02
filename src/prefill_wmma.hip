@@ -1,4 +1,6 @@
 #include "g4/prefill_wmma.hpp"
+#include "g4/gpu_arch.hpp"
+#include "arch/gfx12/prefill_wmma_gfx12.hpp"
 #include <hip/hip_fp16.h>
 #include <limits>
 #include <stdexcept>
@@ -15,10 +17,7 @@ namespace g4::gpu {
 namespace {
 constexpr int tile = 32, threads = 128;
 [[maybe_unused]] constexpr int lds_stride = 34;
-struct Routes {
-    uint32_t* status;
-    int *counts, *offsets, *tiles, *cursors, *assignments;
-};
+using Routes = detail::Q4WmmaRoutes;
 size_t mul(size_t a, size_t b) {
     if (b && a > std::numeric_limits<size_t>::max()/b)
         throw std::invalid_argument("Q4 WMMA extent overflow");
@@ -118,11 +117,13 @@ __global__ void scatter(const int32_t* ids, Routes r, int assignments, int exper
     if (e>=0 && e<experts && (!weight_ptrs || weight_ptrs[e]!=nullptr))
         r.assignments[r.offsets[e]+atomicAdd(r.cursors+e,1)]=i;
 }
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+#if G4_DEVICE_WMMA_ANY
 __device__ void flag(uint32_t bits,uint32_t* a,uint32_t* b) {
     if (a) atomicOr(a,bits);
     if (b && b!=a) atomicOr(b,bits);
 }
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
 __device__ float dequant(const unsigned char* w, size_t row, int k, int cols) {
     const auto* b=w+(row*size_t(cols/32)+k/32)*18;
     const uint16_t bits=uint16_t(b[0])|(uint16_t(b[1])<<8);
@@ -393,7 +394,7 @@ __global__ __launch_bounds__(threads) void gemm(const unsigned char* w,const flo
 // No cached global device/stream state. Attribute lookup does not launch work.
 template<bool HalfWeights>
 __global__ void unpack_half(const unsigned char* w,_Float16* out,size_t pairs,uint32_t* status) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+#if G4_DEVICE_WMMA_ANY
     const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if (i>=pairs) return;
     const size_t block=i/16;const int k=i%16;
@@ -748,7 +749,7 @@ __device__ __forceinline__ void routed_partial_lds_hi(Float8& acc, const uint4* 
 
 __global__ void split_routed_fragments_hi(const float* x, _Float16* split_x, const int32_t* valid,
         int cols, int input_rows, int top, bool routed, Routes route, uint32_t* extra) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+#if G4_DEVICE_WMMA_ANY
     const int row=blockIdx.x;
     if (row==input_rows) {
         if (threadIdx.x==0 && extra && extra!=route.status) {
@@ -791,7 +792,7 @@ __global__ void split_routed_fragments_hi(const float* x, _Float16* split_x, con
 template<bool SkipLo>
 __global__ void split_routed_fragments_gelu(const float* __restrict__ exgu, _Float16* __restrict__ split_x,
         const int32_t* __restrict__ valid, int cols, int input_rows, Routes route, uint32_t* extra) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+#if G4_DEVICE_WMMA_ANY
     const int row=blockIdx.x;
     if (row==input_rows) {
         if (threadIdx.x==0 && extra && extra!=route.status) {
@@ -1094,7 +1095,7 @@ __global__ __launch_bounds__(128) void routed_fragments_gemm_bn64(const unsigned
 
 __global__ void split_routed_fragments(const float* x, _Float16* split_x, const int32_t* valid,
         int cols, int input_rows, int top, bool routed, Routes route, uint32_t* extra) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+#if G4_DEVICE_WMMA_ANY
     const int row=blockIdx.x;
     if (row==input_rows) {
         if (threadIdx.x==0 && extra && extra!=route.status) {
@@ -1247,21 +1248,30 @@ __global__ __launch_bounds__(128) void routed_fragments_gemm(const unsigned char
 #endif
 }
 
-void device_check() {
+bool device_check() {
     int device=0; check(hipGetDevice(&device));
     hipDeviceProp_t p{};check(hipGetDeviceProperties(&p,device));
-    const std::string arch=p.gcnArchName;
-    if (arch!="gfx1100" && arch.rfind("gfx1100:",0)!=0)
-        throw std::invalid_argument("Q4 WMMA requires gfx1100");
+    if (!g4::gpu_arch::is_supported_wmma_arch(p.gcnArchName))
+        throw std::invalid_argument("Q4 WMMA requires RDNA3 (gfx11*) or RDNA4 (gfx12*)");
     if (p.warpSize!=32) throw std::invalid_argument("Q4 WMMA requires wave32");
+    return g4::gpu_arch::is_rdna4(p.gcnArchName);
 }
 template<bool Routed,bool HalfWeights,bool Grouped=true>
 void launch_tiled(const void* w,const float* x,float* y,int rows,int cols,Q4WmmaRouteShape s,
-                  Routes r,Q4WmmaExpertTile choice,uint32_t* status,hipStream_t stream) {
+                  Routes r,Q4WmmaExpertTile choice,uint32_t* status,hipStream_t stream,bool is_rdna4) {
     const int BN=choice==Q4WmmaExpertTile::square64_k64?64:32;
     const int tasks=Grouped?(s.tokens*s.top_k+31)/32+s.experts-1:(s.tokens+BN-1)/BN;
     const dim3 grid((uint64_t(rows)+63)/64,tasks);
-    if (choice==Q4WmmaExpertTile::register64_k32)
+    if (is_rdna4) {
+        if (choice==Q4WmmaExpertTile::register64_k32)
+            hipLaunchKernelGGL((arch_gfx12::gemm_exact_register_gfx12<Routed,HalfWeights,Grouped>),grid,dim3(128),0,stream,
+                static_cast<const unsigned char*>(w),x,y,s.tokens,rows,cols,s.experts,s.top_k,r,status);
+        else if (choice==Q4WmmaExpertTile::rows64_k128)
+            hipLaunchKernelGGL((arch_gfx12::gemm_exact_tiled_gfx12<Routed,HalfWeights,32,128,128,Grouped>),grid,dim3(128),0,stream,
+                static_cast<const unsigned char*>(w),x,y,s.tokens,rows,cols,s.experts,s.top_k,r,status);
+        else hipLaunchKernelGGL((arch_gfx12::gemm_exact_tiled_gfx12<Routed,HalfWeights,64,64,256,Grouped>),grid,dim3(256),0,stream,
+                static_cast<const unsigned char*>(w),x,y,s.tokens,rows,cols,s.experts,s.top_k,r,status);
+    } else if (choice==Q4WmmaExpertTile::register64_k32)
         hipLaunchKernelGGL((gemm_exact_register<Routed,HalfWeights,Grouped>),grid,dim3(128),0,stream,
             static_cast<const unsigned char*>(w),x,y,s.tokens,rows,cols,s.experts,s.top_k,r,status);
     else if (choice==Q4WmmaExpertTile::rows64_k128)
@@ -1273,10 +1283,22 @@ void launch_tiled(const void* w,const float* x,float* y,int rows,int cols,Q4Wmma
 }
 template<bool Grouped,bool Routed,bool CachedRoutes=false>
 void launch(const void* w,const float* x,float* y,int tokens,int rows,int cols,
-            Q4WmmaRouteShape s,Routes r,Q4WmmaOptions o,hipStream_t stream) {
+            Q4WmmaRouteShape s,Routes r,Q4WmmaOptions o,hipStream_t stream,bool is_rdna4) {
     const int tasks=Grouped?(tokens*s.top_k+tile-1)/tile+s.experts-1:(tokens+tile-1)/tile;
     const dim3 grid((rows+tile-1)/tile,tasks);
-    if constexpr(CachedRoutes)
+    if (is_rdna4) {
+        if constexpr(CachedRoutes)
+            hipLaunchKernelGGL((arch_gfx12::gemm_gfx12<Grouped,Routed,true,true,true>),grid,dim3(threads),0,stream,
+                static_cast<const unsigned char*>(w),x,y,tokens,rows,cols,s.experts,s.top_k,r,o.status);
+        else if (o.precision==Q4WmmaPrecision::exact_weight_half)
+            hipLaunchKernelGGL((arch_gfx12::gemm_gfx12<Grouped,Routed,true,true>),grid,dim3(threads),0,stream,
+                static_cast<const unsigned char*>(w),x,y,tokens,rows,cols,s.experts,s.top_k,r,o.status);
+        else if (o.precision==Q4WmmaPrecision::dual_half)
+            hipLaunchKernelGGL((arch_gfx12::gemm_gfx12<Grouped,Routed,true>),grid,dim3(threads),0,stream,
+                static_cast<const unsigned char*>(w),x,y,tokens,rows,cols,s.experts,s.top_k,r,o.status);
+        else hipLaunchKernelGGL((arch_gfx12::gemm_gfx12<Grouped,Routed,false>),grid,dim3(threads),0,stream,
+                static_cast<const unsigned char*>(w),x,y,tokens,rows,cols,s.experts,s.top_k,r,o.status);
+    } else if constexpr(CachedRoutes)
         hipLaunchKernelGGL((gemm<Grouped,Routed,true,true,true>),grid,dim3(threads),0,stream,
             static_cast<const unsigned char*>(w),x,y,tokens,rows,cols,s.experts,s.top_k,r,o.status);
     else if (o.precision==Q4WmmaPrecision::exact_weight_half)
@@ -1319,10 +1341,10 @@ void q4_wmma_dense(const void* w,const float* x,float* y,int n,int rows,int cols
     if (n<1 || n>512) throw std::invalid_argument("Q4 WMMA tokens must be 1..512");
     const Region b[]={{w,mul(mul(rows,cols/32),18),1},{x,mul(mul(n,cols),4),4},
                       {y,mul(mul(n,rows),4),4},{o.status,4,4}};
-    buffers(b,o.status?4:3);device_check();
+    buffers(b,o.status?4:3);const bool is_rdna4=device_check();
     if (o.tile!=Q4WmmaExpertTile::validated32)
-        launch_tiled<false,false,false>(w,x,y,rows,cols,{n,1,1},{},o.tile,o.status,stream);
-    else launch<false,false>(w,x,y,n,rows,cols,{n,1,1},{},o,stream);
+        launch_tiled<false,false,false>(w,x,y,rows,cols,{n,1,1},{},o.tile,o.status,stream,is_rdna4);
+    else launch<false,false>(w,x,y,n,rows,cols,{n,1,1},{},o,stream,is_rdna4);
 }
 void q4_wmma_grouped(const void* w,const float* x,float* y,int rows,int cols,bool routed,
                      void* workspace,size_t bytes,Q4WmmaRouteShape s,Q4WmmaOptions o,hipStream_t stream) {
@@ -1336,10 +1358,10 @@ void q4_wmma_grouped(const void* w,const float* x,float* y,int rows,int cols,boo
         {y,mul(mul(mul(s.tokens,s.top_k),rows),4),4},
         {workspace,q4_wmma_route_workspace_bytes(s),256},{o.status,4,4}};
     // Pointing options.status at the embedded route status is supported.
-    buffers(b,o.status && o.status!=workspace?5:4);device_check();
+    buffers(b,o.status && o.status!=workspace?5:4);const bool is_rdna4=device_check();
     const auto r=routes(workspace,s);
-    if (routed) launch<true,true>(w,x,y,s.tokens,rows,cols,s,r,o,stream);
-    else launch<true,false>(w,x,y,s.tokens,rows,cols,s,r,o,stream);
+    if (routed) launch<true,true>(w,x,y,s.tokens,rows,cols,s,r,o,stream,is_rdna4);
+    else launch<true,false>(w,x,y,s.tokens,rows,cols,s,r,o,stream,is_rdna4);
 }
 void q4_wmma_grouped_exact_cached_routes(const void* w,const float* x,float* y,int rows,int cols,
                 bool routed,void* workspace,size_t bytes,Q4WmmaRouteShape s,
@@ -1349,13 +1371,18 @@ void q4_wmma_grouped_exact_cached_routes(const void* w,const float* x,float* y,i
         {x,mul(mul(mul(s.tokens,routed?s.top_k:1),cols),4),4},
         {y,mul(mul(mul(s.tokens,s.top_k),rows),4),4},
         {workspace,q4_wmma_route_workspace_bytes(s),256},{status,4,4}};
-    buffers(b,status && status!=workspace?5:4);device_check();
+    buffers(b,status && status!=workspace?5:4);const bool is_rdna4=device_check();
     const auto r=routes(workspace,s);
     const bool short_tile=s.tokens>=33 && s.tokens<=256;
     if (!routed && rows==1408 && cols==2816 && (short_tile || s.tokens==512)) {
         const dim3 grid((rows+63)/64,(s.tokens*s.top_k+31)/32+s.experts-1);
         const auto* packed=static_cast<const unsigned char*>(w);
-        if (short_tile)
+        if (is_rdna4) {
+            if (short_tile)
+                arch_gfx12::subgroup_gemm_gfx12<true><<<grid,128,0,stream>>>(packed,x,y,rows,cols,s.experts,s.top_k,r,status);
+            else
+                arch_gfx12::subgroup_gemm_gfx12<false><<<grid,128,0,stream>>>(packed,x,y,rows,cols,s.experts,s.top_k,r,status);
+        } else if (short_tile)
             subgroup_gemm<true><<<grid,128,0,stream>>>(packed,x,y,rows,cols,s.experts,s.top_k,r,status);
         else
             subgroup_gemm<false><<<grid,128,0,stream>>>(packed,x,y,rows,cols,s.experts,s.top_k,r,status);
@@ -1365,8 +1392,8 @@ void q4_wmma_grouped_exact_cached_routes(const void* w,const float* x,float* y,i
     const Q4WmmaOptions options{Q4WmmaPrecision::exact_weight_half,status};
     // Address hoisting improved shared-input gate/up only. Retain the original
     // arithmetic and staging kernel for routed-input down projections.
-    if (routed) launch<true,true>(w,x,y,s.tokens,rows,cols,s,r,options,stream);
-    else launch<true,false,true>(w,x,y,s.tokens,rows,cols,s,r,options,stream);
+    if (routed) launch<true,true>(w,x,y,s.tokens,rows,cols,s,r,options,stream,is_rdna4);
+    else launch<true,false,true>(w,x,y,s.tokens,rows,cols,s,r,options,stream,is_rdna4);
 }
 size_t q4_wmma_f16_weight_bytes(int experts,int rows,int cols) {
     matrix_check(rows,cols,{});
@@ -1377,7 +1404,7 @@ void q4_wmma_unpack_exact_f16(const void* w,void* half,int experts,int rows,int 
                              uint32_t* status,hipStream_t stream) {
     const size_t bytes=q4_wmma_f16_weight_bytes(experts,rows,cols);
     const Region b[]={{w,mul(mul(mul(experts,rows),cols/32),18),1},{half,bytes,2},{status,4,4}};
-    buffers(b,3);device_check();
+    buffers(b,3);(void)device_check();
     const size_t pairs=bytes/4;
     hipLaunchKernelGGL((unpack_half<true>),dim3((pairs+255)/256),dim3(256),0,stream,
         static_cast<const unsigned char*>(w),static_cast<_Float16*>(half),pairs,status);
@@ -1396,14 +1423,14 @@ void q4_wmma_grouped_exact_tiled(const void* w,const float* x,float* y,int rows,
         {x,mul(mul(mul(s.tokens,routed?s.top_k:1),cols),4),4},
         {y,mul(mul(mul(s.tokens,s.top_k),rows),4),4},
         {workspace,q4_wmma_route_workspace_bytes(s),256},{status,4,4}};
-    buffers(b,status && status!=workspace?5:4);device_check();
+    buffers(b,status && status!=workspace?5:4);const bool is_rdna4=device_check();
     const auto r=routes(workspace,s);
     if (routed) {
-        if (half) launch_tiled<true,true>(w,x,y,rows,cols,s,r,choice,status,stream);
-        else launch_tiled<true,false>(w,x,y,rows,cols,s,r,choice,status,stream);
+        if (half) launch_tiled<true,true>(w,x,y,rows,cols,s,r,choice,status,stream,is_rdna4);
+        else launch_tiled<true,false>(w,x,y,rows,cols,s,r,choice,status,stream,is_rdna4);
     } else {
-        if (half) launch_tiled<false,true>(w,x,y,rows,cols,s,r,choice,status,stream);
-        else launch_tiled<false,false>(w,x,y,rows,cols,s,r,choice,status,stream);
+        if (half) launch_tiled<false,true>(w,x,y,rows,cols,s,r,choice,status,stream,is_rdna4);
+        else launch_tiled<false,false>(w,x,y,rows,cols,s,r,choice,status,stream,is_rdna4);
     }
 }
 namespace {
@@ -1440,7 +1467,7 @@ void grouped_fragments_impl(const void* w,const float* x,float* y,int rows,int c
     if (ids) b[count++]={ids,mul(assignments,4),4};
     if (status && status!=workspace) b[count++]={status,4,4};
     buffers(b,count);
-    device_check();
+    const bool is_rdna4=device_check();
     const auto r=routes(workspace,s);
     auto* base=static_cast<unsigned char*>(workspace);
     auto* valid=reinterpret_cast<int32_t*>(base+route_bytes(s));
@@ -1468,7 +1495,17 @@ void grouped_fragments_impl(const void* w,const float* x,float* y,int rows,int c
             split_routed_fragments_hi<<<n+1,256,0,stream>>>(x,reinterpret_cast<_Float16*>(fragments),valid,
                 cols,n,s.top_k,routed,r,status);
         check(hipGetLastError());
-        if (routed) {
+        if (is_rdna4) {
+            if (routed) {
+                if (aligned4) arch_gfx12::routed_fragments_gemm_hi_gfx12<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+                else if (aligned) arch_gfx12::routed_fragments_gemm_hi_gfx12<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+                else arch_gfx12::routed_fragments_gemm_hi_gfx12<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+            } else {
+                if (aligned4) arch_gfx12::routed_fragments_gemm_hi_gfx12<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+                else if (aligned) arch_gfx12::routed_fragments_gemm_hi_gfx12<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+                else arch_gfx12::routed_fragments_gemm_hi_gfx12<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+            }
+        } else if (routed) {
             if (aligned4) routed_fragments_gemm_hi<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
             else if (aligned) routed_fragments_gemm_hi<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
             else routed_fragments_gemm_hi<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
@@ -1488,7 +1525,27 @@ void grouped_fragments_impl(const void* w,const float* x,float* y,int rows,int c
             cols,n,s.top_k,routed,r,status);
     check(hipGetLastError());
     const bool use_bn64=(s.tokens>=512);
-    if (use_bn64) {
+    if (is_rdna4) {
+        if (use_bn64) {
+            if (routed) {
+                if (aligned4) arch_gfx12::routed_fragments_gemm_bn64_gfx12<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+                else if (aligned) arch_gfx12::routed_fragments_gemm_bn64_gfx12<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+                else arch_gfx12::routed_fragments_gemm_bn64_gfx12<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+            } else {
+                if (aligned4) arch_gfx12::routed_fragments_gemm_bn64_gfx12<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+                else if (aligned) arch_gfx12::routed_fragments_gemm_bn64_gfx12<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+                else arch_gfx12::routed_fragments_gemm_bn64_gfx12<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+            }
+        } else if (routed) {
+            if (aligned4) arch_gfx12::routed_fragments_gemm_gfx12<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+            else if (aligned) arch_gfx12::routed_fragments_gemm_gfx12<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+            else arch_gfx12::routed_fragments_gemm_gfx12<true,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+        } else {
+            if (aligned4) arch_gfx12::routed_fragments_gemm_gfx12<false,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+            else if (aligned) arch_gfx12::routed_fragments_gemm_gfx12<false,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+            else arch_gfx12::routed_fragments_gemm_gfx12<false,false,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
+        }
+    } else if (use_bn64) {
         if (routed) {
             if (aligned4) routed_fragments_gemm_bn64<true,true,true><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
             else if (aligned) routed_fragments_gemm_bn64<true,true,false><<<grid,128,0,stream>>>(packed,fragments,y,rows,cols,s.experts,s.top_k,r,status,allow_fp16_round,weight_ptrs);
@@ -1669,7 +1726,7 @@ void q4_wmma_grouped_3slice(const void* w, const float* x, float* y, int rows, i
         throw std::invalid_argument("Q4 WMMA 3slice insufficient/misaligned route workspace");
     const int assignments = s.tokens * s.top_k;
     const auto r = routes(workspace, s);
-    device_check();
+    const bool is_rdna4 = device_check();
     if (ids) {
         check(hipMemsetAsync(workspace, 0, size_t(s.experts + 1) * 4, stream));
         const dim3 rgrid((assignments + 255) / 256);
@@ -1683,7 +1740,15 @@ void q4_wmma_grouped_3slice(const void* w, const float* x, float* y, int rows, i
     const dim3 grid((uint64_t(rows) + 63) / 64, (assignments + 31) / 32 + s.experts - 1);
     const auto* packed = static_cast<const unsigned char*>(w);
     const bool short_tile = s.tokens <= 256;
-    if (routed) {
+    if (is_rdna4) {
+        if (routed) {
+            if (short_tile) arch_gfx12::subgroup_gemm_3slice_gfx12<true, true><<<grid, 128, 0, stream>>>(packed, x, y, rows, cols, s.experts, s.top_k, r, status);
+            else arch_gfx12::subgroup_gemm_3slice_gfx12<true, false><<<grid, 128, 0, stream>>>(packed, x, y, rows, cols, s.experts, s.top_k, r, status);
+        } else {
+            if (short_tile) arch_gfx12::subgroup_gemm_3slice_gfx12<false, true><<<grid, 128, 0, stream>>>(packed, x, y, rows, cols, s.experts, s.top_k, r, status);
+            else arch_gfx12::subgroup_gemm_3slice_gfx12<false, false><<<grid, 128, 0, stream>>>(packed, x, y, rows, cols, s.experts, s.top_k, r, status);
+        }
+    } else if (routed) {
         if (short_tile) subgroup_gemm_3slice<true, true><<<grid, 128, 0, stream>>>(packed, x, y, rows, cols, s.experts, s.top_k, r, status);
         else subgroup_gemm_3slice<true, false><<<grid, 128, 0, stream>>>(packed, x, y, rows, cols, s.experts, s.top_k, r, status);
     } else {

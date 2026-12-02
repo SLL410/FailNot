@@ -1,4 +1,6 @@
 #include "g4/decode_attention_wmma.hpp"
+#include "g4/gpu_arch.hpp"
+#include "arch/gfx12/decode_attention_wmma_gfx12.hpp"
 #include <cmath>
 #include <stdexcept>
 
@@ -226,8 +228,13 @@ void decode_attention_wmma(const float *q, const __half *k, const __half *v,
       uintptr_t(q) % 4 || uintptr_t(k) % 2 || uintptr_t(v) % 2 ||
       uintptr_t(positions) % 4 || uintptr_t(out) % 4 || uintptr_t(scratch) % 4 || uintptr_t(status) % 4)
     throw std::invalid_argument("decode WMMA invalid buffers or scratch");
-  wmma_partial<<<dim3(2, a.splits, a.queries), 128, 0, stream>>>(q, k, v, positions,
-      static_cast<float *>(scratch), a, status);
+  if (g4::gpu_arch::current_device_is_rdna4()) {
+    arch_gfx12::wmma_partial_gfx12<<<dim3(2, a.splits, a.queries), 128, 0, stream>>>(
+        q, k, v, positions, static_cast<float *>(scratch), a, status);
+  } else {
+    wmma_partial<<<dim3(2, a.splits, a.queries), 128, 0, stream>>>(q, k, v, positions,
+        static_cast<float *>(scratch), a, status);
+  }
   checked();
   gqa_merge<<<a.queries * 16, 128, 0, stream>>>(static_cast<const float *>(scratch), out, a.splits);
   checked();

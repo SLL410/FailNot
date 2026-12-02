@@ -57,9 +57,10 @@ if(BUILD_TESTING)
 endif()
 
 if(G4_ENABLE_HIP)
-  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
-    set(CMAKE_HIP_ARCHITECTURES gfx1100 CACHE STRING "HIP target architecture")
+  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES gfx1100 CACHE STRING "HIP target architectures (e.g. gfx1100, gfx1201, or gfx1100;gfx1201)" FORCE)
   endif()
+  message(STATUS "Configuring HIP target architectures: ${CMAKE_HIP_ARCHITECTURES}")
   enable_language(HIP)
   set(CMAKE_HIP_STANDARD 20)
   set(CMAKE_HIP_STANDARD_REQUIRED ON)
@@ -89,42 +90,54 @@ if(G4_ENABLE_HIP)
   target_compile_options(g4_prefill_gpu PRIVATE -Wall -Wextra)
   add_library(g4_blas src/blas.cpp src/dequant.hip src/blas_attention.cpp src/blas_attention.hip src/blas_local_attention.hip)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  get_filename_component(G4_LLVM_BIN "${CMAKE_HIP_COMPILER}" DIRECTORY)
-  find_program(G4_AMDGPU_LINKER ld.lld HINTS
-    "${G4_LLVM_BIN}"
-    "${CMAKE_HIP_COMPILER_ROCM_ROOT}/llvm/bin"
-    "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib/llvm/bin"
-    "$ENV{ROCM_PATH}/llvm/bin"
-    "$ENV{ROCM_PATH}/lib/llvm/bin"
-    "/opt/rocm/llvm/bin"
-    "/opt/rocm/lib/llvm/bin"
-    REQUIRED)
-  set(G4_LOCAL_PV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/blas_local_pv")
-  set(G4_LOCAL_PV_BUILD "${CMAKE_CURRENT_BINARY_DIR}/local_pv")
-  add_custom_command(
-    OUTPUT "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${G4_LOCAL_PV_BUILD}"
-    COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/specialize.py" "${G4_LOCAL_PV_BUILD}/pv.s"
-    COMMAND "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa -mcpu=gfx1100
-            -c "${G4_LOCAL_PV_BUILD}/pv.s" -o "${G4_LOCAL_PV_BUILD}/pv.o"
-    COMMAND "${G4_AMDGPU_LINKER}" -shared "${G4_LOCAL_PV_BUILD}/pv.o" -o "${G4_LOCAL_PV_BUILD}/pv.hsaco"
-    COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/embed.py"
-            "${G4_LOCAL_PV_BUILD}/pv.hsaco" "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp"
-    DEPENDS "${G4_LOCAL_PV_SOURCE}/kernel8_batched_gmem.s" "${G4_LOCAL_PV_SOURCE}/specialize.py" "${G4_LOCAL_PV_SOURCE}/embed.py"
-    VERBATIM)
-  add_custom_command(
-    OUTPUT "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${G4_LOCAL_PV_BUILD}"
-    COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/specialize_qk.py" "${G4_LOCAL_PV_BUILD}/qk.s"
-    COMMAND "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa -mcpu=gfx1100
-            -c "${G4_LOCAL_PV_BUILD}/qk.s" -o "${G4_LOCAL_PV_BUILD}/qk.o"
-    COMMAND "${G4_AMDGPU_LINKER}" -shared "${G4_LOCAL_PV_BUILD}/qk.o" -o "${G4_LOCAL_PV_BUILD}/qk.hsaco"
-    COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/embed.py"
-            "${G4_LOCAL_PV_BUILD}/qk.hsaco" "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp" local_qk_image
-    DEPENDS "${G4_LOCAL_PV_SOURCE}/kernel8_batched_gmem.s" "${G4_LOCAL_PV_SOURCE}/specialize_qk.py" "${G4_LOCAL_PV_SOURCE}/embed.py"
-    VERBATIM)
-  target_sources(g4_blas PRIVATE "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp" "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp")
-  target_include_directories(g4_blas PRIVATE "${G4_LOCAL_PV_BUILD}")
+  # Only assemble and embed the gfx1100-specific local PV/QK HSACOs when gfx1100 is among
+  # CMAKE_HIP_ARCHITECTURES. In multi-arch builds, runtime dispatch restricts execution to gfx1100.
+  set(G4_TARGETS_GFX1100 OFF)
+  foreach(_g4_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
+    string(REGEX REPLACE ":.*$" "" _g4_arch_base "${_g4_arch}")
+    if(_g4_arch_base STREQUAL "gfx1100")
+      set(G4_TARGETS_GFX1100 ON)
+    endif()
+  endforeach()
+  if(G4_TARGETS_GFX1100)
+    get_filename_component(G4_LLVM_BIN "${CMAKE_HIP_COMPILER}" DIRECTORY)
+    find_program(G4_AMDGPU_LINKER ld.lld HINTS
+      "${G4_LLVM_BIN}"
+      "${CMAKE_HIP_COMPILER_ROCM_ROOT}/llvm/bin"
+      "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib/llvm/bin"
+      "$ENV{ROCM_PATH}/llvm/bin"
+      "$ENV{ROCM_PATH}/lib/llvm/bin"
+      "/opt/rocm/llvm/bin"
+      "/opt/rocm/lib/llvm/bin"
+      REQUIRED)
+    set(G4_LOCAL_PV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/blas_local_pv")
+    set(G4_LOCAL_PV_BUILD "${CMAKE_CURRENT_BINARY_DIR}/local_pv")
+    add_custom_command(
+      OUTPUT "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${G4_LOCAL_PV_BUILD}"
+      COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/specialize.py" "${G4_LOCAL_PV_BUILD}/pv.s"
+      COMMAND "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa -mcpu=gfx1100
+              -c "${G4_LOCAL_PV_BUILD}/pv.s" -o "${G4_LOCAL_PV_BUILD}/pv.o"
+      COMMAND "${G4_AMDGPU_LINKER}" -shared "${G4_LOCAL_PV_BUILD}/pv.o" -o "${G4_LOCAL_PV_BUILD}/pv.hsaco"
+      COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/embed.py"
+              "${G4_LOCAL_PV_BUILD}/pv.hsaco" "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp"
+      DEPENDS "${G4_LOCAL_PV_SOURCE}/kernel8_batched_gmem.s" "${G4_LOCAL_PV_SOURCE}/specialize.py" "${G4_LOCAL_PV_SOURCE}/embed.py"
+      VERBATIM)
+    add_custom_command(
+      OUTPUT "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${G4_LOCAL_PV_BUILD}"
+      COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/specialize_qk.py" "${G4_LOCAL_PV_BUILD}/qk.s"
+      COMMAND "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa -mcpu=gfx1100
+              -c "${G4_LOCAL_PV_BUILD}/qk.s" -o "${G4_LOCAL_PV_BUILD}/qk.o"
+      COMMAND "${G4_AMDGPU_LINKER}" -shared "${G4_LOCAL_PV_BUILD}/qk.o" -o "${G4_LOCAL_PV_BUILD}/qk.hsaco"
+      COMMAND "${Python3_EXECUTABLE}" "${G4_LOCAL_PV_SOURCE}/embed.py"
+              "${G4_LOCAL_PV_BUILD}/qk.hsaco" "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp" local_qk_image
+      DEPENDS "${G4_LOCAL_PV_SOURCE}/kernel8_batched_gmem.s" "${G4_LOCAL_PV_SOURCE}/specialize_qk.py" "${G4_LOCAL_PV_SOURCE}/embed.py"
+      VERBATIM)
+    target_sources(g4_blas PRIVATE "${G4_LOCAL_PV_BUILD}/local_pv_image.hpp" "${G4_LOCAL_PV_BUILD}/local_qk_image.hpp")
+    target_include_directories(g4_blas PRIVATE "${G4_LOCAL_PV_BUILD}")
+    target_compile_definitions(g4_blas PRIVATE G4_HAS_GFX1100_LOCAL_PV=1)
+  endif()
   target_include_directories(g4_blas PUBLIC include)
   target_link_libraries(g4_blas PUBLIC hip::host roc::rocblas ${G4_HIPBLASLT})
   target_compile_options(g4_blas PRIVATE -Wall -Wextra)

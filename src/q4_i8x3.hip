@@ -40,7 +40,7 @@ __global__ __launch_bounds__(128) void prepare(const float* input,Block* out,
 }
 __device__ __forceinline__ uint32_t load32(const void* p){uint32_t v;__builtin_memcpy(&v,__builtin_assume_aligned(p,2),4);return v;}
 __device__ __forceinline__ int dot4(uint32_t a,uint32_t b,int sum){
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
     return __builtin_amdgcn_sudot4(true,a,true,b,sum,false);
 #else
     for(int i=0;i<4;++i)sum+=int(int8_t(a>>(i*8)))*int(int8_t(b>>(i*8)));

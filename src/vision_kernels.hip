@@ -1,4 +1,6 @@
 #include "g4/vision.hpp"
+#include "g4/gpu_arch.hpp"
+#include "arch/gfx12/vision_wmma_gfx12.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -1310,7 +1312,16 @@ void vit_tiled_attention_bf16(const uint16_t* q,
     require(num_patches > 0 && num_heads > 0 && head_dim > 0 && head_dim <= 256,
             "invalid dims in vit_tiled_attention_bf16");
     // Non-unit scales require scaling Q in FP32 before the dot product to avoid overflow.
-    if (head_dim == 72 && scale == 1.0f && !get_force_scalar_attention() && device_is_gfx1100()) {
+    const auto wmma_arch = g4::gpu_arch::current_device_wmma_arch();
+    if (head_dim == 72 && scale == 1.0f && !get_force_scalar_attention() &&
+        wmma_arch == g4::gpu_arch::WmmaArch::rdna4) {
+        constexpr int NW = 8;
+        constexpr int BK = 64;
+        constexpr int BQ = NW * 16;
+        const dim3 grid((num_patches + BQ - 1) / BQ, num_heads);
+        hipLaunchKernelGGL((arch_gfx12::vit_wmma_attention_bf16_d72_gfx12_kernel<NW, BK>), grid, dim3(NW * 32), 0, stream,
+                           q, k, v, out_bf16, out_fp32, num_patches, num_heads);
+    } else if (head_dim == 72 && scale == 1.0f && !get_force_scalar_attention() && device_is_gfx1100()) {
         constexpr int NW = 8;
         constexpr int BK = 64;
         constexpr int BQ = NW * 16;
