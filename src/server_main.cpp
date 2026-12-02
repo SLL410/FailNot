@@ -3,6 +3,7 @@
 #include "g4/json.hpp"
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
+#include "g4/model_registry.hpp"
 #include "g4/tokenizer.hpp"
 #include "g4/vision.hpp"
 
@@ -389,7 +390,10 @@ struct InferenceJob {
 struct ServerConfig {
     std::string model_path;
     std::string model_name;
+    std::string model_dir;
     std::string mmproj_path;
+    std::string mmproj_dir;
+    std::optional<g4::ModelRegistry> registry;
     uint32_t vision_max_tokens = 280;
     uint32_t vision_batch_tokens = 0; // 0 = auto (up to 1120 when VRAM headroom permits)
     bool vision_batch_auto = true;
@@ -1308,6 +1312,24 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         if (!cfg.mmproj_path.empty()) {
             o["vision_max_tokens"] = static_cast<int64_t>(cfg.vision_max_tokens);
         }
+        if (cfg.registry) {
+            auto entries_to_json = [](const std::vector<g4::ModelEntry>& entries) {
+                g4::JsonValue::Array arr;
+                arr.reserve(entries.size());
+                for (const auto& entry : entries) {
+                    g4::JsonValue::Object item;
+                    item["name"] = entry.name;
+                    item["stem"] = entry.stem;
+                    item["size_bytes"] = static_cast<int64_t>(entry.size_bytes);
+                    arr.push_back(std::move(item));
+                }
+                return g4::JsonValue(std::move(arr));
+            };
+            o["model_dir"] = cfg.registry->model_dir().string();
+            o["mmproj_dir"] = cfg.registry->mmproj_dir().string();
+            o["available_models"] = entries_to_json(cfg.registry->list_models());
+            o["available_mmproj"] = entries_to_json(cfg.registry->list_mmprojs());
+        }
         o["prefix_cache"] = cfg.prefix_cache;
         o["prefix_cache_mode"] = pc_mode;
         if (expose_cache_telemetry) {
@@ -1675,7 +1697,10 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
 
 void print_help() {
     std::cout
-        << "Usage: failnot-server --model PATH [options]\n"
+        << "Usage: failnot-server [--model PATH|NAME|auto] [options]\n"
+        << "  --model, -m ARG              Model path, name/stem in model/, or 'auto' (omitted = auto-select unique .gguf)\n"
+        << "  --model-dir DIR              Directory for local models (default: ./model or <exe>/model; env: G4_MODEL_DIR)\n"
+        << "  --list-models                List discovered models in model/ and projectors in mmproj/ and exit\n"
         << "  --host ADDR                  Bind address (default: 127.0.0.1)\n"
         << "  --port PORT                  Listen port (default: 8080)\n"
         << "  --model-name NAME            Model ID reported by /v1/models (default: filename)\n"
@@ -1698,7 +1723,8 @@ void print_help() {
         << "  --shared-prefix-cache        Allow anonymous prefix sharing (trusted clients only)\n"
         << "  --no-decode-graph            Disable HIP decode graph capture\n"
         << "  --prefill-chunk N            WMMA prefill chunk size (default: 1024)\n"
-        << "  --mmproj PATH                Opt-in Gemma 4 vision projector GGUF (omitted = text-only, +0 B VRAM)\n"
+        << "  --mmproj PATH|NAME|auto      Opt-in Gemma 4 vision projector GGUF (omitted = text-only, +0 B VRAM)\n"
+        << "  --mmproj-dir DIR             Directory for local projectors (default: ./mmproj or <exe>/mmproj; env: G4_MMPROJ_DIR)\n"
         << "  --vision-max-tokens N        Vision soft token budget: 70|140|280|560|1120 (default: 280)\n"
         << "  --vision-batch-tokens auto|N Vision GPU batch scratch token capacity (default: auto)\n"
         << "  --cpu-threads N              CPU thread budget for vision decode & MoE offload (default: auto)\n"
@@ -1735,6 +1761,7 @@ int main(int argc, char** argv) {
         cfg.model_opts.sampling.repeat_penalty = 1.0f;
         cfg.model_opts.sampling.seed = 42;
 
+        bool list_models = false;
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             auto value = [&]() {
@@ -1743,7 +1770,10 @@ int main(int argc, char** argv) {
             };
             if (a == "--help" || a == "-h") { print_help(); return 0; }
             else if (a == "--model" || a == "-m") cfg.model_path = value();
+            else if (a == "--model-dir") cfg.model_dir = value();
             else if (a == "--mmproj") cfg.mmproj_path = value();
+            else if (a == "--mmproj-dir") cfg.mmproj_dir = value();
+            else if (a == "--list-models") list_models = true;
             else if (a == "--vision-max-tokens") {
                 cfg.vision_max_tokens = parse_u32(value());
                 if (!g4::is_valid_vision_max_tokens(cfg.vision_max_tokens)) {
@@ -1857,7 +1887,21 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (cfg.model_path.empty()) throw std::invalid_argument("--model is required");
+        g4::ModelRegistryConfig registry_cfg;
+        registry_cfg.model_dir = cfg.model_dir;
+        registry_cfg.mmproj_dir = cfg.mmproj_dir;
+        registry_cfg.exe_dir = g4::detect_executable_dir(argc > 0 ? argv[0] : nullptr);
+        cfg.registry.emplace(registry_cfg);
+
+        if (list_models) {
+            g4::print_discovered_inventory(std::cout, *cfg.registry);
+            return 0;
+        }
+
+        cfg.model_path = cfg.registry->resolve_model(cfg.model_path).string();
+        if (auto resolved_mmproj = cfg.registry->resolve_mmproj(cfg.mmproj_path)) {
+            cfg.mmproj_path = resolved_mmproj->string();
+        }
         if (cfg.model_name.empty()) cfg.model_name = basename_of(cfg.model_path);
 
         auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);

@@ -74,7 +74,9 @@ cmake --build "$BUILD_DIR" --target g4_infer failnot-server g4_engine_bench g4_i
 
 echo "Staging portable bundle in $STAGE_DIR..."
 rm -rf "$STAGE_DIR"
-mkdir -p "$STAGE_DIR/lib" "$STAGE_DIR/lib/rocm_sysdeps/lib"
+mkdir -p "$STAGE_DIR/lib" "$STAGE_DIR/lib/rocm_sysdeps/lib" "$STAGE_DIR/model" "$STAGE_DIR/mmproj"
+[[ -f model/README.md ]] && cp -f model/README.md "$STAGE_DIR/model/README.md"
+[[ -f mmproj/README.md ]] && cp -f mmproj/README.md "$STAGE_DIR/mmproj/README.md"
 
 BINS=(g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe)
 for b in "${BINS[@]}"; do
@@ -145,9 +147,16 @@ else
   export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library"
 fi
 
-if [[ $# -lt 1 ]]; then
+if [[ $# -lt 1 || "$1" == "--help" || "$1" == "-h" ]]; then
   cat << 'USAGE'
-Usage: ./run_gemma4.sh <path/to/model.gguf> [extra g4_infer args...]
+Usage: ./run_gemma4.sh [model_path_or_name] [extra g4_infer args...]
+
+Model & projector discovery:
+  Place .gguf checkpoints in ./model and optional vision projectors in ./mmproj.
+  Omit [model_path_or_name] (or pass auto) to auto-select a unique .gguf in ./model.
+  --list-models                List discovered models in model/ and projectors in mmproj/
+  --model-dir <DIR>            Override model directory (env: G4_MODEL_DIR)
+  --mmproj-dir <DIR>           Override mmproj directory (env: G4_MMPROJ_DIR)
 
 Prefill modes (default: skip0 full 2-pass + FP16 WMMA attention):
   G4_ULTRA_FAST=1              Ultra-fast skip3 1-pass mode
@@ -161,14 +170,17 @@ KV cache quantization & paged global KV pool (default: --kv-format f16, max cont
   --paged-kv --kv-pool-tokens <N|auto>
 
 Opt-in multimodal vision (omitted = strictly text-only, +0 B VRAM):
-  --mmproj <path/to/mmproj.gguf> --image <path> [--vision-max-tokens <70|140|280|560|1120>]
+  --mmproj <path|name|auto> --image <path> [--vision-max-tokens <70|140|280|560|1120>]
 USAGE
-  exit 1
+  [[ $# -ge 1 ]] && exit 0 || exit 1
 fi
 
-MODEL="$1"
-shift
-exec "$ROOT/g4_infer" --model "$MODEL" --diagnostic run \
+MODEL_ARGS=()
+if [[ "$1" != -* ]]; then
+  MODEL_ARGS=(--model "$1")
+  shift
+fi
+exec "$ROOT/g4_infer" "${MODEL_ARGS[@]}" --diagnostic run \
   --kv-format f16 --backend packed4 --prefill-backend wmma \
   --prefill-chunk 1024 --fast-attention --tiled-prefill-attention \
   --decode-graph "$@"
@@ -216,24 +228,37 @@ else
   export HIPBLASLT_TENSILE_LIBPATH="$ROOT/lib/hipblaslt/library"
 fi
 
-if [[ $# -lt 1 ]]; then
+if [[ $# -ge 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
   cat << 'USAGE'
-Usage: ./serve_gemma4.sh <path/to/model.gguf> [extra failnot-server args...]
+Usage: ./serve_gemma4.sh [model_path_or_name] [extra failnot-server args...]
+
+Model & projector discovery:
+  Place .gguf checkpoints in ./model and optional vision projectors in ./mmproj.
+  Omit [model_path_or_name] (or pass auto) to auto-select a unique .gguf in ./model.
+  --list-models                List discovered models in model/ and projectors in mmproj/
+  --model-dir <DIR>            Override model directory (env: G4_MODEL_DIR)
+  --mmproj-dir <DIR>           Override mmproj directory (env: G4_MMPROJ_DIR)
 
 Default: OpenAI-compatible HTTP/SSE server on http://127.0.0.1:8080
   --host 0.0.0.0 --port 8080
   --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144
   --prefix-cache | --no-prefix-cache | --shared-prefix-cache
-  --mmproj <path/to/mmproj.gguf> [--vision-max-tokens <70|140|280|560|1120>]
+  --mmproj <path|name|auto> [--vision-max-tokens <70|140|280|560|1120>]
   --thinking | --no-thinking | --thinking-budget <N>
   --temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0
 USAGE
-  exit 1
+  exit 0
 fi
 
-MODEL="$1"
-shift
-exec "$ROOT/failnot-server" --model "$MODEL" "$@"
+if [[ $# -eq 0 ]]; then
+  exec "$ROOT/failnot-server"
+elif [[ "$1" == -* ]]; then
+  exec "$ROOT/failnot-server" "$@"
+else
+  MODEL="$1"
+  shift
+  exec "$ROOT/failnot-server" --model "$MODEL" "$@"
+fi
 EOF
 chmod 755 "$STAGE_DIR/serve_gemma4.sh"
 

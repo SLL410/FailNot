@@ -13,7 +13,7 @@ set(G4_GGML_BUILD_DIR "" CACHE PATH "Built llama.cpp directory for optional upst
 include(CTest)
 find_package(Threads REQUIRED)
 
-add_library(g4_core src/gguf.cpp src/scheduler.cpp src/memory.cpp)
+add_library(g4_core src/gguf.cpp src/scheduler.cpp src/memory.cpp src/model_registry.cpp)
 target_include_directories(g4_core PUBLIC include)
 target_compile_options(g4_core PRIVATE -Wall -Wextra -Wpedantic)
 if(G4_SANITIZE)
@@ -38,7 +38,7 @@ target_link_libraries(g4_cpu_moe PRIVATE Threads::Threads)
 target_compile_options(g4_cpu_moe PRIVATE -Wall -Wextra -Wpedantic)
 
 if(BUILD_TESTING)
-  foreach(test gguf scheduler memory)
+  foreach(test gguf scheduler memory model_registry)
     add_executable(${test}_test tests/${test}_test.cpp)
     target_link_libraries(${test}_test PRIVATE g4_core)
     add_test(NAME ${test} COMMAND ${test}_test)

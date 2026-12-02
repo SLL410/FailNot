@@ -10,14 +10,16 @@ Complete reference for command-line flags (`failnot-server`, `g4_infer`), HTTP e
 
 Usage:
 ```bash
-failnot-server --model /path/to/model.gguf [options]
+failnot-server [--model <PATH|NAME|auto>] [options]
 ```
 
 ### Server & Networking
 
 | Flag | Default | Description |
 |---|---|---|
-| `--model`, `-m <PATH>` | *(required)* | Path to the Gemma 4 26B-A4B `Q4_0` GGUF checkpoint. |
+| `--model`, `-m <PATH\|NAME\|auto>` | `auto` | Gemma 4 `.gguf` checkpoint path, filename/shorthand stem in `model/`, or `auto`. When omitted or `auto`, auto-selects if `<model-dir>` contains a unique `.gguf` file; otherwise exits with a list of discovered candidates. |
+| `--model-dir <DIR>` | `./model` (or `<exe>/model`) | Directory scanned for local `.gguf` models (overrides `G4_MODEL_DIR`; defaults to `./model` relative to CWD, then `<exe>/model`). |
+| `--list-models` | off | Print discovered `.gguf` models in `<model-dir>` and vision projectors in `<mmproj-dir>` (with sizes) and exit `0`. |
 | `--model-name <NAME>` | GGUF filename | Model ID returned by `/v1/models` and response objects. |
 | `--host <ADDR>` | `127.0.0.1` | Bind address for the HTTP/SSE server. |
 | `--port <PORT>` | `8080` | TCP listen port (`1..65535`). |
@@ -55,7 +57,8 @@ failnot-server --model /path/to/model.gguf [options]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--mmproj <PATH>` | *(omitted)* | Enable native 27-layer Gemma 4 Vision Encoder (`+0 B` VRAM when omitted). |
+| `--mmproj <PATH\|NAME\|auto>` | *(omitted)* | Enable native 27-layer Gemma 4 Vision Encoder (`+0 B` VRAM when omitted). Accepts an explicit path, filename/shorthand stem in `mmproj/`, or `auto` (selects unique `.gguf` in `<mmproj-dir>`). |
+| `--mmproj-dir <DIR>` | `./mmproj` (or `<exe>/mmproj`) | Directory scanned for local vision projector `.gguf` files (overrides `G4_MMPROJ_DIR`; defaults to `./mmproj` relative to CWD, then `<exe>/mmproj`). |
 | `--vision-max-tokens <N>` | `280` | Per-image soft token budget: `70`, `140`, `280`, `560`, or `1120`. |
 | `--vision-batch-tokens <auto\|N>` | `auto` | Packed multi-image ViT batch scratch capacity (`auto` expands up to `1120` soft tokens when free VRAM comfortably allows, otherwise stays at `--vision-max-tokens`; explicit `N` in `[--vision-max-tokens, 4096]`). |
 
@@ -128,11 +131,18 @@ Request-level JSON parameters override these server defaults per call.
 | `POST /v1/chat/completions` | OpenAI-compatible chat completions with SSE streaming (`stream: true`), `chat_template_kwargs.enable_thinking`, `tools`/`tool_calls`, and multimodal `image_url` (base64 data URI). |
 | `POST /v1/completions` | OpenAI-compatible text completions (streaming and non-streaming). |
 | `GET /v1/models` | Lists the loaded model ID. |
-| `GET /health` (or `GET /`) | Returns live JSON telemetry (active/queued requests, paged KV usage, Elastic VMM slab/eviction/promotion counters, prefix cache stats). Returns **HTTP `200 OK`** (`"status": "ok"`) when healthy, or **HTTP `503 Service Unavailable`** (`"status": "unavailable"`) if a fatal device VMM mapping corruption occurred. |
+| `GET /health` (or `GET /`) | Returns live JSON telemetry (active/queued requests, paged KV usage, Elastic VMM slab/eviction/promotion counters, prefix cache stats, and discovered local `model_dir` / `mmproj_dir` / `available_models` / `available_mmproj` inventories). Returns **HTTP `200 OK`** (`"status": "ok"`) when healthy, or **HTTP `503 Service Unavailable`** (`"status": "unavailable"`) if a fatal device VMM mapping corruption occurred. |
 
 ---
 
 ## 4. Runtime Environment Variables (`G4_*`)
+
+### Model & Projector Discovery
+
+| Variable | Default | Description |
+|---|---|---|
+| `G4_MODEL_DIR` | `./model` (or `<exe>/model`) | Default directory searched for local `.gguf` models when `--model-dir` is not passed. |
+| `G4_MMPROJ_DIR` | `./mmproj` (or `<exe>/mmproj`) | Default directory searched for local vision projector `.gguf` files when `--mmproj-dir` is not passed. |
 
 ### Prefill Precision & Speed
 

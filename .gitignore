@@ -1,4 +1,10 @@
 *.gguf
+model/*.gguf
+model/**/*.gguf
+mmproj/*.gguf
+mmproj/**/*.gguf
+!model/README.md
+!mmproj/README.md
 vendor/
 build/
 build-*/

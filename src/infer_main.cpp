@@ -3,6 +3,7 @@
 #include "g4/json.hpp"
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
+#include "g4/model_registry.hpp"
 #include "g4/tokenizer.hpp"
 #include "g4/vision.hpp"
 #include <hip/hip_runtime.h>
@@ -55,7 +56,8 @@ std::string json_string(const std::string& s) { return g4::escape_json_string(s)
 
 int main(int argc, char** argv) {
     try {
-        std::string path, mmproj_path, text, system_text, tools_json_path, dump_prefix;
+        std::string path, mmproj_path, model_dir, mmproj_dir, text, system_text, tools_json_path, dump_prefix;
+        bool list_models = false;
         std::vector<std::string> image_paths;
         uint32_t vision_max_tokens = 280;
         uint32_t vision_batch_tokens = 0;
@@ -84,8 +86,11 @@ int main(int argc, char** argv) {
                 if (++i >= argc) throw std::invalid_argument("missing value for " + a);
                 return std::string(argv[i]);
             };
-            if (a == "--model") path = value();
+            if (a == "--model" || a == "-m") path = value();
+            else if (a == "--model-dir") model_dir = value();
             else if (a == "--mmproj") mmproj_path = value();
+            else if (a == "--mmproj-dir") mmproj_dir = value();
+            else if (a == "--list-models") list_models = true;
             else if (a == "--image") { image_paths.push_back(value()); chat = true; }
             else if (a == "--vision-max-tokens") {
                 vision_max_tokens = number(value());
@@ -196,8 +201,9 @@ int main(int argc, char** argv) {
                 std::istringstream in(s);
                 std::string v;
                 while (in >> v) tokens.push_back(number(v));
-            } else if (a == "--help") {
-                std::cout << "--model PATH [--mmproj PATH] [--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
+            } else if (a == "--help" || a == "-h") {
+                std::cout << "[--model PATH|NAME|auto] [--model-dir DIR] [--mmproj PATH|NAME|auto] [--mmproj-dir DIR] [--list-models]\n"
+                          << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
                           << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..128] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"
                           << "[--thinking | --no-thinking] [--thinking-budget N] [--tools-json PATH] [--stop STR]\n"
@@ -209,10 +215,22 @@ int main(int argc, char** argv) {
                 return 0;
             } else throw std::invalid_argument("unsupported feature or option: " + a);
         }
+        g4::ModelRegistryConfig registry_cfg;
+        registry_cfg.model_dir = model_dir;
+        registry_cfg.mmproj_dir = mmproj_dir;
+        registry_cfg.exe_dir = g4::detect_executable_dir(argc > 0 ? argv[0] : nullptr);
+        g4::ModelRegistry registry(registry_cfg);
+        if (list_models) {
+            g4::print_discovered_inventory(std::cout, registry);
+            return 0;
+        }
         if (options.prefill_backend == g4::PrefillBackend::ggml && !prefill_chunk_given) options.prefill_chunk = 512;
-        if (path.empty()) throw std::invalid_argument("--model is required");
+        path = registry.resolve_model(path).string();
         if (!image_paths.empty() && mmproj_path.empty()) {
-            throw std::invalid_argument("--image requires --mmproj PATH");
+            throw std::invalid_argument("--image requires --mmproj PATH|NAME|auto");
+        }
+        if (auto resolved_mmproj = registry.resolve_mmproj(mmproj_path)) {
+            mmproj_path = resolved_mmproj->string();
         }
         if (image_paths.size() > image_limits.max_images_per_request) {
             throw std::invalid_argument("too many --image inputs (max " +
