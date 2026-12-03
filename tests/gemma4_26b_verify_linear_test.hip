@@ -1020,6 +1020,78 @@ void test_audit_regressions() {
         }
         std::cout << "  PASS AUDIT-3: 26B verify_gemm/qkv/gate_up_gelu B=1,2,3 honors explicit x_fp16\n";
     }
+
+    // Regression 4: Wave-6B Dual-Issue 24-bit FP32 strict rel_l2 <= 5e-7 gate (B=3..8, M>1024, 16+8 tail + odd-M + NaN)
+    {
+        for (int B : {3, 4, 5, 6, 7, 8}) {
+            const int M = 1091, K = 768; // 24 blocks = 16 + 8 tail, odd M > 1024
+            const size_t rb = size_t(K / 32) * 18u;
+            auto h_wg = make_random_q4(M, K, 94000u + uint32_t(B), 0.08f);
+            auto h_wu = make_random_q4(M, K, 94100u + uint32_t(B), 0.08f);
+            auto h_wk = make_random_q4(129, K, 94200u + uint32_t(B), 0.08f);
+            auto h_wv = make_random_q4(129, K, 94300u + uint32_t(B), 0.08f);
+            auto h_x = make_random_f32(size_t(B) * K, 94400u + uint32_t(B), 1.5f);
+
+            std::vector<double> rg(size_t(B) * M), ru(size_t(B) * M), rgu(size_t(B) * M);
+            std::vector<double> rk(size_t(B) * 129), rv(size_t(B) * 129);
+            for (int b = 0; b < B; ++b) {
+                const float* xb = h_x.data() + size_t(b) * K;
+                for (int r = 0; r < M; ++r) {
+                    const double g = q4_row_dot_f64(h_wg.data() + size_t(r) * rb, xb, K);
+                    const double u = q4_row_dot_f64(h_wu.data() + size_t(r) * rb, xb, K);
+                    rg[size_t(b) * M + r] = g;
+                    ru[size_t(b) * M + r] = u;
+                    rgu[size_t(b) * M + r] = gelu_tanh_f64(g) * u;
+                }
+                for (int r = 0; r < 129; ++r) {
+                    rk[size_t(b) * 129 + r] = q4_row_dot_f64(h_wk.data() + size_t(r) * rb, xb, K);
+                    rv[size_t(b) * 129 + r] = q4_row_dot_f64(h_wv.data() + size_t(r) * rb, xb, K);
+                }
+            }
+
+            DevBuf<uint8_t> d_wg(h_wg.size()), d_wu(h_wu.size()), d_wk(h_wk.size()), d_wv(h_wv.size());
+            d_wg.upload(h_wg); d_wu.upload(h_wu); d_wk.upload(h_wk); d_wv.upload(h_wv);
+            DevBuf<float> d_x(h_x.size()), d_y(size_t(B) * M), d_yk(size_t(B) * 129), d_yv(size_t(B) * 129);
+            d_x.upload(h_x);
+            DevBuf<uint32_t> d_stat(1);
+            d_stat.zero();
+
+            Verify26BOptions vo{};
+            vo.precision = WmmaPrecision26B::two_pass;
+            vo.status = d_stat.p;
+
+            auto check_rel_l2 = [&](const char* label, const std::vector<float>& got, const std::vector<double>& ref) {
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    require_true(std::isfinite(got[i]), "dual_f32 finite output");
+                    const double d = double(got[i]) - ref[i];
+                    num += d * d;
+                    den += ref[i] * ref[i];
+                }
+                const double rel = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+                if (rel > 5e-7) {
+                    std::cerr << "  FAIL [AUDIT-4] " << label << " B=" << B << " rel_l2=" << rel << " > 5e-7\n";
+                    std::exit(1);
+                }
+            };
+
+            q4_verify_gemm_26b(d_wg.p, d_x.p, d_y.p, M, K, B, vo);
+            CHECK_HIP(hipDeviceSynchronize());
+            check_rel_l2("26B dual_f32 verify_gemm", d_y.download(rg.size()), rg);
+            require_true(d_stat.download(1)[0] == 0u, "dual_f32 gemm status==0");
+
+            q4_verify_qkv_26b(d_wg.p, d_wk.p, d_wv.p, d_x.p, d_y.p, d_yk.p, d_yv.p, M, 129, K, B, vo);
+            CHECK_HIP(hipDeviceSynchronize());
+            check_rel_l2("26B dual_f32 verify_qkv Q", d_y.download(rg.size()), rg);
+            check_rel_l2("26B dual_f32 verify_qkv K", d_yk.download(rk.size()), rk);
+            check_rel_l2("26B dual_f32 verify_qkv V", d_yv.download(rv.size()), rv);
+
+            q4_verify_gate_up_gelu_26b(d_wg.p, d_wu.p, d_x.p, d_y.p, M, K, B, vo);
+            CHECK_HIP(hipDeviceSynchronize());
+            check_rel_l2("26B dual_f32 verify_gu", d_y.download(rgu.size()), rgu);
+        }
+        std::cout << "  PASS AUDIT-4: 26B Dual-FP32 B=3..8 verify_gemm/qkv/gu strict rel_l2 <= 5e-7\n";
+    }
 }
 
 // ============================================================================

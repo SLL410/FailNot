@@ -1032,66 +1032,820 @@ void q4_verify_lm_head_argmax_bn_stage1_kernel(
 }
 
 // ============================================================================
-// 24-Bit FP32-Exact Wave-Independent 32-Row 16B-NT GEMV Verify LM Head (B = 5..16, two_pass)
+// 24-Bit FP32-Exact Dual-Issue (v_dual_fmac_f32 + s_load_b128) Q4_0 Helpers
+//   - Hoisted AMDGPU constant addrspace(4) pointer + 32-bit offsets -> s_load_b128
+//     via Scalar L0 K$ (0 VGPRs for X, 32x less L0 vector cache traffic).
+//   - Skewed (2p, 2p+1) / (gate, up) VOPD pairing -> ~100% v_dual_fmac_f32 on
+//     BOTH RDNA3 (gfx1100) & RDNA4 (gfx1201) with 0 VGPR/SGPR spills.
+// ============================================================================
+
+using f32x4_a4_31b = float __attribute__((ext_vector_type(4), aligned(4)));
+using f32_const_ptr_31b = const __attribute__((address_space(4))) float*;
+using f32x4_const_ptr_31b = const __attribute__((address_space(4))) f32x4_a4_31b*;
+
+__device__ __forceinline__ f32_const_ptr_31b make_uniform_const_ptr_31b(const float* p) {
+    const uint64_t addr = reinterpret_cast<uint64_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr >> 32));
+    return reinterpret_cast<f32_const_ptr_31b>((uint64_t(hi) << 32) | uint64_t(lo));
+}
+
+__device__ __forceinline__ void flag_status_31b(uint32_t bits, uint32_t* status) {
+    if (status && bits) atomicOr(status, bits);
+}
+
+__device__ __forceinline__ void decode_q4_from_lds_31b(
+    const uint32_t* p_dw, int blk_in_pair, uint16_t& sc,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
+    if (blk_in_pair == 0) {
+        const uint32_t d0 = p_dw[0];
+        const uint32_t d1 = p_dw[1];
+        const uint32_t d2 = p_dw[2];
+        const uint32_t d3 = p_dw[3];
+        const uint32_t d4 = p_dw[4];
+        sc = uint16_t(d0);
+        w0 = (d0 >> 16) | (d1 << 16);
+        w1 = (d1 >> 16) | (d2 << 16);
+        w2 = (d2 >> 16) | (d3 << 16);
+        w3 = (d3 >> 16) | (d4 << 16);
+    } else {
+        sc = uint16_t(p_dw[4] >> 16);
+        w0 = p_dw[5];
+        w1 = p_dw[6];
+        w2 = p_dw[7];
+        w3 = p_dw[8];
+    }
+}
+
+template <int ChunkB, bool FixedB>
+__device__ __forceinline__ void fma4_skewed_dual_31b(
+    float q0, float q1, float q2, float q3,
+    const f32x4_a4_31b xv[ChunkB], int rem_b, float* s, float& s_odd) {
+    constexpr int Pairs = ChunkB / 2;
+    #pragma unroll
+    for (int p = 0; p < Pairs; ++p) {
+        const int b0 = 2 * p;
+        const int b1 = 2 * p + 1;
+        s[b0] = __builtin_fmaf(xv[b0][0], q0, s[b0]);
+        s[b1] = __builtin_fmaf(xv[b1][1], q1, s[b1]);
+    }
+    #pragma unroll
+    for (int p = 0; p < Pairs; ++p) {
+        const int b0 = 2 * p;
+        const int b1 = 2 * p + 1;
+        s[b0] = __builtin_fmaf(xv[b0][1], q1, s[b0]);
+        s[b1] = __builtin_fmaf(xv[b1][0], q0, s[b1]);
+    }
+    #pragma unroll
+    for (int p = 0; p < Pairs; ++p) {
+        const int b0 = 2 * p;
+        const int b1 = 2 * p + 1;
+        s[b0] = __builtin_fmaf(xv[b0][2], q2, s[b0]);
+        s[b1] = __builtin_fmaf(xv[b1][3], q3, s[b1]);
+    }
+    #pragma unroll
+    for (int p = 0; p < Pairs; ++p) {
+        const int b0 = 2 * p;
+        const int b1 = 2 * p + 1;
+        s[b0] = __builtin_fmaf(xv[b0][3], q3, s[b0]);
+        s[b1] = __builtin_fmaf(xv[b1][2], q2, s[b1]);
+    }
+    if constexpr ((ChunkB & 1) != 0) {
+        constexpr int last = ChunkB - 1;
+        if (FixedB || last < rem_b) {
+            s[last] = __builtin_fmaf(xv[last][0], q0, s[last]);
+            s_odd   = __builtin_fmaf(xv[last][1], q1, s_odd);
+            s[last] = __builtin_fmaf(xv[last][2], q2, s[last]);
+            s_odd   = __builtin_fmaf(xv[last][3], q3, s_odd);
+        }
+    }
+}
+
+template <int MaxB, bool FixedB, int ChunkB = 8>
+__device__ __forceinline__ void dot_q4_block_dual_f32_31b(
+    uint16_t scale_bits, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    f32_const_ptr_31b x_c, uint32_t K, int B, uint32_t k_off, float acc[MaxB]) {
+    const float d = __half2float(__ushort_as_half(scale_bits));
+    const uint32_t qs[4] = {
+        w0 ^ 0x88888888u, w1 ^ 0x88888888u, w2 ^ 0x88888888u, w3 ^ 0x88888888u
+    };
+
+    auto run_chunk = [&](auto chunk_tag, auto fixed_tag, f32_const_ptr_31b xc_base,
+                         int rem_b, float* acc_sub) {
+        constexpr int CB = decltype(chunk_tag)::value;
+        constexpr bool FB = decltype(fixed_tag)::value;
+        float s[CB];
+        #pragma unroll
+        for (int b = 0; b < CB; ++b) s[b] = 0.0f;
+        float s_odd = 0.0f;
+
+        #pragma unroll 1
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const uint32_t q = qs[j];
+            const uint32_t x_lo_off = k_off + (j << 2);
+            {
+                f32x4_a4_31b xv[CB];
+                #pragma unroll
+                for (int b = 0; b < CB; ++b) {
+                    if (FB || b < rem_b) {
+                        xv[b] = *reinterpret_cast<f32x4_const_ptr_31b>(
+                            xc_base + (static_cast<uint32_t>(b) * K + x_lo_off));
+                    } else {
+                        xv[b] = f32x4_a4_31b{0.0f, 0.0f, 0.0f, 0.0f};
+                    }
+                }
+                const float q0 = float(int32_t(q << 28) >> 28);
+                const float q1 = float(int32_t(q << 20) >> 28);
+                const float q2 = float(int32_t(q << 12) >> 28);
+                const float q3 = float(int32_t(q << 4)  >> 28);
+                __builtin_amdgcn_sched_barrier(0);
+                fma4_skewed_dual_31b<CB, FB>(q0, q1, q2, q3, xv, rem_b, s, s_odd);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            {
+                f32x4_a4_31b xv[CB];
+                #pragma unroll
+                for (int b = 0; b < CB; ++b) {
+                    if (FB || b < rem_b) {
+                        xv[b] = *reinterpret_cast<f32x4_const_ptr_31b>(
+                            xc_base + (static_cast<uint32_t>(b) * K + x_lo_off + 16u));
+                    } else {
+                        xv[b] = f32x4_a4_31b{0.0f, 0.0f, 0.0f, 0.0f};
+                    }
+                }
+                const float q4 = float(int32_t(q << 24) >> 28);
+                const float q5 = float(int32_t(q << 16) >> 28);
+                const float q6 = float(int32_t(q << 8)  >> 28);
+                const float q7 = float(int32_t(q)       >> 28);
+                __builtin_amdgcn_sched_barrier(0);
+                fma4_skewed_dual_31b<CB, FB>(q4, q5, q6, q7, xv, rem_b, s, s_odd);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+        if constexpr ((CB & 1) != 0) {
+            if (FB || (CB - 1) < rem_b) s[CB - 1] += s_odd;
+        }
+        #pragma unroll
+        for (int b = 0; b < CB; ++b) {
+            if (FB || b < rem_b) acc_sub[b] = __builtin_fmaf(d, s[b], acc_sub[b]);
+        }
+    };
+
+    if constexpr (MaxB <= ChunkB) {
+        run_chunk(std::integral_constant<int, MaxB>{}, std::bool_constant<FixedB>{}, x_c, B, acc);
+    } else if constexpr (FixedB) {
+        if constexpr (MaxB <= 2 * ChunkB) {
+            run_chunk(std::integral_constant<int, ChunkB>{}, std::true_type{}, x_c, ChunkB, acc);
+            __builtin_amdgcn_sched_barrier(0);
+            run_chunk(std::integral_constant<int, MaxB - ChunkB>{}, std::true_type{},
+                      x_c + size_t(ChunkB) * size_t(K), MaxB - ChunkB, acc + ChunkB);
+        } else {
+            static_assert(MaxB == 16 && ChunkB == 4, "Unsupported MaxB/ChunkB split");
+            run_chunk(std::integral_constant<int, 4>{}, std::true_type{}, x_c, 4, acc);
+            __builtin_amdgcn_sched_barrier(0);
+            run_chunk(std::integral_constant<int, 4>{}, std::true_type{},
+                      x_c + size_t(4) * size_t(K), 4, acc + 4);
+            __builtin_amdgcn_sched_barrier(0);
+            run_chunk(std::integral_constant<int, 4>{}, std::true_type{},
+                      x_c + size_t(8) * size_t(K), 4, acc + 8);
+            __builtin_amdgcn_sched_barrier(0);
+            run_chunk(std::integral_constant<int, 4>{}, std::true_type{},
+                      x_c + size_t(12) * size_t(K), 4, acc + 12);
+        }
+    } else {
+        #pragma unroll 1
+        for (int cb = 0; cb < MaxB; cb += ChunkB) {
+            if (cb < B) {
+                run_chunk(std::integral_constant<int, ChunkB>{}, std::false_type{},
+                          x_c + size_t(cb) * size_t(K), B - cb, acc + cb);
+            }
+        }
+    }
+}
+
+template <int MaxB, bool FixedB>
+__device__ __forceinline__ void dot_q4_block_gu_dual_f32_31b(
+    uint16_t sc_g, uint32_t g0, uint32_t g1, uint32_t g2, uint32_t g3,
+    uint16_t sc_u, uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
+    f32_const_ptr_31b x_c, uint32_t K, int B, uint32_t k_off,
+    float acc_g[MaxB], float acc_u[MaxB]) {
+    constexpr int kChunk = (MaxB <= 6) ? MaxB : 4;
+    dot_q4_block_dual_f32_31b<MaxB, FixedB, kChunk>(sc_g, g0, g1, g2, g3, x_c, K, B, k_off, acc_g);
+    __builtin_amdgcn_sched_barrier(0);
+    dot_q4_block_dual_f32_31b<MaxB, FixedB, kChunk>(sc_u, u0, u1, u2, u3, x_c, K, B, k_off, acc_u);
+}
+
+// ============================================================================
+// Pipelined Dual-Issue 24-Bit FP32 Verify GEMM / QKV / Gate+Up+GeGLU (B = 3..8)
+//   - 32 rows/CTA, KWaves in {4, 8} along K, coalesced 16B uint4 register prefetch
+//     into bank-free s_w[32][kLdsStride] (4.74 / 9.34 KiB LDS) + union s_red.
+//   - ExactTile=true removes tail code for K%512==0 (TB=16) and K%256==0 (TB=8),
+//     keeping VGPR<=48 & SGPR<=96 for full RDNA3/4 occupancy with 0 spills!
+// ============================================================================
+
+template <int MaxB, bool FixedB, int KWaves, int TileBlocks, bool Aligned4, bool ExactTile>
+__global__ __launch_bounds__(KWaves * 32)
+void q4_verify_gemm_dual_f32_31b_kernel(
+    const unsigned char* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int M, int K, int B,
+    uint32_t* __restrict__ status) {
+    constexpr int kThreads = KWaves * 32;
+    constexpr int kU4PerRow = (TileBlocks / 8) * 9;
+    constexpr int kLdsStride = kU4PerRow * 4 + 1;
+    constexpr int kTotalU4 = 32 * kU4PerRow;
+    constexpr int kRegs = (kTotalU4 + kThreads - 1) / kThreads;
+    constexpr int kBlksPerWave = TileBlocks / KWaves;
+
+    __shared__ union {
+        uint32_t s_w[Aligned4 ? 32 : 1][Aligned4 ? kLdsStride : 1];
+        float s_red[KWaves][32][MaxB];
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int m0 = int(blockIdx.x) * 32;
+    const int wr = m0 + lane;
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18u;
+
+    float acc[MaxB];
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) acc[b] = 0.0f;
+
+    const f32_const_ptr_31b x_c = make_uniform_const_ptr_31b(x);
+    const uint32_t Ku = static_cast<uint32_t>(K);
+
+    if constexpr (Aligned4) {
+        const int num_full_tiles = blocks / TileBlocks;
+        const int rem_blocks = blocks - num_full_tiles * TileBlocks;
+
+        uint32_t load_off[kRegs];
+        uint16_t lds_off[kRegs];
+        uint8_t load_row[kRegs];
+        #pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+            const int idx = tid + i * kThreads;
+            if (idx < kTotalU4) {
+                const int r = idx / kU4PerRow;
+                const int u4 = idx - r * kU4PerRow;
+                load_row[i] = static_cast<uint8_t>(r);
+                load_off[i] = static_cast<uint32_t>(r) * static_cast<uint32_t>(row_bytes) +
+                              static_cast<uint32_t>(u4 * 16);
+                lds_off[i] = static_cast<uint16_t>(r * kLdsStride + u4 * 4);
+            } else {
+                load_row[i] = 255;
+                load_off[i] = 0u;
+                lds_off[i] = 0u;
+            }
+        }
+
+        uint32_t* sw_flat = &smem.s_w[0][0];
+        const uint32_t* row_dw = &smem.s_w[lane][0];
+        const unsigned char* base_m = w + size_t(m0) * row_bytes;
+        const bool full32 = (m0 + 32 <= M);
+
+        auto load_regs = [&](int tile_idx, uint4 regs[kRegs]) {
+            const unsigned char* wp = base_m + size_t(tile_idx) * size_t(TileBlocks * 18);
+            if (__builtin_expect(full32, 1)) {
+                #pragma unroll
+                for (int i = 0; i < kRegs; ++i) {
+                    if (tid + i * kThreads < kTotalU4) {
+                        __builtin_memcpy(&regs[i], __builtin_assume_aligned(wp + load_off[i], 4), 16);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < kRegs; ++i) {
+                    uint4 v{0u, 0u, 0u, 0u};
+                    if (tid + i * kThreads < kTotalU4 && m0 + int(load_row[i]) < M) {
+                        __builtin_memcpy(&v, __builtin_assume_aligned(wp + load_off[i], 4), 16);
+                    }
+                    regs[i] = v;
+                }
+            }
+        };
+        auto store_lds = [&](const uint4 regs[kRegs]) {
+            #pragma unroll
+            for (int i = 0; i < kRegs; ++i) {
+                if (tid + i * kThreads < kTotalU4) {
+                    uint32_t* dst = sw_flat + lds_off[i];
+                    dst[0] = regs[i].x; dst[1] = regs[i].y; dst[2] = regs[i].z; dst[3] = regs[i].w;
+                }
+            }
+        };
+
+        if (num_full_tiles > 0) {
+            int cur_tile = int(blockIdx.x) % num_full_tiles;
+            uint4 w_regs[kRegs];
+            load_regs(cur_tile, w_regs);
+            store_lds(w_regs);
+            __syncthreads();
+
+            for (int step = 0; step < num_full_tiles; ++step) {
+                const bool has_next = (step + 1 < num_full_tiles);
+                int next_tile = cur_tile + 1;
+                if (next_tile == num_full_tiles) next_tile = 0;
+                if (has_next) load_regs(next_tile, w_regs);
+
+                const int blk0 = wave * kBlksPerWave;
+                const uint32_t tile_k0 = static_cast<uint32_t>(cur_tile * TileBlocks) * 32u;
+                #pragma unroll 1
+                for (int ib = 0; ib < kBlksPerWave; ++ib) {
+                    const int blk = blk0 + ib;
+                    uint16_t sc; uint32_t w0, w1, w2, w3;
+                    decode_q4_from_lds_31b(row_dw + (blk >> 1) * 9, blk & 1, sc, w0, w1, w2, w3);
+                    dot_q4_block_dual_f32_31b<MaxB, FixedB>(
+                        sc, w0, w1, w2, w3, x_c, Ku, B, tile_k0 + static_cast<uint32_t>(blk) * 32u, acc);
+                }
+                if (has_next) {
+                    __syncthreads();
+                    store_lds(w_regs);
+                    __syncthreads();
+                    cur_tile = next_tile;
+                }
+            }
+        }
+
+        if constexpr (!ExactTile) {
+            const int blk_start = num_full_tiles * TileBlocks;
+            if (__builtin_expect(rem_blocks > 0, 0) && wr < M) {
+                const unsigned char* row_base = w + size_t(wr) * row_bytes;
+                for (int qb = wave; qb < rem_blocks; qb += KWaves) {
+                    const unsigned char* p = row_base + size_t(blk_start + qb) * 18u;
+                    uint16_t sc; uint4 qw;
+                    __builtin_memcpy(&sc, p, 2);
+                    __builtin_memcpy(&qw, p + 2, 16);
+                    dot_q4_block_dual_f32_31b<MaxB, FixedB>(
+                        sc, qw.x, qw.y, qw.z, qw.w, x_c, Ku, B,
+                        static_cast<uint32_t>(blk_start + qb) * 32u, acc);
+                }
+            }
+        }
+    } else if (wr < M) {
+        const unsigned char* row_base = w + size_t(wr) * row_bytes;
+        #pragma unroll 1
+        for (int qb = wave; qb < blocks; qb += KWaves) {
+            const unsigned char* p = row_base + size_t(qb) * 18u;
+            uint16_t sc; uint4 qw;
+            __builtin_memcpy(&sc, p, 2);
+            __builtin_memcpy(&qw, p + 2, 16);
+            dot_q4_block_dual_f32_31b<MaxB, FixedB>(
+                sc, qw.x, qw.y, qw.z, qw.w, x_c, Ku, B, static_cast<uint32_t>(qb) * 32u, acc);
+        }
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) {
+        if (FixedB || b < B) smem.s_red[wave][lane][b] = acc[b];
+    }
+    __syncthreads();
+
+    uint32_t err_bits = 0u;
+    const int total_out = 32 * (FixedB ? MaxB : B);
+    for (int idx = tid; idx < total_out; idx += kThreads) {
+        const int b = idx >> 5;
+        const int r = idx & 31;
+        if (m0 + r < M) {
+            float sum = smem.s_red[0][r][b];
+            #pragma unroll
+            for (int kw = 1; kw < KWaves; ++kw) sum += smem.s_red[kw][r][b];
+            if (__builtin_expect(!__builtin_isfinite(sum), 0)) err_bits |= kStatusNonFinite;
+            y[size_t(b) * M + m0 + r] = sum;
+        }
+    }
+    if (__builtin_expect(err_bits != 0u, 0)) flag_status_31b(err_bits, status);
+}
+
+template <int MaxB, bool FixedB, int KWaves, int TileBlocks, bool Aligned4, bool ExactTile>
+__global__ __launch_bounds__(KWaves * 32)
+void q4_verify_qkv_dual_f32_31b_kernel(
+    QkvDescB1 desc,
+    const float* __restrict__ x,
+    int K, int B,
+    uint32_t* __restrict__ status) {
+    constexpr int kThreads = KWaves * 32;
+    constexpr int kU4PerRow = (TileBlocks / 8) * 9;
+    constexpr int kLdsStride = kU4PerRow * 4 + 1;
+    constexpr int kTotalU4 = 32 * kU4PerRow;
+    constexpr int kRegs = (kTotalU4 + kThreads - 1) / kThreads;
+    constexpr int kBlksPerWave = TileBlocks / KWaves;
+
+    const uint32_t tile = blockIdx.x;
+    int proj = 0;
+    uint32_t local_tile = tile;
+    if (tile >= desc.tile_ends[0]) {
+        if (desc.count > 2 && tile >= desc.tile_ends[1]) {
+            proj = 2;
+            local_tile = tile - desc.tile_ends[1];
+        } else {
+            proj = 1;
+            local_tile = tile - desc.tile_ends[0];
+        }
+    }
+    const unsigned char* __restrict__ w = desc.weights[proj];
+    float* __restrict__ y = desc.output[proj];
+    const int M = desc.rows[proj];
+
+    __shared__ union {
+        uint32_t s_w[Aligned4 ? 32 : 1][Aligned4 ? kLdsStride : 1];
+        float s_red[KWaves][32][MaxB];
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int m0 = int(local_tile) * 32;
+    const int wr = m0 + lane;
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18u;
+
+    float acc[MaxB];
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) acc[b] = 0.0f;
+
+    const f32_const_ptr_31b x_c = make_uniform_const_ptr_31b(x);
+    const uint32_t Ku = static_cast<uint32_t>(K);
+
+    if constexpr (Aligned4) {
+        const int num_full_tiles = blocks / TileBlocks;
+        const int rem_blocks = blocks - num_full_tiles * TileBlocks;
+
+        uint32_t load_off[kRegs];
+        uint16_t lds_off[kRegs];
+        uint8_t load_row[kRegs];
+        #pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+            const int idx = tid + i * kThreads;
+            if (idx < kTotalU4) {
+                const int r = idx / kU4PerRow;
+                const int u4 = idx - r * kU4PerRow;
+                load_row[i] = static_cast<uint8_t>(r);
+                load_off[i] = static_cast<uint32_t>(r) * static_cast<uint32_t>(row_bytes) +
+                              static_cast<uint32_t>(u4 * 16);
+                lds_off[i] = static_cast<uint16_t>(r * kLdsStride + u4 * 4);
+            } else {
+                load_row[i] = 255;
+                load_off[i] = 0u;
+                lds_off[i] = 0u;
+            }
+        }
+
+        uint32_t* sw_flat = &smem.s_w[0][0];
+        const uint32_t* row_dw = &smem.s_w[lane][0];
+        const unsigned char* base_m = w + size_t(m0) * row_bytes;
+        const bool full32 = (m0 + 32 <= M);
+
+        auto load_regs = [&](int tile_idx, uint4 regs[kRegs]) {
+            const unsigned char* wp = base_m + size_t(tile_idx) * size_t(TileBlocks * 18);
+            if (__builtin_expect(full32, 1)) {
+                #pragma unroll
+                for (int i = 0; i < kRegs; ++i) {
+                    if (tid + i * kThreads < kTotalU4) {
+                        __builtin_memcpy(&regs[i], __builtin_assume_aligned(wp + load_off[i], 4), 16);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < kRegs; ++i) {
+                    uint4 v{0u, 0u, 0u, 0u};
+                    if (tid + i * kThreads < kTotalU4 && m0 + int(load_row[i]) < M) {
+                        __builtin_memcpy(&v, __builtin_assume_aligned(wp + load_off[i], 4), 16);
+                    }
+                    regs[i] = v;
+                }
+            }
+        };
+        auto store_lds = [&](const uint4 regs[kRegs]) {
+            #pragma unroll
+            for (int i = 0; i < kRegs; ++i) {
+                if (tid + i * kThreads < kTotalU4) {
+                    uint32_t* dst = sw_flat + lds_off[i];
+                    dst[0] = regs[i].x; dst[1] = regs[i].y; dst[2] = regs[i].z; dst[3] = regs[i].w;
+                }
+            }
+        };
+
+        if (num_full_tiles > 0) {
+            int cur_tile = int(tile) % num_full_tiles;
+            uint4 w_regs[kRegs];
+            load_regs(cur_tile, w_regs);
+            store_lds(w_regs);
+            __syncthreads();
+
+            for (int step = 0; step < num_full_tiles; ++step) {
+                const bool has_next = (step + 1 < num_full_tiles);
+                int next_tile = cur_tile + 1;
+                if (next_tile == num_full_tiles) next_tile = 0;
+                if (has_next) load_regs(next_tile, w_regs);
+
+                const int blk0 = wave * kBlksPerWave;
+                const uint32_t tile_k0 = static_cast<uint32_t>(cur_tile * TileBlocks) * 32u;
+                #pragma unroll 1
+                for (int ib = 0; ib < kBlksPerWave; ++ib) {
+                    const int blk = blk0 + ib;
+                    uint16_t sc; uint32_t w0, w1, w2, w3;
+                    decode_q4_from_lds_31b(row_dw + (blk >> 1) * 9, blk & 1, sc, w0, w1, w2, w3);
+                    dot_q4_block_dual_f32_31b<MaxB, FixedB>(
+                        sc, w0, w1, w2, w3, x_c, Ku, B, tile_k0 + static_cast<uint32_t>(blk) * 32u, acc);
+                }
+                if (has_next) {
+                    __syncthreads();
+                    store_lds(w_regs);
+                    __syncthreads();
+                    cur_tile = next_tile;
+                }
+            }
+        }
+
+        if constexpr (!ExactTile) {
+            const int blk_start = num_full_tiles * TileBlocks;
+            if (__builtin_expect(rem_blocks > 0, 0) && wr < M) {
+                const unsigned char* row_base = w + size_t(wr) * row_bytes;
+                for (int qb = wave; qb < rem_blocks; qb += KWaves) {
+                    const unsigned char* p = row_base + size_t(blk_start + qb) * 18u;
+                    uint16_t sc; uint4 qw;
+                    __builtin_memcpy(&sc, p, 2);
+                    __builtin_memcpy(&qw, p + 2, 16);
+                    dot_q4_block_dual_f32_31b<MaxB, FixedB>(
+                        sc, qw.x, qw.y, qw.z, qw.w, x_c, Ku, B,
+                        static_cast<uint32_t>(blk_start + qb) * 32u, acc);
+                }
+            }
+        }
+    } else if (wr < M) {
+        const unsigned char* row_base = w + size_t(wr) * row_bytes;
+        #pragma unroll 1
+        for (int qb = wave; qb < blocks; qb += KWaves) {
+            const unsigned char* p = row_base + size_t(qb) * 18u;
+            uint16_t sc; uint4 qw;
+            __builtin_memcpy(&sc, p, 2);
+            __builtin_memcpy(&qw, p + 2, 16);
+            dot_q4_block_dual_f32_31b<MaxB, FixedB>(
+                sc, qw.x, qw.y, qw.z, qw.w, x_c, Ku, B, static_cast<uint32_t>(qb) * 32u, acc);
+        }
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) {
+        if (FixedB || b < B) smem.s_red[wave][lane][b] = acc[b];
+    }
+    __syncthreads();
+
+    uint32_t err_bits = 0u;
+    const int total_out = 32 * (FixedB ? MaxB : B);
+    for (int idx = tid; idx < total_out; idx += kThreads) {
+        const int b = idx >> 5;
+        const int r = idx & 31;
+        if (m0 + r < M) {
+            float sum = smem.s_red[0][r][b];
+            #pragma unroll
+            for (int kw = 1; kw < KWaves; ++kw) sum += smem.s_red[kw][r][b];
+            if (__builtin_expect(!__builtin_isfinite(sum), 0)) err_bits |= kStatusNonFinite;
+            y[size_t(b) * M + m0 + r] = sum;
+        }
+    }
+    if (__builtin_expect(err_bits != 0u, 0)) flag_status_31b(err_bits, status);
+}
+
+template <int MaxB, bool FixedB, int KWaves, int TileBlocks, bool Aligned4, bool ExactTile>
+__global__ __launch_bounds__(KWaves * 32)
+void q4_verify_gate_up_gelu_dual_f32_31b_kernel(
+    const unsigned char* __restrict__ w_gate,
+    const unsigned char* __restrict__ w_up,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    _Float16* __restrict__ out_fp16,
+    int M, int K, int B,
+    uint32_t* __restrict__ status) {
+    constexpr int kThreads = KWaves * 32;
+    constexpr int kU4PerRow = (TileBlocks / 8) * 9;
+    constexpr int kLdsStride = kU4PerRow * 4 + 1;
+    constexpr int kTotalU4 = 32 * kU4PerRow;
+    constexpr int kRegs = (kTotalU4 + kThreads - 1) / kThreads;
+    constexpr int kBlksPerWave = TileBlocks / KWaves;
+
+    __shared__ union {
+        struct {
+            uint32_t g[Aligned4 ? 32 : 1][Aligned4 ? kLdsStride : 1];
+            uint32_t u[Aligned4 ? 32 : 1][Aligned4 ? kLdsStride : 1];
+        } s_w;
+        struct {
+            float g[KWaves][32][MaxB];
+            float u[KWaves][32][MaxB];
+        } s_red;
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int m0 = int(blockIdx.x) * 32;
+    const int wr = m0 + lane;
+    const int blocks = K >> 5;
+    const uint32_t row_bytes = static_cast<uint32_t>(blocks) * 18u;
+
+    float acc_g[MaxB], acc_u[MaxB];
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) { acc_g[b] = 0.0f; acc_u[b] = 0.0f; }
+
+    const f32_const_ptr_31b x_c = make_uniform_const_ptr_31b(x);
+    const uint32_t Ku = static_cast<uint32_t>(K);
+
+    if constexpr (Aligned4) {
+        const int num_full_tiles = blocks / TileBlocks;
+        const int rem_blocks = blocks - num_full_tiles * TileBlocks;
+
+        uint32_t load_off[kRegs];
+        uint16_t lds_off[kRegs];
+        #pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+            const int idx = tid + i * kThreads;
+            if (idx < kTotalU4) {
+                const int r = idx / kU4PerRow;
+                const int u4 = idx - r * kU4PerRow;
+                load_off[i] = static_cast<uint32_t>(r) * row_bytes + static_cast<uint32_t>(u4 * 16);
+                lds_off[i] = static_cast<uint16_t>(r * kLdsStride + u4 * 4);
+            } else {
+                load_off[i] = 0u;
+                lds_off[i] = 0u;
+            }
+        }
+
+        uint32_t* sg_flat = &smem.s_w.g[0][0];
+        uint32_t* su_flat = &smem.s_w.u[0][0];
+        const uint32_t* row_g = &smem.s_w.g[lane][0];
+        const uint32_t* row_u = &smem.s_w.u[lane][0];
+        const unsigned char* base_g = w_gate + size_t(m0) * size_t(row_bytes);
+        const unsigned char* base_u = w_up + size_t(m0) * size_t(row_bytes);
+        const bool full32 = (m0 + 32 <= M);
+
+        auto load_pair = [&](int tile_idx, uint4 rg[kRegs], uint4 ru[kRegs]) {
+            const uint32_t t_off = static_cast<uint32_t>(tile_idx * (TileBlocks * 18));
+            const unsigned char* pg = base_g + t_off;
+            const unsigned char* pu = base_u + t_off;
+            if (__builtin_expect(full32, 1)) {
+                #pragma unroll
+                for (int i = 0; i < kRegs; ++i) {
+                    if (tid + i * kThreads < kTotalU4) {
+                        __builtin_memcpy(&rg[i], __builtin_assume_aligned(pg + load_off[i], 4), 16);
+                        __builtin_memcpy(&ru[i], __builtin_assume_aligned(pu + load_off[i], 4), 16);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < kRegs; ++i) {
+                    uint4 vg{0u, 0u, 0u, 0u}, vu{0u, 0u, 0u, 0u};
+                    const int idx = tid + i * kThreads;
+                    if (idx < kTotalU4 && m0 + (idx / kU4PerRow) < M) {
+                        __builtin_memcpy(&vg, __builtin_assume_aligned(pg + load_off[i], 4), 16);
+                        __builtin_memcpy(&vu, __builtin_assume_aligned(pu + load_off[i], 4), 16);
+                    }
+                    rg[i] = vg;
+                    ru[i] = vu;
+                }
+            }
+        };
+        auto store_pair = [&](const uint4 rg[kRegs], const uint4 ru[kRegs]) {
+            #pragma unroll
+            for (int i = 0; i < kRegs; ++i) {
+                if (tid + i * kThreads < kTotalU4) {
+                    uint32_t* dg = sg_flat + lds_off[i];
+                    uint32_t* du = su_flat + lds_off[i];
+                    dg[0] = rg[i].x; dg[1] = rg[i].y; dg[2] = rg[i].z; dg[3] = rg[i].w;
+                    du[0] = ru[i].x; du[1] = ru[i].y; du[2] = ru[i].z; du[3] = ru[i].w;
+                }
+            }
+        };
+
+        if (num_full_tiles > 0) {
+            int cur_tile = int(blockIdx.x) % num_full_tiles;
+            uint4 rg[kRegs], ru[kRegs];
+            load_pair(cur_tile, rg, ru);
+            store_pair(rg, ru);
+            __syncthreads();
+
+            for (int step = 0; step < num_full_tiles; ++step) {
+                const bool has_next = (step + 1 < num_full_tiles);
+                int next_tile = cur_tile + 1;
+                if (next_tile == num_full_tiles) next_tile = 0;
+                if (has_next) load_pair(next_tile, rg, ru);
+
+                const int blk0 = wave * kBlksPerWave;
+                const uint32_t tile_k0 = static_cast<uint32_t>(cur_tile * TileBlocks) * 32u;
+                #pragma unroll 1
+                for (int ib = 0; ib < kBlksPerWave; ++ib) {
+                    const int blk = blk0 + ib;
+                    uint16_t scg, scu;
+                    uint32_t g0, g1, g2, g3, u0, u1, u2, u3;
+                    decode_q4_from_lds_31b(row_g + (blk >> 1) * 9, blk & 1, scg, g0, g1, g2, g3);
+                    decode_q4_from_lds_31b(row_u + (blk >> 1) * 9, blk & 1, scu, u0, u1, u2, u3);
+                    dot_q4_block_gu_dual_f32_31b<MaxB, FixedB>(
+                        scg, g0, g1, g2, g3, scu, u0, u1, u2, u3,
+                        x_c, Ku, B, tile_k0 + static_cast<uint32_t>(blk) * 32u, acc_g, acc_u);
+                }
+                if (has_next) {
+                    __syncthreads();
+                    store_pair(rg, ru);
+                    __syncthreads();
+                    cur_tile = next_tile;
+                }
+            }
+        }
+
+        if constexpr (!ExactTile) {
+            const int blk_start = num_full_tiles * TileBlocks;
+            if (__builtin_expect(rem_blocks > 0, 0) && wr < M) {
+                const unsigned char* pg_base = w_gate + size_t(wr) * row_bytes;
+                const unsigned char* pu_base = w_up + size_t(wr) * row_bytes;
+                for (int qb = wave; qb < rem_blocks; qb += KWaves) {
+                    const unsigned char* pg = pg_base + size_t(blk_start + qb) * 18u;
+                    const unsigned char* pu = pu_base + size_t(blk_start + qb) * 18u;
+                    uint16_t scg, scu; uint4 qg_w, qu_w;
+                    __builtin_memcpy(&scg, pg, 2); __builtin_memcpy(&qg_w, pg + 2, 16);
+                    __builtin_memcpy(&scu, pu, 2); __builtin_memcpy(&qu_w, pu + 2, 16);
+                    dot_q4_block_gu_dual_f32_31b<MaxB, FixedB>(
+                        scg, qg_w.x, qg_w.y, qg_w.z, qg_w.w,
+                        scu, qu_w.x, qu_w.y, qu_w.z, qu_w.w,
+                        x_c, Ku, B, static_cast<uint32_t>(blk_start + qb) * 32u, acc_g, acc_u);
+                }
+            }
+        }
+    } else if (wr < M) {
+        const unsigned char* pg_base = w_gate + size_t(wr) * row_bytes;
+        const unsigned char* pu_base = w_up + size_t(wr) * row_bytes;
+        #pragma unroll 1
+        for (int qb = wave; qb < blocks; qb += KWaves) {
+            const unsigned char* pg = pg_base + size_t(qb) * 18u;
+            const unsigned char* pu = pu_base + size_t(qb) * 18u;
+            uint16_t scg, scu; uint4 qg_w, qu_w;
+            __builtin_memcpy(&scg, pg, 2); __builtin_memcpy(&qg_w, pg + 2, 16);
+            __builtin_memcpy(&scu, pu, 2); __builtin_memcpy(&qu_w, pu + 2, 16);
+            dot_q4_block_gu_dual_f32_31b<MaxB, FixedB>(
+                scg, qg_w.x, qg_w.y, qg_w.z, qg_w.w,
+                scu, qu_w.x, qu_w.y, qu_w.z, qu_w.w,
+                x_c, Ku, B, static_cast<uint32_t>(qb) * 32u, acc_g, acc_u);
+        }
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) {
+        if (FixedB || b < B) {
+            smem.s_red.g[wave][lane][b] = acc_g[b];
+            smem.s_red.u[wave][lane][b] = acc_u[b];
+        }
+    }
+    __syncthreads();
+
+    uint32_t err_bits = 0u;
+    const bool check_status = (status != nullptr);
+    const int total_out = 32 * (FixedB ? MaxB : B);
+    for (int idx = tid; idx < total_out; idx += kThreads) {
+        const int b = idx >> 5;
+        const int r = idx & 31;
+        if (m0 + r < M) {
+            float sg = smem.s_red.g[0][r][b];
+            float su = smem.s_red.u[0][r][b];
+            #pragma unroll
+            for (int kw = 1; kw < KWaves; ++kw) {
+                sg += smem.s_red.g[kw][r][b];
+                su += smem.s_red.u[kw][r][b];
+            }
+            const float v = gelu_tanh_b1(sg) * su;
+            const bool v_finite = __builtin_isfinite(v);
+            if (__builtin_expect(!v_finite, 0)) err_bits |= kStatusNonFinite;
+            const size_t out_idx = size_t(b) * M + m0 + r;
+            if (y) y[out_idx] = v;
+            if (out_fp16) {
+                const _Float16 h = static_cast<_Float16>(v);
+                if (__builtin_expect(check_status && !__builtin_isfinite(static_cast<float>(h)), 0)) {
+                    err_bits |= (v_finite ? kStatusHalfOverflow : kStatusNonFinite);
+                }
+                out_fp16[out_idx] = h;
+            }
+        }
+    }
+    if (__builtin_expect(err_bits != 0u, 0)) flag_status_31b(err_bits, status);
+}
+
+// ============================================================================
+// 24-Bit FP32-Exact Wave-Independent 32-Row 16B GEMV Verify LM Head (B = 5..16, two_pass)
 //   - 4 independent wave32s/CTA (ZERO __syncthreads() in K or vocab loops!).
-//   - Each wave cooperatively streams 32 rows x 8 blocks (144B = 9 uint4s/row -> 9 coalesced
-//     16-byte global_load_b128 NT loads/lane, 0 64-bit VGPR address math) into bank-free
-//     s_w[4][32][37] (18.5 KiB total LDS, odd stride 37 -> 0 bank conflicts on read!).
-//   - All 32 lanes of a wave share identical K coordinates -> wave-uniform scalar
-//     s_load_b128 for X (32x less L0 traffic) + exact 24-bit FP32 FMA accumulation!
+//   - Uses hoisted addrspace(4) s_load_b128 + 100% v_dual_fmac_f32 exact 24-bit FP32!
 // ============================================================================
 
 template <int MaxB, bool FixedB>
 __device__ __forceinline__ void dot_q4_block_wave32_f32_31b(
     uint16_t scale_bits, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
-    const float* __restrict__ x, int K, int B, size_t k_off, float acc[MaxB]) {
-    const float d = __half2float(__ushort_as_half(scale_bits));
-    float s[MaxB];
-    #pragma unroll
-    for (int b = 0; b < MaxB; ++b) s[b] = 0.0f;
-
-    #pragma unroll 1
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t word = (j == 0) ? w0 : (j == 1) ? w1 : (j == 2) ? w2 : w3;
-        const uint32_t qs = word ^ 0x88888888u;
-        const float q0 = float(int32_t(qs << 28) >> 28);
-        const float q1 = float(int32_t(qs << 20) >> 28);
-        const float q2 = float(int32_t(qs << 12) >> 28);
-        const float q3 = float(int32_t(qs << 4)  >> 28);
-        const float q4 = float(int32_t(qs << 24) >> 28);
-        const float q5 = float(int32_t(qs << 16) >> 28);
-        const float q6 = float(int32_t(qs << 8)  >> 28);
-        const float q7 = float(int32_t(qs)       >> 28);
-        const size_t xj = k_off + size_t(j) * 4u;
-        const float* xp = x + xj;
-        #pragma unroll
-        for (int b = 0; b < MaxB; ++b) {
-            if ((b & 3) == 0) asm volatile("" : "+s"(xp));
-            if (FixedB || b < B) {
-                float4 lo, hi;
-                __builtin_memcpy(&lo, xp, 16);
-                __builtin_memcpy(&hi, xp + 16, 16);
-                float t0 = s[b];
-                float t1 = 0.0f;
-                t0 = __builtin_fmaf(q0, lo.x, t0);
-                t1 = __builtin_fmaf(q1, lo.y, t1);
-                t0 = __builtin_fmaf(q2, lo.z, t0);
-                t1 = __builtin_fmaf(q3, lo.w, t1);
-                t0 = __builtin_fmaf(q4, hi.x, t0);
-                t1 = __builtin_fmaf(q5, hi.y, t1);
-                t0 = __builtin_fmaf(q6, hi.z, t0);
-                t1 = __builtin_fmaf(q7, hi.w, t1);
-                s[b] = t0 + t1;
-                xp += K;
-            }
-            if ((b & 3) == 3) __builtin_amdgcn_sched_barrier(0);
-        }
-        __builtin_amdgcn_sched_barrier(0);
-    }
-    #pragma unroll
-    for (int b = 0; b < MaxB; ++b) {
-        if (FixedB || b < B) acc[b] = __builtin_fmaf(d, s[b], acc[b]);
-    }
+    f32_const_ptr_31b x_c, int K, int B, size_t k_off, float acc[MaxB]) {
+    constexpr int kChunk = (MaxB <= 6) ? MaxB : 4;
+    dot_q4_block_dual_f32_31b<MaxB, FixedB, kChunk>(
+        scale_bits, w0, w1, w2, w3, x_c, static_cast<uint32_t>(K), B,
+        static_cast<uint32_t>(k_off), acc);
 }
 
 template <int MaxB, bool FixedB, bool Aligned4, bool NonTemporal>
@@ -1146,8 +1900,9 @@ void q4_verify_lm_head_argmax_f32_nt_stage1_kernel(
         best_i[b] = -1;
     }
 
-    uint32_t* __restrict__ wave_sw_flat = &smem.s_w[wave][0][0];
-    const uint32_t* __restrict__ row_dw = &smem.s_w[wave][lane][0];
+    uint32_t* wave_sw_flat = &smem.s_w[wave][0][0];
+    const uint32_t* row_dw = &smem.s_w[wave][lane][0];
+    const f32_const_ptr_31b x_c = make_uniform_const_ptr_31b(x);
     const int stride_m = int(gridDim.x) * kRowsPerCTA;
     const int first_m0 = int(blockIdx.x) * kRowsPerCTA + wave * kRowsPerWave;
 
@@ -1189,6 +1944,7 @@ void q4_verify_lm_head_argmax_f32_nt_stage1_kernel(
                         dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
                     }
                 }
+                __builtin_amdgcn_wave_barrier();
 
                 const size_t tile_k0 = size_t(tile * TileBlocks) * 32u;
                 #pragma unroll 1
@@ -1215,8 +1971,9 @@ void q4_verify_lm_head_argmax_f32_nt_stage1_kernel(
                         w3 = p_dw[8];
                     }
                     dot_q4_block_wave32_f32_31b<MaxB, FixedB>(
-                        sc, w0, w1, w2, w3, x, K, B, tile_k0 + size_t(blk) * 32u, acc);
+                        sc, w0, w1, w2, w3, x_c, K, B, tile_k0 + size_t(blk) * 32u, acc);
                 }
+                __builtin_amdgcn_wave_barrier();
             }
             if (__builtin_expect(rem_blocks > 0, 0)) {
                 const int blk_start = num_full_tiles * TileBlocks;
@@ -1230,7 +1987,7 @@ void q4_verify_lm_head_argmax_f32_nt_stage1_kernel(
                         __builtin_memcpy(&sc, p, 2);
                         __builtin_memcpy(&qw, p + 2, 16);
                         dot_q4_block_wave32_f32_31b<MaxB, FixedB>(
-                            sc, qw.x, qw.y, qw.z, qw.w, x, K, B, size_t(blk_start + qb) * 32u, acc);
+                            sc, qw.x, qw.y, qw.z, qw.w, x_c, K, B, size_t(blk_start + qb) * 32u, acc);
                     }
                 }
             }
@@ -1245,7 +2002,7 @@ void q4_verify_lm_head_argmax_f32_nt_stage1_kernel(
                     __builtin_memcpy(&sc, p, 2);
                     __builtin_memcpy(&qw, p + 2, 16);
                     dot_q4_block_wave32_f32_31b<MaxB, FixedB>(
-                        sc, qw.x, qw.y, qw.z, qw.w, x, K, B, size_t(qb) * 32u, acc);
+                        sc, qw.x, qw.y, qw.z, qw.w, x_c, K, B, size_t(qb) * 32u, acc);
                 }
             }
         }
@@ -2067,8 +2824,171 @@ void q4_prefill_gate_up_gelu_31b(const void* w_gate, const void* w_up,
 }
 
 // ============================================================================
-// 2. 31B MTP Verify Fused Register-Dequant Q4_0 -> FP16 WMMA (B = 1..16+)
+// 2. 31B MTP Verify Fused Register-Dequant Q4_0 -> FP16 WMMA & Dual-FP32 (B = 1..16+)
 // ============================================================================
+
+template <bool Aligned4>
+void launch_verify_gemm_dual_f32_31b(
+    const unsigned char* w, const float* x, float* y,
+    int M, int K, int B, uint32_t* status, hipStream_t stream) {
+    const dim3 grid(static_cast<uint32_t>((M + 31) / 32));
+    const int blocks = K >> 5;
+    auto disp_b = [&](auto kw_t, auto tb_t, auto ex_t) {
+        constexpr int KW = decltype(kw_t)::value;
+        constexpr int TB = decltype(tb_t)::value;
+        constexpr bool EX = decltype(ex_t)::value;
+        const dim3 block(static_cast<uint32_t>(KW * 32));
+        switch (B) {
+            case 3:
+                hipLaunchKernelGGL((q4_verify_gemm_dual_f32_31b_kernel<3, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w, x, y, M, K, B, status);
+                break;
+            case 4:
+                hipLaunchKernelGGL((q4_verify_gemm_dual_f32_31b_kernel<4, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w, x, y, M, K, B, status);
+                break;
+            case 5:
+                hipLaunchKernelGGL((q4_verify_gemm_dual_f32_31b_kernel<5, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w, x, y, M, K, B, status);
+                break;
+            case 6:
+                hipLaunchKernelGGL((q4_verify_gemm_dual_f32_31b_kernel<6, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w, x, y, M, K, B, status);
+                break;
+            case 7:
+                hipLaunchKernelGGL((q4_verify_gemm_dual_f32_31b_kernel<7, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w, x, y, M, K, B, status);
+                break;
+            default:
+                hipLaunchKernelGGL((q4_verify_gemm_dual_f32_31b_kernel<8, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w, x, y, M, K, B, status);
+                break;
+        }
+    };
+    if constexpr (Aligned4) {
+        if ((blocks % 16) == 0) {
+            disp_b(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::true_type{});
+        } else if ((blocks % 8) == 0) {
+            disp_b(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{}, std::true_type{});
+        } else if (blocks >= 8) {
+            disp_b(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{}, std::false_type{});
+        } else {
+            disp_b(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::false_type{});
+        }
+    } else {
+        disp_b(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::false_type{});
+    }
+}
+
+template <bool Aligned4>
+void launch_verify_qkv_dual_f32_31b(
+    const QkvProj31B& qkv, int count, const float* x,
+    int K, int B, size_t batch_off, uint32_t* status, hipStream_t stream) {
+    const void* ws[3] = {qkv.w_q, qkv.w_k, qkv.w_v};
+    float* ys[3] = {qkv.y_q, qkv.y_k, qkv.y_v};
+    const int rs[3] = {qkv.rows_q, qkv.rows_k, qkv.rows_v};
+    QkvDescB1 d{};
+    d.count = count;
+    uint32_t acc_tiles = 0;
+    for (int i = 0; i < count; ++i) {
+        d.weights[i] = static_cast<const unsigned char*>(ws[i]);
+        d.output[i] = ys[i] + batch_off * size_t(rs[i]);
+        d.rows[i] = rs[i];
+        acc_tiles += static_cast<uint32_t>((rs[i] + 31) / 32);
+        d.tile_ends[i] = acc_tiles;
+    }
+    const dim3 grid(acc_tiles);
+    const int blocks = K >> 5;
+    auto disp_b = [&](auto kw_t, auto tb_t, auto ex_t) {
+        constexpr int KW = decltype(kw_t)::value;
+        constexpr int TB = decltype(tb_t)::value;
+        constexpr bool EX = decltype(ex_t)::value;
+        const dim3 block(static_cast<uint32_t>(KW * 32));
+        switch (B) {
+            case 3:
+                hipLaunchKernelGGL((q4_verify_qkv_dual_f32_31b_kernel<3, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, d, x, K, B, status);
+                break;
+            case 4:
+                hipLaunchKernelGGL((q4_verify_qkv_dual_f32_31b_kernel<4, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, d, x, K, B, status);
+                break;
+            case 5:
+                hipLaunchKernelGGL((q4_verify_qkv_dual_f32_31b_kernel<5, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, d, x, K, B, status);
+                break;
+            case 6:
+                hipLaunchKernelGGL((q4_verify_qkv_dual_f32_31b_kernel<6, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, d, x, K, B, status);
+                break;
+            case 7:
+                hipLaunchKernelGGL((q4_verify_qkv_dual_f32_31b_kernel<7, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, d, x, K, B, status);
+                break;
+            default:
+                hipLaunchKernelGGL((q4_verify_qkv_dual_f32_31b_kernel<8, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, d, x, K, B, status);
+                break;
+        }
+    };
+    if constexpr (Aligned4) {
+        if ((blocks % 16) == 0) {
+            disp_b(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::true_type{});
+        } else if ((blocks % 8) == 0) {
+            disp_b(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{}, std::true_type{});
+        } else if (blocks >= 8) {
+            disp_b(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{}, std::false_type{});
+        } else {
+            disp_b(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::false_type{});
+        }
+    } else {
+        disp_b(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::false_type{});
+    }
+}
+
+template <bool Aligned4>
+void launch_verify_gu_dual_f32_31b(
+    const unsigned char* w_gate, const unsigned char* w_up,
+    const float* x, float* y, _Float16* out_fp16,
+    int M, int K, int B, uint32_t* status, hipStream_t stream) {
+    const dim3 grid(static_cast<uint32_t>((M + 31) / 32));
+    const int blocks = K >> 5;
+    auto disp_b = [&](auto kw_t, auto tb_t, auto ex_t) {
+        constexpr int KW = decltype(kw_t)::value;
+        constexpr int TB = decltype(tb_t)::value;
+        constexpr bool EX = decltype(ex_t)::value;
+        const dim3 block(static_cast<uint32_t>(KW * 32));
+        switch (B) {
+            case 3:
+                hipLaunchKernelGGL((q4_verify_gate_up_gelu_dual_f32_31b_kernel<3, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w_gate, w_up, x, y, out_fp16, M, K, B, status);
+                break;
+            case 4:
+                hipLaunchKernelGGL((q4_verify_gate_up_gelu_dual_f32_31b_kernel<4, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w_gate, w_up, x, y, out_fp16, M, K, B, status);
+                break;
+            case 5:
+                hipLaunchKernelGGL((q4_verify_gate_up_gelu_dual_f32_31b_kernel<5, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w_gate, w_up, x, y, out_fp16, M, K, B, status);
+                break;
+            default:
+                hipLaunchKernelGGL((q4_verify_gate_up_gelu_dual_f32_31b_kernel<6, true, KW, TB, Aligned4, EX>),
+                                   grid, block, 0, stream, w_gate, w_up, x, y, out_fp16, M, K, B, status);
+                break;
+        }
+    };
+    if constexpr (Aligned4) {
+        if ((blocks % 8) == 0) {
+            disp_b(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{}, std::true_type{});
+        } else if (blocks >= 8) {
+            disp_b(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{}, std::false_type{});
+        } else {
+            disp_b(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::false_type{});
+        }
+    } else {
+        disp_b(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::false_type{});
+    }
+}
 
 void q4_gemv_bn_31b(const void* w, const float* x, float* y,
                     int M, int K, int B,
@@ -2132,9 +3052,11 @@ void q4_verify_gemm_31b(const void* w, const float* x, float* y,
     }
 
     // Auto-dispatch register-resident SubWidth=16 0-LDS GEMV when measured faster:
-    // - MTP/small-M (M <= 4096): wins across B = 2..4 (256 CTAs vs 32 CTAs on M=1024!).
-    // - Large M (M > 4096): wins at B == 2 (25.6 ms vs 36 ms WMMA); at B >= 3 WMMA wins!
-    if (B <= 4 && opts.status == nullptr && (M <= 4096 || (B == 2 && (two_pass || x_fp16 == nullptr)))) {
+    // - fast_fp16: untouched (M <= 4096 at B <= 4, or B == 2 without x_fp16).
+    // - two_pass: B == 2 (25.5 ms) and tiny M <= 1024; B = 3..8 uses Dual-FP32 below.
+    if (B <= 4 && opts.status == nullptr &&
+        ((!two_pass && (M <= 4096 || (B == 2 && x_fp16 == nullptr))) ||
+         (two_pass && (B == 2 || M <= 1024)))) {
         const bool use_fp16x = (!two_pass && x_fp16 != nullptr);
         q4_gemv_bn_31b(w, use_fp16x ? nullptr : x, y, M, K, B, stream, use_fp16x ? x_fp16 : nullptr);
         return;
@@ -2147,6 +3069,15 @@ void q4_verify_gemm_31b(const void* w, const float* x, float* y,
     auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, const _Float16* xhb, float* yb, int cur_b) {
         constexpr bool TP = decltype(tp_tag)::value;
         constexpr bool A4 = decltype(a4_tag)::value;
+        if constexpr (TP) {
+            // Strict promotion boundary (5-trial RX 7900 XTX verified):
+            // Dual-FP32 wins all shapes for B=3..6, and M<=8192 (dn/og/ol) at B=7..8;
+            // two_pass WMMA remains faster on M>8192 at B>=7 (up [21504x5376]) and all B>=9.
+            if ((cur_b >= 3 && cur_b <= 6) || (cur_b >= 7 && cur_b <= 8 && M <= 8192)) {
+                launch_verify_gemm_dual_f32_31b<A4>(wb, xb, yb, M, K, cur_b, opts.status, stream);
+                return;
+            }
+        }
         if constexpr (!TP) {
             if (xhb != nullptr) {
                 if (K >= 1024) {
@@ -2229,7 +3160,9 @@ void q4_verify_qkv_31b(const QkvProj31B& qkv, const float* x,
         return;
     }
 
-    if (B <= 4 && opts.status == nullptr && (total_m <= 4096 || (B == 2 && (two_pass || x_fp16 == nullptr)))) {
+    if (B <= 4 && opts.status == nullptr &&
+        ((!two_pass && (total_m <= 4096 || (B == 2 && x_fp16 == nullptr))) ||
+         (two_pass && (B == 2 || total_m <= 1024)))) {
         const bool use_fp16x = (!two_pass && x_fp16 != nullptr);
         auto disp = [&](auto a4_t, auto fp16_t) {
             constexpr bool A4 = decltype(a4_t)::value;
@@ -2257,6 +3190,12 @@ void q4_verify_qkv_31b(const QkvProj31B& qkv, const float* x,
     auto dispatch_cfg = [&](auto tp_tag, auto a4_tag, const float* xb, const _Float16* xhb, int cur_b, size_t off) {
         constexpr bool TP = decltype(tp_tag)::value;
         constexpr bool A4 = decltype(a4_tag)::value;
+        if constexpr (TP) {
+            if (cur_b >= 3 && cur_b <= 8) {
+                launch_verify_qkv_dual_f32_31b<A4>(qkv, count, xb, K, cur_b, off, opts.status, stream);
+                return;
+            }
+        }
         if constexpr (!TP) {
             if (xhb != nullptr) {
                 if (K >= 1024) {
@@ -2336,7 +3275,9 @@ void q4_verify_gate_up_gelu_31b(const void* w_gate, const void* w_up,
         return;
     }
 
-    if (B <= 4 && opts.status == nullptr && (M <= 4096 || (B == 2 && (two_pass || x_fp16 == nullptr)))) {
+    if (B <= 4 && opts.status == nullptr &&
+        ((!two_pass && (M <= 4096 || (B == 2 && x_fp16 == nullptr))) ||
+         (two_pass && (B == 2 || M <= 1024)))) {
         const bool use_fp16x = (!two_pass && x_fp16 != nullptr);
         auto disp = [&](auto a4_t, auto fp16_t) {
             constexpr bool A4 = decltype(a4_t)::value;
@@ -2365,6 +3306,14 @@ void q4_verify_gate_up_gelu_31b(const void* w_gate, const void* w_up,
                             float* yb, _Float16* yhb, int cur_b) {
         constexpr bool TP = decltype(tp_tag)::value;
         constexpr bool A4 = decltype(a4_tag)::value;
+        if constexpr (TP) {
+            // Strict promotion boundary (5-trial RX 7900 XTX verified):
+            // Dual-FP32 wins Gate+Up+GeGLU for B=3..6; two_pass WMMA wins at B>=7.
+            if (cur_b >= 3 && cur_b <= 6) {
+                launch_verify_gu_dual_f32_31b<A4>(wg, wu, xb, yb, yhb, M, K, cur_b, opts.status, stream);
+                return;
+            }
+        }
         if constexpr (!TP) {
             if (xhb != nullptr) {
                 if (K >= 512) {

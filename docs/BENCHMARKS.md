@@ -202,3 +202,50 @@ Measured on `failnot-server` (`B=1`, `C=16K`, `--no-prefix-cache --greedy`, defa
 > - Because unique active routed experts `E[U(B)]` scale with verify batch `B` on 26B-A4B MoE, **Linear `K=4` (`B=5`, default)** and **Linear `K=5` (`B=6`)** consistently beat `SpineTree8` (`B=8`) across every tested workload (reaching **`355.55 tok/s`** on C++20, **`347.51 tok/s`** at 10K, and **`317.48 tok/s`** at 15K `f16` / **`316.12 tok/s`** at 15K `q8_0` — up to **`2.01×`** over `q8_0 B=1` — all 100% exact greedy parity). On lower-acceptance Korean translation (`α ≈ 0.48–0.58`), smaller `K=3` (`250.50 tok/s`) or `--mtp-min-prob 0.35` (`240.72 tok/s`) prevents wasted unique-expert reads.
 > - **Parity & Regression Gates**: `gemma4_26b_mtp_test` verifies 100% exact greedy parity across Linear `K=1..7`, `SpineTree8`, `two_pass` & `fast_fp16`, `>1024` SWA ring wrap (both chunked `local_cap=1535` and `sequential` `local_cap=1024`), paged `q8_0` KV, tight `kv_pool=64`, repeat/presence/frequency penalties, `step_burst(rem=1)`, `reset()` graph reuse, `truncate()`, `sample_prefill_logits()`, and Elastic VMM `0/128` native pointer-table execution. 31B+MTP spot-check (`41.10 tok/s` `B=1`, `144.32 tok/s` `SpineTree16 fast_fp16`, exact) confirms zero regression.
 > - **Explicit `NOT_RUN` Disclosures**: Live Radeon AI PRO R9700 (`gfx1201`) runtime execution and full `4 × 200K` end-to-end fill are **`NOT_RUN`**.
+
+---
+
+## 7. Lossless Dual-Issue 24-Bit FP32 (`v_dual_fmac_f32`) Verify Kernels (Default `VERIFY_FAST=0`)
+
+Default lossless verify mode (`G4_31B_VERIFY_FAST=0` / `G4_26B_VERIFY_FAST=0`) now dispatches pipelined RDNA3/RDNA4 dual-issue `v_dual_fmac_f32` pure 24-bit IEEE-754 FP32 multi-vector Q4_0 kernels (`addrspace(4)` wave-uniform `s_load_b128` scalar K$ reads for activations, coalesced 16B `uint4` weight prefetch into bank-free LDS, `rel_l2 <= 5e-7` vs FP64 oracle) strictly on `(model, B, shape)` slices proven faster than `two_pass` WMMA on 5-trial cold-VRAM RX 7900 XTX benchmarks, plus upgraded scalar-K$ VOPD LM head argmax kernels across all verify batch sizes (`31B B=5..16`, `26B B=2..8`). All `fast_fp16` (`--fast`) paths are untouched (`0` regression). **Live Radeon AI PRO R9700 (`gfx1201`) execution is `NOT_RUN`** (offline dual-arch `gfx1100;gfx1201` compile, `0` VGPR/SGPR spills & `0` private scratch across all `492` 31B + `278` 26B = `770` kernels via `llvm-readobj --notes`, and `llvm-objdump --mcpu=gfx1100/--mcpu=gfx1201` VOPD emission verified: up to `100.0%` `v_dual_fmac_f32` on `ExactTile` `B=4/8` GEMM & QKV).
+
+### A. 5-Trial Cold-VRAM RX 7900 XTX Microbenchmark Gate (`two_pass` WMMA vs Promoted Dual-FP32)
+
+| Model & Suite (`VERIFY_FAST=0`) | Batch `B` | Baseline `two_pass` WMMA | Promoted Dual-FP32 | Speedup / Delta | LM Head Argmax (Before → After) |
+|---|---:|---:|---:|---:|---|
+| **31B 60L Verify Linear** | `B=4` | `40.74 ms` | **`25.78 ms`** | **`1.58×` (`-36.7%`)** | — *(B≤4 path)* |
+| **31B 60L Verify Linear** | `B=8` | `38.52 ms` | **`37.42 ms`** | **`-1.10 ms` (`-2.9%`)** | `2.8126 → 2.4112 ms` (**`-14.3%`**) |
+| **31B 60L Verify Linear** | `B=16` | `48.28 ms` | `47.93 ms` *(WMMA kept)* | — | `5.0535 → 3.7369 ms` (**`-26.0%`**) |
+| **26B 30L Shared Verify** | `B=4` | `4.980 ms` | **`3.903 ms`** | **`1.28×` (`-21.6%`)** | `0.9016 → 0.7982 ms` (**`-11.5%`**) |
+| **26B 30L Shared Verify** | `B=5` | `4.243 ms` | **`3.480 ms`** | **`1.22×` (`-18.0%`)** | `1.0204 → 0.8240 ms` (**`-19.2%`**) |
+| **26B 30L Shared Verify** | `B=6` | `3.706 ms` | **`3.229 ms`** | **`1.15×` (`-12.9%`)** | `1.3447 → 1.1523 ms` (**`-14.3%`**) |
+| **26B 30L Shared Verify** | `B=8` | `3.523 ms` | **`3.486 ms`** | **`-1.1%`** | `1.5859 → 1.0741 ms` (**`-32.3%`**) |
+
+> **Zero-Regression `fast_fp16` Spot-Check (Cold-VRAM 5-Trial Median)**: 31B `fast_fp16 x_fp16+out_fp16` `B=8: 24.33 ms` (was `24.53 ms`), `B=16: 25.57 ms` (was `25.67 ms`); 26B `fast_fp16` `B=4..8: 3.084 / 2.889 / 2.902 / 2.930 ms` (was `3.102 / 2.925 / 2.936 / 2.978 ms`).
+
+### B. 5-Trial Live `failnot-server` RX 7900 XTX Lossless Validation (`VERIFY_FAST=0`, `--greedy --no-prefix-cache`)
+
+Measured on live `failnot-server` (`--sessions 1`, `f16/f16` KV, `temperature=0.0`, SSE 5-trial median) with 100% character-for-character greedy parity verified against Target `B=1` on the exact same prompt and build.
+
+| Model & Prompt | Config | Precision | Warm Prefill (tok/s) | Warm Decode (tok/s) | Peak Decode | Speedup vs `B=1` | Acceptance (`α`) / Avg tok | Parity |
+|---|---|---|---:|---:|---:|---:|---|---|
+| **31B** C++20 (`P=87, G=128`) | Target `B=1` | FP32 | — | `41.26` | `41.26` | `1.00×` | — / `1.00` | Reference |
+| **31B** C++20 (`P=87, G=128`) | **Linear `K=5` (`B=6`)** | **Lossless 24-bit Dual-FP32** | — | **`106.50`** | **`106.58`** | **`2.58×`** | `0.655` / `4.23` | **EXACT** |
+| **31B** C++20 (`P=87, G=128`) | Linear `K=7` (`B=8`) | Lossless Dual-FP32 + WMMA | — | `93.44` | `93.50` | `2.26×` | `0.546` / `4.70` | **EXACT** |
+| **31B** C++20 (`P=87, G=128`) | `SpineTree16` (`B=16`) | Lossless WMMA + Dual-FP32 LM | — | `78.22` | `78.32` | `1.90×` | `0.283` / `5.08` | **EXACT** |
+| **31B** C++20 (`P=87, G=128`) | `SpineTree16` (`B=16`) | `fast_fp16` *(spot-check)* | — | `133.59` | `133.80` | `3.24×` | `0.283` / `5.08` | **EXACT** |
+| **31B** EN→KO (`P=99, G=128`) | Target `B=1` | FP32 | — | `41.20` | `41.21` | `1.00×` | — / `1.00` | Reference |
+| **31B** EN→KO (`P=99, G=128`) | **Linear `K=5` (`B=6`)** | **Lossless 24-bit Dual-FP32** | — | **`93.86`** | **`93.88`** | **`2.28×`** | `0.605` / `3.97` | **EXACT** |
+| **31B** EN→KO (`P=99, G=128`) | Linear `K=7` (`B=8`) | Lossless Dual-FP32 + WMMA | — | `82.74` | `82.75` | `2.01×` | `0.501` / `4.46` | **EXACT** |
+| **31B** EN→KO (`P=99, G=128`) | `SpineTree16` (`B=16`) | Lossless WMMA + Dual-FP32 LM | — | `70.78` | `70.86` | `1.72×` | `0.264` / `4.88` | **EXACT** |
+| **31B** EN→KO (`P=99, G=128`) | `SpineTree16` (`B=16`) | `fast_fp16` *(spot-check)* | — | `122.68` | `122.72` | `2.98×` | `0.264` / `4.88` | **EXACT** |
+| **26B** C++20 (`P=87, G=128`) | Target `B=1` | FP32 | — | `238.54` | `238.68` | `1.00×` | — / `1.00` | Reference |
+| **26B** C++20 (`P=87, G=128`) | Linear `K=3` (`B=4`) | **Lossless 24-bit Dual-FP32** | — | `338.66` | `340.34` | `1.42×` | `0.708` / `3.07` | **EXACT** |
+| **26B** C++20 (`P=87, G=128`) | **Linear `K=4` (`B=5`, default)** | **Lossless 24-bit Dual-FP32** | — | **`354.08`** | **`356.25`** | **`1.48×`** | `0.702` / `3.71` | **EXACT** |
+| **26B** C++20 (`P=87, G=128`) | Linear `K=5` (`B=6`) | **Lossless 24-bit Dual-FP32** | — | **`330.69`** | `332.42` | `1.39×` | `0.629` / `4.06` | **EXACT** |
+| **26B** C++20 (`P=87, G=128`) | Linear `K=5` (`B=6`) | `fast_fp16` *(same-prompt)* | — | `326.90` | `328.70` | `1.37×` | `0.629` / `4.06` | **EXACT** |
+| **26B** `15K` (`P=15,295, G=64`) | Target `B=1` | FP32 | `4,317.0` | `208.60` | `209.13` | `1.00×` | — / `1.00` | Reference |
+| **26B** `15K` (`P=15,295, G=64`) | **Linear `K=4` (`B=5`, default)** | **Lossless 24-bit Dual-FP32** | `4,304.8` | **`301.88`** | **`303.69`** | **`1.45×`** | `0.652` / `3.50` | **EXACT** |
+| **26B** `15K` (`P=15,295, G=64`) | Linear `K=4` (`B=5`) | `fast_fp16` *(same-prompt)* | `4,292.8` | `294.43` | `295.29` | `1.41×` | `0.652` / `3.50` | **EXACT** |
+
+> **Key Live Findings**: On **31B lossless (`VERIFY_FAST=0`)**, pure 24-bit Dual-FP32 `Linear K=5` (`B=6`) reaches **`106.50 tok/s`** on C++20 (`+14.0%` over same-prompt `Linear K=7`) and **`93.86 tok/s`** on EN→KO (`+13.4%` over `Linear K=7`). On **26B lossless (`VERIFY_FAST=0`)**, default `Linear K=4` (`B=5`) reaches **`354.08 tok/s`** on C++20 and **`301.88 tok/s`** on 15K — outperforming same-prompt `fast_fp16` (`294.43 tok/s` at 15K, `326.90` vs `330.69 tok/s` at C++20 `K=5`) with full 24-bit IEEE-754 FP32 precision and **100% exact greedy parity**. Live R9700 (`gfx1201`) runtime remains **`NOT_RUN`**.
