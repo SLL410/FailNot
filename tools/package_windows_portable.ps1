@@ -355,20 +355,25 @@ $BenchBat = @"
 @echo off
 setlocal
 $ResolveEnvSnippet
-if "%~1"=="" (
-    echo Usage: bench_gemma4.bat ^<path\to\model.gguf^> [extra g4_engine_bench args...]
-    echo.
-    echo Prefill modes (default: skip0):
-    echo   set G4_ULTRA_FAST=1              (ultra-fast skip3 mode)
-    echo   set G4_FP16_PREFILL_FAST_WMMA=0  (0-bit exact FP32 mode)
-    echo.
-    echo Options:
-    echo   --greedy                         (deterministic exact argmax decoding)
-    echo   --kv-k-format ^<f16^|q8_0^|q4_0^> --kv-v-format ^<f16^|q8_0^|q4_0^>
-    echo   --paged-kv --kv-pool-tokens ^<N^|auto^>
-    exit /b 1
-)
+if "%~1"=="" goto :usage
+if "%~1"=="--help" goto :usage
+if "%~1"=="-h" goto :usage
+goto :run
 
+:usage
+echo Usage: bench_gemma4.bat ^<path\to\model.gguf^> [extra g4_engine_bench args...]
+echo.
+echo Prefill modes (default: skip0):
+echo   set G4_ULTRA_FAST=1              (ultra-fast skip3 mode)
+echo   set G4_FP16_PREFILL_FAST_WMMA=0  (0-bit exact FP32 mode)
+echo.
+echo Options:
+echo   --greedy                         (deterministic exact argmax decoding)
+echo   --kv-k-format ^<f16^|q8_0^|q4_0^> --kv-v-format ^<f16^|q8_0^|q4_0^>
+echo   --paged-kv --kv-pool-tokens ^<N^|auto^>
+exit /b 1
+
+:run
 "%ROOT%g4_engine_bench.exe" ^
     --concurrency 1 --context 16384 --kv-format f16 --backend packed4 ^
     --prefill-backend wmma --native-prefill-chunk 1024 --prefill-chunk 1024 ^
