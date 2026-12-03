@@ -320,6 +320,10 @@ bool skip_gguf_value(std::ifstream& in, uint32_t vtype, uint64_t file_size) {
         if (!read_le_uint(in, elem_type) || !read_le_uint(in, count)) return false;
         if (elem_type == kGgufTypeArray) return false;
         if (elem_type == kGgufTypeString) {
+            const std::streampos cur_pos = in.tellg();
+            if (!in || cur_pos < 0) return false;
+            const uint64_t cur = static_cast<uint64_t>(cur_pos);
+            if (cur > file_size || count > (file_size - cur) / 8u) return false;
             for (uint64_t i = 0; i < count; ++i) {
                 if (!skip_gguf_string(in, file_size)) return false;
             }
@@ -335,9 +339,32 @@ bool skip_gguf_value(std::ifstream& in, uint32_t vtype, uint64_t file_size) {
     return skip_bytes(in, w, file_size);
 }
 
-// Lightweight header-only GGUF metadata peek (no mmap, no tensor table or payload reads).
-// Exits immediately once general.architecture is non-MTP or both architecture and
-// gemma4-assistant.embedding_length_out have been observed.
+bool gguf_tensor_byte_size_if_known(uint32_t dtype, uint64_t dim0, uint64_t elem_count,
+                                    uint64_t& byte_size, bool& known_dtype) noexcept {
+    uint64_t block_elems = 0;
+    uint64_t block_bytes = 0;
+    switch (dtype) {
+        case 0u:  block_elems = 1u;  block_bytes = 4u;  break; // F32
+        case 1u:  block_elems = 1u;  block_bytes = 2u;  break; // F16
+        case 2u:  block_elems = 32u; block_bytes = 18u; break; // Q4_0
+        case 8u:  block_elems = 32u; block_bytes = 34u; break; // Q8_0
+        case 30u: block_elems = 1u;  block_bytes = 2u;  break; // BF16
+        default:
+            known_dtype = false;
+            return true;
+    }
+    known_dtype = true;
+    if ((dim0 % block_elems) != 0u) return false;
+    const uint64_t n_blocks = elem_count / block_elems;
+    if (n_blocks > std::numeric_limits<uint64_t>::max() / block_bytes) return false;
+    byte_size = n_blocks * block_bytes;
+    return true;
+}
+
+// Header-only GGUF metadata & tensor-table validator (no mmap, no tensor payload reads).
+// Exits immediately once general.architecture is non-MTP, but for MTP assistant candidates
+// validates ALL kv_count entries, ALL tensor_count tensor info headers, and aligned data bounds
+// so truncated files are rejected consistently with GgufReader.
 GgufMtpHeaderInfo peek_gguf_mtp_header(const std::filesystem::path& path) {
     GgufMtpHeaderInfo info{};
     std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -356,15 +383,18 @@ GgufMtpHeaderInfo peek_gguf_mtp_header(const std::filesystem::path& path) {
     if (!read_le_uint(in, magic) || magic != 0x46554747u) return info;
     if (!read_le_uint(in, version) || (version != 2u && version != 3u)) return info;
     if (!read_le_uint(in, n_tensors) || !read_le_uint(in, n_kv)) return info;
-    if (n_kv > 1000000ull) return info;
+    if (n_kv > 1000000ull || n_tensors > 1000000ull) return info;
+    const uint64_t body_bytes = file_size - 24u;
+    if (n_kv > body_bytes / 13u) return info;
+    if (n_tensors > (body_bytes - n_kv * 13u) / 32u) return info;
 
     info.valid_gguf = true;
-    bool seen_arch = false;
+    uint32_t alignment = 32u;
     std::string key;
     std::string str_val;
 
     for (uint64_t i = 0; i < n_kv; ++i) {
-        if (!read_gguf_string_bounded(in, key, 4096u)) {
+        if (!read_gguf_string_bounded(in, key, 4096u) || key.empty()) {
             return GgufMtpHeaderInfo{};
         }
         uint32_t vtype = 0;
@@ -372,11 +402,10 @@ GgufMtpHeaderInfo peek_gguf_mtp_header(const std::filesystem::path& path) {
             return GgufMtpHeaderInfo{};
         }
 
-        if (key == "general.architecture" && vtype == kGgufTypeString) {
-            if (!read_gguf_string_bounded(in, str_val, 256u)) {
+        if (key == "general.architecture") {
+            if (vtype != kGgufTypeString || !read_gguf_string_bounded(in, str_val, 256u)) {
                 return GgufMtpHeaderInfo{};
             }
-            seen_arch = true;
             info.is_mtp_assistant = (str_val == "gemma4-assistant");
             if (!info.is_mtp_assistant) {
                 return info;
@@ -389,16 +418,89 @@ GgufMtpHeaderInfo peek_gguf_mtp_header(const std::filesystem::path& path) {
             } else {
                 return GgufMtpHeaderInfo{};
             }
+        } else if (key == "general.alignment") {
+            uint32_t align_val = 0;
+            if (vtype != kGgufTypeUint32 || !read_le_uint(in, align_val) ||
+                align_val == 0u || (align_val & (align_val - 1u)) != 0u) {
+                return GgufMtpHeaderInfo{};
+            }
+            alignment = align_val;
         } else {
             if (!skip_gguf_value(in, vtype, file_size)) {
                 return GgufMtpHeaderInfo{};
             }
         }
+    }
 
-        if (seen_arch && info.is_mtp_assistant && info.has_embedding_length_out) {
-            return info;
+    if (!info.is_mtp_assistant) {
+        return info;
+    }
+
+    if (n_tensors > 0u) {
+        uint64_t max_tensor_end_rel = 0u;
+        for (uint64_t t = 0; t < n_tensors; ++t) {
+            uint64_t name_len = 0;
+            if (!read_le_uint(in, name_len) || name_len == 0u || name_len > 4096u) {
+                return GgufMtpHeaderInfo{};
+            }
+            if (!skip_bytes(in, name_len, file_size)) {
+                return GgufMtpHeaderInfo{};
+            }
+            uint32_t n_dims = 0;
+            if (!read_le_uint(in, n_dims) || n_dims == 0u || n_dims > 4u) {
+                return GgufMtpHeaderInfo{};
+            }
+            uint64_t elem_count = 1u;
+            uint64_t dim0 = 0u;
+            for (uint32_t d = 0; d < n_dims; ++d) {
+                uint64_t dim = 0;
+                if (!read_le_uint(in, dim) || dim == 0u ||
+                    dim > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    return GgufMtpHeaderInfo{};
+                }
+                if (d == 0u) dim0 = dim;
+                if (elem_count > std::numeric_limits<uint64_t>::max() / dim) {
+                    return GgufMtpHeaderInfo{};
+                }
+                elem_count *= dim;
+            }
+            uint32_t dtype = 0;
+            uint64_t offset = 0;
+            if (!read_le_uint(in, dtype) || !read_le_uint(in, offset)) {
+                return GgufMtpHeaderInfo{};
+            }
+            if ((offset % alignment) != 0u) {
+                return GgufMtpHeaderInfo{};
+            }
+            uint64_t tensor_bytes = 0u;
+            bool known_dtype = false;
+            if (!gguf_tensor_byte_size_if_known(dtype, dim0, elem_count, tensor_bytes, known_dtype)) {
+                return GgufMtpHeaderInfo{};
+            }
+            uint64_t end_rel = offset;
+            if (known_dtype) {
+                if (tensor_bytes > std::numeric_limits<uint64_t>::max() - offset) {
+                    return GgufMtpHeaderInfo{};
+                }
+                end_rel = offset + tensor_bytes;
+            }
+            if (end_rel > max_tensor_end_rel) {
+                max_tensor_end_rel = end_rel;
+            }
+        }
+        const std::streampos hdr_end_pos = in.tellg();
+        if (!in || hdr_end_pos < 0) return GgufMtpHeaderInfo{};
+        const uint64_t hdr_end = static_cast<uint64_t>(hdr_end_pos);
+        const uint64_t align_mask = static_cast<uint64_t>(alignment) - 1u;
+        if (hdr_end > std::numeric_limits<uint64_t>::max() - align_mask) {
+            return GgufMtpHeaderInfo{};
+        }
+        const uint64_t data_start = (hdr_end + align_mask) & ~align_mask;
+        if (data_start > file_size || max_tensor_end_rel > file_size - data_start) {
+            return GgufMtpHeaderInfo{};
         }
     }
+
     return info;
 }
 

@@ -643,6 +643,125 @@ void test_resolve_mtp_disambiguation() {
         require(creg.resolve_mtp("mtp", 0u) == valid_mtp.lexically_normal(),
                 "shorthand(0) ignores corrupt GGUFs and selects the single valid MTP");
     }
+
+    // Regression: truncated KVs or tensor headers AFTER both general.architecture and
+    // embedding_length_out have already been seen MUST still be rejected!
+    {
+        TempDir trunc_root;
+        auto write_raw = [&](const std::filesystem::path& rel, const std::vector<uint8_t>& bytes) {
+            const auto full = trunc_root.path / rel;
+            std::filesystem::create_directories(full.parent_path());
+            std::ofstream out(full, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            if (!out) throw std::runtime_error("failed writing truncated regression GGUF");
+            return full;
+        };
+
+        // Case D: First 2 KVs are valid (arch="gemma4-assistant" + embedding_length_out=5376),
+        //         followed by a truncated 3rd KV entry!
+        {
+            std::vector<uint8_t> buf;
+            append_u32_le(buf, 0x46554747u);
+            append_u32_le(buf, 3u);
+            append_u64_le(buf, 0u); // n_tensors = 0
+            append_u64_le(buf, 3u); // n_kv = 3
+            append_gguf_string(buf, "general.architecture");
+            append_u32_le(buf, 8u);
+            append_gguf_string(buf, "gemma4-assistant");
+            append_gguf_string(buf, "gemma4-assistant.embedding_length_out");
+            append_u32_le(buf, 4u);
+            append_u32_le(buf, 5376u);
+            // KV #3 truncated mid-string value past EOF
+            append_gguf_string(buf, "general.description");
+            append_u32_le(buf, 8u);
+            append_u64_le(buf, 4096u);
+            buf.push_back('a');
+            write_raw("model/trunc-after-2kvs-31b-mtp.gguf", buf);
+        }
+
+        // Case E: All KVs valid (arch + embedding_length_out=5376), n_tensors=1,
+        //         truncated inside tensor info header (missing dtype + offset)!
+        {
+            std::vector<uint8_t> buf;
+            append_u32_le(buf, 0x46554747u);
+            append_u32_le(buf, 3u);
+            append_u64_le(buf, 1u); // n_tensors = 1
+            append_u64_le(buf, 2u); // n_kv = 2
+            append_gguf_string(buf, "general.architecture");
+            append_u32_le(buf, 8u);
+            append_gguf_string(buf, "gemma4-assistant");
+            append_gguf_string(buf, "gemma4-assistant.embedding_length_out");
+            append_u32_le(buf, 4u);
+            append_u32_le(buf, 5376u);
+            // Tensor #0 header truncated after dim0 (missing dtype + offset!)
+            append_gguf_string(buf, "output_norm.weight");
+            append_u32_le(buf, 1u);   // n_dims = 1
+            append_u64_le(buf, 1024u); // dim0 = 1024
+            write_raw("model/trunc-tensor-hdr-31b-mtp.gguf", buf);
+        }
+
+        // Case F: All KVs & tensor info header valid (n_tensors=1, F32[16] = 64 B),
+        //         but truncated before aligned data section / tensor payload ends!
+        {
+            std::vector<uint8_t> buf;
+            append_u32_le(buf, 0x46554747u);
+            append_u32_le(buf, 3u);
+            append_u64_le(buf, 1u); // n_tensors = 1
+            append_u64_le(buf, 2u); // n_kv = 2
+            append_gguf_string(buf, "general.architecture");
+            append_u32_le(buf, 8u);
+            append_gguf_string(buf, "gemma4-assistant");
+            append_gguf_string(buf, "gemma4-assistant.embedding_length_out");
+            append_u32_le(buf, 4u);
+            append_u32_le(buf, 5376u);
+            append_gguf_string(buf, "output_norm.weight");
+            append_u32_le(buf, 1u);  // n_dims = 1
+            append_u64_le(buf, 16u); // dim0 = 16
+            append_u32_le(buf, 0u);  // F32 (64 bytes)
+            append_u64_le(buf, 0u);  // offset = 0
+            // Pad to 32-byte alignment, then write only 16 of 64 payload bytes!
+            while ((buf.size() & 31u) != 0u) buf.push_back(0u);
+            buf.insert(buf.end(), 16u, 0u);
+            write_raw("model/trunc-tensor-payload-31b-mtp.gguf", buf);
+        }
+
+        // Valid 31B assistant WITH a complete tensor header, alignment padding, and payload.
+        std::filesystem::path valid_31b_mtp;
+        {
+            std::vector<uint8_t> buf;
+            append_u32_le(buf, 0x46554747u);
+            append_u32_le(buf, 3u);
+            append_u64_le(buf, 1u); // n_tensors = 1
+            append_u64_le(buf, 2u); // n_kv = 2
+            append_gguf_string(buf, "general.architecture");
+            append_u32_le(buf, 8u);
+            append_gguf_string(buf, "gemma4-assistant");
+            append_gguf_string(buf, "gemma4-assistant.embedding_length_out");
+            append_u32_le(buf, 4u);
+            append_u32_le(buf, 5376u);
+            append_gguf_string(buf, "output_norm.weight");
+            append_u32_le(buf, 1u);  // n_dims = 1
+            append_u64_le(buf, 16u); // dim0 = 16
+            append_u32_le(buf, 0u);  // F32 (64 bytes)
+            append_u64_le(buf, 0u);  // offset = 0
+            while ((buf.size() & 31u) != 0u) buf.push_back(0u);
+            buf.insert(buf.end(), 64u, 0u);
+            valid_31b_mtp = write_raw("model/valid-31b-mtp.gguf", buf);
+        }
+
+        g4::ModelRegistryConfig tcfg;
+        tcfg.cwd = trunc_root.path;
+        tcfg.exe_dir = trunc_root.path / "bin";
+        tcfg.allow_env = false;
+        g4::ModelRegistry treg(tcfg);
+
+        require(treg.resolve_mtp("auto", 5376u) == valid_31b_mtp.lexically_normal(),
+                "auto(5376) rejects post-KV/tensor-header/payload-truncated GGUFs and selects valid 31B MTP");
+        require(treg.resolve_mtp("auto", 0u) == valid_31b_mtp.lexically_normal(),
+                "auto(0) rejects post-KV/tensor-header/payload-truncated GGUFs and selects valid 31B MTP");
+        require(treg.resolve_mtp("mtp", 5376u) == valid_31b_mtp.lexically_normal(),
+                "shorthand 'mtp'(5376) rejects truncated GGUFs and selects valid 31B MTP");
+    }
 }
 
 } // namespace

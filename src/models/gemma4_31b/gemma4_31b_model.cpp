@@ -1535,7 +1535,7 @@ public:
         }
         valid_logits_ = false;
         batch_rows_ = 0;
-        const bool use_fused_argmax = fused_greedy_argmax && (B <= 4u || has_wmma_arch_);
+        const bool use_fused_argmax = fused_greedy_argmax && (B <= 4u || use_verify_wmma_);
         try {
             hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
@@ -1600,7 +1600,7 @@ public:
 
         valid_logits_ = false;
         batch_rows_ = 0;
-        const bool use_fused_argmax = fused_greedy_argmax && (B <= 4u || has_wmma_arch_);
+        const bool use_fused_argmax = fused_greedy_argmax && (B <= 4u || use_verify_wmma_);
         try {
             hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
@@ -1655,7 +1655,7 @@ public:
 
         valid_logits_ = false;
         batch_rows_ = 0;
-        const bool use_fused_argmax = fused_greedy_argmax && (B <= 4u || has_wmma_arch_);
+        const bool use_fused_argmax = fused_greedy_argmax && (B <= 4u || use_verify_wmma_);
         try {
             launch_verify_graph_or_eager(session, B, needed_slots, /*is_tree=*/true, use_fused_argmax,
                                          batch.d_tokens, batch.d_positions,
@@ -2404,7 +2404,7 @@ private:
         }
 
         if (compute_all_logits) {
-            if (fused_greedy_argmax && (B <= 4 || has_wmma_arch_)) {
+            if (fused_greedy_argmax && (B <= 4 || use_wmma)) {
                 const bool use_lm_fp16 = use_fast_fp16_x && (B >= 5);
                 gpu::m31b::q4_verify_lm_head_argmax_31b(embedding_, d_norm_, int(kVocab), int(kH), B,
                                                         d_next_, d_attn_ws_, d_attn_ws_bytes_,
