@@ -1165,6 +1165,89 @@ void run_accuracy_suite() {
         std::printf("  [ACC] %-44s PASS\n", "AUDIT-3: 31B B=1,2,3 honors explicit x_fp16");
     }
 
+    // 12. Wave-6B Dual-Issue 24-bit FP32 Exact Accuracy Gate (B = 3..8, rel_l2 <= 5e-7)
+    {
+        for (int B : {3, 4, 5, 6, 7, 8}) {
+            // M = 1091 (>1024, odd), K = 768 (24 blocks = 16 + 8 tail, aligned4)
+            const int M = 1091, K = 768;
+            auto hwg = make_random_q4(M, K, 9600 + B);
+            auto hwu = make_random_q4(M, K, 9620 + B);
+            auto hwk = make_random_q4(129, K, 9640 + B);
+            auto hwv = make_random_q4(129, K, 9660 + B);
+            auto hx = make_random_x(B, K, 9680 + B, 1.5f);
+
+            std::vector<double> rg, ru, rk, rv, rgu(size_t(B) * M);
+            cpu_q4_gemm_f64(hwg.data(), hx.data(), rg, M, B, K);
+            cpu_q4_gemm_f64(hwu.data(), hx.data(), ru, M, B, K);
+            cpu_q4_gemm_f64(hwk.data(), hx.data(), rk, 129, B, K);
+            cpu_q4_gemm_f64(hwv.data(), hx.data(), rv, 129, B, K);
+            for (size_t i = 0; i < rgu.size(); ++i) rgu[i] = gelu_tanh_f64(rg[i]) * ru[i];
+
+            DevBuf dwg(hwg.size()), dwu(hwu.size()), dwk(hwk.size()), dwv(hwv.size());
+            DevBuf dx(hx.size() * 4), dy(size_t(B) * M * 4), dyk(size_t(B) * 129 * 4), dyv(size_t(B) * 129 * 4), dstat(4);
+            dwg.upload(hwg.data(), hwg.size());
+            dwu.upload(hwu.data(), hwu.size());
+            dwk.upload(hwk.data(), hwk.size());
+            dwv.upload(hwv.data(), hwv.size());
+            dx.upload(hx.data(), hx.size() * 4);
+            uint32_t zero = 0u, st = 0u;
+            dstat.upload(&zero, 4);
+
+            Verify31BOptions opts{WmmaPrecision31B::two_pass, static_cast<uint32_t*>(dstat.ptr)};
+            std::vector<float> got(size_t(B) * M), gk(size_t(B) * 129), gv(size_t(B) * 129);
+            char buf[80];
+
+            q4_verify_gemm_31b(dwg.ptr, static_cast<const float*>(dx.ptr), static_cast<float*>(dy.ptr),
+                               M, K, B, opts);
+            HIP_CHECK(hipDeviceSynchronize());
+            dy.download(got.data(), got.size() * 4);
+            dstat.download(&st, 4);
+            std::snprintf(buf, sizeof(buf), "dual_f32 verify_gemm B=%d [1091x768]", B);
+            assert_pass(buf, compare_f64(got, rg), 5e-7);
+            if (st != 0u) { std::fprintf(stderr, "FAIL dual_f32 gemm status=0x%x\n", st); std::exit(1); }
+
+            QkvProj31B qkv{dwg.ptr, dwk.ptr, dwv.ptr,
+                           static_cast<float*>(dy.ptr), static_cast<float*>(dyk.ptr), static_cast<float*>(dyv.ptr),
+                           M, 129, 129};
+            q4_verify_qkv_31b(qkv, static_cast<const float*>(dx.ptr), K, B, opts);
+            HIP_CHECK(hipDeviceSynchronize());
+            dy.download(got.data(), got.size() * 4);
+            dyk.download(gk.data(), gk.size() * 4);
+            dyv.download(gv.data(), gv.size() * 4);
+            std::snprintf(buf, sizeof(buf), "dual_f32 verify_qkv B=%d [1091/129x768]", B);
+            assert_pass(buf, compare_f64(got, rg), 5e-7);
+            assert_pass("  qkv K", compare_f64(gk, rk), 5e-7);
+            assert_pass("  qkv V", compare_f64(gv, rv), 5e-7);
+
+            q4_verify_gate_up_gelu_31b(dwg.ptr, dwu.ptr, static_cast<const float*>(dx.ptr),
+                                       static_cast<float*>(dy.ptr), M, K, B, opts);
+            HIP_CHECK(hipDeviceSynchronize());
+            dy.download(got.data(), got.size() * 4);
+            std::snprintf(buf, sizeof(buf), "dual_f32 verify_gu B=%d [1091x768]", B);
+            assert_pass(buf, compare_f64(got, rgu), 5e-7);
+        }
+
+        // Dual-FP32 sticky NaN detection at B=8
+        {
+            const int M = 1056, K = 512, B = 8;
+            auto hw = make_random_q4(M, K, 9701);
+            auto hx = make_random_x(B, K, 9702, 1.0f);
+            hx[size_t(5) * K + 19] = std::numeric_limits<float>::quiet_NaN();
+            DevBuf dw(hw.size()), dx(hx.size() * 4), dy(size_t(B) * M * 4), dstat(4);
+            dw.upload(hw.data(), hw.size());
+            dx.upload(hx.data(), hx.size() * 4);
+            uint32_t zero = 0u, st = 0u;
+            dstat.upload(&zero, 4);
+            q4_verify_gemm_31b(dw.ptr, static_cast<const float*>(dx.ptr), static_cast<float*>(dy.ptr),
+                               M, K, B, Verify31BOptions{WmmaPrecision31B::two_pass, static_cast<uint32_t*>(dstat.ptr)});
+            HIP_CHECK(hipDeviceSynchronize());
+            dstat.download(&st, 4);
+            const bool ok = (st & kStatusNonFinite) != 0u;
+            std::printf("  [ACC] %-44s status=0x%x %s\n", "dual_f32 B=8 sticky NaN status", st, ok ? "PASS" : "FAIL");
+            if (!ok) std::exit(1);
+        }
+    }
+
     std::printf("ALL FP64-ORACLE ACCURACY TESTS PASSED!\n\n");
 }
 
