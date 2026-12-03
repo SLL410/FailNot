@@ -22,7 +22,7 @@ set(G4_GGML_BUILD_DIR "" CACHE PATH "Built llama.cpp directory for optional upst
 include(CTest)
 find_package(Threads REQUIRED)
 
-add_library(g4_core src/gguf.cpp src/scheduler.cpp src/memory.cpp src/model_registry.cpp)
+add_library(g4_core src/gguf.cpp src/scheduler.cpp src/memory.cpp src/model_registry.cpp src/gpu_select.cpp)
 target_include_directories(g4_core PUBLIC include)
 target_compile_options(g4_core PRIVATE -Wall -Wextra -Wpedantic)
 if(G4_SANITIZE)
@@ -49,7 +49,7 @@ if(G4_ENABLE_GEMMA4_26B)
 endif()
 
 if(BUILD_TESTING)
-  foreach(test gguf scheduler memory model_registry)
+  foreach(test gguf scheduler memory model_registry gpu_select)
     add_executable(${test}_test tests/${test}_test.cpp)
     target_link_libraries(${test}_test PRIVATE g4_core)
     add_test(NAME ${test} COMMAND ${test}_test)

@@ -1,4 +1,5 @@
 #include "g4/chat.hpp"
+#include "g4/gpu_select.hpp"
 #include "g4/image.hpp"
 #include "g4/json.hpp"
 #include "g4/kernels.hpp"
@@ -60,6 +61,8 @@ int main(int argc, char** argv) {
     try {
         std::string path, mtp_model_path, mmproj_path, model_dir, mmproj_dir, text, system_text, tools_json_path, dump_prefix;
         bool list_models = false;
+        bool list_gpus = false;
+        g4::GpuSelectOptions gpu_opts{};
         g4::MtpOptions mtp_opts{};
         bool mtp_draft_tokens_set = false;
         bool mtp_tree_set = false;
@@ -112,6 +115,9 @@ int main(int argc, char** argv) {
                 return std::string(argv[i]);
             };
             if (a == "--model" || a == "-m") path = value();
+            else if (a == "--gpu") gpu_opts.cli_gpu = value();
+            else if (a == "--devices") gpu_opts.cli_devices = value();
+            else if (a == "--list-gpus") list_gpus = true;
             else if (a == "--mtp-model") mtp_model_path = value();
             else if (a == "--mtp-draft-tokens") {
                 const uint32_t k = number(value());
@@ -247,6 +253,7 @@ int main(int argc, char** argv) {
                 while (in >> v) tokens.push_back(number(v));
             } else if (a == "--help" || a == "-h") {
                 std::cout << "[--model PATH|NAME|auto] [--model-dir DIR] [--mmproj PATH|NAME|auto] [--mmproj-dir DIR] [--list-models]\n"
+                          << "[--gpu auto|N] [--devices 0,1,...] [--list-gpus]\n"
                           << "[--mtp-model PATH|NAME|auto] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--fast | --no-fast] [--no-keqv-kv]\n"
                           << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
                           << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..128] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
@@ -260,6 +267,11 @@ int main(int argc, char** argv) {
                 return 0;
             } else throw std::invalid_argument("unsupported feature or option: " + a);
         }
+        if (list_gpus) {
+            g4::format_gpu_list(std::cout, g4::discover_gpus());
+            std::cout << std::flush;
+            return 0;
+        }
         g4::ModelRegistryConfig registry_cfg;
         registry_cfg.model_dir = model_dir;
         registry_cfg.mmproj_dir = mmproj_dir;
@@ -268,6 +280,14 @@ int main(int argc, char** argv) {
         if (list_models) {
             g4::print_discovered_inventory(std::cout, registry);
             return 0;
+        }
+        // Apply sysfs-first GPU selection BEFORE any HIP/ROCm runtime call so unsupported
+        // APU iGPUs (e.g. gfx1035/gfx1036) are filtered out before HSA initialization.
+        const g4::GpuSelectionResult gpu_sel = g4::apply_pre_hip_gpu_selection(gpu_opts);
+        options.parallel.device_ids = gpu_sel.parallel_device_ids;
+        std::cerr << g4::format_startup_gpu_summary(gpu_sel) << std::endl;
+        if (gpu_sel.requires_multi_gpu()) {
+            throw std::invalid_argument(g4::format_multi_gpu_unsupported_error(gpu_sel));
         }
         if (options.prefill_backend == g4::PrefillBackend::ggml && !prefill_chunk_given) options.prefill_chunk = 512;
         path = registry.resolve_model(path).string();
@@ -312,6 +332,7 @@ int main(int argc, char** argv) {
         if (fast_mode && !prefill_passes_set) {
             set_env_if_unset("G4_ULTRA_FAST", "1");
         }
+        std::cerr << "[startup] opening GGUF " << path << "..." << std::endl;
         auto reader = std::make_unique<g4::GgufReader>(path);
         const uint32_t target_hidden_dim =
             static_cast<uint32_t>(reader->get_uint("gemma4.embedding_length").value_or(0u));
@@ -343,7 +364,15 @@ int main(int argc, char** argv) {
         const uint64_t mtp_reserve_bytes = mtp_plan
             ? (mtp_plan->weight_bytes + (mtp_plan->backbone_hidden_dim == 2816u ? (24ull << 20) : (8ull << 20)))
             : 0;
-        const auto device_free_bytes = [] {
+        const auto device_free_bytes = [&] {
+            if (options.parallel.device_ids.size() == 1u) {
+                const auto serr = hipSetDevice(options.parallel.device_ids[0]);
+                if (serr != hipSuccess) {
+                    throw std::runtime_error(
+                        "hipSetDevice(" + std::to_string(options.parallel.device_ids[0]) +
+                        ") failed: " + hipGetErrorString(serr));
+                }
+            }
             size_t free_bytes = 0, total_bytes = 0;
             const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
             if (err != hipSuccess) throw std::runtime_error(std::string("hipMemGetInfo failed: ") + hipGetErrorString(err));
@@ -452,6 +481,14 @@ int main(int argc, char** argv) {
                 if (options.vram_budget_bytes > 0) avail = std::min(avail, options.vram_budget_bytes);
                 g4::require_memory(combined, avail);
             }
+            if (options.parallel.device_ids.size() == 1u) {
+                const auto serr = hipSetDevice(options.parallel.device_ids[0]);
+                if (serr != hipSuccess) {
+                    throw std::runtime_error(
+                        "hipSetDevice(" + std::to_string(options.parallel.device_ids[0]) +
+                        ") failed: " + hipGetErrorString(serr));
+                }
+            }
             vision = std::make_unique<g4::VisionEncoder>(std::filesystem::path(mmproj_path), vision_options);
             if (options.vram_budget_bytes > 0) {
                 options.vram_budget_bytes = (options.vram_budget_bytes > vision_bytes)
@@ -524,6 +561,7 @@ int main(int argc, char** argv) {
         }
         g4::validate_request(options.context, tokens, (!options.dump_dir.empty() || !dump_prefix.empty()) ? 0 : output);
         // Include vision initialization and image encoding in the measured device memory use.
+        std::cerr << "[startup] sizing KV pool / loading model weights to GPU..." << std::endl;
         size_kv_pool(false);
         g4::gpu::set_linear_backend(backend);
         g4::Model model(*reader, options);

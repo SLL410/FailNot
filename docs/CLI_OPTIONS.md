@@ -20,6 +20,9 @@ failnot-server [--model <PATH|NAME|auto>] [options]
 | `--model`, `-m <PATH\|NAME\|auto>` | `auto` | Gemma 4 `.gguf` checkpoint path, filename/shorthand stem in `model/`, or `auto`. When omitted or `auto`, auto-selects if `<model-dir>` contains a unique `.gguf` file; otherwise exits with a list of discovered candidates. |
 | `--model-dir <DIR>` | `./model` (or `<exe>/model`) | Directory scanned for local `.gguf` models (overrides `G4_MODEL_DIR`; defaults to `./model` relative to CWD, then `<exe>/model`). |
 | `--list-models` | off | Print discovered `.gguf` models in `<model-dir>` and vision projectors in `<mmproj-dir>` (with sizes) and exit `0`. |
+| `--gpu <auto\|N>` | `auto` | Explicit-first GPU selector (takes precedence over `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` and auto-detection; mutually exclusive with `--devices`). When `auto` and neither visibility env var is set, scans Linux KFD sysfs before HIP/HSA init, filters out unsupported APU iGPUs (`gfx1035`/`gfx1036`/`gfx1103`/zero-VRAM), and selects the supported discrete GPU (`gfx1100`/`gfx1200`/`gfx1201`) with the largest VRAM (tie-break: lowest KFD index). When explicit `--gpu N` is passed with env unset, sets `ROCR_VISIBLE_DEVICES=N` & `HIP_VISIBLE_DEVICES=0` before HIP init; when env is already set, preserves env untouched and selects visible device `N`. |
+| `--devices <0,1,...>` | *(omitted)* | Explicit comma-separated GPU index list (mutually exclusive with `--gpu`). A single index selects that GPU; multiple indices log the full multi-GPU & heterogeneous (e.g., RDNA3+RDNA4) topology summary and fail closed with an actionable `--gpu <id>` hint until multi-GPU TP/PP execution is enabled. |
+| `--list-gpus` | off | Enumerate AMD GPUs purely via Linux KFD sysfs (`/sys/class/kfd/kfd/topology/nodes`, zero HIP/HSA initialization) showing KFD index, `gfx` arch, VRAM MiB, supported/iGPU status, multi-GPU/heterogeneous summary, and auto-selection default, then exit `0`. |
 | `--model-name <NAME>` | GGUF filename | Model ID returned by `/v1/models` and response objects. |
 | `--host <ADDR>` | `127.0.0.1` | Bind address for the HTTP/SSE server. |
 | `--port <PORT>` | `8080` | TCP listen port (`1..65535`). |
@@ -110,7 +113,7 @@ Request-level JSON parameters override these server defaults per call.
 
 ## 2. `g4_infer` Additional CLI Flags
 
-`g4_infer` shares the model, KV, offload, vision, sampling, and backend flags above (note: `g4_infer` defaults `--context` to `200000`, `--sessions` to `4`, `--prefill-backend` to `sequential`, `--decode-graph` to off, and `--fast-attention` to off unless passed explicitly; `--context != 200000` requires `--diagnostic <NAME>`).
+`g4_infer` shares the model, GPU selection (`--gpu`, `--devices`, `--list-gpus`), KV, offload, vision, sampling, and backend flags above (note: `g4_infer` defaults `--context` to `200000`, `--sessions` to `4`, `--prefill-backend` to `sequential`, `--decode-graph` to off, and `--fast-attention` to off unless passed explicitly; `--context != 200000` requires `--diagnostic <NAME>`).
 
 | Flag | Default | Description |
 |---|---|---|

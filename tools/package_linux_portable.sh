@@ -177,19 +177,175 @@ for raw_arch in "${TARGET_ARCHES[@]}"; do
 done
 
 # Write shared runtime environment resolver used by wrapper scripts (supports single-arch,
-# multi-arch, and heterogeneous mixed-GPU RDNA3+RDNA4 hosts without locking hipBLASLt to 1 arch).
+# multi-arch, APU iGPU + dGPU filtering, and heterogeneous mixed-GPU RDNA3+RDNA4 hosts).
 cat > "$STAGE_DIR/lib/resolve_rocm_env.sh" << 'EOF'
-# Sourced by launcher scripts to configure LD_LIBRARY_PATH and Tensile library paths
-# cleanly for single-arch (gfx1100 / gfx1200 / gfx1201), multi-arch, and mixed-GPU
-# (e.g., RDNA3 gfx1100 + RDNA4 gfx1201 on the same host) bundles.
+# Sourced by launcher scripts to configure LD_LIBRARY_PATH, safe sysfs-first GPU
+# selection, and Tensile library paths cleanly for single-arch (gfx1100 / gfx1200 /
+# gfx1201), multi-arch, and mixed-GPU (e.g., APU iGPU + dGPU or RDNA3 + RDNA4) hosts.
 export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export ROCBLAS_TENSILE_LIBPATH="${ROCBLAS_TENSILE_LIBPATH:-$ROOT/lib/rocblas/library}"
+
+# Pure-bash Linux KFD sysfs scan BEFORE any ROCm/HSA binary runs.
+# Skips unsupported APU iGPUs (e.g., gfx1035/gfx1036) automatically unless the caller
+# explicitly specified --gpu/--devices/--list-gpus or ROCR/HIP_VISIBLE_DEVICES.
+_g4_kfd_nodes_root="${G4_KFD_NODES_ROOT:-/sys/class/kfd/kfd/topology/nodes}"
+_g4_drm_root="${G4_DRM_ROOT:-}"
+if [[ -z "$_g4_drm_root" && "$_g4_kfd_nodes_root" == "/sys/class/kfd/kfd/topology/nodes" ]]; then
+  _g4_drm_root="/sys/class/drm"
+fi
+
+_g4_explicit_gpu=0
+if [[ -n "${ROCR_VISIBLE_DEVICES:-}" || -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+  _g4_explicit_gpu=1
+else
+  for _g4_arg in ${1+"$@"}; do
+    case "$_g4_arg" in
+      --gpu|--gpu=*|--devices|--devices=*|--list-gpus)
+        _g4_explicit_gpu=1
+        break
+        ;;
+    esac
+  done
+fi
+
+_g4_sysfs_ok=0
+_g4_gpu_idx=0
+_g4_supported_count=0
+_g4_unsupported_count=0
+_g4_best_gpu_idx=""
+_g4_best_gpu_vram=0
+_g4_supported_arches=()
+_g4_all_arches=()
+
+if [[ -d "$_g4_kfd_nodes_root" ]]; then
+  _g4_node_ids=()
+  for _g4_nd in "$_g4_kfd_nodes_root"/*; do
+    if [[ ! -d "$_g4_nd" ]]; then
+      continue
+    fi
+    _g4_base="${_g4_nd##*/}"
+    if [[ "$_g4_base" =~ ^[0-9]+$ ]]; then
+      _g4_node_ids+=("$_g4_base")
+    fi
+  done
+  _g4_n="${#_g4_node_ids[@]}"
+  for (( _g4_i = 1; _g4_i < _g4_n; _g4_i = _g4_i + 1 )); do
+    _g4_key="${_g4_node_ids[_g4_i]}"
+    _g4_j=$(( _g4_i - 1 ))
+    while (( _g4_j >= 0 && _g4_node_ids[_g4_j] > _g4_key )); do
+      _g4_node_ids[$(( _g4_j + 1 ))]="${_g4_node_ids[_g4_j]}"
+      _g4_j=$(( _g4_j - 1 ))
+    done
+    _g4_node_ids[$(( _g4_j + 1 ))]="$_g4_key"
+  done
+  _g4_sysfs_ok=1
+  for _g4_nid in ${_g4_node_ids[@]+"${_g4_node_ids[@]}"}; do
+    _g4_props="$_g4_kfd_nodes_root/$_g4_nid/properties"
+    if [[ ! -r "$_g4_props" ]]; then
+      continue
+    fi
+    _g4_simd=0
+    _g4_gfx=0
+    _g4_cpus=0
+    _g4_drm_minor=0
+    while read -r _g4_pk _g4_pv _g4_rest; do
+      case "$_g4_pk" in
+        simd_count) _g4_simd="${_g4_pv:-0}" ;;
+        gfx_target_version) _g4_gfx="${_g4_pv:-0}" ;;
+        cpu_cores_count) _g4_cpus="${_g4_pv:-0}" ;;
+        drm_render_minor) _g4_drm_minor="${_g4_pv:-0}" ;;
+      esac
+    done < "$_g4_props"
+    if (( _g4_simd <= 0 || _g4_gfx <= 0 )); then
+      continue
+    fi
+
+    _g4_vram=0
+    if [[ -d "$_g4_kfd_nodes_root/$_g4_nid/mem_banks" ]]; then
+      for _g4_mb in "$_g4_kfd_nodes_root/$_g4_nid"/mem_banks/*/properties; do
+        if [[ ! -r "$_g4_mb" ]]; then
+          continue
+        fi
+        _g4_ht=0
+        _g4_sz=0
+        while read -r _g4_mk _g4_mv _g4_mrest; do
+          case "$_g4_mk" in
+            heap_type) _g4_ht="${_g4_mv:-0}" ;;
+            size_in_bytes) _g4_sz="${_g4_mv:-0}" ;;
+          esac
+        done < "$_g4_mb"
+        if (( _g4_ht == 1 || _g4_ht == 2 )); then
+          _g4_vram=$(( _g4_vram + _g4_sz ))
+        fi
+      done
+    fi
+    if (( _g4_vram == 0 && _g4_drm_minor > 0 )) && [[ -n "$_g4_drm_root" ]]; then
+      _g4_drm_file="$_g4_drm_root/renderD$_g4_drm_minor/device/mem_info_vram_total"
+      if [[ -r "$_g4_drm_file" ]]; then
+        _g4_drm_val=""
+        read -r _g4_drm_val < "$_g4_drm_file" || true
+        if [[ "$_g4_drm_val" =~ ^[0-9]+$ ]]; then
+          _g4_vram="$_g4_drm_val"
+        fi
+      fi
+    fi
+
+    _g4_seen_all=0
+    for _g4_a in ${_g4_all_arches[@]+"${_g4_all_arches[@]}"}; do
+      if [[ "$_g4_a" == "$_g4_gfx" ]]; then
+        _g4_seen_all=1
+        break
+      fi
+    done
+    if (( _g4_seen_all == 0 )); then
+      _g4_all_arches+=("$_g4_gfx")
+    fi
+
+    _g4_is_supported=0
+    case "$_g4_gfx" in
+      110000|120000|120001)
+        if (( _g4_cpus == 0 && _g4_vram > 0 )); then
+          _g4_is_supported=1
+        fi
+        ;;
+    esac
+
+    if (( _g4_is_supported == 1 )); then
+      _g4_supported_count=$(( _g4_supported_count + 1 ))
+      if [[ -z "$_g4_best_gpu_idx" ]] || (( _g4_vram > _g4_best_gpu_vram )); then
+        _g4_best_gpu_idx="$_g4_gpu_idx"
+        _g4_best_gpu_vram="$_g4_vram"
+      fi
+      _g4_seen_sup=0
+      for _g4_a in ${_g4_supported_arches[@]+"${_g4_supported_arches[@]}"}; do
+        if [[ "$_g4_a" == "$_g4_gfx" ]]; then
+          _g4_seen_sup=1
+          break
+        fi
+      done
+      if (( _g4_seen_sup == 0 )); then
+        _g4_supported_arches+=("$_g4_gfx")
+      fi
+    else
+      _g4_unsupported_count=$(( _g4_unsupported_count + 1 ))
+    fi
+
+    _g4_gpu_idx=$(( _g4_gpu_idx + 1 ))
+  done
+fi
+
+if (( _g4_explicit_gpu == 0 && _g4_supported_count > 0 && _g4_unsupported_count > 0 )) && [[ -n "$_g4_best_gpu_idx" ]]; then
+  export ROCR_VISIBLE_DEVICES="$_g4_best_gpu_idx"
+fi
+
 if [[ -z "${HIPBLASLT_TENSILE_LIBPATH:-}" ]]; then
   _lt_root="$ROOT/lib/hipblaslt/library"
   _arch_dirs=()
   if [[ -d "$_lt_root" ]]; then
     for _d in "$_lt_root"/gfx*; do
-      [[ -d "$_d" ]] && _arch_dirs+=("$_d")
+      if [[ -d "$_d" ]]; then
+        _arch_dirs+=("$_d")
+      fi
     done
   fi
   if [[ "${#_arch_dirs[@]}" -gt 1 ]]; then
@@ -197,30 +353,57 @@ if [[ -z "${HIPBLASLT_TENSILE_LIBPATH:-}" ]]; then
     # GPU's Tensile library independently instead of locking to a single arch subdir.
     export HIPBLASLT_TENSILE_LIBPATH="$_lt_root"
   elif [[ "${#_arch_dirs[@]}" -eq 1 ]]; then
-    _distinct_arches=()
-    if [[ -x "$ROOT/g4_device_probe" ]]; then
-      _probe_out="$("$ROOT/g4_device_probe" 2>/dev/null || true)"
+    _distinct_count=0
+    if (( _g4_sysfs_ok == 1 && _g4_gpu_idx > 0 )); then
+      # Prefer KFD sysfs distinct-arch detection to avoid invoking g4_device_probe / HSA init.
+      if (( _g4_supported_count > 0 )); then
+        _distinct_count="${#_g4_supported_arches[@]}"
+      else
+        _distinct_count="${#_g4_all_arches[@]}"
+      fi
+    elif [[ -x "$ROOT/g4_device_probe" ]]; then
+      _distinct_arches=()
+      if command -v timeout >/dev/null 2>&1; then
+        _probe_out="$(timeout 3 "$ROOT/g4_device_probe" 2>/dev/null || true)"
+      else
+        _probe_out="$("$ROOT/g4_device_probe" 2>/dev/null || true)"
+      fi
       while [[ "$_probe_out" =~ \"gfx_target\":\"([^\":]+) ]]; do
         _arch="${BASH_REMATCH[1]}"
         _probe_out="${_probe_out#*"${BASH_REMATCH[0]}"}"
         _seen=0
-        for _a in "${_distinct_arches[@]}"; do
-          [[ "$_a" == "$_arch" ]] && _seen=1 && break
+        for _a in ${_distinct_arches[@]+"${_distinct_arches[@]}"}; do
+          if [[ "$_a" == "$_arch" ]]; then
+            _seen=1
+            break
+          fi
         done
-        [[ "$_seen" -eq 0 ]] && _distinct_arches+=("$_arch")
+        if (( _seen == 0 )); then
+          _distinct_arches+=("$_arch")
+        fi
       done
+      _distinct_count="${#_distinct_arches[@]}"
+      unset _distinct_arches _probe_out _arch _seen _a
     fi
-    if [[ "${#_distinct_arches[@]}" -gt 1 ]]; then
+    if (( _distinct_count > 1 )); then
       export HIPBLASLT_TENSILE_LIBPATH="$_lt_root"
     else
       export HIPBLASLT_TENSILE_LIBPATH="${_arch_dirs[0]}"
     fi
-    unset _distinct_arches _probe_out _arch _seen _a
+    unset _distinct_count
   else
     export HIPBLASLT_TENSILE_LIBPATH="$_lt_root"
   fi
   unset _lt_root _arch_dirs _d
 fi
+
+unset _g4_kfd_nodes_root _g4_drm_root _g4_explicit_gpu _g4_arg _g4_sysfs_ok \
+      _g4_gpu_idx _g4_supported_count _g4_unsupported_count _g4_best_gpu_idx \
+      _g4_best_gpu_vram _g4_supported_arches _g4_all_arches _g4_node_ids \
+      _g4_nd _g4_base _g4_n _g4_i _g4_key _g4_j _g4_nid _g4_props \
+      _g4_simd _g4_gfx _g4_cpus _g4_drm_minor _g4_pk _g4_pv _g4_rest \
+      _g4_vram _g4_mb _g4_ht _g4_sz _g4_mk _g4_mv _g4_mrest \
+      _g4_drm_file _g4_drm_val _g4_seen_all _g4_a _g4_is_supported _g4_seen_sup
 EOF
 chmod 644 "$STAGE_DIR/lib/resolve_rocm_env.sh"
 
@@ -235,11 +418,16 @@ cat > "$STAGE_DIR/run_gemma4.sh" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-source "$ROOT/lib/resolve_rocm_env.sh"
+source "$ROOT/lib/resolve_rocm_env.sh" ${1+"$@"}
 
 if [[ $# -ge 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
   cat << 'USAGE'
 Usage: ./run_gemma4.sh [model_path_or_name] [extra g4_infer args...]
+
+GPU selection (automatic sysfs-first skips unsupported APU iGPUs):
+  --gpu <auto|N>               Select AMD GPU by KFD index N or auto (largest-VRAM supported dGPU)
+  --devices <0,1,...>          Explicit GPU index list (multi-GPU prints topology and fails closed)
+  --list-gpus                  List AMD GPUs via Linux KFD sysfs (no HIP/HSA init) and exit
 
 Model & projector discovery:
   Place .gguf checkpoints in ./model and optional vision projectors in ./mmproj.
@@ -286,7 +474,7 @@ cat > "$STAGE_DIR/bench_gemma4.sh" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-source "$ROOT/lib/resolve_rocm_env.sh"
+source "$ROOT/lib/resolve_rocm_env.sh" ${1+"$@"}
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: ./bench_gemma4.sh <path/to/model.gguf> [extra g4_engine_bench args...]"
@@ -309,11 +497,16 @@ cat > "$STAGE_DIR/serve_gemma4.sh" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-source "$ROOT/lib/resolve_rocm_env.sh"
+source "$ROOT/lib/resolve_rocm_env.sh" ${1+"$@"}
 
 if [[ $# -ge 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
   cat << 'USAGE'
 Usage: ./serve_gemma4.sh [model_path_or_name] [extra failnot-server args...]
+
+GPU selection (automatic sysfs-first skips unsupported APU iGPUs):
+  --gpu <auto|N>               Select AMD GPU by KFD index N or auto (largest-VRAM supported dGPU)
+  --devices <0,1,...>          Explicit GPU index list (multi-GPU prints topology and fails closed)
+  --list-gpus                  List AMD GPUs via Linux KFD sysfs (no HIP/HSA init) and exit
 
 Model & projector discovery:
   Place .gguf checkpoints in ./model and optional vision projectors in ./mmproj.

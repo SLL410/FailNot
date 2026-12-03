@@ -1,4 +1,5 @@
 #include "g4/chat.hpp"
+#include "g4/gpu_select.hpp"
 #include "g4/image.hpp"
 #include "g4/json.hpp"
 #include "g4/kernels.hpp"
@@ -1904,6 +1905,9 @@ void print_help() {
         << "  --model, -m ARG              Model path, name/stem in model/, or 'auto' (omitted = auto-select unique .gguf)\n"
         << "  --model-dir DIR              Directory for local models (default: ./model or <exe>/model; env: G4_MODEL_DIR)\n"
         << "  --list-models                List discovered models in model/ and projectors in mmproj/ and exit\n"
+        << "  --gpu auto|N                 Select AMD GPU by KFD index N or 'auto' (default: auto, skips unsupported iGPUs)\n"
+        << "  --devices 0,1,...            Select explicit GPU index list (multi-GPU fails closed with topology summary)\n"
+        << "  --list-gpus                  List AMD GPUs via Linux KFD sysfs (no HIP/HSA init) and exit\n"
         << "  --host ADDR                  Bind address (default: 127.0.0.1)\n"
         << "  --port PORT                  Listen port (default: 8080)\n"
         << "  --model-name NAME            Model ID reported by /v1/models (default: filename)\n"
@@ -1990,6 +1994,8 @@ int main(int argc, char** argv) {
         cfg.model_opts.sampling.seed = 42;
 
         bool list_models = false;
+        bool list_gpus = false;
+        g4::GpuSelectOptions gpu_opts{};
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             auto value = [&]() {
@@ -1997,6 +2003,9 @@ int main(int argc, char** argv) {
                 return std::string(argv[i]);
             };
             if (a == "--help" || a == "-h") { print_help(); return 0; }
+            else if (a == "--gpu") gpu_opts.cli_gpu = value();
+            else if (a == "--devices") gpu_opts.cli_devices = value();
+            else if (a == "--list-gpus") list_gpus = true;
             else if (a == "--model" || a == "-m") cfg.model_path = value();
             else if (a == "--mtp-model") cfg.mtp_model_path = value();
             else if (a == "--mtp-draft-tokens") {
@@ -2134,6 +2143,12 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (list_gpus) {
+            g4::format_gpu_list(std::cout, g4::discover_gpus());
+            std::cout << std::flush;
+            return 0;
+        }
+
         g4::ModelRegistryConfig registry_cfg;
         registry_cfg.model_dir = cfg.model_dir;
         registry_cfg.mmproj_dir = cfg.mmproj_dir;
@@ -2145,12 +2160,22 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        // Apply sysfs-first GPU selection BEFORE any HIP/ROCm runtime call so unsupported
+        // APU iGPUs (e.g. gfx1035/gfx1036) are filtered out before HSA initialization.
+        const g4::GpuSelectionResult gpu_sel = g4::apply_pre_hip_gpu_selection(gpu_opts);
+        cfg.model_opts.parallel.device_ids = gpu_sel.parallel_device_ids;
+        std::cerr << g4::format_startup_gpu_summary(gpu_sel) << std::endl;
+        if (gpu_sel.requires_multi_gpu()) {
+            throw std::invalid_argument(g4::format_multi_gpu_unsupported_error(gpu_sel));
+        }
+
         cfg.model_path = cfg.registry->resolve_model(cfg.model_path).string();
         if (auto resolved_mmproj = cfg.registry->resolve_mmproj(cfg.mmproj_path)) {
             cfg.mmproj_path = resolved_mmproj->string();
         }
         if (cfg.model_name.empty()) cfg.model_name = basename_of(cfg.model_path);
 
+        std::cerr << "[startup] opening GGUF " << cfg.model_path << "..." << std::endl;
         auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);
         const uint32_t target_hidden_dim =
             static_cast<uint32_t>(reader->get_uint("gemma4.embedding_length").value_or(0u));
@@ -2185,11 +2210,21 @@ int main(int argc, char** argv) {
             mtp_reserve_bytes = mtp_plan.weight_bytes + verify_ws_reserve;
         }
 
+        if (cfg.model_opts.parallel.device_ids.size() == 1u) {
+            const hipError_t err = hipSetDevice(cfg.model_opts.parallel.device_ids[0]);
+            if (err != hipSuccess) {
+                throw std::runtime_error(
+                    "hipSetDevice(" + std::to_string(cfg.model_opts.parallel.device_ids[0]) +
+                    ") failed: " + hipGetErrorString(err));
+            }
+        }
+
         // Opt-in vision encoder: validate projector width BEFORE GPU upload, and load BEFORE
         // auto paged-KV sizing so hipMemGetInfo reflects exact remaining VRAM after vision
         // weights + static scratch arena (and unmap mmproj immediately).
         std::unique_ptr<g4::VisionEncoder> vision;
         if (!cfg.mmproj_path.empty()) {
+            std::cerr << "[startup] loading vision projector " << cfg.mmproj_path << "..." << std::endl;
             cfg.model_opts.vision_max_tokens = cfg.vision_max_tokens;
             g4::VisionOptions vopts;
             vopts.max_soft_tokens = cfg.vision_max_tokens;
@@ -2237,6 +2272,7 @@ int main(int argc, char** argv) {
             }
         }
 
+        std::cerr << "[startup] sizing KV pool / loading model weights to GPU..." << std::endl;
         if (cfg.kv_pool_auto) {
             size_t free_bytes = 0, total_bytes = 0;
             const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
@@ -2316,7 +2352,7 @@ int main(int argc, char** argv) {
         } else {
             std::cerr << " offload=0/128(gpu-resident)";
         }
-        std::cerr << "\n";
+        std::cerr << std::endl;
 
 #ifdef _WIN32
         WSADATA wsa{};
