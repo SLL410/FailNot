@@ -532,9 +532,9 @@ std::string format_mtp_candidate_list(
 
 std::filesystem::path detect_executable_dir(const char* argv0) {
 #ifdef _WIN32
-    std::string buf(MAX_PATH, '\0');
+    std::wstring buf(MAX_PATH, L'\0');
     while (true) {
-        const DWORD len = GetModuleFileNameA(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
         if (len == 0) break;
         if (len < buf.size()) {
             buf.resize(len);
@@ -648,8 +648,12 @@ std::filesystem::path ModelRegistry::resolve_required_in_dir(
 
     // (b) Direct lookup inside <dir>: <dir>/<arg> and <dir>/<arg>.gguf.
     // Only apply to bare names (no path separators) and reject hidden ".gguf" / "." / "..".
+    // On case-insensitive filesystems (Windows), match through discovered GGUF entries first so
+    // canonical on-disk casing is preserved and case-insensitive ambiguity checks still apply.
+    const auto entries = discover_gguf_entries(dir);
     if (!dir.empty() && !has_path_separator(arg) &&
         arg != "." && arg != ".." && lower_arg != ".gguf") {
+#ifndef _WIN32
         const std::filesystem::path direct = (dir / std::filesystem::path(arg)).lexically_normal();
         if (is_regular_file_noexcept(direct)) {
             return direct;
@@ -661,10 +665,16 @@ std::filesystem::path ModelRegistry::resolve_required_in_dir(
                 return with_ext;
             }
         }
+#else
+        for (const auto& entry : entries) {
+            if (entry.name == arg || (!ends_with_ci(arg, ".gguf") && entry.stem == arg)) {
+                return entry.path;
+            }
+        }
+#endif
     }
 
     // (c) Case-insensitive basename / stem match in <dir>.
-    const auto entries = discover_gguf_entries(dir);
     const std::string query_stem =
         ends_with_ci(lower_arg, ".gguf") ? lower_arg.substr(0, lower_arg.size() - 5) : lower_arg;
 
@@ -783,8 +793,10 @@ std::optional<std::filesystem::path> ModelRegistry::resolve_mtp(
     }
 
     // (b) Direct lookup inside model_dir_: <model-dir>/<arg> and <model-dir>/<arg>.gguf.
+    const auto entries = discover_gguf_entries(model_dir_);
     if (!model_dir_.empty() && !has_path_separator(arg) &&
         arg != "." && arg != ".." && lower_arg != ".gguf") {
+#ifndef _WIN32
         const std::filesystem::path direct = (model_dir_ / std::filesystem::path(arg)).lexically_normal();
         if (is_regular_file_noexcept(direct)) {
             return direct;
@@ -796,10 +808,16 @@ std::optional<std::filesystem::path> ModelRegistry::resolve_mtp(
                 return with_ext;
             }
         }
+#else
+        for (const auto& entry : entries) {
+            if (entry.name == arg || (!ends_with_ci(arg, ".gguf") && entry.stem == arg)) {
+                return entry.path;
+            }
+        }
+#endif
     }
 
     // (c) Case-insensitive basename / stem match & MTP-filtered shorthand match in model_dir_.
-    const auto entries = discover_gguf_entries(model_dir_);
     const std::string query_stem =
         ends_with_ci(lower_arg, ".gguf") ? lower_arg.substr(0, lower_arg.size() - 5) : lower_arg;
 

@@ -11,7 +11,10 @@
 #include <string_view>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <atomic>
+#include <process.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -26,7 +29,9 @@ struct TempDir {
 
     TempDir() {
 #ifdef _WIN32
-        path = std::filesystem::temp_directory_path() / "g4-model-registry-test";
+        static std::atomic<uint64_t> seq{0};
+        path = std::filesystem::temp_directory_path() /
+               ("g4-model-registry-test-" + std::to_string(_getpid()) + "-" + std::to_string(seq.fetch_add(1)));
         std::filesystem::create_directories(path);
 #else
         std::string tmpl = (std::filesystem::temp_directory_path() / "g4-model-registry-test-XXXXXX").string();
@@ -136,8 +141,10 @@ void test_directory_precedence() {
 
     // 3. Environment variables override CWD and exe_dir defaults.
     {
-        ScopedEnv env_m("G4_MODEL_DIR", env_models.c_str());
-        ScopedEnv env_v("G4_MMPROJ_DIR", env_mmprojs.c_str());
+        const std::string env_models_s = env_models.string();
+        const std::string env_mmprojs_s = env_mmprojs.string();
+        ScopedEnv env_m("G4_MODEL_DIR", env_models_s.c_str());
+        ScopedEnv env_v("G4_MMPROJ_DIR", env_mmprojs_s.c_str());
         g4::ModelRegistryConfig cfg;
         cfg.cwd = cwd;
         cfg.exe_dir = exe;

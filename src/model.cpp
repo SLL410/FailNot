@@ -33,6 +33,9 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <iostream>
 #include <limits>
 #include <map>
@@ -197,12 +200,22 @@ void compute_offload_placement(uint32_t k_off_avg,
         ++k_off_layer[all[i].l];
     }
 }
+bool query_coherent_mailbox_supported() noexcept {
+    int dev=0;
+    if(hipGetDevice(&dev)!=hipSuccess)return false;
+    int supported=0;
+    if(hipDeviceGetAttribute(&supported,hipDeviceAttributeHostNativeAtomicSupported,dev)!=hipSuccess || !supported)
+        return false;
+    return true;
+}
 struct CoherentMailboxBuf {
     gpu::OffloadMailboxLayer* host=nullptr;
     gpu::OffloadMailboxLayer* dev=nullptr;
     CoherentMailboxBuf()=default;
     explicit CoherentMailboxBuf(size_t count){
         if(!count)return;
+        if(!query_coherent_mailbox_supported())
+            throw std::runtime_error("device does not support host-native coherent atomics");
         const size_t bytes=count*sizeof(gpu::OffloadMailboxLayer);
         const auto err=hipHostMalloc(reinterpret_cast<void**>(&host),bytes,
                                      hipHostMallocCoherent|hipHostMallocMapped);
@@ -235,7 +248,11 @@ struct PinnedHostBuf {
         }else{
             (void)hipGetLastError();
             const size_t aligned_n=(n+63u)&~size_t(63u);
+#ifdef _WIN32
+            p=_aligned_malloc(aligned_n,64);
+#else
             p=std::aligned_alloc(64,aligned_n);
+#endif
             if(!p)throw std::bad_alloc();
             hip_pinned=false;
         }
@@ -253,7 +270,11 @@ struct PinnedHostBuf {
     void reset() noexcept{
         if(!p)return;
         if(hip_pinned)(void)hipHostFree(p);
+#ifdef _WIN32
+        else _aligned_free(p);
+#else
         else std::free(p);
+#endif
         p=nullptr;bytes=0;hip_pinned=false;
     }
 };
@@ -2783,7 +2804,7 @@ struct Gemma4_26B_Impl {
         if(offload.d_expert_hits){
             std::vector<uint32_t> gpu_hits(30u*128u,0u);
             check(hipMemcpy(gpu_hits.data(),offload.d_expert_hits,gpu_hits.size()*sizeof(uint32_t),hipMemcpyDeviceToHost));
-            check(hipMemset(offload.d_expert_hits,0,gpu_hits.size()*sizeof(uint32_t)));
+            check(hipMemsetAsync(offload.d_expert_hits,0,gpu_hits.size()*sizeof(uint32_t),execution_stream));
             for(int l=0;l<30;++l){
                 for(int e=0;e<128;++e){
                     offload.expert_hits[l][e]+=gpu_hits[size_t(l)*128u+size_t(e)];
@@ -5374,8 +5395,8 @@ struct Gemma4_26B_Impl {
         if(failed_sessions[session]){
             check(hipStreamSynchronize(execution_stream));
             offload.wait_mailbox_quiescent();
-            if(decode_counters.p)check(hipMemset(decode_counters.p,0,256));
-            if(offload.d_timeout_flag)check(hipMemset(offload.d_timeout_flag,0,sizeof(uint32_t)));
+            if(decode_counters.p)check(hipMemsetAsync(decode_counters.p,0,256,execution_stream));
+            if(offload.d_timeout_flag)check(hipMemsetAsync(offload.d_timeout_flag,0,sizeof(uint32_t),execution_stream));
         }
         release_global_pages(session);
         session_recent_tokens[session].clear();
@@ -5541,7 +5562,7 @@ struct Gemma4_26B_Impl {
         vw.attn_ws_bytes=attn_b;
         vw.lm_ws_bytes=lm_b;
         vw.total_slab_bytes=total;
-        check(hipMemset(vw.router_sync,0,2u*sizeof(uint32_t)));
+        check(hipMemsetAsync(vw.router_sync,0,2u*sizeof(uint32_t),execution_stream));
         if(!dense_stream){
             check(hipStreamCreateWithFlags(&dense_stream,hipStreamNonBlocking));
             check(hipEventCreateWithFlags(&dense_ready,hipEventDisableTiming));

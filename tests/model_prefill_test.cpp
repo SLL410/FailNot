@@ -11,7 +11,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace {
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -129,7 +133,11 @@ std::vector<float> tensor(const std::filesystem::path& p){
     file.read(reinterpret_cast<char*>(result.data()),bytes);require(bool(file),"dump read");return result;
 }
 bool causal_and_failure(const g4::GgufReader& r,g4::KvFormat format){
+#ifdef _WIN32
+    const auto root=std::filesystem::temp_directory_path()/("g4-native-prefill-"+std::to_string(_getpid()));
+#else
     const auto root=std::filesystem::temp_directory_path()/("g4-native-prefill-"+std::to_string(getpid()));
+#endif
     require(std::filesystem::create_directory(root),"dump fixture exists");
     struct Cleanup {std::filesystem::path p;~Cleanup(){std::error_code ec;std::filesystem::remove_all(p,ec);}} cleanup{root};
     g4::ModelOptions o;o.sessions=1;o.context=4;o.diagnostic_name="prefill-causal-dump";

@@ -4,7 +4,18 @@ project(gemma4_native VERSION 1.0.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(WIN32)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+if(MSVC)
+  set(G4_CXX_WARN_FLAGS /W3)
+  set(G4_HIP_WARN_FLAGS)
+else()
+  set(G4_CXX_WARN_FLAGS -Wall -Wextra -Wpedantic)
+  set(G4_HIP_WARN_FLAGS -Wall -Wextra)
+endif()
 option(G4_ENABLE_HIP "Build the native ROCm backend" ON)
+option(G4_ENABLE_GFX1100_LOCAL_PV "Assemble embedded gfx1100 local PV/QK HSACOs when targeting gfx1100" ON)
 option(G4_ENABLE_GEMMA4_26B "Build Gemma 4 26B-A4B MoE engine" ON)
 option(G4_ENABLE_GEMMA4_31B "Build Gemma 4 31B Dense + MTP engine" ON)
 option(G4_SANITIZE "Enable CPU address and undefined behavior sanitizers" OFF)
@@ -24,7 +35,7 @@ find_package(Threads REQUIRED)
 
 add_library(g4_core src/gguf.cpp src/scheduler.cpp src/memory.cpp src/model_registry.cpp src/gpu_select.cpp)
 target_include_directories(g4_core PUBLIC include)
-target_compile_options(g4_core PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(g4_core PRIVATE ${G4_CXX_WARN_FLAGS})
 if(G4_SANITIZE)
   target_compile_options(g4_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(g4_core PUBLIC -fsanitize=address,undefined)
@@ -33,19 +44,19 @@ add_executable(g4_inspect src/inspect_main.cpp)
 target_link_libraries(g4_inspect PRIVATE g4_core)
 add_library(g4_tokenizer src/tokenizer.cpp)
 target_link_libraries(g4_tokenizer PUBLIC g4_core)
-target_compile_options(g4_tokenizer PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(g4_tokenizer PRIVATE ${G4_CXX_WARN_FLAGS})
 add_library(g4_image src/image.cpp)
 target_include_directories(g4_image PUBLIC include PRIVATE third_party/stb)
 target_link_libraries(g4_image PRIVATE Threads::Threads)
-target_compile_options(g4_image PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(g4_image PRIVATE ${G4_CXX_WARN_FLAGS})
 add_library(g4_chat src/json.cpp src/chat.cpp)
 target_link_libraries(g4_chat PUBLIC g4_tokenizer g4_image)
-target_compile_options(g4_chat PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(g4_chat PRIVATE ${G4_CXX_WARN_FLAGS})
 if(G4_ENABLE_GEMMA4_26B)
   add_library(g4_cpu_moe src/cpu_moe_q4.cpp)
   target_include_directories(g4_cpu_moe PUBLIC include)
   target_link_libraries(g4_cpu_moe PRIVATE Threads::Threads)
-  target_compile_options(g4_cpu_moe PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(g4_cpu_moe PRIVATE ${G4_CXX_WARN_FLAGS})
 endif()
 
 if(BUILD_TESTING)
@@ -79,13 +90,42 @@ if(G4_ENABLE_HIP)
   set(CMAKE_HIP_STANDARD_REQUIRED ON)
   find_package(hip CONFIG REQUIRED)
   find_package(rocblas CONFIG REQUIRED)
-  find_library(G4_HIPBLASLT hipblaslt REQUIRED HINTS
-    "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib"
-    "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib64"
-    "$ENV{ROCM_PATH}/lib"
-    "$ENV{ROCM_HOME}/lib"
-    "$ENV{HIP_PATH}/lib"
-    "/opt/rocm/lib")
+  if(WIN32)
+    set(_g4_win_rocm_root "${CMAKE_HIP_COMPILER_ROCM_ROOT}")
+    if(NOT _g4_win_rocm_root AND DEFINED ENV{HIP_PATH})
+      file(TO_CMAKE_PATH "$ENV{HIP_PATH}" _g4_win_rocm_root)
+    elseif(NOT _g4_win_rocm_root AND DEFINED ENV{ROCM_PATH})
+      file(TO_CMAKE_PATH "$ENV{ROCM_PATH}" _g4_win_rocm_root)
+    endif()
+    if(_g4_win_rocm_root AND NOT CMAKE_HIP_FLAGS MATCHES "--rocm-device-lib-path")
+      foreach(_g4_bitcode_candidate
+          "${_g4_win_rocm_root}/lib/llvm/amdgcn/bitcode"
+          "${_g4_win_rocm_root}/amdgcn/bitcode"
+          "${_g4_win_rocm_root}/llvm/amdgcn/bitcode")
+        if(EXISTS "${_g4_bitcode_candidate}/ocml.bc")
+          string(APPEND CMAKE_HIP_FLAGS " --rocm-device-lib-path=\"${_g4_bitcode_candidate}\"")
+          break()
+        endif()
+      endforeach()
+    endif()
+    target_compile_definitions(g4_core PRIVATE G4_HAS_HIP=1)
+    target_link_libraries(g4_core PRIVATE hip::host)
+  endif()
+  if(WIN32 AND NOT G4_HIPBLASLT)
+    find_package(hipblaslt CONFIG QUIET)
+    if(TARGET roc::hipblaslt)
+      set(G4_HIPBLASLT roc::hipblaslt)
+    endif()
+  endif()
+  if(NOT G4_HIPBLASLT)
+    find_library(G4_HIPBLASLT NAMES hipblaslt libhipblaslt REQUIRED HINTS
+      "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib"
+      "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib64"
+      "$ENV{ROCM_PATH}/lib"
+      "$ENV{ROCM_HOME}/lib"
+      "$ENV{HIP_PATH}/lib"
+      "/opt/rocm/lib")
+  endif()
   if(NOT WIN32 AND CMAKE_HIP_COMPILER_ROCM_ROOT)
     list(APPEND CMAKE_BUILD_RPATH "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib")
   endif()
@@ -94,17 +134,17 @@ if(G4_ENABLE_HIP)
   add_library(g4_prefill_gpu src/prefill_kernels.hip)
   target_include_directories(g4_prefill_gpu PUBLIC include)
   target_link_libraries(g4_prefill_gpu PUBLIC hip::host)
-  target_compile_options(g4_prefill_gpu PRIVATE -Wall -Wextra)
+  target_compile_options(g4_prefill_gpu PRIVATE ${G4_HIP_WARN_FLAGS})
 
   if(G4_ENABLE_GEMMA4_26B)
     add_library(g4_gpu src/kernels.hip src/fast_linear.hip)
     target_include_directories(g4_gpu PUBLIC include)
     target_link_libraries(g4_gpu PUBLIC hip::host)
-    target_compile_options(g4_gpu PRIVATE -Wall -Wextra)
+    target_compile_options(g4_gpu PRIVATE ${G4_HIP_WARN_FLAGS})
     add_library(g4_batch_gpu src/batch_kernels.hip)
     target_include_directories(g4_batch_gpu PUBLIC include)
     target_link_libraries(g4_batch_gpu PUBLIC g4_gpu)
-    target_compile_options(g4_batch_gpu PRIVATE -Wall -Wextra)
+    target_compile_options(g4_batch_gpu PRIVATE ${G4_HIP_WARN_FLAGS})
     target_link_libraries(g4_prefill_gpu PUBLIC g4_batch_gpu)
     add_library(g4_blas src/blas.cpp src/dequant.hip src/blas_attention.cpp src/blas_attention.hip src/blas_local_attention.hip)
     # Only assemble and embed the gfx1100-specific local PV/QK HSACOs when gfx1100 is among
@@ -116,14 +156,18 @@ if(G4_ENABLE_HIP)
         set(G4_TARGETS_GFX1100 ON)
       endif()
     endforeach()
-    if(G4_TARGETS_GFX1100)
+    if(G4_TARGETS_GFX1100 AND G4_ENABLE_GFX1100_LOCAL_PV)
       get_filename_component(G4_LLVM_BIN "${CMAKE_HIP_COMPILER}" DIRECTORY)
-      find_program(G4_AMDGPU_LINKER ld.lld HINTS
+      find_program(G4_AMDGPU_LINKER NAMES ld.lld ld.lld.exe HINTS
         "${G4_LLVM_BIN}"
         "${CMAKE_HIP_COMPILER_ROCM_ROOT}/llvm/bin"
         "${CMAKE_HIP_COMPILER_ROCM_ROOT}/lib/llvm/bin"
+        "$ENV{HIP_PATH}/bin"
+        "$ENV{HIP_PATH}/llvm/bin"
+        "$ENV{HIP_PATH}/lib/llvm/bin"
         "$ENV{ROCM_PATH}/llvm/bin"
         "$ENV{ROCM_PATH}/lib/llvm/bin"
+        "$ENV{ROCM_PATH}/bin"
         "/opt/rocm/llvm/bin"
         "/opt/rocm/lib/llvm/bin"
         REQUIRED)
@@ -157,7 +201,7 @@ if(G4_ENABLE_HIP)
     endif()
     target_include_directories(g4_blas PUBLIC include)
     target_link_libraries(g4_blas PUBLIC hip::host roc::rocblas ${G4_HIPBLASLT})
-    target_compile_options(g4_blas PRIVATE -Wall -Wextra)
+    target_compile_options(g4_blas PRIVATE ${G4_HIP_WARN_FLAGS})
     add_executable(g4_blas_bench tools/blas_bench.cpp)
     target_link_libraries(g4_blas_bench PRIVATE g4_blas g4_gpu)
     add_executable(g4_kernel_bench tools/kernel_bench.hip)
@@ -233,8 +277,8 @@ if(G4_ENABLE_HIP)
   add_library(g4_vision src/vision.cpp src/vision_kernels.hip)
   target_include_directories(g4_vision PUBLIC include)
   target_link_libraries(g4_vision PUBLIC g4_core hip::host roc::rocblas ${G4_HIPBLASLT})
-  target_compile_options(g4_vision PRIVATE -Wall -Wextra)
-  target_compile_options(g4_model PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(g4_vision PRIVATE ${G4_HIP_WARN_FLAGS})
+  target_compile_options(g4_model PRIVATE ${G4_CXX_WARN_FLAGS})
   add_executable(g4_infer src/infer_main.cpp)
   add_executable(g4_sprint_probe tools/sprint_probe.cpp)
   target_link_libraries(g4_sprint_probe PRIVATE g4_model)

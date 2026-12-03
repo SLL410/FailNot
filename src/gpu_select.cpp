@@ -1,5 +1,9 @@
 #include "g4/gpu_select.hpp"
 
+#if defined(_WIN32) && defined(G4_HAS_HIP)
+#include <hip/hip_runtime_api.h>
+#endif
+
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
@@ -233,6 +237,50 @@ GpuTopology discover_gpus(const std::string& kfd_nodes_root, const std::string& 
     const std::filesystem::path root_path(kfd_nodes_root);
     if (kfd_nodes_root.empty() || !std::filesystem::exists(root_path, ec) ||
         !std::filesystem::is_directory(root_path, ec)) {
+#if defined(_WIN32) && defined(G4_HAS_HIP)
+        if (kfd_nodes_root == kDefaultKfdNodesRoot) {
+            int count = 0;
+            if (hipGetDeviceCount(&count) == hipSuccess && count > 0) {
+                topo.sysfs_available = true;
+                topo.hip_runtime_enumerated = true;
+                std::set<std::string> supported_arches;
+                std::set<std::string> all_arches;
+                for (int i = 0; i < count; ++i) {
+                    hipDeviceProp_t prop{};
+                    if (hipGetDeviceProperties(&prop, i) != hipSuccess) continue;
+                    SysfsGpuInfo info{};
+                    info.kfd_gpu_index = i;
+                    info.kfd_node_id = static_cast<uint32_t>(i);
+                    info.gfx_target = std::string(strip_target_features(prop.gcnArchName));
+                    info.arch_family = gpu_arch_family_label(info.gfx_target);
+                    info.name = trim_ascii(prop.name);
+                    info.simd_count = static_cast<uint32_t>(std::max(0, prop.multiProcessorCount));
+                    info.domain = static_cast<uint32_t>(std::max(0, prop.pciDomainID));
+                    info.location_id = static_cast<uint32_t>((std::max(0, prop.pciBusID) << 8) |
+                                                             (std::max(0, prop.pciDeviceID) & 0xFF));
+                    info.kfd_vram_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
+                    info.vram_bytes = info.kfd_vram_bytes;
+                    info.is_apu_igpu = (prop.integrated != 0) ||
+                                       is_known_apu_igpu_arch(info.gfx_target) ||
+                                       (info.vram_bytes == 0u);
+                    info.is_supported_dgpu = is_supported_dgpu_arch(info.gfx_target) &&
+                                             !info.is_apu_igpu &&
+                                             (info.vram_bytes > 0u);
+                    if (!info.gfx_target.empty()) {
+                        all_arches.insert(info.gfx_target);
+                        if (info.is_supported_dgpu) supported_arches.insert(info.gfx_target);
+                    }
+                    if (info.is_supported_dgpu) ++topo.supported_dgpu_count;
+                    else ++topo.unsupported_gpu_count;
+                    topo.gpus.push_back(std::move(info));
+                }
+                topo.multi_gpu = (topo.supported_dgpu_count >= 2u);
+                topo.distinct_supported_arches.assign(supported_arches.begin(), supported_arches.end());
+                topo.distinct_all_arches.assign(all_arches.begin(), all_arches.end());
+                topo.heterogeneous = (topo.distinct_supported_arches.size() >= 2u);
+            }
+        }
+#endif
         return topo;
     }
 
@@ -441,10 +489,16 @@ GpuSelectionResult select_gpus(const GpuSelectOptions& opts) {
                         std::to_string(res.topology.gpus.size() - 1) + "; run --list-gpus)");
                 }
                 res.selected_kfd_indices = {id};
-                res.should_set_env = true;
-                res.env_rocr_visible_devices = std::to_string(id);
-                res.env_hip_visible_devices = "0";
-                res.parallel_device_ids = {0};
+                if (res.topology.hip_runtime_enumerated) {
+                    res.should_set_env = true;
+                    res.env_hip_visible_devices = std::to_string(id);
+                    res.parallel_device_ids = {id};
+                } else {
+                    res.should_set_env = true;
+                    res.env_rocr_visible_devices = std::to_string(id);
+                    res.env_hip_visible_devices = "0";
+                    res.parallel_device_ids = {0};
+                }
             } else {
                 res.parallel_device_ids = {id};
             }
@@ -479,10 +533,16 @@ GpuSelectionResult select_gpus(const GpuSelectOptions& opts) {
                 }
                 res.selected_kfd_indices = ids;
                 if (ids.size() == 1u) {
-                    res.should_set_env = true;
-                    res.env_rocr_visible_devices = std::to_string(ids[0]);
-                    res.env_hip_visible_devices = "0";
-                    res.parallel_device_ids = {0};
+                    if (res.topology.hip_runtime_enumerated) {
+                        res.should_set_env = true;
+                        res.env_hip_visible_devices = std::to_string(ids[0]);
+                        res.parallel_device_ids = {ids[0]};
+                    } else {
+                        res.should_set_env = true;
+                        res.env_rocr_visible_devices = std::to_string(ids[0]);
+                        res.env_hip_visible_devices = "0";
+                        res.parallel_device_ids = {0};
+                    }
                 } else {
                     res.parallel_device_ids = ids;
                 }
@@ -558,10 +618,16 @@ GpuSelectionResult select_gpus(const GpuSelectOptions& opts) {
 
     res.source = GpuSelectionSource::auto_sysfs;
     res.selected_kfd_indices = {*best};
-    res.should_set_env = true;
-    res.env_rocr_visible_devices = std::to_string(*best);
-    res.env_hip_visible_devices = "0";
-    res.parallel_device_ids = {0};
+    if (res.topology.hip_runtime_enumerated) {
+        res.should_set_env = true;
+        res.env_hip_visible_devices = std::to_string(*best);
+        res.parallel_device_ids = {*best};
+    } else {
+        res.should_set_env = true;
+        res.env_rocr_visible_devices = std::to_string(*best);
+        res.env_hip_visible_devices = "0";
+        res.parallel_device_ids = {0};
+    }
     res.selected_heterogeneous = false;
     return res;
 }
@@ -569,42 +635,63 @@ GpuSelectionResult select_gpus(const GpuSelectOptions& opts) {
 GpuSelectionResult apply_pre_hip_gpu_selection(const GpuSelectOptions& opts) {
     GpuSelectionResult res = select_gpus(opts);
     if (res.should_set_env && !res.env_already_set && !res.requires_multi_gpu()) {
-        set_env_if_unset("ROCR_VISIBLE_DEVICES", res.env_rocr_visible_devices);
-        set_env_if_unset("HIP_VISIBLE_DEVICES", res.env_hip_visible_devices);
+        if (!res.env_rocr_visible_devices.empty()) {
+            set_env_if_unset("ROCR_VISIBLE_DEVICES", res.env_rocr_visible_devices);
+        }
+        if (!res.env_hip_visible_devices.empty()) {
+            set_env_if_unset("HIP_VISIBLE_DEVICES", res.env_hip_visible_devices);
+        }
         res.env_applied = true;
     }
+#if defined(_WIN32) && defined(G4_HAS_HIP)
+    if (res.topology.hip_runtime_enumerated && res.parallel_device_ids.size() == 1u) {
+        (void)hipSetDevice(res.parallel_device_ids[0]);
+    }
+#endif
     return res;
 }
 
 void format_gpu_list(std::ostream& out, const GpuTopology& topology) {
     if (!topology.sysfs_available) {
+#ifdef _WIN32
+        out << "AMD HIP GPU enumeration unavailable; cannot list GPUs.\n";
+#else
         out << "KFD sysfs topology unavailable (" << kDefaultKfdNodesRoot
             << " not readable); cannot enumerate AMD GPUs via sysfs.\n";
+#endif
         return;
     }
-    out << "Detected AMD KFD GPUs (" << topology.gpus.size() << " total, "
+    out << (topology.hip_runtime_enumerated ? "Detected AMD HIP GPUs (" : "Detected AMD KFD GPUs (")
+        << topology.gpus.size() << " total, "
         << topology.supported_dgpu_count << " supported dGPU"
         << (topology.supported_dgpu_count == 1u ? "" : "s")
         << ", multi_gpu=" << (topology.multi_gpu ? "true" : "false")
         << ", heterogeneous=" << (topology.heterogeneous ? "true" : "false") << "):\n";
 
     if (topology.gpus.empty()) {
-        out << "  (no AMD KFD GPU nodes found)\n";
+        out << (topology.hip_runtime_enumerated ? "  (no AMD HIP GPU devices found)\n" : "  (no AMD KFD GPU nodes found)\n");
         return;
     }
 
     for (const auto& g : topology.gpus) {
         out << "  [" << g.kfd_gpu_index << "] "
             << (g.gfx_target.empty() ? "unknown" : g.gfx_target)
-            << " (" << g.arch_family << ")"
-            << "  VRAM=" << bytes_to_mib(g.vram_bytes) << " MiB";
+            << " (" << g.arch_family << ")";
+        if (topology.hip_runtime_enumerated && !g.name.empty()) {
+            out << "  " << g.name;
+        }
+        out << "  VRAM=" << bytes_to_mib(g.vram_bytes) << " MiB";
         if (g.drm_vram_bytes > 0u && g.kfd_vram_bytes > 0u && g.drm_vram_bytes != g.kfd_vram_bytes) {
             out << " (drm_vram=" << bytes_to_mib(g.drm_vram_bytes) << " MiB)";
         }
-        out << "  status=" << gpu_status_long(g)
-            << "  (kfd_node=" << g.kfd_node_id;
-        if (g.drm_render_minor > 0u) out << ", renderD" << g.drm_render_minor;
-        out << ", simd=" << g.simd_count << ")\n";
+        out << "  status=" << gpu_status_long(g);
+        if (topology.hip_runtime_enumerated) {
+            out << "  (hip_dev=" << g.kfd_gpu_index << ", cus=" << g.simd_count << ")\n";
+        } else {
+            out << "  (kfd_node=" << g.kfd_node_id;
+            if (g.drm_render_minor > 0u) out << ", renderD" << g.drm_render_minor;
+            out << ", simd=" << g.simd_count << ")\n";
+        }
     }
 
     if (const auto best = topology.best_supported_dgpu_index()) {
@@ -679,8 +766,12 @@ std::string format_startup_gpu_summary(const GpuSelectionResult& sel) {
 
     oss << " (source=" << gpu_selection_source_name(sel.source);
     if (sel.env_applied) {
-        oss << ", ROCR_VISIBLE_DEVICES=" << sel.env_rocr_visible_devices
-            << ", HIP_VISIBLE_DEVICES=" << sel.env_hip_visible_devices;
+        if (!sel.env_rocr_visible_devices.empty()) {
+            oss << ", ROCR_VISIBLE_DEVICES=" << sel.env_rocr_visible_devices;
+        }
+        if (!sel.env_hip_visible_devices.empty()) {
+            oss << ", HIP_VISIBLE_DEVICES=" << sel.env_hip_visible_devices;
+        }
     } else if (sel.env_already_set) {
         if (!sel.inherited_rocr_visible_devices.empty()) {
             oss << ", inherited ROCR_VISIBLE_DEVICES=" << sel.inherited_rocr_visible_devices;

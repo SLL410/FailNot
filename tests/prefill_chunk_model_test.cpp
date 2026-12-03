@@ -14,7 +14,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 namespace {
 void require(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}
 template<class F>void rejects(F f){bool rejected=false;try{f();}catch(const std::exception&){rejected=true;}require(rejected,"expected rejection");}
@@ -93,7 +97,11 @@ void numeric(const g4::GgufReader& reader,const g4::Tokenizer& tokenizer){
     {g4::Model m(reader,options(1024,g4::KvFormat::f32));check_states(base[0],forward(m,p4097),4097,false,g4::KvFormat::f32);}
 }
 void failure(const g4::GgufReader& reader){
+#ifdef _WIN32
+    const auto path=std::filesystem::temp_directory_path()/("g4-chunk-failure-"+std::to_string(_getpid()));
+#else
     const auto path=std::filesystem::temp_directory_path()/("g4-chunk-failure-"+std::to_string(getpid()));
+#endif
     require(!std::filesystem::exists(path),"failure fixture exists");
     struct Cleanup{std::filesystem::path p;~Cleanup(){std::error_code e;std::filesystem::remove_all(p,e);}}cleanup{path};
     {std::ofstream f(path);f<<"blocker";}

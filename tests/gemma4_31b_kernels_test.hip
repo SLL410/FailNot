@@ -2218,11 +2218,18 @@ void test_phase4_wave4a() {
             pp.capacity = kv_end + 64u; pp.window = 0; pp.ring = false; pp.keqv = true;
             pp.k_fmt = tc.fmt; pp.v_fmt = tc.fmt;
             pp.page_table = dpt.ptr;
+            auto set_env = [](const char* k, const char* v) {
+#ifdef _WIN32
+                _putenv_s(k, v ? v : "");
+#else
+                if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+            };
             // Test default hipBLASLt + 0-pow() + canonical algo cache path
-            unsetenv("G4_31B_FA2_GLOBAL");
+            set_env("G4_31B_FA2_GLOBAL", nullptr);
             blas_glob.enqueue(dq.ptr, dcs_pag.ptr, dkw.ptr, dfreqs.ptr, dout_blas.ptr, pp, nullptr);
             // Test FA2 Global WMMA fastpath (opt-in via G4_31B_FA2_GLOBAL=1)
-            setenv("G4_31B_FA2_GLOBAL", "1", 1);
+            set_env("G4_31B_FA2_GLOBAL", "1");
             blas_glob.enqueue(dq.ptr, dcs_pag.ptr, dkw.ptr, dfreqs.ptr, dout_pag.ptr, pp, nullptr);
             hip_ok(hipDeviceSynchronize(), "10C FA2+BLAS global paged");
             auto got_pag = dout_pag.download();
@@ -2244,7 +2251,7 @@ void test_phase4_wave4a() {
                 check_tol((std::string(tc.tag) + " paged==lin").c_str(),
                           max_abs_diff_f32(got_pag, dout_lin.download()), 0.0);
             }
-            unsetenv("G4_31B_FA2_GLOBAL");
+            set_env("G4_31B_FA2_GLOBAL", nullptr);
 
             // FP64 oracle check
             auto hq_rot = dq.download();

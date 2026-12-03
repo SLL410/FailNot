@@ -11,7 +11,10 @@
 #include <string_view>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <atomic>
+#include <process.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -28,7 +31,9 @@ struct TempDir {
 
     TempDir() {
 #ifdef _WIN32
-        path = std::filesystem::temp_directory_path() / "g4-gpu-select-test";
+        static std::atomic<uint64_t> seq{0};
+        path = std::filesystem::temp_directory_path() /
+               ("g4-gpu-select-test-" + std::to_string(_getpid()) + "-" + std::to_string(seq.fetch_add(1)));
         std::filesystem::create_directories(path);
 #else
         std::string tmpl = (std::filesystem::temp_directory_path() / "g4-gpu-select-test-XXXXXX").string();

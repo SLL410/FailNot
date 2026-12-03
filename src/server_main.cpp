@@ -11,8 +11,15 @@
 #include <hip/hip_runtime.h>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 using SocketHandle = SOCKET;
 constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
 inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) closesocket(s); }
@@ -58,6 +65,22 @@ std::atomic<bool> g_shutdown{false};
 void signal_handler(int) {
     g_shutdown.store(true);
 }
+
+#ifdef _WIN32
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_shutdown.store(true);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#endif
 
 uint32_t parse_u32(const std::string& s) {
     uint32_t n = 0;
@@ -2357,6 +2380,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) throw std::runtime_error("WSAStartup failed");
+        (void)SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 #else
         std::signal(SIGPIPE, SIG_IGN);
 #endif

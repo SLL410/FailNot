@@ -19,7 +19,11 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 namespace {
@@ -1070,12 +1074,17 @@ std::vector<float> cpu_run_vision(const SynthVisionModel& m,
 }
 
 bool proc_maps_contains(const std::string& needle) {
+#ifdef _WIN32
+    (void)needle;
+    return false;
+#else
     std::ifstream maps("/proc/self/maps");
     std::string line;
     while (std::getline(maps, line)) {
         if (line.find(needle) != std::string::npos) return true;
     }
     return false;
+#endif
 }
 
 // --- Test 2: Full Synthetic VisionEncoder End-to-End across F32, F16, BF16, Q8_0 + mmap release + zero-alloc ---
@@ -1090,11 +1099,16 @@ void test_synthetic_end_to_end() {
     };
 
     for (const auto& tc : cases) {
+#ifdef _WIN32
+        std::filesystem::path path = std::filesystem::temp_directory_path() /
+            ("g4-vision-synth-" + std::to_string(_getpid()) + "-" + tc.name + ".gguf");
+#else
         char tmpl[] = "/tmp/g4-vision-synth-XXXXXX";
         int fd = ::mkstemp(tmpl);
         require(fd >= 0, "mkstemp failed");
         ::close(fd);
         std::filesystem::path path(tmpl);
+#endif
 
         auto model_ref = make_synth_model_cfg(tc.dtype, tc.n_heads, path);
         const uint32_t gw = 6, gh = 6, S = gw * gh, P = 3 * model_ref.patch_size * model_ref.patch_size;
@@ -1117,6 +1131,9 @@ void test_synthetic_end_to_end() {
         // Remove file on disk right now to prove encoder holds zero file/mmap references.
         std::error_code ec;
         std::filesystem::remove(path, ec);
+#ifdef _WIN32
+        require(!ec, "failed to remove mmproj file on Windows (file handle/mapping still held)");
+#endif
 
         g4::PatchInput pin{};
         pin.patches = patches.data();
@@ -1173,11 +1190,16 @@ void test_synthetic_end_to_end() {
 
     // Also test multi-chunk path (S = 2700 > kMaxQkvChunk=2560 and > kMaxMlpChunk=1536)
     {
+#ifdef _WIN32
+        std::filesystem::path path = std::filesystem::temp_directory_path() /
+            ("g4-vision-chunk-" + std::to_string(_getpid()) + ".gguf");
+#else
         char tmpl[] = "/tmp/g4-vision-chunk-XXXXXX";
         int fd = ::mkstemp(tmpl);
         require(fd >= 0, "mkstemp chunk failed");
         ::close(fd);
         std::filesystem::path path(tmpl);
+#endif
 
         auto model_ref = make_synth_model_cfg(30u, 2u, path); // BF16
         g4::VisionOptions opts{};

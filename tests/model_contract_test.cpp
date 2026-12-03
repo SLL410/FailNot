@@ -13,7 +13,11 @@
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 namespace {
 void require(bool b){if(!b)throw std::runtime_error("contract test failed");}
 template<class F>void rejects(F f){bool caught=false;try{f();}catch(const std::exception&){caught=true;}require(caught);}
@@ -122,7 +126,11 @@ std::vector<char> read_binary(const std::filesystem::path& path){
     return {std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
 }
 void prefill_dump_contract(const g4::GgufReader& r,g4::KvFormat format=g4::KvFormat::f16){
+#ifdef _WIN32
+    auto root=std::filesystem::temp_directory_path()/("g4-prefill-contract-"+std::to_string(_getpid()));
+#else
     auto root=std::filesystem::temp_directory_path()/("g4-prefill-contract-"+std::to_string(getpid()));
+#endif
     if(!std::filesystem::create_directory(root))throw std::runtime_error("diagnostic test directory exists");
     struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code ec;std::filesystem::remove_all(path,ec);}} cleanup{root};
     g4::ModelOptions options;options.context=4;options.sessions=1;options.diagnostic_name="prefill-dump-contract";
@@ -185,7 +193,11 @@ void nonfinite_metadata_contract(const g4::GgufReader& reader){
     for(const auto& [name,entry]:reader.metadata())
         if((name.starts_with("gemma4.") || name=="general.architecture") &&
            std::holds_alternative<g4::MetadataScalar>(entry.value))++count;
+#ifdef _WIN32
+    auto path=std::filesystem::temp_directory_path()/("g4-metadata-contract-"+std::to_string(_getpid())+".gguf");
+#else
     auto path=std::filesystem::temp_directory_path()/("g4-metadata-contract-"+std::to_string(getpid())+".gguf");
+#endif
     if(std::filesystem::exists(path))throw std::runtime_error("metadata fixture exists");
     struct Cleanup {std::filesystem::path p;~Cleanup(){std::error_code ec;std::filesystem::remove(p,ec);}} cleanup{path};
     for(float bad:{std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity()}){

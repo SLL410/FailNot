@@ -3,7 +3,11 @@
 #include "g4/kernels.hpp"
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -138,7 +142,11 @@ void tool_response_stop(const g4::GgufReader& reader,g4::KvFormat format,bool fa
     std::cout<<"mixed_batch_tool_response_stop PASS\n";
 }
 void dump_failure(const g4::GgufReader& reader,g4::KvFormat format){
+#ifdef _WIN32
+    auto root=std::filesystem::temp_directory_path()/("g4-batch-failure-"+std::to_string(_getpid()));
+#else
     auto root=std::filesystem::temp_directory_path()/("g4-batch-failure-"+std::to_string(getpid()));
+#endif
     require(std::filesystem::create_directory(root),"dump fixture exists");
     struct Cleanup {std::filesystem::path p;~Cleanup(){std::error_code ec;std::filesystem::remove_all(p,ec);}} cleanup{root};
     g4::ModelOptions o;o.sessions=1;o.context=2;o.kv_format=format;

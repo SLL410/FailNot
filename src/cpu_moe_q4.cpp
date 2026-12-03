@@ -20,8 +20,14 @@
 #endif
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#include <intrin.h>
 #endif
 
 namespace g4 {
@@ -893,49 +899,79 @@ void dispatch_q4_0_gemv_multi_q8(const unsigned char* w,
     }
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+struct X86SimdFeatures {
+    bool avx2 = false;
+    bool avx512 = false;
+    bool avx512_vnni = false;
+};
+
+X86SimdFeatures query_x86_simd_features() noexcept {
+    X86SimdFeatures f{};
+#ifdef _WIN32
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    const int max_leaf = regs[0];
+    if (max_leaf < 1) return f;
+
+    __cpuid(regs, 1);
+    const bool fma = (regs[2] & (1 << 12)) != 0;
+    const bool osxsave = (regs[2] & (1 << 27)) != 0;
+    const bool avx = (regs[2] & (1 << 28)) != 0;
+    const bool f16c = (regs[2] & (1 << 29)) != 0;
+    if (!osxsave || !avx || !fma || !f16c) return f;
+
+    const unsigned long long xcr0 = _xgetbv(0);
+    const bool os_avx = (xcr0 & 0x6ull) == 0x6ull;
+    const bool os_avx512 = os_avx && ((xcr0 & 0xE0ull) == 0xE0ull);
+    if (!os_avx || max_leaf < 7) return f;
+
+    __cpuidex(regs, 7, 0);
+    const bool has_avx2 = (regs[1] & (1 << 5)) != 0;
+    const bool has_avx512f = (regs[1] & (1 << 16)) != 0;
+    const bool has_avx512bw = (regs[1] & (1 << 30)) != 0;
+    const bool has_avx512vl = (regs[1] & (1 << 31)) != 0;
+    const bool has_avx512vnni = (regs[2] & (1 << 11)) != 0;
+
+    f.avx2 = has_avx2;
+    f.avx512 = os_avx512 && has_avx512f && has_avx512bw && has_avx512vl;
+    f.avx512_vnni = f.avx512 && has_avx512vnni;
+#else
+    const bool fma_f16c = __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+    f.avx2 = fma_f16c && __builtin_cpu_supports("avx2");
+    f.avx512 = fma_f16c && __builtin_cpu_supports("avx512f") &&
+               __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl");
+    f.avx512_vnni = f.avx512 && __builtin_cpu_supports("avx512vnni");
+#endif
+    return f;
+}
+#endif
+
 } // namespace
 
 CpuMoeIsa detect_cpu_moe_isa() noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const X86SimdFeatures feat = query_x86_simd_features();
+#endif
     if (const char* env = std::getenv("G4_CPU_ISA")) {
         const std::string_view v(env);
         if (v == "scalar") return CpuMoeIsa::scalar;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (v == "avx2") {
-            if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) {
-                return CpuMoeIsa::avx2;
-            }
-            return CpuMoeIsa::scalar;
+            return feat.avx2 ? CpuMoeIsa::avx2 : CpuMoeIsa::scalar;
         }
         if (v == "avx512") {
-            if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("f16c") &&
-                __builtin_cpu_supports("fma")) {
-                return CpuMoeIsa::avx512;
-            }
+            if (feat.avx512) return CpuMoeIsa::avx512;
         }
         if (v == "avx512_vnni" || v == "vnni") {
-            if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni") &&
-                __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma")) {
-                return CpuMoeIsa::avx512_vnni;
-            }
+            if (feat.avx512_vnni) return CpuMoeIsa::avx512_vnni;
         }
 #endif
     }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-        __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni") &&
-        __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma")) {
-        return CpuMoeIsa::avx512_vnni;
-    }
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-        __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("f16c") &&
-        __builtin_cpu_supports("fma")) {
-        return CpuMoeIsa::avx512;
-    }
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) {
-        return CpuMoeIsa::avx2;
-    }
+    if (feat.avx512_vnni) return CpuMoeIsa::avx512_vnni;
+    if (feat.avx512) return CpuMoeIsa::avx512;
+    if (feat.avx2) return CpuMoeIsa::avx2;
 #endif
     return CpuMoeIsa::scalar;
 }

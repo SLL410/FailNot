@@ -42,11 +42,15 @@ void require_throws(Fn&& fn, const char* msg) {
 }
 
 void set_env_var(const char* name, const char* val) {
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
     if (val) {
         ::setenv(name, val, 1);
     } else {
         ::unsetenv(name);
     }
+#endif
 }
 
 std::vector<float> make_synthetic_logits(uint32_t vocab, uint32_t prev_tok, uint32_t step_idx) {

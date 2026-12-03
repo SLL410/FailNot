@@ -49,7 +49,8 @@ struct SysfsGpuInfo {
 
 struct GpuTopology {
     bool sysfs_available = false;
-    std::vector<SysfsGpuInfo> gpus; // Sorted in ascending numeric KFD node ID order.
+    bool hip_runtime_enumerated = false; // True on Windows when populated via hipGetDeviceProperties().
+    std::vector<SysfsGpuInfo> gpus; // Sorted in ascending numeric KFD node ID order (or HIP ordinal on Windows).
     uint32_t supported_dgpu_count = 0;
     uint32_t unsupported_gpu_count = 0;
     bool multi_gpu = false;         // supported_dgpu_count >= 2.

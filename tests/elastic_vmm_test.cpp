@@ -56,9 +56,17 @@ void run_lifecycle_test(const g4::GgufReader& reader,
                         const std::vector<uint32_t>& ref_tokens,
                         bool lazy_mode) {
     if (lazy_mode) {
+#ifdef _WIN32
+        _putenv_s("G4_ELASTIC_LAZY_D2H", "1");
+#else
         setenv("G4_ELASTIC_LAZY_D2H", "1", 1);
+#endif
     } else {
+#ifdef _WIN32
+        _putenv_s("G4_ELASTIC_LAZY_D2H", "");
+#else
         unsetenv("G4_ELASTIC_LAZY_D2H");
+#endif
     }
 
     const std::string tag = lazy_mode ? "lazy-d2h" : "pre-mirrored";
@@ -205,7 +213,11 @@ int main(int argc, char** argv) {
         // 1. Real 4x200K f16/f16 admission, short tail-chunk (n<16) GPU WMMA parity,
         //    B=1 decode benchmark, AND B=4 simultaneous 4-session decode benchmark on 24 GiB!
         {
+#ifdef _WIN32
+            _putenv_s("G4_ELASTIC_LAZY_D2H", "");
+#else
             unsetenv("G4_ELASTIC_LAZY_D2H");
+#endif
             std::cout << "\n=== Real 4x200K f16/f16 Elastic VMM Test (24 GiB) ===\n";
             g4::ModelOptions opts;
             opts.sessions = 4;

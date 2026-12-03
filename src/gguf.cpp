@@ -4,14 +4,24 @@
 #include <bit>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <type_traits>
 #include <unistd.h>
+#endif
 
 namespace g4 {
 namespace {
@@ -129,8 +139,14 @@ TypeLayout ggml_type_layout(std::uint32_t t) {
 
 struct GgufReader::Impl {
     std::filesystem::path path;
+#ifdef _WIN32
+    HANDLE file_handle = INVALID_HANDLE_VALUE;
+    HANDLE map_handle = nullptr;
+    void* mapping = nullptr;
+#else
     void* mapping = MAP_FAILED;
     int fd = -1; // Kept open after load() for pread-based streaming reads.
+#endif
     std::size_t size = 0;
     Metadata meta;
     std::vector<TensorInfo> tensors;
@@ -138,11 +154,37 @@ struct GgufReader::Impl {
     std::uint64_t data_start = 0, payload_bytes = 0;
     std::uint32_t align = 32;
     ~Impl() {
+#ifdef _WIN32
+        if (mapping) ::UnmapViewOfFile(mapping);
+        if (map_handle) ::CloseHandle(map_handle);
+        if (file_handle != INVALID_HANDLE_VALUE) ::CloseHandle(file_handle);
+#else
         if (mapping != MAP_FAILED) ::munmap(mapping, size);
         if (fd >= 0) ::close(fd);
+#endif
     }
     void load(const std::filesystem::path& p) {
         path = std::filesystem::absolute(p);
+#ifdef _WIN32
+        file_handle = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file_handle == INVALID_HANDLE_VALUE)
+            fail("CreateFileW " + path.string() + ": win32 error " + std::to_string(::GetLastError()));
+        LARGE_INTEGER file_size{};
+        if (!::GetFileSizeEx(file_handle, &file_size))
+            fail("GetFileSizeEx: win32 error " + std::to_string(::GetLastError()));
+        if (file_size.QuadPart < 24 ||
+            static_cast<std::uintmax_t>(file_size.QuadPart) > std::numeric_limits<std::size_t>::max() ||
+            static_cast<std::uintmax_t>(file_size.QuadPart) > static_cast<std::uintmax_t>(PTRDIFF_MAX))
+            fail("invalid file size");
+        size = static_cast<std::size_t>(file_size.QuadPart);
+        map_handle = ::CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!map_handle)
+            fail("CreateFileMappingW: win32 error " + std::to_string(::GetLastError()));
+        mapping = ::MapViewOfFile(map_handle, FILE_MAP_READ, 0, 0, 0);
+        if (!mapping)
+            fail("MapViewOfFile: win32 error " + std::to_string(::GetLastError()));
+#else
         int opened_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (opened_fd < 0) fail("open " + path.string() + ": " + std::strerror(errno));
         struct stat st{};
@@ -163,6 +205,7 @@ struct GgufReader::Impl {
         }
         fd = opened_fd; // Retained for read_at()/drop_cache().
         (void)::madvise(mapping, size, MADV_RANDOM);
+#endif
         Cursor c{{static_cast<const std::byte*>(mapping), size}};
         if (c.read<std::uint32_t>() != 0x46554747) fail("invalid magic (only little-endian GGUF supported)");
         if (c.read<std::uint32_t>() != 3) fail("only GGUF v3 supported");
@@ -249,6 +292,28 @@ std::uint64_t GgufReader::tensor_file_offset(std::string_view name) const {
 void GgufReader::read_at(std::uint64_t file_offset, void* dst, std::size_t n) const {
     if (n == 0) return;
     if (!dst) fail("read_at: null destination buffer");
+#ifdef _WIN32
+    if (impl_->file_handle == INVALID_HANDLE_VALUE) fail("read_at: file handle not open");
+    if (file_offset > impl_->size || n > impl_->size - file_offset) {
+        fail("read_at out of bounds at " + std::to_string(file_offset) + " (" + std::to_string(n) + " bytes)");
+    }
+    auto* out = static_cast<std::byte*>(dst);
+    constexpr std::size_t kMaxChunk = 1ull << 30; // ReadFile takes DWORD count.
+    while (n > 0) {
+        const DWORD want = static_cast<DWORD>(std::min<std::size_t>(n, kMaxChunk));
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(file_offset & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(file_offset >> 32);
+        DWORD got = 0;
+        if (!::ReadFile(impl_->file_handle, out, want, &got, &ov)) {
+            fail("ReadFile at " + std::to_string(file_offset) + ": win32 error " + std::to_string(::GetLastError()));
+        }
+        if (got == 0) fail("unexpected EOF at " + std::to_string(file_offset));
+        file_offset += static_cast<std::uint64_t>(got);
+        out += got;
+        n -= static_cast<std::size_t>(got);
+    }
+#else
     if (impl_->fd < 0) fail("read_at: file descriptor not open");
     if (file_offset > impl_->size || n > impl_->size - file_offset) {
         fail("read_at out of bounds at " + std::to_string(file_offset) + " (" + std::to_string(n) + " bytes)");
@@ -265,14 +330,20 @@ void GgufReader::read_at(std::uint64_t file_offset, void* dst, std::size_t n) co
         out += got;
         n -= static_cast<std::size_t>(got);
     }
+#endif
 }
 void GgufReader::drop_cache(std::uint64_t file_offset, std::size_t n) const {
+#ifdef _WIN32
+    (void)file_offset;
+    (void)n;
+#else
     if (n == 0 || impl_->fd < 0) return;
     if (file_offset >= impl_->size) return;
     const std::size_t clamped = std::min<std::size_t>(n, impl_->size - static_cast<std::size_t>(file_offset));
     // Best-effort: keep multi-GiB tensor payloads from evicting working pages on low-RAM hosts.
     (void)::posix_fadvise(impl_->fd, static_cast<off_t>(file_offset), static_cast<off_t>(clamped),
                           POSIX_FADV_DONTNEED);
+#endif
 }
 std::optional<std::uint64_t> GgufReader::get_uint(std::string_view key) const {
     auto it = impl_->meta.find(key);

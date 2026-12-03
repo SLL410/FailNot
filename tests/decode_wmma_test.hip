@@ -152,7 +152,7 @@ void batch_case(Shape s, int batch, int tile = 4) {
     auto compare = [&] {
         std::vector<int32_t> active_ids(ids.size());
         check(hipMemcpy(active_ids.data(), device_ids.p, active_ids.size() * 4, hipMemcpyDeviceToHost));
-        check(hipMemset(candidate.p, 0xcd, (count + 32) * 4));
+        check(hipMemsetAsync(candidate.p, 0xcd, (count + 32) * 4, f.stream));
         reference(); fused(); check(hipStreamSynchronize(f.stream));
         std::vector<float> a(count), b(count);
         check(hipMemcpy(a.data(), baseline.p, count * 4, hipMemcpyDeviceToHost));
@@ -168,7 +168,12 @@ void batch_case(Shape s, int batch, int tile = 4) {
             if (invalid) require(std::isnan(a[i]) && std::isnan(b[i]), "batch invalid ID did not produce NaN");
             else {
                 require(std::isfinite(a[i]) && std::isfinite(b[i]), "batch contaminated valid output");
-                if (s.gate) require(std::fabs(double(a[i]) - b[i]) <= 1e-3, "gate_up numerical gate failed");
+                if (s.gate) {
+                    if (std::fabs(double(a[i]) - b[i]) > 1e-3) {
+                        throw std::runtime_error("gate_up numerical gate failed: batch=" + std::to_string(batch) +
+                            " i=" + std::to_string(i) + " a=" + std::to_string(a[i]) + " b=" + std::to_string(b[i]));
+                    }
+                }
                 else require(std::memcmp(&a[i], &b[i], 4) == 0, "down_reduce differs bitwise from reference");
             }
         }
@@ -277,8 +282,8 @@ void persistent_ffn_case(int batch, bool has_next_norm, bool aliased, bool bench
            p_rlog(size_t(batch) * E * 4), p_rids(size_t(batch) * S * 4),
            p_rwts(size_t(batch) * S * 4), p_mact(size_t(batch) * S * M * 4),
            p_mraw(bh * 4), p_out(bh * 4), p_next(bh * 4), p_gsync(8);
-    check(hipMemset(ref_sync.p, 0, 4));
-    check(hipMemset(p_gsync.p, 0, 8));
+    check(hipMemsetAsync(ref_sync.p, 0, 4, stream));
+    check(hipMemsetAsync(p_gsync.p, 0, 8, stream));
 
     auto reset_inputs = [&] {
         check(hipMemcpyAsync(ref_att.p, h_att.data(), bh * 4, hipMemcpyHostToDevice, stream));

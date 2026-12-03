@@ -284,13 +284,16 @@ template<class S> void separate_caches_batch(int batch, int kd, int vd, uint32_t
     std::vector<float> expected(count), actual(count);
     check(hipStreamSynchronize(stream.s));
     check(hipMemcpy(expected.data(), reference.p, count * 4, hipMemcpyDeviceToHost));
-    check(hipMemset(output.p, 0xcd, (count + 32) * 4));
+    check(hipMemsetAsync(output.p, 0xcd, (count + 32) * 4, stream.s));
     fast_attention(dq.p, dk.p, dv.p, dp.p, output.p + 16, scratch.p, bytes, a, stream.s);
     check(hipStreamSynchronize(stream.s));
     check(hipMemcpy(actual.data(), output.p + 16, count * 4, hipMemcpyDeviceToHost));
     for (size_t i = 0; i < count; ++i) {
         require(std::isfinite(expected[i]) && std::isfinite(actual[i]), "nonfinite batch output");
-        require(std::memcmp(&expected[i], &actual[i], 4) == 0, "separate_caches differs bitwise from C1");
+        if (std::memcmp(&expected[i], &actual[i], 4) != 0) {
+            throw std::runtime_error("separate_caches differs bitwise from C1: batch=" + std::to_string(batch) +
+                " i=" + std::to_string(i) + " exp=" + std::to_string(expected[i]) + " act=" + std::to_string(actual[i]));
+        }
     }
     uint32_t guard[32];
     check(hipMemcpy(guard, output.p, 64, hipMemcpyDeviceToHost));
@@ -323,8 +326,8 @@ void local32_correctness(int c) {
     dev_init<<<1024, 256, 0, stream.s>>>(k.p, k.count, .75f, 31);
     dev_init<<<1024, 256, 0, stream.s>>>(v.p, v.count, .5f, 917);
     auto verify = [&] {
-        check(hipMemset(co.p, 0xcd, co.count * 4));
-        check(hipMemset(cs.p, 0xcd, cs.count * 4));
+        check(hipMemsetAsync(co.p, 0xcd, co.count * 4, stream.s));
+        check(hipMemsetAsync(cs.p, 0xcd, cs.count * 4, stream.s));
         fast_attention(q.p, k.p, v.p, pos.p, bo.p, bs.p, records * 4, a, stream.s);
         fast_attention_local32(q.p, k.p, v.p, pos.p, co.p + 16, cs.p + 16, records * 4, a, stream.s);
         check(hipStreamSynchronize(stream.s));

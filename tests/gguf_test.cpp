@@ -6,7 +6,12 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#ifdef _WIN32
+#include <atomic>
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace {
 void require(bool ok) { if (!ok) throw std::runtime_error("test requirement failed"); }
@@ -42,9 +47,15 @@ Fixture fixture() {
 struct Temp {
     std::filesystem::path path;
     Temp() {
+#ifdef _WIN32
+        static std::atomic<uint64_t> seq{0};
+        path = std::filesystem::temp_directory_path() /
+               ("g4-gguf-test-" + std::to_string(_getpid()) + "-" + std::to_string(++seq) + ".gguf");
+#else
         char p[]="/tmp/g4-gguf-test-XXXXXX";
         int fd=::mkstemp(p); if(fd<0) throw std::runtime_error("mkstemp");
         ::close(fd); path=p;
+#endif
     }
     ~Temp() { std::error_code e; std::filesystem::remove(path,e); }
     void write(const Bytes& b) {

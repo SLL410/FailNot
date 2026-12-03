@@ -119,7 +119,12 @@ void packed_case(int batch, uint32_t length, float qscale = 1.25f, bool independ
         check(hipMemcpy(left.data(), ref, n * 4, hipMemcpyDeviceToHost));
         check(hipMemcpy(right.data(), cand, n * 4, hipMemcpyDeviceToHost));
         for (size_t i = 0; i < n; ++i)
-            if (left[i] != right[i]) throw std::runtime_error("packed GQA bitwise parity failed");
+            if (left[i] != right[i]) {
+                float lf, rf; std::memcpy(&lf, &left[i], 4); std::memcpy(&rf, &right[i], 4);
+                throw std::runtime_error("packed GQA bitwise parity failed at i=" + std::to_string(i) +
+                    " left=" + std::to_string(lf) + " right=" + std::to_string(rf) +
+                    " (hex " + std::to_string(left[i]) + " vs " + std::to_string(right[i]) + ")");
+            }
     };
     auto guards = [&](float* ptr, size_t n) {
         uint32_t guard[32];
@@ -128,8 +133,8 @@ void packed_case(int batch, uint32_t length, float qscale = 1.25f, bool independ
         for (auto x : guard) require(x == 0xcdcdcdcd, "packed GQA guard overwritten");
     };
     auto validate = [&](bool use_oracle) {
-        check(hipMemset(candidate.p, 0xcd, (count + 32) * 4));
-        check(hipMemset(cs.p, 0xcd, (records + 32) * 4));
+        check(hipMemsetAsync(candidate.p, 0xcd, (count + 32) * 4, stream.p));
+        check(hipMemsetAsync(cs.p, 0xcd, (records + 32) * 4, stream.p));
         baseline(); fused(); check(hipStreamSynchronize(stream.p));
         std::vector<float> x(count), y(count);
         check(hipMemcpy(x.data(), reference.p, count * 4, hipMemcpyDeviceToHost));
