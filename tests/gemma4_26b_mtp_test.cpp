@@ -1,4 +1,5 @@
 #include "g4/gguf.hpp"
+#include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/models/gemma4_26b_mtp.hpp"
 #include "g4/tokenizer.hpp"
@@ -766,6 +767,94 @@ void test_real_26b_elastic_vmm_0_of_128(const std::filesystem::path& model_path,
               << ", accept=" << std::fixed << std::setprecision(1) << (st.acceptance_rate * 100.0) << "%\n";
 }
 
+void test_real_26b_quant_b1_decode_parity(const std::filesystem::path& model_path) {
+    struct BackendGuard {
+        g4::gpu::LinearBackend prev = g4::gpu::linear_backend();
+        BackendGuard() { g4::gpu::set_linear_backend(g4::gpu::LinearBackend::packed4); }
+        ~BackendGuard() { g4::gpu::set_linear_backend(prev); }
+    } backend_guard;
+
+    g4::GgufReader model_r(model_path);
+    g4::Tokenizer tok(model_r);
+
+    const auto short_prompt = encode_chat_u32(
+        tok, "Write a concise C++20 binary search function with clear boundary comments.");
+    std::string long_text;
+    std::vector<uint32_t> long_prompt;
+    for (int i = 0; i < 200; ++i) {
+        long_text += "Item " + std::to_string(i) +
+                     ": verify exact B=1 quantized KV decode parity across local SWA 1024 ring wrap. ";
+        if (i >= 50 && (i % 5 == 0)) {
+            long_prompt = encode_chat_u32(tok, long_text);
+            if (long_prompt.size() >= 1080) break;
+        }
+    }
+    require(long_prompt.size() >= 1080 && long_prompt.size() < 2000,
+            "quant B=1 ring-wrap prompt in [1080, 2000) tokens");
+
+    struct QuantCase {
+        const char* label;
+        g4::KvFormat fmt;
+        bool paged;
+    };
+    const std::array<QuantCase, 3> cases{{
+        {"q8_0 linear", g4::KvFormat::q8_0, false},
+        {"q8_0 paged", g4::KvFormat::q8_0, true},
+        {"q4_0 linear", g4::KvFormat::q4_0, false},
+    }};
+
+    for (const auto& c : cases) {
+        g4::ModelOptions opts{};
+        opts.sessions = 1;
+        opts.context = 4096;
+        opts.diagnostic_name = std::string("b1_quant_") + c.label;
+        opts.kv_format = c.fmt;
+        opts.paged_kv = c.paged;
+        opts.kv_pool_tokens = c.paged ? 2048u : 0u;
+        opts.prefill_backend = g4::PrefillBackend::wmma;
+        opts.prefill_chunk = 512;
+        opts.decode_graph = true;
+        opts.fast_attention = true;
+        opts.tiled_prefill_attention = true;
+        opts.sampling.greedy = true;
+
+        std::vector<uint32_t> ref_short, ref_long;
+        double ref_tps = 0.0;
+        {
+            set_env_var("G4_26B_QUANT_B1_VERIFY_ATTN", "0");
+            g4::Model ref_model(model_r, opts);
+            const auto rs = ref_model.generate(0, short_prompt, 36);
+            const auto rl = ref_model.generate(0, long_prompt, 32);
+            ref_short = rs.tokens;
+            ref_long = rl.tokens;
+            ref_tps = double(rl.tokens.size() - 1) / std::max(rl.decode_seconds, 1e-9);
+        }
+
+        double fast_tps = 0.0;
+        {
+            set_env_var("G4_26B_QUANT_B1_VERIFY_ATTN", "1");
+            g4::Model fast_model(model_r, opts);
+            const uint32_t init_free = c.paged ? fast_model.paged_kv_stats().total_pages : 0u;
+            const auto gs = fast_model.generate(0, short_prompt, 36);
+            require(gs.tokens == ref_short, "100% EXACT B=1 quant decode parity (short)");
+            const auto gl = fast_model.generate(0, long_prompt, 32);
+            require(gl.tokens == ref_long, "100% EXACT B=1 quant decode parity (>1024 ring wrap)");
+            fast_tps = double(gl.tokens.size() - 1) / std::max(gl.decode_seconds, 1e-9);
+            if (c.paged) {
+                fast_model.reset(0);
+                require(fast_model.paged_kv_stats().free_pages == init_free,
+                        "0 leaked pages after B=1 quant paged reset");
+            }
+        }
+        set_env_var("G4_26B_QUANT_B1_VERIFY_ATTN", nullptr);
+        std::cout << "  [PASS] B=1 " << c.label
+                  << " short & >1024 SWA ring-wrap 100% EXACT parity (legacy="
+                  << std::fixed << std::setprecision(1) << ref_tps
+                  << " -> fast=" << fast_tps << " tok/s)\n";
+    }
+    std::cout << "[PASS] test_real_26b_quant_b1_decode_parity (q8_0 linear/paged + q4_0 linear)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -784,6 +873,7 @@ int main(int argc, char** argv) {
             const std::filesystem::path mtp_path(argv[2]);
             test_mtp_gguf_inspection_26b(mtp_path);
             test_mtp_gpu_load_and_mock_host_26b(mtp_path);
+            test_real_26b_quant_b1_decode_parity(model_path);
             test_real_26b_mtp_full_parity(model_path, mtp_path);
             test_real_26b_sequential_swa_backup(model_path, mtp_path);
             test_real_26b_paged_q8_and_tight_pool(model_path, mtp_path);
