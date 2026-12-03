@@ -337,12 +337,15 @@ struct StopBuffer {
         }
         if (earliest != std::string::npos) {
             hit = true;
-            std::string out = pending.substr(0, earliest);
+            std::string out = pending.substr(0, utf8_floor(earliest));
             pending.clear();
             return out;
         }
         if (pending.size() >= max_len) {
-            const size_t safe = pending.size() - (max_len - 1);
+            // Never cut inside a multi-byte UTF-8 sequence: snap the hold-back
+            // boundary backwards to the start of the last complete codepoint.
+            const size_t safe = utf8_floor(pending.size() - (max_len - 1));
+            if (safe == 0) return {};
             std::string out = pending.substr(0, safe);
             pending.erase(0, safe);
             return out;
@@ -355,6 +358,15 @@ struct StopBuffer {
         std::string out = std::move(pending);
         pending.clear();
         return out;
+    }
+
+private:
+    // Largest offset <= pos that is not in the middle of a UTF-8 sequence
+    // (continuation bytes are 0x80..0xBF).
+    size_t utf8_floor(size_t pos) const {
+        while (pos > 0 && pos < pending.size() &&
+               (static_cast<unsigned char>(pending[pos]) & 0xc0) == 0x80) --pos;
+        return pos;
     }
 };
 
