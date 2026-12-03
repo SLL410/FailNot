@@ -2,11 +2,11 @@
 
 # FailNot
 
-**AMD RDNA3 (`gfx1100`) 전용 Gemma 4 26B-A4B 네이티브 C++20/HIP 추론 엔진**
+**AMD RDNA3/RDNA4 (Linux · Windows)용 Gemma 4 (`26B-A4B` & `31B`) 네이티브 C++20/HIP 추론 엔진**
 
-[![Platform](https://img.shields.io/badge/Platform-Linux%20x64-2ea44f?style=flat-square)](#요구-사항)
-[![GPU](https://img.shields.io/badge/GPU-AMD%20RDNA3%20gfx1100-ed1c24?style=flat-square)](#요구-사항)
-[![Model](https://img.shields.io/badge/Model-Gemma%204%2026B--A4B%20Q4__0-4285f4?style=flat-square)](#빠른-시작)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20x64-2ea44f?style=flat-square)](#요구-사항)
+[![GPU](https://img.shields.io/badge/GPU-AMD%20RDNA3%2F4%20gfx1100%20%C2%B7%20gfx1201-ed1c24?style=flat-square)](#요구-사항)
+[![Model](https://img.shields.io/badge/Models-Gemma%204%2026B--A4B%20%26%2031B%20Q4__0-4285f4?style=flat-square)](#빠른-시작)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
 [English](README.md) · **한국어** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
@@ -17,10 +17,11 @@
 
 ---
 
-**FailNot**은 **AMD RDNA3 (`gfx1100`, wave32)** GPU에서 **Gemma 4 26B-A4B** (`Q4_0` GGUF)를 드래프팅 없이(`0` MTP 텐서) 전체 30층(로컬 1024 슬라이딩 윈도우 링 25층 + 글로벌 풀 어텐션 5층), 128개 라우팅 전문가(`top-8`), FP32 정규화/RoPE/소프트맥스/누적 그대로 실행하는 네이티브 추론 엔진입니다.
+**FailNot**은 AMD RDNA3 (`gfx1100`) 및 RDNA4 (`gfx1201`, 오프라인 검증) GPU에서 **Gemma 4 26B-A4B MoE**(전체 30층: 로컬 1024 슬라이딩 윈도우 링 25층 + 글로벌 풀 어텐션 5층, 128개 라우팅 전문가 `top-8`)와 **Gemma 4 31B Dense**(전체 60층) `Q4_0` GGUF 체크포인트를 FP32 정규화/RoPE/소프트맥스/누적으로 네이티브 실행하는 추론 엔진입니다. 전용 MTP 드래프팅(`--mtp-model auto`)은 선택 기능이며 미지정 시 VRAM `+0 B`입니다.
 
-- **OpenAI 호환 HTTP/SSE 서버 (`failnot-server`)**: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`(200/503), 4세션 연속 배칭, Thinking ON/OFF 및 `--thinking-budget`, Gemma 4 Tool Calling, 프리픽스 캐시 재사용을 지원합니다.
-- **동적 Elastic VMM 및 무손실 하이브리드 오프로드**: 최악값 VRAM이 여유 메모리를 초과하면 `32 MiB` ROCm 하드웨어 VMM 슬랩을 글로벌 KV와 MoE 전문가가 동적 공유합니다(평상시 `0/128` 상주, KV 증가 시 축출, 유휴 시 자동 회수). CPU 측 MoE는 무손실 FP32 AVX-512/AVX2로 동작합니다.
+- **Linux · Windows 단일 통합 코드베이스 및 포터블 릴리즈**: 단일 `gemma4` 브랜치에서 **Linux x64** (`gfx1100;gfx1201`, `.tar.gz`)와 **Windows x64** (`gfx1100`, `.zip`) 독립 실행형 [GitHub Releases](https://github.com/SLL410/FailNot/releases)를 모두 제공합니다(ROCm 10.2 런타임 내장).
+- **OpenAI 호환 HTTP/SSE 서버 (`failnot-server`)**: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`(200/503), 4세션 연속 배칭, 통합 `--fast`, Thinking ON/OFF 및 `--thinking-budget`, Gemma 4 Tool Calling, 프리픽스 캐시 재사용을 지원하며, Linux(`/sys/class/kfd`)와 Windows(HIP) 모두에서 APU iGPU를 자동 제외하는 GPU 선택(`--gpu`, `--devices`, `--list-gpus`)을 제공합니다.
+- **동적 Elastic VMM 및 무손실 하이브리드 오프로드**: 최악값 VRAM이 여유 메모리를 초과하면 `32 MiB` ROCm 하드웨어 VMM 슬랩을 글로벌 KV와 MoE 전문가가 동적 공유합니다(Windows WDDM에서는 정적 Paged KV / DMA 오프로드로 안전 폴백). CPU 측 MoE는 무손실 FP32 AVX-512 VNNI/AVX-512/AVX2로 동작합니다.
 - **선택형 병렬 네이티브 비전 (`--mmproj`)**: 27층 Gemma 4 ViT(`70`/`140`/`280`/`560`/`1120` 티어), 병렬 CPU 디코드(256 MiB 인플라이트 상한), Varlen Packed ViT 배칭, 제로카피 디바이스 핸드오프, 멀티모달 KV 프리픽스 캐시를 지원합니다(`--mmproj` 생략 시 `+0 B` VRAM).
 - **Paged 글로벌 KV 및 K/V 독립 양자화**: 64토큰 공유 Paged 글로벌 KV 풀(`--paged-kv`, `--kv-pool-tokens <N|auto>`)과 `--kv-k-format` / `--kv-v-format`(`f16`, `q8_0`, `q4_0`)으로 최대 **256K** 컨텍스트를 지원합니다.
 
@@ -32,10 +33,14 @@
 
 ## 요구 사항
 
-- **GPU**: AMD RDNA3 `gfx1100` (wave32, 예: Radeon RX 7900 XTX 24 GB)
-- **모델**: 호환 Gemma 4 26B-A4B `Q4_0` GGUF 체크포인트 (비전 사용 시 `mmproj` GGUF 추가)
-- **Linux 포터블 릴리즈**: `amdgpu` 커널 드라이버(`/dev/kfd`)가 동작하는 Linux x86_64 — **ROCm 별도 설치 불필요**
-- **소스 직접 빌드**: 표준 Linux ROCm/HIP SDK (`clang++` 또는 `hipcc`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CMake >= 3.25, Ninja, Python 3
+- **GPU**: AMD RDNA3 `gfx1100` (예: Radeon RX 7900 XTX 24 GB; Linux/Windows 실기 검증 완료) 또는 RDNA4 `gfx1201` (오프라인 검증 완료, 실기 런타임 `NOT_RUN`)
+- **모델**: 호환 Gemma 4 `26B-A4B` 또는 `31B` `Q4_0` GGUF 체크포인트 (선택: 비전용 `mmproj` GGUF, 전용 `--mtp-model` GGUF)
+- **포터블 릴리즈 ([GitHub Releases](https://github.com/SLL410/FailNot/releases))** — **ROCm 별도 설치 불필요**:
+  - **Linux x64**: `amdgpu` 커널 드라이버(`/dev/kfd`) 환경, `failnot-gemma4-all-gfx1100-gfx1201-linux-x64-portable.tar.gz`
+  - **Windows x64**: AMD Adrenalin / HIP GPU 드라이버 환경, `failnot-gemma4-all-gfx1100-win64-portable.zip`
+- **소스 직접 빌드**:
+  - **Linux**: ROCm/HIP SDK (`clang++` 또는 `hipcc`, `ld.lld`, `rocBLAS`, `hipBLASLt`), CMake >= 3.25, Ninja, Python 3
+  - **Windows**: ROCm 10.2+ Windows HIP SDK (`clang++`, `ld.lld.exe`, `rocBLAS`, `hipBLASLt`), Visual Studio 2022 Build Tools (`vcvars64.bat`), CMake >= 3.25, Ninja, Python 3
 
 ---
 
@@ -43,9 +48,16 @@
 
 ### 방법 A: 컴파일 완료 포터블 실행 ([GitHub Releases](https://github.com/SLL410/FailNot/releases))
 
+`.gguf` 모델을 `model/` 폴더에(비전 프로젝터는 `mmproj/` 폴더에) 넣어두면 인자 없이 자동 탐색되며, 파일 경로를 직접 전달할 수도 있습니다.
+
+#### Linux x64
+
 ```bash
-tar -xzf gemma4-26b-a4b-linux-x64-portable.tar.gz
-cd gemma4-26b-a4b-linux-x64-portable
+tar -xzf failnot-gemma4-all-gfx1100-gfx1201-linux-x64-portable.tar.gz
+cd failnot-gemma4-all-gfx1100-gfx1201-linux-x64-portable
+
+# 감지된 AMD GPU 확인
+./serve_gemma4.sh --list-gpus
 
 # OpenAI 호환 HTTP/SSE 서버 실행 (http://127.0.0.1:8080, 4세션 Paged KV)
 ./serve_gemma4.sh /path/to/model.gguf \
@@ -58,7 +70,31 @@ cd gemma4-26b-a4b-linux-x64-portable
   --text 'Translate into Korean: The meeting starts at nine tomorrow morning.'
 ```
 
+#### Windows x64
+
+```cmd
+:: failnot-gemma4-all-gfx1100-win64-portable.zip 압축 해제 후 해당 폴더에서 실행
+
+:: 감지된 AMD GPU 확인
+serve_gemma4.bat --list-gpus
+
+:: OpenAI 호환 HTTP/SSE 서버 실행 (http://127.0.0.1:8080)
+serve_gemma4.bat C:\path\to\model.gguf ^
+  --host 127.0.0.1 --port 8080 --sessions 4 --context 262144 ^
+  --paged-kv --kv-pool-tokens 262144
+
+:: 단발 CLI 추론
+run_gemma4.bat C:\path\to\model.gguf ^
+  --sessions 1 --context 16384 --chat --max-output 256 ^
+  --text "Translate into Korean: The meeting starts at nine tomorrow morning."
+
+:: 포터블 프리필/디코드 벤치마크
+bench_gemma4.bat C:\path\to\model.gguf --prompt-tokens 15000 --generated-tokens 64 --greedy
+```
+
 ### 방법 B: 소스 빌드
+
+#### Linux
 
 ```bash
 # ROCM_PATH / ROCM_HOME / hipcc / /opt/rocm 자동 탐지 (기본 HIP_ARCH=gfx1100)
@@ -67,6 +103,13 @@ ctest --test-dir build --output-on-failure
 
 # 독립 실행형 Linux 포터블 아카이브 생성
 ./tools/package_linux_portable.sh
+```
+
+#### Windows (PowerShell)
+
+```powershell
+# 실행파일 빌드 및 dist\failnot-gemma4-all-gfx1100-win64-portable.zip (+ .sha256) 패키징
+.\tools\package_windows_portable.ps1 -HipPath "C:\path\to\rocm-10.2.0" -Models all -HipArch gfx1100
 ```
 
 ---
@@ -78,19 +121,18 @@ ctest --test-dir build --output-on-failure
 
 | 용도 | 배치 / 컨텍스트 | 권장 플래그 | 비고 |
 |---|---|---|---|
-| **단독 사용자 최고 속도** | `B=1`, 최대 **256K** | `--sessions 1 --context 262144 --kv-format f16` | 무손실 FP16, 약 5 GiB 여유 VRAM |
+| **단독 사용자 최고 속도** | `B=1`, 최대 **256K** | `--sessions 1 --context 262144 --kv-format f16` | 무손실 FP16, 약 5 GiB 여유 VRAM (`26B-A4B`) |
 | **데스크톱 4세션 기본 서버** | `B=4`, 혼합 **256K** | `--sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144` | 무손실 FP16 동적 공유 (약 4.1 GiB 여유 VRAM) |
 | **고용량 데스크톱 서버** | `B=4`, 혼합 **256K** | `--sessions 4 --context 262144 --kv-format q8_0 --paged-kv --kv-pool-tokens 524288` | 512K 공유 Q8_0 풀 (약 4.4 GiB 여유 VRAM) |
 | **전체 `4 × 200K` (100% GPU)** | `B=4`, **4 × 200K** | `--sessions 4 --context 200000 --kv-k-format q8_0 --kv-v-format q4_0` *(데스크톱)*<br>`--sessions 4 --context 200000 --kv-format q8_0` *(단독 GPU)* | 4세션 전체 100% GPU 상주 |
-| **전체 `4 × 200K` 무손실 FP16 KV** | `B=4`, **4 × 200K** | `--sessions 4 --context 200000 --kv-format f16 --paged-kv` *(Elastic VMM 자동)* | 시작 시 `0/128` 상주, 필요 시 `32 MiB` VMM 슬랩 동적 공유 |
+| **전체 `4 × 200K` 무손실 FP16 KV** | `B=4`, **4 × 200K** | `--sessions 4 --context 200000 --kv-format f16 --paged-kv` *(Elastic VMM 자동)* | Linux에서 `32 MiB` VMM 슬랩 동적 공유 (Windows WDDM은 정적 Paged KV / DMA 폴백) |
 | **멀티모달 비전 서버** | `B=4`, 텍스트 + 이미지 | `--mmproj /path/to/mmproj.gguf --vision-max-tokens 280 --vision-batch-tokens auto` 추가 | 병렬 CPU 디코드(256 MiB 상한) + Varlen Packed ViT |
-| **1.5배 고속 프리필** | 전체 | 실행 시 `G4_ULTRA_FAST=1` 환경변수 지정 | 저바이트 WMMA 보정 패스 생략 (`skip3`) |
+| **통합 고속 / MTP 모드** | 전체 | `--fast` (선택: `--mtp-model auto`) 추가 | 모델별 최적 프로파일 적용, MTP 미지정 시 `+0 B` VRAM |
+| **1.5배 고속 프리필** | 전체 | `G4_ULTRA_FAST=1` 환경변수 지정 | 저바이트 WMMA 보정 패스 생략 (`skip3`) |
 
 전체 플래그 및 `G4_*` 환경변수는 **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**, 상세 실측 수치는 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** 를 참고하세요.
 
 ---
-
-> **Windows 사용자**: [`gemma4-26b-a4b-windows`](https://github.com/SLL410/FailNot/tree/gemma4-26b-a4b-windows) 브랜치를 참고하세요.
 
 ## 라이선스
 
