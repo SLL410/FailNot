@@ -554,6 +554,95 @@ void test_resolve_mtp_disambiguation() {
             [&]() { (void)sreg.resolve_mtp("auto", 5376u); },
             "single 26B MTP rejected when target_hidden_dim=5376");
     }
+
+    // Truncated / corrupt GGUF files after general.architecture="gemma4-assistant" MUST be ignored!
+    {
+        TempDir corrupt_root;
+        auto write_raw = [&](const std::filesystem::path& rel, const std::vector<uint8_t>& bytes) {
+            const auto full = corrupt_root.path / rel;
+            std::filesystem::create_directories(full.parent_path());
+            std::ofstream out(full, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            if (!out) throw std::runtime_error("failed writing corrupt GGUF");
+        };
+
+        // Case A: KV #0 general.architecture="gemma4-assistant", KV #1 string whose length exceeds EOF.
+        {
+            std::vector<uint8_t> buf;
+            append_u32_le(buf, 0x46554747u);
+            append_u32_le(buf, 3u);
+            append_u64_le(buf, 0u);
+            append_u64_le(buf, 2u);
+            append_gguf_string(buf, "general.architecture");
+            append_u32_le(buf, 8u);
+            append_gguf_string(buf, "gemma4-assistant");
+            append_gguf_string(buf, "general.name");
+            append_u32_le(buf, 8u);
+            append_u64_le(buf, 99999u); // Truncated past EOF!
+            buf.push_back('x');
+            write_raw("model/trunc-string-mtp.gguf", buf);
+        }
+
+        // Case B: KV #0 general.architecture="gemma4-assistant", KV #1 array whose byte size exceeds EOF.
+        {
+            std::vector<uint8_t> buf;
+            append_u32_le(buf, 0x46554747u);
+            append_u32_le(buf, 3u);
+            append_u64_le(buf, 0u);
+            append_u64_le(buf, 2u);
+            append_gguf_string(buf, "general.architecture");
+            append_u32_le(buf, 8u);
+            append_gguf_string(buf, "gemma4-assistant");
+            append_gguf_string(buf, "dummy.arr");
+            append_u32_le(buf, 9u);
+            append_u32_le(buf, 4u);     // UINT32 elements
+            append_u64_le(buf, 10000u); // 40000 bytes past EOF!
+            write_raw("model/trunc-array-mtp.gguf", buf);
+        }
+
+        // Case C: KV #0 general.architecture="gemma4-assistant", KV #1 embedding_length_out wrong type (STRING).
+        {
+            std::vector<uint8_t> buf;
+            append_u32_le(buf, 0x46554747u);
+            append_u32_le(buf, 3u);
+            append_u64_le(buf, 0u);
+            append_u64_le(buf, 2u);
+            append_gguf_string(buf, "general.architecture");
+            append_u32_le(buf, 8u);
+            append_gguf_string(buf, "gemma4-assistant");
+            append_gguf_string(buf, "gemma4-assistant.embedding_length_out");
+            append_u32_le(buf, 8u); // STRING instead of integer
+            append_gguf_string(buf, "bad");
+            write_raw("model/bad-type-mtp.gguf", buf);
+        }
+
+        g4::ModelRegistryConfig ccfg;
+        ccfg.cwd = corrupt_root.path;
+        ccfg.exe_dir = corrupt_root.path / "bin";
+        ccfg.allow_env = false;
+        g4::ModelRegistry creg(ccfg);
+
+        // None of the corrupt/truncated files may match "auto" (with hidden_dim=0 or 2816) or shorthand!
+        (void)expect_invalid_arg(
+            [&]() { (void)creg.resolve_mtp("auto", 0u); },
+            "corrupt/truncated GGUFs rejected for auto(0)");
+        (void)expect_invalid_arg(
+            [&]() { (void)creg.resolve_mtp("auto", 2816u); },
+            "corrupt/truncated GGUFs rejected for auto(2816)");
+        (void)expect_invalid_arg(
+            [&]() { (void)creg.resolve_mtp("mtp", 0u); },
+            "corrupt/truncated GGUFs rejected for shorthand(0)");
+
+        // Adding one valid 26B MTP alongside the corrupt ones selects ONLY the valid one cleanly!
+        const auto valid_mtp = write_minimal_gguf(
+            corrupt_root, "model/valid-26b-mtp.gguf", "gemma4-assistant", 2816u);
+        require(creg.resolve_mtp("auto", 0u) == valid_mtp.lexically_normal(),
+                "auto(0) ignores corrupt GGUFs and selects the single valid MTP");
+        require(creg.resolve_mtp("auto", 2816u) == valid_mtp.lexically_normal(),
+                "auto(2816) ignores corrupt GGUFs and selects the single valid MTP");
+        require(creg.resolve_mtp("mtp", 0u) == valid_mtp.lexically_normal(),
+                "shorthand(0) ignores corrupt GGUFs and selects the single valid MTP");
+    }
 }
 
 } // namespace

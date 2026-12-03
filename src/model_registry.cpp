@@ -190,8 +190,12 @@ bool read_le_uint(std::ifstream& in, UnsignedT& out) {
     return true;
 }
 
-bool skip_bytes(std::ifstream& in, uint64_t n) {
+bool skip_bytes(std::ifstream& in, uint64_t n, uint64_t file_size) {
     if (n == 0) return true;
+    const std::streampos cur_pos = in.tellg();
+    if (!in || cur_pos < 0) return false;
+    const uint64_t cur = static_cast<uint64_t>(cur_pos);
+    if (cur > file_size || n > file_size - cur) return false;
     const uint64_t max_step = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
     uint64_t rem = n;
     while (rem > 0) {
@@ -225,10 +229,10 @@ uint64_t gguf_scalar_byte_width(uint32_t vtype) noexcept {
     }
 }
 
-bool skip_gguf_string(std::ifstream& in) {
+bool skip_gguf_string(std::ifstream& in, uint64_t file_size) {
     uint64_t len = 0;
     if (!read_le_uint(in, len)) return false;
-    return skip_bytes(in, len);
+    return skip_bytes(in, len, file_size);
 }
 
 bool read_gguf_string_bounded(std::ifstream& in, std::string& out, uint64_t max_len) {
@@ -306,9 +310,9 @@ bool read_gguf_nonneg_uint32(std::ifstream& in, uint32_t vtype, uint32_t& out) {
     }
 }
 
-bool skip_gguf_value(std::ifstream& in, uint32_t vtype) {
+bool skip_gguf_value(std::ifstream& in, uint32_t vtype, uint64_t file_size) {
     if (vtype == kGgufTypeString) {
-        return skip_gguf_string(in);
+        return skip_gguf_string(in, file_size);
     }
     if (vtype == kGgufTypeArray) {
         uint32_t elem_type = 0;
@@ -317,18 +321,18 @@ bool skip_gguf_value(std::ifstream& in, uint32_t vtype) {
         if (elem_type == kGgufTypeArray) return false;
         if (elem_type == kGgufTypeString) {
             for (uint64_t i = 0; i < count; ++i) {
-                if (!skip_gguf_string(in)) return false;
+                if (!skip_gguf_string(in, file_size)) return false;
             }
             return true;
         }
         const uint64_t w = gguf_scalar_byte_width(elem_type);
         if (w == 0) return false;
         if (count > std::numeric_limits<uint64_t>::max() / w) return false;
-        return skip_bytes(in, count * w);
+        return skip_bytes(in, count * w, file_size);
     }
     const uint64_t w = gguf_scalar_byte_width(vtype);
     if (w == 0) return false;
-    return skip_bytes(in, w);
+    return skip_bytes(in, w, file_size);
 }
 
 // Lightweight header-only GGUF metadata peek (no mmap, no tensor table or payload reads).
@@ -336,7 +340,13 @@ bool skip_gguf_value(std::ifstream& in, uint32_t vtype) {
 // gemma4-assistant.embedding_length_out have been observed.
 GgufMtpHeaderInfo peek_gguf_mtp_header(const std::filesystem::path& path) {
     GgufMtpHeaderInfo info{};
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return info;
+
+    const std::streampos end_pos = in.tellg();
+    if (!in || end_pos < 24) return info;
+    const uint64_t file_size = static_cast<uint64_t>(end_pos);
+    in.seekg(0, std::ios::beg);
     if (!in) return info;
 
     uint32_t magic = 0;
@@ -355,23 +365,16 @@ GgufMtpHeaderInfo peek_gguf_mtp_header(const std::filesystem::path& path) {
 
     for (uint64_t i = 0; i < n_kv; ++i) {
         if (!read_gguf_string_bounded(in, key, 4096u)) {
-            info.valid_gguf = false;
-            info.is_mtp_assistant = false;
-            info.has_embedding_length_out = false;
-            return info;
+            return GgufMtpHeaderInfo{};
         }
         uint32_t vtype = 0;
         if (!read_le_uint(in, vtype) || vtype > kGgufTypeFloat64) {
-            info.valid_gguf = false;
-            info.is_mtp_assistant = false;
-            info.has_embedding_length_out = false;
-            return info;
+            return GgufMtpHeaderInfo{};
         }
 
         if (key == "general.architecture" && vtype == kGgufTypeString) {
             if (!read_gguf_string_bounded(in, str_val, 256u)) {
-                info.valid_gguf = false;
-                return info;
+                return GgufMtpHeaderInfo{};
             }
             seen_arch = true;
             info.is_mtp_assistant = (str_val == "gemma4-assistant");
@@ -384,12 +387,11 @@ GgufMtpHeaderInfo peek_gguf_mtp_header(const std::filesystem::path& path) {
                 info.has_embedding_length_out = true;
                 info.embedding_length_out = dim;
             } else {
-                // Incompatible type for embedding_length_out; treat as non-matching.
-                return info;
+                return GgufMtpHeaderInfo{};
             }
         } else {
-            if (!skip_gguf_value(in, vtype)) {
-                return info;
+            if (!skip_gguf_value(in, vtype, file_size)) {
+                return GgufMtpHeaderInfo{};
             }
         }
 
