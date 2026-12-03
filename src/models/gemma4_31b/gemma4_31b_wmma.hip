@@ -2278,8 +2278,12 @@ void q4_verify_lm_head_argmax_31b(const void* w_embd, const float* x,
                                   void* ws, size_t ws_bytes,
                                   float softcap,
                                   bool nontemporal,
-                                  hipStream_t stream) {
-    require(w_embd && x && out_ids && ws, "q4_verify_lm_head_argmax_31b: null pointer");
+                                  hipStream_t stream,
+                                  WmmaPrecision31B precision,
+                                  const _Float16* x_fp16) {
+    const bool fast_dx = (precision == WmmaPrecision31B::fast_fp16) && (B >= 5);
+    require(w_embd && (x || (fast_dx && x_fp16)) && out_ids && ws,
+            "q4_verify_lm_head_argmax_31b: null pointer");
     require(vocab >= 1 && K > 0 && (K % 32) == 0 && B >= 1, "q4_verify_lm_head_argmax_31b: invalid shape");
     require(std::isfinite(softcap) && softcap >= 0.0f, "q4_verify_lm_head_argmax_31b: invalid softcap");
     const size_t need = q4_verify_lm_head_ws_bytes_31b(vocab, B);
@@ -2333,6 +2337,45 @@ void q4_verify_lm_head_argmax_31b(const void* w_embd, const float* x,
     }
 
     const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
+    if (fast_dx) {
+        const bool use_fp16_x = (x_fp16 != nullptr);
+        const bool use_nt = nontemporal && aligned4;
+        for (int off = 0; off < B; off += 16) {
+            const int cur = std::min(16, B - off);
+            const float* xb = x ? (x + size_t(off) * K) : nullptr;
+            const _Float16* xhb = x_fp16 ? (x_fp16 + size_t(off) * K) : nullptr;
+            int32_t* outb = out_ids + off;
+
+            auto launch_dx = [&](auto fp16_t, auto nt_t) {
+                constexpr bool F16 = decltype(fp16_t)::value;
+                constexpr bool NT = decltype(nt_t)::value;
+                if (is_rdna4) {
+                    hipLaunchKernelGGL((arch_gfx12::verify_lm_head_argmax_fast_dx_gfx12<1, 8, 32, F16, NT>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(256), 0, stream,
+                                       wb, xb, xhb, vocab, K, cur, softcap,
+                                       reinterpret_cast<arch_gfx12::LmArgmaxPartial31B*>(partials));
+                } else {
+                    hipLaunchKernelGGL((arch_gfx11::verify_lm_head_argmax_fast_dx_gfx11<1, 8, 32, F16, NT>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(256), 0, stream,
+                                       wb, xb, xhb, vocab, K, cur, softcap,
+                                       reinterpret_cast<arch_gfx11::LmArgmaxPartial31B*>(partials));
+                }
+            };
+            if (use_fp16_x) {
+                if (use_nt) launch_dx(std::true_type{}, std::true_type{});
+                else launch_dx(std::true_type{}, std::false_type{});
+            } else {
+                if (use_nt) launch_dx(std::false_type{}, std::true_type{});
+                else launch_dx(std::false_type{}, std::false_type{});
+            }
+            hipLaunchKernelGGL(q4_verify_lm_head_argmax_stage2_kernel,
+                               dim3(static_cast<uint32_t>(cur)), dim3(256), 0, stream,
+                               partials, num_blocks, outb);
+        }
+        check_hip(hipGetLastError());
+        return;
+    }
+
     const int lm_blocks = std::min(kLmHeadMaxBlocks, std::max(1, (vocab + 63) / 64));
     for (int off = 0; off < B; off += 16) {
         const int cur = std::min(16, B - off);

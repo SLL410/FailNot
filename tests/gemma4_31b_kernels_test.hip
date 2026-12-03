@@ -2882,6 +2882,117 @@ void test_phase4_wave4a() {
         auto st_bad = dst.download()[0];
         check_tol("SpineTree16 bad-input sets any_bad=1", (st_bad.any_bad == 1u) ? 0.0 : 1.0, 0.0);
     }
+
+    // 10H: Fused Attn31BParams::out_fp16 (splits=1 & splits>1, out=nullptr, local SWA & global k_eq_v)
+    {
+        constexpr int B = 16, QH = 32;
+        // Local SWA (D=256, KVH=16): test splits=1 (pos<=256) and splits=4 (pos<=512)
+        {
+            constexpr int KVH = 16, D = 256, CAP = 1056;
+            const size_t kv_bytes = size_t(CAP) * kv_token_bytes(KvFormat::f16, KVH, D);
+            auto hq = make_rand_f32(size_t(B) * QH * D, 10801, -0.4f, 0.4f);
+            auto hck_f32 = make_rand_f32(size_t(300) * KVH * D, 10802, -0.4f, 0.4f);
+            auto hcv_f32 = make_rand_f32(size_t(300) * KVH * D, 10803, -0.4f, 0.4f);
+            std::vector<uint8_t> hck(kv_bytes, 0), hcv(kv_bytes, 0);
+            for (size_t i = 0; i < hck_f32.size(); ++i) {
+                const _Float16 hk = static_cast<_Float16>(hck_f32[i]);
+                const _Float16 hv = static_cast<_Float16>(hcv_f32[i]);
+                std::memcpy(hck.data() + i * 2, &hk, 2);
+                std::memcpy(hcv.data() + i * 2, &hv, 2);
+            }
+            DevBuf<float> dq(hq.size()), dout_ref(hq.size());
+            DevBuf<_Float16> dout_h(hq.size());
+            DevBuf<uint8_t> dck(kv_bytes), dcv(kv_bytes);
+            dq.upload(hq); dck.upload(hck); dcv.upload(hcv);
+
+            for (int sp : {1, 4}) {
+                std::vector<uint32_t> hpos(B);
+                for (int b = 0; b < B; ++b) hpos[b] = 160u + uint32_t(b);
+                DevBuf<uint32_t> dpos(B);
+                dpos.upload(hpos);
+                Attn31BParams ap{};
+                ap.batch = B; ap.query_heads = QH; ap.kv_heads = KVH; ap.head_dim = D;
+                ap.capacity = CAP; ap.window = 1024; ap.ring = true; ap.splits = sp;
+                const size_t ws_b = decode_attn_31b_workspace_bytes(ap);
+                DevBuf<uint8_t> dws(std::max<size_t>(ws_b, 256));
+                decode_attn_local_31b(dq.ptr, dck.ptr, dcv.ptr, KvFormat::f16, KvFormat::f16,
+                                      dpos.ptr, dout_ref.ptr, dws.ptr, ws_b, ap);
+                ap.out_fp16 = dout_h.ptr;
+                decode_attn_local_31b(dq.ptr, dck.ptr, dcv.ptr, KvFormat::f16, KvFormat::f16,
+                                      dpos.ptr, nullptr, dws.ptr, ws_b, ap);
+                hip_ok(hipDeviceSynchronize(), "10H local out_fp16");
+                auto ref = dout_ref.download();
+                auto got = dout_h.download();
+                double max_err = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    max_err = std::max(max_err, std::abs(double(float(got[i])) - double(float(_Float16(ref[i])))));
+                }
+                char lbl[80];
+                std::snprintf(lbl, sizeof(lbl), "10H local out_fp16 splits=%d (out=null)", sp);
+                check_tol(lbl, max_err, 0.0);
+            }
+        }
+        // Global k_eq_v (D=512, KVH=4): test splits=1 & splits=2 with q_eff + out=nullptr
+        {
+            constexpr int KVH = 4, D = 512, CAP = 256;
+            const size_t kv_bytes = size_t(CAP) * kv_token_bytes(KvFormat::f16, KVH, D);
+            auto hq = make_rand_f32(size_t(B) * QH * D, 10811, -0.3f, 0.3f);
+            auto hkw = make_rand_f32(D, 10812, 0.5f, 1.5f);
+            auto hcs_f32 = make_rand_f32(size_t(200) * KVH * D, 10813, -0.3f, 0.3f);
+            std::vector<uint8_t> hcs(kv_bytes, 0);
+            for (size_t i = 0; i < hcs_f32.size(); ++i) {
+                const _Float16 hs = static_cast<_Float16>(hcs_f32[i]);
+                std::memcpy(hcs.data() + i * 2, &hs, 2);
+            }
+            std::vector<_Float16> hqeff(size_t(B) * QH * D);
+            const int g = QH / KVH;
+            for (int b = 0; b < B; ++b) {
+                for (int kh = 0; kh < KVH; ++kh) {
+                    for (int gh = 0; gh < g; ++gh) {
+                        const int qh_i = kh * g + gh;
+                        for (int d = 0; d < D; ++d) {
+                            const int j = d & 255;
+                            const float sc = (j < 64) ? 1.0f : hkw[d];
+                            hqeff[(size_t(kh) * (B * g) + (b * g + gh)) * D + d] =
+                                _Float16(hq[(size_t(b) * QH + qh_i) * D + d] * sc);
+                        }
+                    }
+                }
+            }
+            DevBuf<float> dq(hq.size()), dkw(D), dout_ref(hq.size());
+            DevBuf<_Float16> dqeff(hqeff.size()), dout_h(hq.size());
+            DevBuf<uint8_t> dcs(kv_bytes);
+            dq.upload(hq); dkw.upload(hkw); dqeff.upload(hqeff); dcs.upload(hcs);
+
+            for (int sp : {1, 2}) {
+                std::vector<uint32_t> hpos(B);
+                for (int b = 0; b < B; ++b) hpos[b] = 160u + uint32_t(b);
+                DevBuf<uint32_t> dpos(B);
+                dpos.upload(hpos);
+                Attn31BParams ap{};
+                ap.batch = B; ap.query_heads = QH; ap.kv_heads = KVH; ap.head_dim = D;
+                ap.capacity = CAP; ap.window = 0; ap.ring = false; ap.keqv = true; ap.splits = sp;
+                ap.q_eff = dqeff.ptr;
+                const size_t ws_b = decode_attn_31b_workspace_bytes(ap);
+                DevBuf<uint8_t> dws(std::max<size_t>(ws_b, 256));
+                decode_attn_global_keqv_31b(dq.ptr, dcs.ptr, dkw.ptr, KvFormat::f16,
+                                            dpos.ptr, dout_ref.ptr, dws.ptr, ws_b, ap);
+                ap.out_fp16 = dout_h.ptr;
+                decode_attn_global_keqv_31b(dq.ptr, dcs.ptr, dkw.ptr, KvFormat::f16,
+                                            dpos.ptr, nullptr, dws.ptr, ws_b, ap);
+                hip_ok(hipDeviceSynchronize(), "10H global out_fp16");
+                auto ref = dout_ref.download();
+                auto got = dout_h.download();
+                double max_err = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    max_err = std::max(max_err, std::abs(double(float(got[i])) - double(float(_Float16(ref[i])))));
+                }
+                char lbl[80];
+                std::snprintf(lbl, sizeof(lbl), "10H global out_fp16 splits=%d (out=null)", sp);
+                check_tol(lbl, max_err, 0.0);
+            }
+        }
+    }
 }
 
 } // namespace

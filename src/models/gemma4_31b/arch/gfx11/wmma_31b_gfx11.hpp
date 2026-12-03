@@ -2328,11 +2328,13 @@ void verify_lm_head_argmax_stage1_gfx11(const unsigned char* __restrict__ w_embd
     const int swz_shift = (tok_safe >> 1) & 3;
 
     float best_v[kOutG];
+    float best_raw[kOutG];
     int32_t best_i[kOutG];
     uint32_t bad_mask = 0u;
     #pragma unroll
     for (int g = 0; g < kOutG; ++g) {
         best_v[g] = -INFINITY;
+        best_raw[g] = -INFINITY;
         best_i[g] = -1;
     }
 
@@ -2433,10 +2435,24 @@ void verify_lm_head_argmax_stage1_gfx11(const unsigned char* __restrict__ w_embd
                     const float raw = acc[g];
                     if (__builtin_expect(!__builtin_isfinite(raw), 0)) {
                         bad_mask |= (1u << g);
-                    } else {
-                        const float val = (softcap > 0.0f) ? (softcap * tanhf(raw / softcap)) : raw;
-                        if (best_i[g] < 0 || val > best_v[g] || (val == best_v[g] && wr < best_i[g])) {
-                            best_v[g] = val;
+                    } else if (best_i[g] < 0) {
+                        best_raw[g] = raw;
+                        best_v[g] = (softcap > 0.0f) ? (softcap * tanhf(raw / softcap)) : raw;
+                        best_i[g] = wr;
+                    } else if (raw > best_raw[g]) {
+                        // wr strictly increases per thread, so only strictly larger softcapped values can win.
+                        if (softcap > 0.0f) {
+                            const float val = softcap * tanhf(raw / softcap);
+                            if (val > best_v[g]) {
+                                best_v[g] = val;
+                                best_raw[g] = raw;
+                                best_i[g] = wr;
+                            } else {
+                                best_raw[g] = (val >= softcap) ? INFINITY : raw;
+                            }
+                        } else {
+                            best_v[g] = raw;
+                            best_raw[g] = raw;
                             best_i[g] = wr;
                         }
                     }
@@ -2493,6 +2509,214 @@ void verify_lm_head_argmax_stage1_gfx11(const unsigned char* __restrict__ w_embd
     }
 #else
     (void)w_embd; (void)x; (void)vocab; (void)K; (void)B; (void)softcap; (void)partials;
+    __builtin_trap();
+#endif
+}
+
+// ============================================================================
+// 6b. Fast Direct-X 1-Pass Verify LM Head + Softcap + Exact Argmax (B=1..16, gfx11)
+//     - 256T (MWaves=1, KWaves=8, kBM=16, TileBlocks=32): identical K-loop to 790 GB/s
+//       verify_gemm_fast_dx_gfx11<1,8,32,true>!
+//     - 18.4 KiB double-buffered s_w + 8 KiB s_red (unioned with 4 KiB argmax red), 0 X LDS.
+//     - 256 threads own 16 rows x 16 batch elements (1 scalar best_v/best_raw/best_i/bad per thread!)
+//       with exact monotonic tanhf skip (strictly increasing wr per thread) + NT weight loads.
+// ============================================================================
+template <int MWaves, int KWaves, int TileBlocks, bool UseFp16X, bool NonTemporal>
+__global__ __launch_bounds__(MWaves * KWaves * 32)
+void verify_lm_head_argmax_fast_dx_gfx11(const unsigned char* __restrict__ w_embd,
+                                         const float* __restrict__ x,
+                                         const _Float16* __restrict__ x_fp16,
+                                         int vocab, int K, int B,
+                                         float softcap,
+                                         LmArgmaxPartial31B* __restrict__ partials) {
+#if G4_DEVICE_WMMA_GFX11
+    constexpr int kThreads = MWaves * KWaves * 32;
+    constexpr int kBM = MWaves * 16;
+    static_assert(kThreads == kBM * 16, "kThreads must equal kBM * 16");
+    constexpr int kRowTileBytes = TileBlocks * 18;
+    constexpr int kU4Row = kRowTileBytes / 16;
+    constexpr int kU4PerTile = kBM * kU4Row;
+    constexpr int kRegPerThr = (kU4PerTile + kThreads - 1) / kThreads;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int mw = wave / KWaves;
+    const int kw = wave % KWaves;
+    const int lane_m = lane & 15;
+    const int half_w = lane >> 4;
+    const int lr = mw * 16 + lane_m;
+    const int my_lm = tid >> 4;   // 0..kBM-1
+    const int my_b = tid & 15;    // 0..15
+
+    const int total_blocks = K >> 5;
+    const size_t row_bytes = size_t(total_blocks) * 18;
+    const int kw_blks = TileBlocks / KWaves;
+    const int num_tiles = (total_blocks + TileBlocks - 1) / TileBlocks;
+    const int tile_shift = (num_tiles > 1) ? (int(blockIdx.x) % num_tiles) : 0;
+
+    __shared__ alignas(16) unsigned char s_w[2][kBM][kRowTileBytes];
+    __shared__ union {
+        float ksum[KWaves][kBM][16];
+        LmArgmaxPartial31B red[kBM][16];
+    } s_red;
+
+    float best_v = -INFINITY;
+    float best_raw = -INFINITY;
+    int32_t best_i = -1;
+    uint32_t bad = 0u;
+    uint32_t dummy_err = 0u;
+
+    const int stride_m = int(gridDim.x) * kBM;
+    for (int m0 = int(blockIdx.x) * kBM; m0 < vocab; m0 += stride_m) {
+        auto load_tile_regs = [&](int k_blk, uint4 dst[kRegPerThr]) {
+            const int rem_blks = min(TileBlocks, total_blocks - k_blk);
+            if (__builtin_expect(rem_blks == TileBlocks && (m0 + kBM) <= vocab, 1)) {
+                #pragma unroll
+                for (int it = 0; it < kRegPerThr; ++it) {
+                    const int idx = tid + it * kThreads;
+                    if (idx < kU4PerTile) {
+                        const int r = idx / kU4Row;
+                        const int c = idx % kU4Row;
+                        const unsigned char* p = w_embd + size_t(m0 + r) * row_bytes + size_t(k_blk) * 18 + c * 16;
+                        if constexpr (NonTemporal) {
+                            const U32x4A4 t = __builtin_nontemporal_load(
+                                reinterpret_cast<const U32x4A4*>(__builtin_assume_aligned(p, 4)));
+                            dst[it] = {t[0], t[1], t[2], t[3]};
+                        } else {
+                            __builtin_memcpy(&dst[it], p, 16);
+                        }
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int it = 0; it < kRegPerThr; ++it) {
+                    const int idx = tid + it * kThreads;
+                    uint4 v = {0u, 0u, 0u, 0u};
+                    if (idx < kU4PerTile) {
+                        const int r = idx / kU4Row;
+                        const int c = idx % kU4Row;
+                        const int byte_off = c * 16;
+                        if (m0 + r < vocab && byte_off < rem_blks * 18) {
+                            const int avail = min(16, rem_blks * 18 - byte_off);
+                            const unsigned char* p = w_embd + size_t(m0 + r) * row_bytes + size_t(k_blk) * 18 + byte_off;
+                            if (avail == 16) {
+                                __builtin_memcpy(&v, p, 16);
+                            } else {
+                                v = load_u4_partial_dx_gfx11(p, avail);
+                            }
+                        }
+                    }
+                    dst[it] = v;
+                }
+            }
+        };
+
+        auto store_tile_lds = [&](int buf, const uint4 src[kRegPerThr]) {
+            #pragma unroll
+            for (int it = 0; it < kRegPerThr; ++it) {
+                const int idx = tid + it * kThreads;
+                if (idx < kU4PerTile) {
+                    const int r = idx / kU4Row;
+                    const int c = idx % kU4Row;
+                    __builtin_memcpy(&s_w[buf][r][c * 16], &src[it], 16);
+                }
+            }
+        };
+
+        Float8 acc{};
+        int cur_t = tile_shift;
+        uint4 w_reg[kRegPerThr];
+        load_tile_regs(cur_t * TileBlocks, w_reg);
+        store_tile_lds(0, w_reg);
+        __syncthreads();
+
+        for (int step = 0; step < num_tiles; ++step) {
+            const int cur_buf = step & 1;
+            const int next_buf = cur_buf ^ 1;
+            int next_t = cur_t + 1;
+            if (next_t >= num_tiles) next_t = 0;
+            if (step + 1 < num_tiles) {
+                load_tile_regs(next_t * TileBlocks, w_reg);
+            }
+            const unsigned char* row_p = &s_w[cur_buf][lr][0];
+            const int k_blk = cur_t * TileBlocks;
+            const int rem_blks = min(TileBlocks, total_blocks - k_blk);
+            const int b_start = kw * kw_blks;
+            const int b_end = min(b_start + kw_blks, rem_blks);
+            #pragma unroll 1
+            for (int b = b_start; b < b_end; ++b) {
+                const int k_off = (k_blk + b) * 32;
+                Half16 x_lo, x_hi, a_lo, a_hi;
+                load_x_block32_dx_gfx11<UseFp16X>(x, x_fp16, K, B, lane_m, k_off, x_lo, x_hi, dummy_err, false);
+                unpack_q4_blk_scaled_dx_gfx11(row_p + b * 18, a_lo, a_hi, dummy_err, false);
+                acc = wmma_f16_gfx11(a_lo, x_lo, acc);
+                acc = wmma_f16_gfx11(a_hi, x_hi, acc);
+            }
+            if (step + 1 < num_tiles) {
+                store_tile_lds(next_buf, w_reg);
+                __syncthreads();
+            }
+            cur_t = next_t;
+        }
+
+        const int lm0 = mw * 16;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s_red.ksum[kw][lm0 + r * 2 + half_w][lane_m] = acc[r];
+        }
+        __syncthreads();
+
+        const int wr = m0 + my_lm;
+        if (my_b < B && wr < vocab) {
+            float raw = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < KWaves; ++k) raw += s_red.ksum[k][my_lm][my_b];
+            if (__builtin_expect(!__builtin_isfinite(raw), 0)) {
+                bad = 1u;
+            } else if (best_i < 0) {
+                best_raw = raw;
+                best_v = (softcap > 0.0f) ? (softcap * tanhf(raw / softcap)) : raw;
+                best_i = wr;
+            } else if (raw > best_raw) {
+                if (softcap > 0.0f) {
+                    const float val = softcap * tanhf(raw / softcap);
+                    if (val > best_v) {
+                        best_v = val;
+                        best_raw = raw;
+                        best_i = wr;
+                    } else {
+                        best_raw = (val >= softcap) ? INFINITY : raw;
+                    }
+                } else {
+                    best_v = raw;
+                    best_raw = raw;
+                    best_i = wr;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    s_red.red[my_lm][my_b] = LmArgmaxPartial31B{best_v, best_i, bad, 0u};
+    __syncthreads();
+
+    if (tid < B) {
+        LmArgmaxPartial31B p0 = s_red.red[0][tid];
+        #pragma unroll
+        for (int lm = 1; lm < kBM; ++lm) {
+            const LmArgmaxPartial31B p1 = s_red.red[lm][tid];
+            p0.bad |= p1.bad;
+            if (p1.best_id >= 0 &&
+                (p0.best_id < 0 || p1.max_v > p0.max_v || (p1.max_v == p0.max_v && p1.best_id < p0.best_id))) {
+                p0.max_v = p1.max_v;
+                p0.best_id = p1.best_id;
+            }
+        }
+        partials[size_t(tid) * gridDim.x + blockIdx.x] = p0;
+    }
+#else
+    (void)w_embd; (void)x; (void)x_fp16; (void)vocab; (void)K; (void)B; (void)softcap; (void)partials;
     __builtin_trap();
 #endif
 }

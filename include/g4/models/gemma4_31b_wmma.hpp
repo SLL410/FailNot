@@ -197,7 +197,9 @@ void q4_verify_lm_head_argmax_31b(const void* w_embd, const float* x,
                                   void* ws, size_t ws_bytes,
                                   float softcap = 0.0f,
                                   bool nontemporal = true,
-                                  hipStream_t stream = nullptr);
+                                  hipStream_t stream = nullptr,
+                                  WmmaPrecision31B precision = WmmaPrecision31B::two_pass,
+                                  const _Float16* x_fp16 = nullptr);
 
 // Workspace bytes required for q4_lm_head_top2_batch_31b.
 size_t q4_lm_head_top2_batch_ws_bytes_31b(int vocab, int B);

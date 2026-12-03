@@ -153,7 +153,7 @@ void rms_norm_generic_kernel(const float* __restrict__ x, const float* __restric
     }
 }
 
-template<int Cols, bool WriteFp16>
+template<int Cols, bool WriteFp32, bool WriteFp16>
 __global__ __launch_bounds__(256)
 void post_attn_norm_dense_fixed_kernel(const float* __restrict__ att_raw,
                                        const float* __restrict__ post_w,
@@ -178,14 +178,13 @@ void post_attn_norm_dense_fixed_kernel(const float* __restrict__ att_raw,
     }
     const float inv1 = rsqrtf(block_sum_256(sum_sq1) / float(Cols) + eps);
 
-    float r[kElems];
     float sum_sq2 = 0.0f;
     #pragma unroll
     for (int i = 0; i < kElems; ++i) {
         const int col = i * 256 + tid;
         const float normed = (a[i] * inv1) * post_w[col];
         const float res = res_in[base + col] + normed;
-        r[i] = res;
+        a[i] = res;
         res_out[base + col] = res;
         sum_sq2 = __builtin_fmaf(res, res, sum_sq2);
     }
@@ -194,8 +193,8 @@ void post_attn_norm_dense_fixed_kernel(const float* __restrict__ att_raw,
     #pragma unroll
     for (int i = 0; i < kElems; ++i) {
         const int col = i * 256 + tid;
-        const float fin = (r[i] * inv2) * ffn_w[col];
-        ffn_in[base + col] = fin;
+        const float fin = (a[i] * inv2) * ffn_w[col];
+        if constexpr (WriteFp32) ffn_in[base + col] = fin;
         if constexpr (WriteFp16) out_fp16[base + col] = static_cast<_Float16>(fin);
     }
 }
@@ -230,12 +229,12 @@ void post_attn_norm_dense_generic_kernel(const float* __restrict__ att_raw,
 
     for (int col = tid; col < cols; col += 256) {
         const float fin = (res_out[base + col] * inv2) * ffn_w[col];
-        ffn_in[base + col] = fin;
+        if (ffn_in) ffn_in[base + col] = fin;
         if (out_fp16) out_fp16[base + col] = static_cast<_Float16>(fin);
     }
 }
 
-template<int Cols, bool WriteFp16>
+template<int Cols, bool WriteFp32, bool WriteFp16>
 __global__ __launch_bounds__(256)
 void ffn_finish_dense_fixed_kernel(const float* __restrict__ ffn_raw,
                                    const float* __restrict__ post_w,
@@ -262,29 +261,31 @@ void ffn_finish_dense_fixed_kernel(const float* __restrict__ ffn_raw,
     }
     const float inv1 = rsqrtf(block_sum_256(sum_sq1) / float(Cols) + eps);
 
-    float y[kElems];
-    float sum_sq2 = 0.0f;
-    const bool do_next = (next_norm_w != nullptr && next_norm_out != nullptr);
-    #pragma unroll
-    for (int i = 0; i < kElems; ++i) {
-        const int col = i * 256 + tid;
-        const float val = (res_in[base + col] + (f[i] * inv1) * post_w[col]) * sc;
-        y[i] = val;
-        out[base + col] = val;
-        if (do_next) {
+    if (next_norm_w != nullptr) {
+        float sum_sq2 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < kElems; ++i) {
+            const int col = i * 256 + tid;
+            const float val = (res_in[base + col] + (f[i] * inv1) * post_w[col]) * sc;
+            f[i] = val;
+            out[base + col] = val;
             sum_sq2 = __builtin_fmaf(val, val, sum_sq2);
-        } else if constexpr (WriteFp16) {
-            out_fp16[base + col] = static_cast<_Float16>(val);
         }
-    }
-    if (do_next) {
         const float inv2 = rsqrtf(block_sum_256(sum_sq2) / float(Cols) + eps);
         #pragma unroll
         for (int i = 0; i < kElems; ++i) {
             const int col = i * 256 + tid;
-            const float nn = (y[i] * inv2) * next_norm_w[col];
-            next_norm_out[base + col] = nn;
+            const float nn = (f[i] * inv2) * next_norm_w[col];
+            if constexpr (WriteFp32) next_norm_out[base + col] = nn;
             if constexpr (WriteFp16) out_fp16[base + col] = static_cast<_Float16>(nn);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < kElems; ++i) {
+            const int col = i * 256 + tid;
+            const float val = (res_in[base + col] + (f[i] * inv1) * post_w[col]) * sc;
+            out[base + col] = val;
+            if constexpr (WriteFp16) out_fp16[base + col] = static_cast<_Float16>(val);
         }
     }
 }
@@ -312,7 +313,7 @@ void ffn_finish_dense_generic_kernel(const float* __restrict__ ffn_raw,
     const float inv1 = rsqrtf(block_sum_256(sum_sq1) / float(cols) + eps);
 
     float sum_sq2 = 0.0f;
-    const bool do_next = (next_norm_w != nullptr && next_norm_out != nullptr);
+    const bool do_next = (next_norm_w != nullptr) && (next_norm_out != nullptr || out_fp16 != nullptr);
     for (int col = tid; col < cols; col += 256) {
         const float val = (res_in[base + col] + (ffn_raw[base + col] * inv1) * post_w[col]) * sc;
         out[base + col] = val;
@@ -326,7 +327,7 @@ void ffn_finish_dense_generic_kernel(const float* __restrict__ ffn_raw,
         const float inv2 = rsqrtf(block_sum_256(sum_sq2) / float(cols) + eps);
         for (int col = tid; col < cols; col += 256) {
             const float nn = (out[base + col] * inv2) * next_norm_w[col];
-            next_norm_out[base + col] = nn;
+            if (next_norm_out) next_norm_out[base + col] = nn;
             if (out_fp16) out_fp16[base + col] = static_cast<_Float16>(nn);
         }
     }
@@ -1654,24 +1655,24 @@ void post_attn_norm_dense_31b(const float* att_raw, const float* post_w,
                               float* res_out, float* ffn_in,
                               int rows, int cols, float eps, hipStream_t stream,
                               _Float16* out_fp16) {
-    require(att_raw && post_w && res_in && ffn_w && res_out && ffn_in,
+    require(att_raw && post_w && res_in && ffn_w && res_out && (ffn_in || out_fp16),
             "post_attn_norm_dense_31b: null pointer");
-    require(res_out != ffn_in, "post_attn_norm_dense_31b: res_out aliases ffn_in");
+    require(ffn_in == nullptr || res_out != ffn_in, "post_attn_norm_dense_31b: res_out aliases ffn_in");
     require(rows > 0 && cols > 0, "post_attn_norm_dense_31b: non-positive shape");
     require(std::isfinite(eps) && eps > 0.0f, "post_attn_norm_dense_31b: invalid eps");
 
     const dim3 grid(static_cast<unsigned>(rows));
+    const bool wfp32 = (ffn_in != nullptr);
     const bool wfp16 = (out_fp16 != nullptr);
+    auto launch_fixed = [&]<int C>() {
+        if (wfp32 && wfp16)      hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<C, true, true>),  grid, dim3(256), 0, stream, att_raw, post_w, res_in, ffn_w, res_out, ffn_in, out_fp16, eps);
+        else if (wfp32)          hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<C, true, false>), grid, dim3(256), 0, stream, att_raw, post_w, res_in, ffn_w, res_out, ffn_in, nullptr, eps);
+        else                     hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<C, false, true>), grid, dim3(256), 0, stream, att_raw, post_w, res_in, ffn_w, res_out, nullptr, out_fp16, eps);
+    };
     if (cols == 5376) {
-        if (wfp16) hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<5376, true>), grid, dim3(256), 0, stream,
-                                      att_raw, post_w, res_in, ffn_w, res_out, ffn_in, out_fp16, eps);
-        else       hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<5376, false>), grid, dim3(256), 0, stream,
-                                      att_raw, post_w, res_in, ffn_w, res_out, ffn_in, nullptr, eps);
+        launch_fixed.template operator()<5376>();
     } else if (cols == 1024) {
-        if (wfp16) hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<1024, true>), grid, dim3(256), 0, stream,
-                                      att_raw, post_w, res_in, ffn_w, res_out, ffn_in, out_fp16, eps);
-        else       hipLaunchKernelGGL((post_attn_norm_dense_fixed_kernel<1024, false>), grid, dim3(256), 0, stream,
-                                      att_raw, post_w, res_in, ffn_w, res_out, ffn_in, nullptr, eps);
+        launch_fixed.template operator()<1024>();
     } else {
         hipLaunchKernelGGL(post_attn_norm_dense_generic_kernel, grid, dim3(256), 0, stream,
                            att_raw, post_w, res_in, ffn_w, res_out, ffn_in, out_fp16, cols, eps);
@@ -1686,25 +1687,26 @@ void ffn_finish_dense_31b(const float* ffn_raw, const float* post_w,
                           float eps, hipStream_t stream,
                           _Float16* out_fp16) {
     require(ffn_raw && post_w && res_in && out, "ffn_finish_dense_31b: null pointer");
-    require((next_norm_w == nullptr) == (next_norm_out == nullptr),
-            "ffn_finish_dense_31b: next_norm_w and next_norm_out must both be set or both null");
+    require((next_norm_w == nullptr) ? (next_norm_out == nullptr) : (next_norm_out != nullptr || out_fp16 != nullptr),
+            "ffn_finish_dense_31b: next_norm_w requires next_norm_out or out_fp16");
     require(next_norm_out == nullptr || next_norm_out != out,
             "ffn_finish_dense_31b: next_norm_out aliases out");
     require(rows > 0 && cols > 0, "ffn_finish_dense_31b: non-positive shape");
     require(std::isfinite(eps) && eps > 0.0f, "ffn_finish_dense_31b: invalid eps");
 
     const dim3 grid(static_cast<unsigned>(rows));
+    const bool wfp32 = (next_norm_out != nullptr);
     const bool wfp16 = (out_fp16 != nullptr);
+    auto launch_fixed = [&]<int C>() {
+        if (wfp32 && wfp16)      hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<C, true, true>),   grid, dim3(256), 0, stream, ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, out_fp16, eps);
+        else if (wfp32)          hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<C, true, false>),  grid, dim3(256), 0, stream, ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, nullptr, eps);
+        else if (wfp16)          hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<C, false, true>),  grid, dim3(256), 0, stream, ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, nullptr, out_fp16, eps);
+        else                     hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<C, false, false>), grid, dim3(256), 0, stream, ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, nullptr, nullptr, eps);
+    };
     if (cols == 5376) {
-        if (wfp16) hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<5376, true>), grid, dim3(256), 0, stream,
-                                      ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, out_fp16, eps);
-        else       hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<5376, false>), grid, dim3(256), 0, stream,
-                                      ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, nullptr, eps);
+        launch_fixed.template operator()<5376>();
     } else if (cols == 1024) {
-        if (wfp16) hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<1024, true>), grid, dim3(256), 0, stream,
-                                      ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, out_fp16, eps);
-        else       hipLaunchKernelGGL((ffn_finish_dense_fixed_kernel<1024, false>), grid, dim3(256), 0, stream,
-                                      ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, nullptr, eps);
+        launch_fixed.template operator()<1024>();
     } else {
         hipLaunchKernelGGL(ffn_finish_dense_generic_kernel, grid, dim3(256), 0, stream,
                            ffn_raw, post_w, res_in, layer_scale, next_norm_w, out, next_norm_out, out_fp16, cols, eps);

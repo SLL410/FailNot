@@ -2337,12 +2337,19 @@ private:
                 ap.splits = gpu::decode_attn_31b_splits(ap);
             }
 
+            const bool want_att_fp16 = use_fast_fp16_x && verify_att_o_fp16_ && B >= 3;
+            const bool fused_att_fp16 = want_att_fp16 &&
+                                        (full ? (keqv_ && d_q_eff_buf != nullptr && kv_k_fmt_ != KvFormat::f32)
+                                              : (kv_k_fmt_ == kv_v_fmt_ && kv_k_fmt_ != KvFormat::f32));
+            _Float16* att_fp16 = fused_att_fp16 ? reinterpret_cast<_Float16*>(d_att_) : nullptr;
+            ap.out_fp16 = att_fp16;
+
             if (!full) {
                 gpu::qkv_norm_rope_kvstore_local_31b(d_q_, d_k_, d_v_, lw.attn_q_norm, lw.attn_k_norm,
                                                      base_k, base_v, pos_ptr, kp, stream_);
                 gpu::decode_attn_local_31b(d_q_, base_k, base_v, kv_k_fmt_, kv_v_fmt_,
-                                           pos_ptr, d_att_, d_attn_ws_, d_attn_ws_bytes_,
-                                           ap, stream_);
+                                           pos_ptr, fused_att_fp16 ? nullptr : d_att_,
+                                           d_attn_ws_, d_attn_ws_bytes_, ap, stream_);
             } else {
                 kp.q_eff_out = d_q_eff_buf;
                 ap.q_eff = d_q_eff_buf;
@@ -2350,12 +2357,15 @@ private:
                                                            rope_freqs_, base_k, base_v, pos_ptr,
                                                            kp, stream_, d_q_eff_buf);
                 gpu::decode_attn_global_keqv_31b(d_q_, base_k, lw.attn_k_norm, kv_k_fmt_,
-                                                 pos_ptr, d_att_, d_attn_ws_, d_attn_ws_bytes_,
+                                                 pos_ptr, fused_att_fp16 ? nullptr : d_att_,
+                                                 d_attn_ws_, d_attn_ws_bytes_,
                                                  ap, stream_, base_v, kv_v_fmt_);
             }
 
-            if (use_fast_fp16_x && verify_att_o_fp16_ && B >= 3) {
-                // Cast d_att_ [B, q_cols] -> FP16 into idle d_ffn_gate_ so B=3..16 hits FP16-X fast_dx WMMA.
+            if (fused_att_fp16) {
+                // Attention wrote FP16 directly into d_att_ (0 cast launch, 0 FP32 write!).
+                proj(lw.attn_output, nullptr, d_tmp_, int(kH), q_cols, att_fp16);
+            } else if (want_att_fp16) {
                 gpu::cast_fp32_to_half_31b(d_att_, reinterpret_cast<__half*>(d_ffn_gate_),
                                            size_t(B) * size_t(q_cols), nullptr, stream_);
                 proj(lw.attn_output, nullptr, d_tmp_, int(kH), q_cols,
@@ -2364,14 +2374,16 @@ private:
                 proj(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols);
             }
             gpu::post_attn_norm_dense_31b(d_tmp_, lw.post_attn_norm, d_x_, lw.ffn_norm,
-                                          d_x_, d_tmp_, B, int(kH), kRmsEps, stream_, d_norm_fp16);
+                                          d_x_, use_fast_fp16_x ? nullptr : d_tmp_,
+                                          B, int(kH), kRmsEps, stream_, d_norm_fp16);
 
             if (B == 1) {
                 gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
                                                  int(kFfn), int(kH), stream_);
                 proj(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn));
             } else if (use_wmma) {
-                gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_,
+                gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up,
+                                                     use_fast_fp16_x ? nullptr : d_tmp_,
                                                      use_fast_fp16_x ? nullptr : d_ffn_gate_,
                                                      int(kFfn), int(kH), B, vopts, stream_,
                                                      d_norm_fp16, d_ffn_fp16);
@@ -2383,16 +2395,21 @@ private:
                 proj(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn));
             }
             const float* next_norm_w = (l + 1u < kLayers) ? layers_[l + 1u].attn_norm : output_norm_;
+            const bool want_lm_fp16 = use_fast_fp16_x && compute_all_logits && fused_greedy_argmax && (B >= 5);
             gpu::ffn_finish_dense_31b(d_tmp_, lw.post_ffw_norm, d_x_, lw.layer_output_scale,
-                                      next_norm_w, d_x_, d_norm_, B, int(kH), kRmsEps, stream_,
-                                      (l + 1u < kLayers) ? d_norm_fp16 : nullptr);
+                                      next_norm_w, d_x_,
+                                      (use_fast_fp16_x && l + 1u < kLayers) ? nullptr : d_norm_,
+                                      B, int(kH), kRmsEps, stream_,
+                                      (l + 1u < kLayers || want_lm_fp16) ? d_norm_fp16 : nullptr);
         }
 
         if (compute_all_logits) {
             if (fused_greedy_argmax && (B <= 4 || has_wmma_arch_)) {
+                const bool use_lm_fp16 = use_fast_fp16_x && (B >= 5);
                 gpu::m31b::q4_verify_lm_head_argmax_31b(embedding_, d_norm_, int(kVocab), int(kH), B,
                                                         d_next_, d_attn_ws_, d_attn_ws_bytes_,
-                                                        kSoftcap, /*nontemporal=*/true, stream_);
+                                                        kSoftcap, /*nontemporal=*/true, stream_,
+                                                        wmma_prec, use_lm_fp16 ? d_norm_fp16 : nullptr);
             } else {
                 proj(embedding_, d_norm_, d_logit_, int(kVocab), int(kH));
             }

@@ -1346,6 +1346,25 @@ struct MtpAssistant31B::Impl {
         }
     }
 
+    int choose_mtp_local_splits(const KvLayerView31B& v58, int batch, uint32_t pos0) const {
+        uint32_t bucket = 128u;
+        while (bucket < pos0 && bucket < v58.window) bucket *= 2u;
+        gpu::Attn31BParams lp{};
+        lp.batch = batch;
+        lp.query_heads = static_cast<int>(kMtp31B_QueryHeads);
+        lp.kv_heads = v58.kv_heads;
+        lp.head_dim = v58.head_dim;
+        lp.capacity = v58.capacity;
+        lp.position_upper_bound = std::min(bucket, v58.window);
+        lp.window = v58.window;
+        lp.ring = v58.ring;
+        lp.separate_caches = false;
+        lp.exclusive_kv_end = true;
+        lp.keqv = false;
+        lp.splits = 0;
+        return std::min(gpu::decode_attn_31b_splits(lp), kMtpLocalAttnSplits);
+    }
+
     int choose_mtp_global_splits(const KvLayerView31B& v59, int batch, uint32_t pos0) const {
         uint32_t bucket = 128u;
         while (bucket < pos0 && bucket < (1u << 20)) bucket *= 2u;
@@ -1372,6 +1391,7 @@ struct MtpAssistant31B::Impl {
                                float* d_h_out_ptr,
                                bool write_logits,
                                bool compute_max_prob,
+                               int local_splits,
                                int global_splits,
                                hipStream_t stream,
                                bool use_top2_head = false) const {
@@ -1399,7 +1419,7 @@ struct MtpAssistant31B::Impl {
         local_p.separate_caches = false;
         local_p.exclusive_kv_end = true;
         local_p.keqv = false;
-        local_p.splits = kMtpLocalAttnSplits;
+        local_p.splits = local_splits;
         local_p.rope_base = v58.rope_base;
         local_p.sessions[0] = v58.session;
 
@@ -1508,6 +1528,7 @@ struct MtpAssistant31B::Impl {
                                  int batch,
                                  const float* d_h_in_ptr,
                                  float* d_h_out_ptr,
+                                 int local_splits,
                                  int global_splits,
                                  hipStream_t stream,
                                  const gpu::SpineTree16State31B* spine_state = nullptr,
@@ -1515,7 +1536,7 @@ struct MtpAssistant31B::Impl {
         if (batch == 1) {
             enqueue_draft_step_b1(v58, v59, d_h_in_ptr, d_h_out_ptr,
                                   /*write_logits=*/false, /*compute_max_prob=*/false,
-                                  global_splits, stream, /*use_top2_head=*/true);
+                                  local_splits, global_splits, stream, /*use_top2_head=*/true);
             return;
         }
 
@@ -1557,7 +1578,7 @@ struct MtpAssistant31B::Impl {
         local_p.separate_caches = false;
         local_p.exclusive_kv_end = true;
         local_p.keqv = false;
-        local_p.splits = kMtpLocalAttnSplits;
+        local_p.splits = local_splits;
         local_p.rope_base = v58.rope_base;
         for (int b = 0; b < batch; ++b) local_p.sessions[b] = v58.session;
 
@@ -1652,13 +1673,15 @@ struct MtpAssistant31B::Impl {
 
     void enqueue_spine_tree16_7depth(const KvLayerView31B& v58,
                                      const KvLayerView31B& v59,
-                                     int splits_b1,
-                                     int splits_b2,
+                                     int local_splits_b1,
+                                     int local_splits_b2,
+                                     int global_splits_b1,
+                                     int global_splits_b2,
                                      hipStream_t stream) const {
         // d = 0 (B = 1): root -> nodes 0, 1 (spine), 2 (side).
         enqueue_draft_step_b1(v58, v59, d_h_buf[0], d_h_buf[1],
                               /*write_logits=*/false, /*compute_max_prob=*/false,
-                              splits_b1, stream, /*use_top2_head=*/true);
+                              local_splits_b1, global_splits_b1, stream, /*use_top2_head=*/true);
         gpu::mtp_spine_tree16_init_31b(d_spine_state,
                                        reinterpret_cast<const int32_t*>(d_tok),
                                        d_pos0, d_top2_out, stream);
@@ -1667,7 +1690,7 @@ struct MtpAssistant31B::Impl {
             const int in_idx = d & 1;
             const bool final_depth = (d == 6);
             enqueue_draft_step_tree(v58, v59, 2, d_h_buf[in_idx], d_h_buf[1 - in_idx],
-                                    splits_b2, stream, d_spine_state,
+                                    local_splits_b2, global_splits_b2, stream, d_spine_state,
                                     /*write_h_out=*/!final_depth);
             gpu::mtp_spine_tree16_step_31b(d_spine_state, d, d_top2_out, final_depth, stream);
         }
@@ -1746,9 +1769,11 @@ struct MtpAssistant31B::Impl {
                               hipStream_t stream) {
         const float* h_in = d_h_buf[parity];
         float* h_out = d_h_buf[1 - parity];
+        const int local_splits = choose_mtp_local_splits(v58, 1, pos0);
         const int global_splits = choose_mtp_global_splits(v59, 1, pos0);
+        const int splits_key = (local_splits << 8) | global_splits;
         capture_or_launch_graph(
-            session, v58, v59, global_splits,
+            session, v58, v59, splits_key,
             [&](SplitGraphSlots& s) -> hipGraphExec_t& {
                 return write_logits
                     ? s.exec_b1_logit[parity]
@@ -1757,7 +1782,7 @@ struct MtpAssistant31B::Impl {
             stream,
             [&] {
                 enqueue_draft_step_b1(v58, v59, h_in, h_out, write_logits, compute_max_prob,
-                                      global_splits, stream);
+                                      local_splits, global_splits, stream);
             });
     }
 
@@ -1767,9 +1792,11 @@ struct MtpAssistant31B::Impl {
                               uint32_t pos0,
                               uint32_t k_steps,
                               hipStream_t stream) {
+        const int local_splits = choose_mtp_local_splits(v58, 1, pos0);
         const int global_splits = choose_mtp_global_splits(v59, 1, pos0);
+        const int splits_key = (local_splits << 8) | global_splits;
         capture_or_launch_graph(
-            session, v58, v59, global_splits,
+            session, v58, v59, splits_key,
             [&](SplitGraphSlots& s) -> hipGraphExec_t& {
                 return s.exec_chain.at(k_steps - 1u);
             },
@@ -1779,7 +1806,7 @@ struct MtpAssistant31B::Impl {
                     const int parity = static_cast<int>(k & 1u);
                     enqueue_draft_step_b1(v58, v59, d_h_buf[parity], d_h_buf[1 - parity],
                                           /*write_logits=*/false, /*compute_max_prob=*/false,
-                                          global_splits, stream);
+                                          local_splits, global_splits, stream);
                     gpu::mtp_chain_draft_token_31b(d_argmax_id, d_tok, d_draft_chain, d_draft_bad,
                                                    static_cast<int>(k), static_cast<int>(kMtp31B_Vocab), stream);
                 }
@@ -1792,15 +1819,18 @@ struct MtpAssistant31B::Impl {
                                 uint32_t pos0,
                                 int batch,
                                 hipStream_t stream) {
+        const int local_splits = choose_mtp_local_splits(v58, batch, pos0);
         const int global_splits = choose_mtp_global_splits(v59, batch, pos0);
+        const int splits_key = (local_splits << 8) | global_splits;
         capture_or_launch_graph(
-            session, v58, v59, global_splits,
+            session, v58, v59, splits_key,
             [&](SplitGraphSlots& s) -> hipGraphExec_t& {
                 return s.exec_tree.at(static_cast<size_t>(batch - 1))[0];
             },
             stream,
             [&] {
-                enqueue_draft_step_tree(v58, v59, batch, d_h_buf[0], d_h_buf[1], global_splits, stream);
+                enqueue_draft_step_tree(v58, v59, batch, d_h_buf[0], d_h_buf[1],
+                                        local_splits, global_splits, stream);
             });
     }
 
@@ -1809,12 +1839,14 @@ struct MtpAssistant31B::Impl {
                                    const KvLayerView31B& v59,
                                    uint32_t pos0,
                                    hipStream_t stream) {
+        const int loc_b1 = choose_mtp_local_splits(v58, 1, pos0);
+        const int loc_b2 = choose_mtp_local_splits(v58, 2, pos0);
         const int splits_b1 = choose_mtp_global_splits(v59, 1, pos0);
         const int splits_b2 = choose_mtp_global_splits(v59, 2, pos0);
-        const int splits_key = (splits_b1 << 8) | splits_b2;
+        const int splits_key = (loc_b1 << 24) | (loc_b2 << 16) | (splits_b1 << 8) | splits_b2;
         auto& sg = session_graphs.at(session);
         if (!opts.use_graph || sg.capture_failed) {
-            enqueue_spine_tree16_7depth(v58, v59, splits_b1, splits_b2, stream);
+            enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
             return;
         }
         const GraphKey key = make_graph_key(session, v58, v59, stream);
@@ -1830,11 +1862,11 @@ struct MtpAssistant31B::Impl {
             if (begin_err != hipSuccess) {
                 (void)hipGetLastError();
                 sg.capture_failed = true;
-                enqueue_spine_tree16_7depth(v58, v59, splits_b1, splits_b2, stream);
+                enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
                 return;
             }
             try {
-                enqueue_spine_tree16_7depth(v58, v59, splits_b1, splits_b2, stream);
+                enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
             } catch (...) {
                 hipGraph_t aborted = nullptr;
                 (void)hipStreamEndCapture(stream, &aborted);
@@ -1847,7 +1879,7 @@ struct MtpAssistant31B::Impl {
                 if (graph) (void)hipGraphDestroy(graph);
                 (void)hipGetLastError();
                 sg.capture_failed = true;
-                enqueue_spine_tree16_7depth(v58, v59, splits_b1, splits_b2, stream);
+                enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
                 return;
             }
             hipError_t inst_err = hipGraphInstantiate(&slot, graph, nullptr, nullptr, 0);
@@ -1856,7 +1888,7 @@ struct MtpAssistant31B::Impl {
                 (void)hipGetLastError();
                 slot = nullptr;
                 sg.capture_failed = true;
-                enqueue_spine_tree16_7depth(v58, v59, splits_b1, splits_b2, stream);
+                enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
                 return;
             }
             ++stat_graph_captures;

@@ -761,6 +761,92 @@ void run_accuracy_suite() {
             std::printf("  [ACC] %-44s %s\n", "verify_lm_head tie-break + per-row NaN", ok ? "PASS" : "FAIL");
             if (!ok) std::exit(1);
         }
+
+        // Fast direct-X (fast_fp16 + x_fp16) verify LM head: B=8,16 + saturation tie-break + NaN
+        for (int B : {8, 16}) {
+            const int V = 4099, K = 512;
+            auto hw = make_random_q4(V, K, 1810 + B, 0.05f);
+            auto hx = make_random_x(B, K, 1820 + B, 0.5f);
+            std::vector<_Float16> hxh(hx.size());
+            std::vector<float> hx_q(hx.size());
+            for (size_t i = 0; i < hx.size(); ++i) {
+                hxh[i] = _Float16(hx[i]);
+                hx_q[i] = float(hxh[i]);
+            }
+            std::vector<double> ref_raw;
+            cpu_q4_gemm_f64(hw.data(), hx_q.data(), ref_raw, V, B, K);
+
+            const size_t wsb = q4_verify_lm_head_ws_bytes_31b(V, B);
+            DevBuf dw(hw.size()), dx(hx.size() * 4), dxh(hxh.size() * 2), dids(size_t(B) * 4), dws(wsb);
+            dw.upload(hw.data(), hw.size());
+            dx.upload(hx.data(), hx.size() * 4);
+            dxh.upload(hxh.data(), hxh.size() * 2);
+
+            for (int use_h16 : {0, 1}) {
+                q4_verify_lm_head_argmax_31b(dw.ptr, use_h16 ? nullptr : static_cast<float*>(dx.ptr),
+                                             V, K, B, static_cast<int32_t*>(dids.ptr), dws.ptr, wsb,
+                                             30.0f, true, nullptr, WmmaPrecision31B::fast_fp16,
+                                             use_h16 ? static_cast<const _Float16*>(dxh.ptr) : nullptr);
+                HIP_CHECK(hipDeviceSynchronize());
+                std::vector<int32_t> gids(B, -999);
+                dids.download(gids.data(), size_t(B) * 4);
+                bool ok = true;
+                for (int b = 0; b < B; ++b) {
+                    double best_v = -1e300;
+                    int32_t best_i = -1;
+                    for (int r = 0; r < V; ++r) {
+                        const double v = 30.0 * std::tanh(ref_raw[size_t(b) * V + r] / 30.0);
+                        if (best_i < 0 || v > best_v) { best_v = v; best_i = r; }
+                    }
+                    if (gids[b] != best_i) {
+                        ok = false;
+                        std::fprintf(stderr, "    fast_dx lm_head B=%d h16=%d b=%d got=%d exp=%d\n",
+                                     B, use_h16, b, gids[b], best_i);
+                    }
+                }
+                std::printf("  [ACC] verify_lm_head fast_dx B=%-2d h16=%d         %s\n",
+                            B, use_h16, ok ? "PASS" : "FAIL");
+                if (!ok) std::exit(1);
+            }
+        }
+        {
+            // Softcap saturation tie-break (two rows both saturate tanhf -> lowest id wins) + per-row NaN
+            const int V = 256, K = 512, B = 16;
+            const size_t rb = size_t(K / 32) * 18;
+            std::vector<uint8_t> hw(size_t(V) * rb, 0);
+            auto set_const_row = [&](int r, float scale) {
+                uint8_t* p = hw.data() + size_t(r) * rb;
+                const uint16_t sb = float_to_f16_bits(scale);
+                for (int blk = 0; blk < K / 32; ++blk) {
+                    std::memcpy(p + blk * 18, &sb, 2);
+                    for (int i = 0; i < 16; ++i) p[blk * 18 + 2 + i] = 0xFFu; // +7
+                }
+            };
+            // Row 19: raw ~ 512*7*0.1 = 358.4 -> tanhf(358.4/30) == 1.0f; Row 83: raw ~ 716.8 -> also 1.0f!
+            // Row 19 MUST beat Row 83 due to post-softcap tie-break to lowest id!
+            set_const_row(19, 0.1f);
+            set_const_row(83, 0.2f);
+            std::vector<_Float16> hxh(size_t(B) * K, _Float16(1.0f));
+            hxh[size_t(5) * K + 7] = _Float16(std::numeric_limits<float>::quiet_NaN());
+            const size_t wsb = q4_verify_lm_head_ws_bytes_31b(V, B);
+            DevBuf dw(hw.size()), dxh(hxh.size() * 2), dids(size_t(B) * 4), dws(wsb);
+            dw.upload(hw.data(), hw.size());
+            dxh.upload(hxh.data(), hxh.size() * 2);
+            q4_verify_lm_head_argmax_31b(dw.ptr, nullptr, V, K, B,
+                                         static_cast<int32_t*>(dids.ptr), dws.ptr, wsb,
+                                         30.0f, true, nullptr, WmmaPrecision31B::fast_fp16,
+                                         static_cast<const _Float16*>(dxh.ptr));
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<int32_t> gids(B, -999);
+            dids.download(gids.data(), size_t(B) * 4);
+            bool ok = true;
+            for (int b = 0; b < B; ++b) {
+                const int32_t exp_id = (b == 5) ? -1 : 19;
+                if (gids[b] != exp_id) ok = false;
+            }
+            std::printf("  [ACC] %-44s %s\n", "verify_lm_head fast_dx sat-tie + NaN", ok ? "PASS" : "FAIL");
+            if (!ok) std::exit(1);
+        }
     }
 
     // 10. Phase-4: Batched Fused LM Head Top-2 Exact Softmax (B=1,2,3,4,6 + vocab=1 + tie + NaN)

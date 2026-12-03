@@ -46,10 +46,10 @@ failnot-server [--model <PATH|NAME|auto>] [options]
 | Flag | Default | Description |
 |---|---|---|
 | `--mtp-model <PATH\|NAME>` | *(omitted)* | Attach a Gemma 4 31B MTP assistant checkpoint (`gemma4-assistant`, `~252 MiB` weights, `0 B` KV — shares target layers 58 & 59 KV). Accepts an explicit path or filename/shorthand stem in `<model-dir>`. |
-| `--mtp-draft-tokens <1..7>` | `6` | Number of speculative draft tokens `K` per verification round (`B_verify = K + 1 <= 8`; `7` achieves peak Linear K-step GPU-graph throughput). |
+| `--mtp-draft-tokens <1..15>` | `6` | Number of speculative draft tokens `K` per verification round (`B_verify = K + 1 <= 16`; `K=7..11` maximizes Linear K-step GPU-graph throughput). |
 | `--mtp-min-prob <F>` | `0.0` | Early-stop MTP drafting when max draft probability drops below `F` in `[0, 1]` (`0.0` disables early-stop and uses the fused GPU argmax + All-in-One K-step GPU draft graph). |
-| `--no-mtp-graph` | off (graph on) | Disable HIP Graph capture for the 1-step / K-step GPU-chained MTP draft pass (`--mtp-graph` re-enables). |
-| `--mtp-tree` / `--no-mtp-tree` | off (`--no-mtp-tree`) | Enable/disable confidence-adaptive `batch=2` depth-parallel Top-2 speculative tree drafting (`B_verify <= 8` with tree attention mask and O(1) GPU KV compaction; also configurable via `G4_MTP_TREE=0\|1`). |
+| `--no-mtp-graph` | off (graph on) | Disable HIP Graph capture for the 1-step / K-step / `SpineTree16` GPU-chained MTP draft pass (`--mtp-graph` re-enables). |
+| `--mtp-tree` / `--no-mtp-tree` | off (`--no-mtp-tree`) | Enable/disable 0-sync GPU-chained 7-depth 16-node `SpineTree16` speculative tree drafting (`B_verify = 16` with device-resident tree attention mask, HIP-Graph-captured `step_verify_tree`, and O(1) GPU KV compaction; peak throughput when paired with `G4_31B_VERIFY_FAST=1`; also configurable via `G4_MTP_TREE=0\|1`). |
 
 ### VRAM Admission, Elastic VMM & Hybrid CPU-GPU Offload
 
@@ -189,8 +189,8 @@ Request-level JSON parameters override these server defaults per call.
 | `G4_FUSED_QKV` / `G4_FUSED_QKV_GLOBAL` / `G4_FUSED_QKV_LOCAL` | auto (`1`/`0`) | Override fused QKV projection dispatch. |
 | `G4_PERSISTENT_ATTN` / `G4_PERSISTENT_FFN` / `G4_PERSISTENT_CTAS` | `0` / `0` / auto | Opt-in persistent-CTA decode scheduling controls. |
 | `G4_MOE_WMMA_3SLICE` | `0` | Experimental 3-slice MoE WMMA mode (`0..2`). |
-| `G4_31B_PREFILL_WMMA` | `1` (gfx11/12) | Enable fused register-dequant WMMA GEMM (`q4_prefill_gemm_31b` / `q4_prefill_gate_up_gelu_31b`) for Gemma 4 31B chunked prefill (`0` falls back to `Q4Blas31B` hipBLASLt). |
-| `G4_31B_VERIFY_WMMA` | `1` (gfx11/12) | Enable fused WMMA small-N verify kernels (`q4_verify_*_31b`) for 31B `B=2..8` speculative verification (`0` falls back to FP32 `packed_pair<B>`). |
-| `G4_31B_VERIFY_FAST` | `0` | `0` = lossless 2-pass (`hi + lo/256`) FP16 WMMA verify; `1` = opt-in 1-pass `fast_fp16` WMMA verify (+22–29% faster verify; 100% exact greedy parity verified on tested short & 15K workloads). |
-| `G4_MTP_TREE` | `0` | `1` = enable `batch=2` Top-2 speculative tree drafting by default (overridden by `--mtp-tree` / `--no-mtp-tree`). |
-| `G4_MTP_TREE_BRANCH_PROB` | `0.12` | Minimum secondary candidate probability threshold `[0, 1]` for branching in Top-2 speculative tree drafting. |
+| `G4_31B_PREFILL_WMMA` | `1` (gfx11/12) | Enable fused register-dequant WMMA GEMM (`q4_prefill_qkv_31b` / `q4_prefill_gemm_31b` / `q4_prefill_gate_up_gelu_31b`) for Gemma 4 31B chunked prefill (`0` falls back to `Q4Blas31B` hipBLASLt). |
+| `G4_31B_VERIFY_WMMA` | `1` (gfx11/12) | Enable fused WMMA small-N verify kernels (`q4_verify_*_31b`, fused FP16-X/attention `out_fp16`/`q_eff`, and fused non-temporal `q4_verify_lm_head_argmax_31b`) for 31B `B=2..16` speculative verification (`0` falls back to FP32 `packed_pair<B>`). |
+| `G4_31B_VERIFY_FAST` | `0` | `0` = lossless 2-pass (`hi + lo/256`) FP16 WMMA verify; `1` = opt-in 1-pass `fast_fp16` WMMA verify (+51–68% higher decode throughput with `SpineTree16` / Linear; 100% exact greedy parity verified on all tested short & 15K workloads). |
+| `G4_MTP_TREE` | `0` | `1` = enable 0-sync GPU-chained `SpineTree16` (`B=16`) speculative tree drafting by default (overridden by `--mtp-tree` / `--no-mtp-tree`). |
+| `G4_MTP_TREE_BRANCH_PROB` | `0.12` | Minimum secondary candidate probability threshold `[0, 1]` used by the host-orchestrated Top-2 tree fallback (when `--no-mtp-graph`, non-WMMA, or remaining context `< 16`). |

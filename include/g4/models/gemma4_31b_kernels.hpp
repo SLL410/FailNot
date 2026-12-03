@@ -349,6 +349,9 @@ struct Attn31BParams {
     const uint32_t* d_tree_kv_base = nullptr;
     // Optional pre-packed FP16 Q_eff[KVH, batch*G, 512] for global k_eq_v verify (skips pack_q_eff launch).
     const _Float16* q_eff = nullptr;
+    // Optional fused FP16 attention output [batch, QH, D] (skips cast_fp32_to_half launch before O-proj).
+    // When non-null on the WMMA fastpath (or splits > 1), `out` may be nullptr to skip FP32 writes.
+    _Float16* out_fp16 = nullptr;
 };
 
 int decode_attn_31b_splits(const Attn31BParams& p);
