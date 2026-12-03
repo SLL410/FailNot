@@ -232,7 +232,7 @@ inline float safe_raw_lower_bound(float cap_val, float softcap) noexcept {
 
 void validate_mtp_options(const MtpOptions& opts) {
     if (opts.draft_tokens == 0 || opts.draft_tokens > kMtp31B_MaxDraftK) {
-        throw std::invalid_argument("MtpOptions::draft_tokens must be in 1..8");
+        throw std::invalid_argument("MtpOptions::draft_tokens must be in 1..15");
     }
     if (!std::isfinite(opts.min_prob) || opts.min_prob < 0.0f || opts.min_prob > 1.0f) {
         throw std::invalid_argument("MtpOptions::min_prob must be finite in [0, 1]");
@@ -929,7 +929,7 @@ struct MtpAssistant31B::Impl {
         std::array<hipGraphExec_t, 2> exec_b1_nologit{nullptr, nullptr};
         std::array<hipGraphExec_t, 2> exec_b1_prob{nullptr, nullptr};
         std::array<hipGraphExec_t, 2> exec_b1_logit{nullptr, nullptr};
-        std::array<hipGraphExec_t, 7> exec_chain{};
+        std::array<hipGraphExec_t, kMtp31B_MaxDraftK> exec_chain{};
         std::array<std::array<hipGraphExec_t, 2>, 2> exec_tree{};
 
         void destroy() noexcept {
@@ -958,6 +958,7 @@ struct MtpAssistant31B::Impl {
         bool valid = false;
         bool capture_failed = false;
         std::unordered_map<int, std::unique_ptr<SplitGraphSlots>> by_splits;
+        std::unordered_map<int, hipGraphExec_t> spine_tree16_by_splits;
 
         SplitGraphSlots& slots_for(int global_splits) {
             auto& ptr = by_splits[global_splits];
@@ -965,8 +966,17 @@ struct MtpAssistant31B::Impl {
             return *ptr;
         }
 
+        hipGraphExec_t& spine_slot_for(int splits_key) {
+            return spine_tree16_by_splits[splits_key];
+        }
+
         void destroy() noexcept {
             by_splits.clear();
+            for (auto& [k, e] : spine_tree16_by_splits) {
+                (void)k;
+                if (e) (void)hipGraphExecDestroy(e);
+            }
+            spine_tree16_by_splits.clear();
             valid = false;
         }
         SessionGraph() = default;
@@ -1013,14 +1023,15 @@ struct MtpAssistant31B::Impl {
     float* d_att_proj = nullptr;        // [2, 1024]
     float* d_ffn_act = nullptr;         // [2, 8192]
     float* d_ffn_raw = nullptr;         // [2, 1024]
-    float* d_logits = nullptr;          // [2, 262144]
+    float* d_logits = nullptr;          // [1, 262144] (B=1 stochastic / draft_one_step only)
     int32_t* d_argmax_id = nullptr;     // [1]
     float* d_argmax_val = nullptr;      // [1]
     float* d_argmax_prob = nullptr;     // [1]
-    int32_t* d_draft_chain = nullptr;   // [8]
+    int32_t* d_draft_chain = nullptr;   // [16]
     uint32_t* d_draft_bad = nullptr;    // [1]
     gpu::Top2Prob31B* d_top2_out = nullptr; // [2]
-    int32_t* d_verify_ids = nullptr;    // [8]
+    gpu::SpineTree16State31B* d_spine_state = nullptr; // [1]
+    int32_t* d_verify_ids = nullptr;    // [16]
     void* d_attn_ws = nullptr;
     size_t attn_ws_bytes = 0;
     void* d_argmax_ws = nullptr;
@@ -1033,10 +1044,11 @@ struct MtpAssistant31B::Impl {
     int32_t* h_argmax_id = nullptr;     // [1]
     float* h_argmax_val = nullptr;      // [1]
     float* h_argmax_prob = nullptr;     // [1]
-    int32_t* h_draft_chain = nullptr;   // [8]
+    int32_t* h_draft_chain = nullptr;   // [16]
     uint32_t* h_draft_bad = nullptr;    // [1]
-    int32_t* h_verify_ids = nullptr;    // [8]
+    int32_t* h_verify_ids = nullptr;    // [16]
     gpu::Top2Prob31B* h_top2_out = nullptr; // [2]
+    gpu::SpineTree16State31B* h_spine_state = nullptr; // [1]
 
     // Lazily allocated pinned host buffers for full logits D2H (only when needed).
     PinnedSlab host_draft_logits_slab;
@@ -1171,6 +1183,8 @@ struct MtpAssistant31B::Impl {
                 static_cast<int>(kMtp31B_Vocab),
                 static_cast<int>(Gemma4_31B_MtpHost::kMaxVerifyBatch)),
             gpu::m31b::q4_lm_head_argmax_31b_workspace_bytes(static_cast<int>(kMtp31B_Vocab)),
+            gpu::m31b::q4_lm_head_top2_batch_ws_bytes_31b(
+                static_cast<int>(kMtp31B_Vocab), kTreeMaxBatch),
             gpu::top2_softmax_batch_31b_workspace_bytes(
                 static_cast<int>(kMtp31B_Vocab), kTreeMaxBatch),
         });
@@ -1196,13 +1210,14 @@ struct MtpAssistant31B::Impl {
         const size_t o_att_proj = reserve(size_t(kTreeMaxBatch) * kMtp31B_Hidden * sizeof(float));
         const size_t o_ffn_act = reserve(size_t(kTreeMaxBatch) * kMtp31B_Ffn * sizeof(float));
         const size_t o_ffn_raw = reserve(size_t(kTreeMaxBatch) * kMtp31B_Hidden * sizeof(float));
-        const size_t o_logits = reserve(size_t(kTreeMaxBatch) * kMtp31B_Vocab * sizeof(float));
+        const size_t o_logits = reserve(size_t(kMtp31B_Vocab) * sizeof(float));
         const size_t o_argmax_id = reserve(sizeof(int32_t));
         const size_t o_argmax_val = reserve(sizeof(float));
         const size_t o_argmax_prob = reserve(sizeof(float));
         const size_t o_draft_chain = reserve(Gemma4_31B_MtpHost::kMaxVerifyBatch * sizeof(int32_t));
         const size_t o_draft_bad = reserve(sizeof(uint32_t));
         const size_t o_top2_out = reserve(size_t(kTreeMaxBatch) * sizeof(gpu::Top2Prob31B));
+        const size_t o_spine_state = reserve(sizeof(gpu::SpineTree16State31B));
         const size_t o_verify_ids = reserve(Gemma4_31B_MtpHost::kMaxVerifyBatch * sizeof(int32_t));
         const size_t o_attn_ws = reserve(attn_ws_bytes);
         const size_t o_argmax_ws = reserve(argmax_ws_bytes);
@@ -1230,12 +1245,14 @@ struct MtpAssistant31B::Impl {
         d_draft_chain = reinterpret_cast<int32_t*>(base + o_draft_chain);
         d_draft_bad = reinterpret_cast<uint32_t*>(base + o_draft_bad);
         d_top2_out = reinterpret_cast<gpu::Top2Prob31B*>(base + o_top2_out);
+        d_spine_state = reinterpret_cast<gpu::SpineTree16State31B*>(base + o_spine_state);
         d_verify_ids = reinterpret_cast<int32_t*>(base + o_verify_ids);
         d_attn_ws = base + o_attn_ws;
         d_argmax_ws = base + o_argmax_ws;
 
-        // Small pinned host staging block (64-byte aligned slots).
-        host_small_slab = PinnedSlab(512);
+        // Small pinned host staging block (64-byte aligned slots, 1024 B total).
+        static_assert(320 + sizeof(gpu::SpineTree16State31B) <= 1024, "host_small_slab overflow");
+        host_small_slab = PinnedSlab(1024);
         auto* hbase = static_cast<uint8_t*>(host_small_slab.ptr);
         h_tok = reinterpret_cast<uint32_t*>(hbase + 0);
         h_pos0 = reinterpret_cast<uint32_t*>(hbase + 16);
@@ -1246,6 +1263,7 @@ struct MtpAssistant31B::Impl {
         h_draft_chain = reinterpret_cast<int32_t*>(hbase + 128);
         h_verify_ids = reinterpret_cast<int32_t*>(hbase + 192);
         h_top2_out = reinterpret_cast<gpu::Top2Prob31B*>(hbase + 256);
+        h_spine_state = reinterpret_cast<gpu::SpineTree16State31B*>(hbase + 320);
     }
 
     float* ensure_host_draft_logits() {
@@ -1328,6 +1346,25 @@ struct MtpAssistant31B::Impl {
         }
     }
 
+    int choose_mtp_local_splits(const KvLayerView31B& v58, int batch, uint32_t pos0) const {
+        uint32_t bucket = 128u;
+        while (bucket < pos0 && bucket < v58.window) bucket *= 2u;
+        gpu::Attn31BParams lp{};
+        lp.batch = batch;
+        lp.query_heads = static_cast<int>(kMtp31B_QueryHeads);
+        lp.kv_heads = v58.kv_heads;
+        lp.head_dim = v58.head_dim;
+        lp.capacity = v58.capacity;
+        lp.position_upper_bound = std::min(bucket, v58.window);
+        lp.window = v58.window;
+        lp.ring = v58.ring;
+        lp.separate_caches = false;
+        lp.exclusive_kv_end = true;
+        lp.keqv = false;
+        lp.splits = 0;
+        return std::min(gpu::decode_attn_31b_splits(lp), kMtpLocalAttnSplits);
+    }
+
     int choose_mtp_global_splits(const KvLayerView31B& v59, int batch, uint32_t pos0) const {
         uint32_t bucket = 128u;
         while (bucket < pos0 && bucket < (1u << 20)) bucket *= 2u;
@@ -1354,8 +1391,10 @@ struct MtpAssistant31B::Impl {
                                float* d_h_out_ptr,
                                bool write_logits,
                                bool compute_max_prob,
+                               int local_splits,
                                int global_splits,
-                               hipStream_t stream) const {
+                               hipStream_t stream,
+                               bool use_top2_head = false) const {
         // Step A: Target 31B token_embd lookup * sqrt(5376) concat with h_in[5376] -> [10752] -> [1024].
         const float emb_scale = std::sqrt(static_cast<float>(kMtp31B_BackboneHidden));
         gpu::embed_concat_31b(host.target_token_embd_q4(), d_tok, d_h_in_ptr, d_xh, emb_scale, stream);
@@ -1380,7 +1419,7 @@ struct MtpAssistant31B::Impl {
         local_p.separate_caches = false;
         local_p.exclusive_kv_end = true;
         local_p.keqv = false;
-        local_p.splits = kMtpLocalAttnSplits;
+        local_p.splits = local_splits;
         local_p.rope_base = v58.rope_base;
         local_p.sessions[0] = v58.session;
 
@@ -1457,22 +1496,31 @@ struct MtpAssistant31B::Impl {
                                       static_cast<int>(kMtp31B_Hidden), kMtp31B_RmsEps, stream);
         }
 
-        // Step C: Output heads — nextn.post_proj + fused 144 MiB Q4 LM head + argmax (+ online LSE max_prob).
+        // Step C: Output heads — nextn.post_proj + fused 144 MiB Q4 LM head.
         gpu::m31b::q4_gemv_b1_31b(w_post_proj, d_norm, d_h_out_ptr,
                                   static_cast<int>(kMtp31B_BackboneHidden),
                                   static_cast<int>(kMtp31B_Hidden), stream);
 
-        gpu::m31b::q4_lm_head_argmax_31b(w_token_embd, d_norm,
-                                         static_cast<int>(kMtp31B_Vocab),
-                                         static_cast<int>(kMtp31B_Hidden),
-                                         d_argmax_id,
-                                         d_argmax_val,
-                                         compute_max_prob ? d_argmax_prob : nullptr,
-                                         d_argmax_ws, argmax_ws_bytes,
-                                         /*softcap=*/0.0f,
-                                         /*nontemporal=*/true,
-                                         write_logits ? d_logits : nullptr,
-                                         stream);
+        if (use_top2_head) {
+            gpu::m31b::q4_lm_head_top2_batch_31b(w_token_embd, d_norm,
+                                                 static_cast<int>(kMtp31B_Vocab),
+                                                 static_cast<int>(kMtp31B_Hidden),
+                                                 1, d_top2_out,
+                                                 d_argmax_ws, argmax_ws_bytes,
+                                                 /*nontemporal=*/true, stream);
+        } else {
+            gpu::m31b::q4_lm_head_argmax_31b(w_token_embd, d_norm,
+                                             static_cast<int>(kMtp31B_Vocab),
+                                             static_cast<int>(kMtp31B_Hidden),
+                                             d_argmax_id,
+                                             d_argmax_val,
+                                             compute_max_prob ? d_argmax_prob : nullptr,
+                                             d_argmax_ws, argmax_ws_bytes,
+                                             /*softcap=*/0.0f,
+                                             /*nontemporal=*/true,
+                                             write_logits ? d_logits : nullptr,
+                                             stream);
+        }
     }
 
     void enqueue_draft_step_tree(const KvLayerView31B& v58,
@@ -1480,20 +1528,20 @@ struct MtpAssistant31B::Impl {
                                  int batch,
                                  const float* d_h_in_ptr,
                                  float* d_h_out_ptr,
+                                 int local_splits,
                                  int global_splits,
-                                 hipStream_t stream) const {
+                                 hipStream_t stream,
+                                 const gpu::SpineTree16State31B* spine_state = nullptr,
+                                 bool write_h_out = true) const {
         if (batch == 1) {
             enqueue_draft_step_b1(v58, v59, d_h_in_ptr, d_h_out_ptr,
-                                  /*write_logits=*/true, /*compute_max_prob=*/false,
-                                  global_splits, stream);
-            gpu::top2_softmax_batch_31b(d_logits, static_cast<int>(kMtp31B_Vocab), 1,
-                                        d_top2_out, d_argmax_ws, argmax_ws_bytes, stream);
+                                  /*write_logits=*/false, /*compute_max_prob=*/false,
+                                  local_splits, global_splits, stream, /*use_top2_head=*/true);
             return;
         }
 
-        // Batch = 2 depth-parallel tree step: reads MTP's 252 MiB weights ONCE for both branches!
-        // MTP is purely a draft proposal generator (target 31B verifies losslessly), so fast_fp16 WMMA
-        // maximizes B=2 drafting speed with zero effect on lossless target parity.
+        // Batch = 2 depth-parallel tree step: auto-dispatches register-resident SubWidth=16
+        // q4_gemv_bn_31b (0 LDS, 256 CTAs) + fused NT q4_lm_head_top2_batch_31b (zero d_logits!).
         const gpu::m31b::Verify31BOptions vopts{gpu::m31b::WmmaPrecision31B::fast_fp16, nullptr};
         auto lin_b2 = [&](const void* w, const float* x, float* y, int M, int K) {
             if (has_wmma_arch) {
@@ -1504,8 +1552,13 @@ struct MtpAssistant31B::Impl {
         };
 
         const float emb_scale = std::sqrt(static_cast<float>(kMtp31B_BackboneHidden));
-        gpu::embed_concat_batch_31b(host.target_token_embd_q4(), d_tok, d_h_in_ptr, d_xh,
-                                    batch, emb_scale, stream);
+        if (spine_state) {
+            gpu::mtp_spine_tree16_embed_concat_31b(host.target_token_embd_q4(), spine_state,
+                                                   d_h_in_ptr, d_xh, emb_scale, stream);
+        } else {
+            gpu::embed_concat_batch_31b(host.target_token_embd_q4(), d_tok, d_h_in_ptr, d_xh,
+                                        batch, emb_scale, stream);
+        }
         lin_b2(w_pre_proj, d_xh, d_cur,
                static_cast<int>(kMtp31B_Hidden),
                static_cast<int>(kMtp31B_PreProjIn));
@@ -1525,7 +1578,7 @@ struct MtpAssistant31B::Impl {
         local_p.separate_caches = false;
         local_p.exclusive_kv_end = true;
         local_p.keqv = false;
-        local_p.splits = kMtpLocalAttnSplits;
+        local_p.splits = local_splits;
         local_p.rope_base = v58.rope_base;
         for (int b = 0; b < batch; ++b) local_p.sessions[b] = v58.session;
 
@@ -1605,15 +1658,42 @@ struct MtpAssistant31B::Impl {
                                       static_cast<int>(kMtp31B_Hidden), kMtp31B_RmsEps, stream);
         }
 
-        lin_b2(w_post_proj, d_norm, d_h_out_ptr,
-               static_cast<int>(kMtp31B_BackboneHidden),
-               static_cast<int>(kMtp31B_Hidden));
-        lin_b2(w_token_embd, d_norm, d_logits,
-               static_cast<int>(kMtp31B_Vocab),
-               static_cast<int>(kMtp31B_Hidden));
+        if (write_h_out) {
+            lin_b2(w_post_proj, d_norm, d_h_out_ptr,
+                   static_cast<int>(kMtp31B_BackboneHidden),
+                   static_cast<int>(kMtp31B_Hidden));
+        }
+        gpu::m31b::q4_lm_head_top2_batch_31b(w_token_embd, d_norm,
+                                             static_cast<int>(kMtp31B_Vocab),
+                                             static_cast<int>(kMtp31B_Hidden),
+                                             batch, d_top2_out,
+                                             d_argmax_ws, argmax_ws_bytes,
+                                             /*nontemporal=*/true, stream);
+    }
 
-        gpu::top2_softmax_batch_31b(d_logits, static_cast<int>(kMtp31B_Vocab), batch,
-                                    d_top2_out, d_argmax_ws, argmax_ws_bytes, stream);
+    void enqueue_spine_tree16_7depth(const KvLayerView31B& v58,
+                                     const KvLayerView31B& v59,
+                                     int local_splits_b1,
+                                     int local_splits_b2,
+                                     int global_splits_b1,
+                                     int global_splits_b2,
+                                     hipStream_t stream) const {
+        // d = 0 (B = 1): root -> nodes 0, 1 (spine), 2 (side).
+        enqueue_draft_step_b1(v58, v59, d_h_buf[0], d_h_buf[1],
+                              /*write_logits=*/false, /*compute_max_prob=*/false,
+                              local_splits_b1, global_splits_b1, stream, /*use_top2_head=*/true);
+        gpu::mtp_spine_tree16_init_31b(d_spine_state,
+                                       reinterpret_cast<const int32_t*>(d_tok),
+                                       d_pos0, d_top2_out, stream);
+        // d = 1..6 (B = 2): ping-pong d_h_buf[d&1] -> d_h_buf[1-(d&1)], exact 16 nodes at d=6!
+        for (int d = 1; d <= 6; ++d) {
+            const int in_idx = d & 1;
+            const bool final_depth = (d == 6);
+            enqueue_draft_step_tree(v58, v59, 2, d_h_buf[in_idx], d_h_buf[1 - in_idx],
+                                    local_splits_b2, global_splits_b2, stream, d_spine_state,
+                                    /*write_h_out=*/!final_depth);
+            gpu::mtp_spine_tree16_step_31b(d_spine_state, d, d_top2_out, final_depth, stream);
+        }
     }
 
     template <class SlotSelectorFn, class EnqueueFn>
@@ -1689,9 +1769,11 @@ struct MtpAssistant31B::Impl {
                               hipStream_t stream) {
         const float* h_in = d_h_buf[parity];
         float* h_out = d_h_buf[1 - parity];
+        const int local_splits = choose_mtp_local_splits(v58, 1, pos0);
         const int global_splits = choose_mtp_global_splits(v59, 1, pos0);
+        const int splits_key = (local_splits << 8) | global_splits;
         capture_or_launch_graph(
-            session, v58, v59, global_splits,
+            session, v58, v59, splits_key,
             [&](SplitGraphSlots& s) -> hipGraphExec_t& {
                 return write_logits
                     ? s.exec_b1_logit[parity]
@@ -1700,7 +1782,7 @@ struct MtpAssistant31B::Impl {
             stream,
             [&] {
                 enqueue_draft_step_b1(v58, v59, h_in, h_out, write_logits, compute_max_prob,
-                                      global_splits, stream);
+                                      local_splits, global_splits, stream);
             });
     }
 
@@ -1710,9 +1792,11 @@ struct MtpAssistant31B::Impl {
                               uint32_t pos0,
                               uint32_t k_steps,
                               hipStream_t stream) {
+        const int local_splits = choose_mtp_local_splits(v58, 1, pos0);
         const int global_splits = choose_mtp_global_splits(v59, 1, pos0);
+        const int splits_key = (local_splits << 8) | global_splits;
         capture_or_launch_graph(
-            session, v58, v59, global_splits,
+            session, v58, v59, splits_key,
             [&](SplitGraphSlots& s) -> hipGraphExec_t& {
                 return s.exec_chain.at(k_steps - 1u);
             },
@@ -1722,7 +1806,7 @@ struct MtpAssistant31B::Impl {
                     const int parity = static_cast<int>(k & 1u);
                     enqueue_draft_step_b1(v58, v59, d_h_buf[parity], d_h_buf[1 - parity],
                                           /*write_logits=*/false, /*compute_max_prob=*/false,
-                                          global_splits, stream);
+                                          local_splits, global_splits, stream);
                     gpu::mtp_chain_draft_token_31b(d_argmax_id, d_tok, d_draft_chain, d_draft_bad,
                                                    static_cast<int>(k), static_cast<int>(kMtp31B_Vocab), stream);
                 }
@@ -1735,16 +1819,81 @@ struct MtpAssistant31B::Impl {
                                 uint32_t pos0,
                                 int batch,
                                 hipStream_t stream) {
+        const int local_splits = choose_mtp_local_splits(v58, batch, pos0);
         const int global_splits = choose_mtp_global_splits(v59, batch, pos0);
+        const int splits_key = (local_splits << 8) | global_splits;
         capture_or_launch_graph(
-            session, v58, v59, global_splits,
+            session, v58, v59, splits_key,
             [&](SplitGraphSlots& s) -> hipGraphExec_t& {
                 return s.exec_tree.at(static_cast<size_t>(batch - 1))[0];
             },
             stream,
             [&] {
-                enqueue_draft_step_tree(v58, v59, batch, d_h_buf[0], d_h_buf[1], global_splits, stream);
+                enqueue_draft_step_tree(v58, v59, batch, d_h_buf[0], d_h_buf[1],
+                                        local_splits, global_splits, stream);
             });
+    }
+
+    void launch_spine_tree16_graph(uint32_t session,
+                                   const KvLayerView31B& v58,
+                                   const KvLayerView31B& v59,
+                                   uint32_t pos0,
+                                   hipStream_t stream) {
+        const int loc_b1 = choose_mtp_local_splits(v58, 1, pos0);
+        const int loc_b2 = choose_mtp_local_splits(v58, 2, pos0);
+        const int splits_b1 = choose_mtp_global_splits(v59, 1, pos0);
+        const int splits_b2 = choose_mtp_global_splits(v59, 2, pos0);
+        const int splits_key = (loc_b1 << 24) | (loc_b2 << 16) | (splits_b1 << 8) | splits_b2;
+        auto& sg = session_graphs.at(session);
+        if (!opts.use_graph || sg.capture_failed) {
+            enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
+            return;
+        }
+        const GraphKey key = make_graph_key(session, v58, v59, stream);
+        if (!sg.valid || !(sg.key == key)) {
+            sg.destroy();
+            sg.key = key;
+            sg.valid = true;
+        }
+        hipGraphExec_t& slot = sg.spine_slot_for(splits_key);
+        if (!slot) {
+            hipGraph_t graph = nullptr;
+            hipError_t begin_err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+            if (begin_err != hipSuccess) {
+                (void)hipGetLastError();
+                sg.capture_failed = true;
+                enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
+                return;
+            }
+            try {
+                enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
+            } catch (...) {
+                hipGraph_t aborted = nullptr;
+                (void)hipStreamEndCapture(stream, &aborted);
+                if (aborted) (void)hipGraphDestroy(aborted);
+                (void)hipGetLastError();
+                throw;
+            }
+            hipError_t end_err = hipStreamEndCapture(stream, &graph);
+            if (end_err != hipSuccess || !graph) {
+                if (graph) (void)hipGraphDestroy(graph);
+                (void)hipGetLastError();
+                sg.capture_failed = true;
+                enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
+                return;
+            }
+            hipError_t inst_err = hipGraphInstantiate(&slot, graph, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(graph);
+            if (inst_err != hipSuccess || !slot) {
+                (void)hipGetLastError();
+                slot = nullptr;
+                sg.capture_failed = true;
+                enqueue_spine_tree16_7depth(v58, v59, loc_b1, loc_b2, splits_b1, splits_b2, stream);
+                return;
+            }
+            ++stat_graph_captures;
+        }
+        hip_check(hipGraphLaunch(slot, stream), "hipGraphLaunch(mtp spine_tree16)");
     }
 
     uint32_t draft_one_step(uint32_t session,
@@ -1811,6 +1960,182 @@ struct MtpAssistant31B::Impl {
             throw std::runtime_error("nonfinite MTP draft logits");
         }
         return static_cast<uint32_t>(chosen);
+    }
+
+    // 0-Sync GPU-Chained SpineTree16:
+    //   1) Single captured 7-depth MTP HIP Graph -> exact 16 nodes in d_spine_state (K=7 spine preserved!)
+    //   2) Immediately chained (0 CPU syncs!) into HIP-Graph-captured step_verify_tree_device(B=16)
+    //      with fused NT q4_verify_lm_head_argmax_31b (pure greedy) or FP32 d_logits (penalties)
+    //   3) Single D2H readout + tree walk + O(1) compact_tree_kv (<= 15 moves)!
+    std::vector<uint32_t> speculative_step_spine_tree16(uint32_t session,
+                                                        uint32_t input_token,
+                                                        uint32_t max_remaining,
+                                                        uint32_t pos0,
+                                                        const float* d_pending_h,
+                                                        const SamplingOptions& sampling,
+                                                        const KvLayerView31B& v58,
+                                                        const KvLayerView31B& v59) {
+        constexpr uint32_t kTreeNodes = 16u;
+        const hipStream_t stream = host.execution_stream();
+
+        h_tok[0] = input_token;
+        h_pos0[0] = pos0;
+        h_pos0[1] = pos0;
+        hip_check(hipMemcpyAsync(d_tok, h_tok, sizeof(uint32_t), hipMemcpyHostToDevice, stream),
+                  "hipMemcpyAsync(mtp spine tok)");
+        hip_check(hipMemcpyAsync(d_pos0, h_pos0, 2 * sizeof(uint32_t), hipMemcpyHostToDevice, stream),
+                  "hipMemcpyAsync(mtp spine pos0)");
+        hip_check(hipMemcpyAsync(d_h_buf[0], d_pending_h,
+                                 size_t(kMtp31B_BackboneHidden) * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream),
+                  "hipMemcpyAsync(mtp spine pending_h)");
+
+        // Phase 1: Single 7-depth GPU-chained MTP Graph (0 host syncs!).
+        launch_spine_tree16_graph(session, v58, v59, pos0, stream);
+
+        // Phase 2: Chain directly into HIP-Graphed B=16 Target Tree Verify (still 0 host syncs!).
+        DeviceTreeVerify31B dev_batch{};
+        dev_batch.count = kTreeNodes;
+        dev_batch.d_tokens = reinterpret_cast<const uint32_t*>(d_spine_state->tokens);
+        dev_batch.d_positions = reinterpret_cast<const uint32_t*>(d_spine_state->positions);
+        dev_batch.d_tree_mask = d_spine_state->tree_mask;
+        dev_batch.d_tree_kv_base = &d_spine_state->kv_base;
+        dev_batch.max_depth = 7u;
+
+        const bool want_fused_argmax = !sampling.has_penalties();
+        const VerifyResult31B vr = host.step_verify_tree_device(session, dev_batch, want_fused_argmax);
+        if (vr.batch != kTreeNodes || !vr.d_hidden || (!vr.d_greedy_ids && !vr.d_logits)) {
+            throw std::runtime_error("MTP host step_verify_tree_device returned invalid VerifyResult31B");
+        }
+
+        TreeVerifyDecision31B decision{};
+        try {
+            // Single D2H + single hipStreamSynchronize for the entire round!
+            hip_check(hipMemcpyAsync(h_spine_state, d_spine_state, sizeof(gpu::SpineTree16State31B),
+                                     hipMemcpyDeviceToHost, stream),
+                      "hipMemcpyAsync(mtp spine state D2H)");
+
+            if (!sampling.has_penalties()) {
+                const int32_t* ids_dev = vr.d_greedy_ids;
+                if (!ids_dev) {
+                    gpu::argmax_batch_31b(vr.d_logits,
+                                          static_cast<int>(kMtp31B_Vocab),
+                                          d_verify_ids,
+                                          static_cast<int>(vr.batch),
+                                          d_argmax_ws,
+                                          argmax_ws_bytes,
+                                          nullptr,
+                                          kMtp31B_TargetSoftcap,
+                                          stream);
+                    ids_dev = d_verify_ids;
+                }
+                hip_check(hipMemcpyAsync(h_verify_ids, ids_dev,
+                                         size_t(vr.batch) * sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, stream),
+                          "hipMemcpyAsync(mtp spine verify_ids D2H)");
+                hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(mtp spine_tree16)");
+
+                if (h_spine_state->any_bad != 0u || h_spine_state->num_nodes != static_cast<int32_t>(kTreeNodes)) {
+                    throw std::runtime_error("nonfinite MTP draft logits in SpineTree16");
+                }
+                for (uint32_t i = 0; i < kTreeNodes; ++i) {
+                    if (h_spine_state->tokens[i] < 0 ||
+                        h_spine_state->tokens[i] >= static_cast<int32_t>(kMtp31B_Vocab)) {
+                        throw std::runtime_error("invalid MTP token in SpineTree16");
+                    }
+                    if (h_verify_ids[i] < 0 || h_verify_ids[i] >= static_cast<int32_t>(kMtp31B_Vocab)) {
+                        throw std::runtime_error("nonfinite target verify logits");
+                    }
+                }
+
+                decision.emitted.reserve(kTreeNodes);
+                decision.accepted_nodes.reserve(kTreeNodes);
+                decision.committed_tokens.reserve(kTreeNodes);
+
+                uint32_t cur = 0;
+                decision.accepted_nodes.push_back(0u);
+                decision.committed_tokens.push_back(static_cast<uint32_t>(h_spine_state->tokens[0]));
+                while (true) {
+                    const uint32_t t = static_cast<uint32_t>(h_verify_ids[cur]);
+                    int32_t matched_child = -1;
+                    for (uint32_t c = cur + 1u; c < kTreeNodes; ++c) {
+                        if (h_spine_state->parents[c] == static_cast<int32_t>(cur) &&
+                            static_cast<uint32_t>(h_spine_state->tokens[c]) == t) {
+                            matched_child = static_cast<int32_t>(c);
+                            break;
+                        }
+                    }
+                    if (matched_child >= 0) {
+                        decision.emitted.push_back(t);
+                        ++decision.accepted_drafts;
+                        if (host.is_stop(t) || decision.emitted.size() >= max_remaining) {
+                            decision.h_row_index = cur;
+                            decision.stopped_eos = host.is_stop(t);
+                            break;
+                        }
+                        cur = static_cast<uint32_t>(matched_child);
+                        decision.accepted_nodes.push_back(cur);
+                        decision.committed_tokens.push_back(static_cast<uint32_t>(h_spine_state->tokens[cur]));
+                    } else {
+                        decision.emitted.push_back(t);
+                        decision.h_row_index = cur;
+                        decision.stopped_eos = host.is_stop(t);
+                        break;
+                    }
+                }
+            } else {
+                float* pinned_verify = ensure_host_verify_logits();
+                const size_t total_floats = size_t(vr.batch) * kMtp31B_Vocab;
+                hip_check(hipMemcpyAsync(pinned_verify, vr.d_logits,
+                                         total_floats * sizeof(float),
+                                         hipMemcpyDeviceToHost, stream),
+                          "hipMemcpyAsync(mtp spine verify logits D2H)");
+                hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(mtp spine_tree16 logits)");
+
+                if (h_spine_state->any_bad != 0u || h_spine_state->num_nodes != static_cast<int32_t>(kTreeNodes)) {
+                    throw std::runtime_error("nonfinite MTP draft logits in SpineTree16");
+                }
+                std::array<uint32_t, kTreeNodes> tree_toks{};
+                for (uint32_t i = 0; i < kTreeNodes; ++i) {
+                    if (h_spine_state->tokens[i] < 0 ||
+                        h_spine_state->tokens[i] >= static_cast<int32_t>(kMtp31B_Vocab)) {
+                        throw std::runtime_error("invalid MTP token in SpineTree16");
+                    }
+                    tree_toks[i] = static_cast<uint32_t>(h_spine_state->tokens[i]);
+                }
+                decision = mtp_verify_tree_greedy_cpu(
+                    std::span<const float>(pinned_verify, total_floats),
+                    kMtp31B_Vocab,
+                    std::span<const uint32_t>(tree_toks.data(), kTreeNodes),
+                    std::span<const int32_t>(h_spine_state->parents, kTreeNodes),
+                    sampling,
+                    host.recent_tokens(session),
+                    [this](uint32_t tok) { return host.is_stop(tok); },
+                    max_remaining,
+                    kMtp31B_TargetSoftcap);
+            }
+        } catch (...) {
+            host.invalidate_pending_hidden(session);
+            (void)hipStreamSynchronize(stream);
+            try {
+                host.rollback_kv(session, pos0);
+            } catch (...) {
+            }
+            throw;
+        }
+
+        // Phase 3: Save pending_h, O(1) KV compaction + rollback, commit accepted penalties & stats.
+        host.set_pending_hidden_device(
+            session,
+            vr.d_hidden + size_t(decision.h_row_index) * kMtp31B_BackboneHidden);
+        host.compact_tree_kv(session, pos0, decision.accepted_nodes);
+        host.commit_recent_tokens(session, decision.committed_tokens);
+
+        ++stat_rounds;
+        stat_drafted += (kTreeNodes - 1u);
+        stat_accepted += decision.accepted_drafts;
+        stat_emitted += static_cast<uint32_t>(decision.emitted.size());
+        return decision.emitted;
     }
 
     std::vector<uint32_t> speculative_step_tree(uint32_t session,
@@ -1917,7 +2242,7 @@ struct MtpAssistant31B::Impl {
                 parent[idx] = static_cast<int32_t>(c.parent_node);
                 depth[idx] = depth[c.parent_node] + 1u;
                 batch.positions[idx] = pos0 + depth[idx];
-                batch.attention_mask[idx] = batch.attention_mask[c.parent_node] | static_cast<uint8_t>(1u << idx);
+                batch.attention_mask[idx] = batch.attention_mask[c.parent_node] | static_cast<uint16_t>(1u << idx);
                 if (next_f_count < kTreeMaxBatch) {
                     next_f_node[next_f_count] = idx;
                     next_f_cum[next_f_count] = c.cum;
@@ -1951,25 +2276,30 @@ struct MtpAssistant31B::Impl {
             return {tok};
         }
 
-        // Phase 2: Target 31B single-session tree verification in ONE pass!
-        const VerifyResult31B vr = host.step_verify_tree(session, batch);
-        if (vr.batch != batch.count || !vr.d_logits || !vr.d_hidden) {
+        // Phase 2: Target 31B single-session tree verification in ONE HIP-Graph pass!
+        const bool want_fused_argmax = !sampling.has_penalties();
+        const VerifyResult31B vr = host.step_verify_tree(session, batch, want_fused_argmax);
+        if (vr.batch != batch.count || !vr.d_hidden || (!vr.d_greedy_ids && !vr.d_logits)) {
             throw std::runtime_error("MTP host step_verify_tree returned invalid VerifyResult31B");
         }
 
         TreeVerifyDecision31B decision{};
         try {
             if (!sampling.has_penalties()) {
-                gpu::argmax_batch_31b(vr.d_logits,
-                                      static_cast<int>(kMtp31B_Vocab),
-                                      d_verify_ids,
-                                      static_cast<int>(vr.batch),
-                                      d_argmax_ws,
-                                      argmax_ws_bytes,
-                                      nullptr,
-                                      kMtp31B_TargetSoftcap,
-                                      stream);
-                hip_check(hipMemcpyAsync(h_verify_ids, d_verify_ids,
+                const int32_t* ids_dev = vr.d_greedy_ids;
+                if (!ids_dev) {
+                    gpu::argmax_batch_31b(vr.d_logits,
+                                          static_cast<int>(kMtp31B_Vocab),
+                                          d_verify_ids,
+                                          static_cast<int>(vr.batch),
+                                          d_argmax_ws,
+                                          argmax_ws_bytes,
+                                          nullptr,
+                                          kMtp31B_TargetSoftcap,
+                                          stream);
+                    ids_dev = d_verify_ids;
+                }
+                hip_check(hipMemcpyAsync(h_verify_ids, ids_dev,
                                          size_t(vr.batch) * sizeof(int32_t),
                                          hipMemcpyDeviceToHost, stream),
                           "hipMemcpyAsync(mtp tree verify_ids)");
@@ -2106,9 +2436,17 @@ struct MtpAssistant31B::Impl {
         validate_kv_views(v58, v59);
 
         // Lossless speculative tree path (greedy with or without penalties; stochastic uses unbiased linear).
-        if (greedy && opts.use_tree && opts.draft_tokens >= 2u && (ctx - pos0) >= 3u) {
-            return speculative_step_tree(session, input_token, max_remaining, pos0,
-                                         d_pending_h, sampling, v58, v59);
+        if (greedy && opts.use_tree && opts.draft_tokens >= 2u) {
+            // 0-Sync GPU-Chained SpineTree16 when context headroom >= 16 and min_prob == 0.
+            // When max_remaining <= 2 (tail round of fixed max_tokens), linear K=1 is faster!
+            if (opts.min_prob == 0.0f && (ctx - pos0) >= 16u && max_remaining >= 3u) {
+                return speculative_step_spine_tree16(session, input_token, max_remaining, pos0,
+                                                     d_pending_h, sampling, v58, v59);
+            }
+            if ((ctx - pos0) >= 3u && max_remaining >= 3u) {
+                return speculative_step_tree(session, input_token, max_remaining, pos0,
+                                             d_pending_h, sampling, v58, v59);
+            }
         }
 
         const hipStream_t stream = host.execution_stream();
@@ -2251,26 +2589,31 @@ struct MtpAssistant31B::Impl {
         // --------------------------------------------------------------------
         // Phase 2: Target 31B single-session causal batch verification.
         // --------------------------------------------------------------------
-        const VerifyResult31B vr = host.step_verify(session, verify_tokens);
-        if (vr.batch != verify_tokens.size() || !vr.d_logits || !vr.d_hidden) {
+        const bool want_fused_argmax = greedy && !sampling.has_penalties();
+        const VerifyResult31B vr = host.step_verify(session, verify_tokens, want_fused_argmax);
+        if (vr.batch != verify_tokens.size() || !vr.d_hidden || (!vr.d_greedy_ids && !vr.d_logits)) {
             throw std::runtime_error("MTP host step_verify returned invalid VerifyResult31B");
         }
 
         VerifyDecision31B decision{};
         try {
             // Fast GPU argmax path for pure greedy without penalties:
-            // Zero 8 MiB D2H copy and 100% bit-identical to target-only greedy (softcap 30.0f + earliest ID).
+            // Uses fused NT q4_verify_lm_head_argmax_31b inside verify HIP Graph (0 logit write!).
             if (greedy && !sampling.has_penalties()) {
-                gpu::argmax_batch_31b(vr.d_logits,
-                                      static_cast<int>(kMtp31B_Vocab),
-                                      d_verify_ids,
-                                      static_cast<int>(vr.batch),
-                                      d_argmax_ws,
-                                      argmax_ws_bytes,
-                                      nullptr,
-                                      kMtp31B_TargetSoftcap,
-                                      stream);
-                hip_check(hipMemcpyAsync(h_verify_ids, d_verify_ids,
+                const int32_t* ids_dev = vr.d_greedy_ids;
+                if (!ids_dev) {
+                    gpu::argmax_batch_31b(vr.d_logits,
+                                          static_cast<int>(kMtp31B_Vocab),
+                                          d_verify_ids,
+                                          static_cast<int>(vr.batch),
+                                          d_argmax_ws,
+                                          argmax_ws_bytes,
+                                          nullptr,
+                                          kMtp31B_TargetSoftcap,
+                                          stream);
+                    ids_dev = d_verify_ids;
+                }
+                hip_check(hipMemcpyAsync(h_verify_ids, ids_dev,
                                          size_t(vr.batch) * sizeof(int32_t),
                                          hipMemcpyDeviceToHost, stream),
                           "hipMemcpyAsync(mtp verify_ids)");

@@ -28,7 +28,7 @@ constexpr uint32_t kMtp31B_Window = 1024;
 constexpr uint32_t kMtp31B_Vocab = 262144;
 constexpr float kMtp31B_RmsEps = 1e-6f;
 constexpr float kMtp31B_TargetSoftcap = 30.0f;
-constexpr uint32_t kMtp31B_MaxDraftK = 8;
+constexpr uint32_t kMtp31B_MaxDraftK = 15;
 
 // Host-only GGUF inspection summary for Gemma 4 31B MTP assistant checkpoints.
 struct MtpInspection31B {

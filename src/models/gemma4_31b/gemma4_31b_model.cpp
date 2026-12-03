@@ -48,7 +48,7 @@ constexpr uint32_t kWindow = 1024;
 constexpr uint32_t kLocalRingHeadroom = 32; // >= max(K_max=16) for O(1) lossless MTP rollback.
 constexpr uint32_t kLocalRingCap = kWindow + kLocalRingHeadroom; // 1056 slots
 constexpr uint32_t kVocab = 262144;
-constexpr uint32_t kMaxBatch = 8; // Max single-session MTP verify batch (K <= 7 -> B <= 8).
+constexpr uint32_t kMaxBatch = 16; // Max single-session MTP verify batch (Linear K<=15 or SpineTree16 -> B<=16).
 constexpr uint32_t kMaxSessions = 4;
 constexpr uint32_t kMaxPenaltyTokens = 512;
 constexpr uint32_t kPrefillTileCap = 1024;
@@ -163,7 +163,7 @@ void validate_sampling_options_31b(const SamplingOptions& s) {
 
 void validate_mtp_options_31b(const MtpOptions& opts) {
     if (opts.draft_tokens == 0 || opts.draft_tokens >= kMaxBatch) {
-        throw std::invalid_argument("MTP draft_tokens must be in 1..7 (B_verify = K + 1 <= 8)");
+        throw std::invalid_argument("MTP draft_tokens must be in 1..15 (B_verify = K + 1 <= 16)");
     }
     if (!std::isfinite(opts.min_prob) || opts.min_prob < 0.f || opts.min_prob > 1.f) {
         throw std::invalid_argument("MTP min_prob must be in [0, 1]");
@@ -183,10 +183,10 @@ void require_uint_zero_or_absent(const GgufReader& r, const char* key) {
 }
 
 struct SamplingDeviceLayout31B {
-    uint64_t configs = aligned256(uint64_t(kMaxBatch) * sizeof(gpu::SampleConfig));
-    uint64_t token_array = aligned256(uint64_t(kMaxBatch) * kMaxPenaltyTokens * sizeof(uint32_t));
-    uint64_t lengths = aligned256(uint64_t(kMaxBatch) * sizeof(uint32_t));
-    uint64_t penalty = aligned256(uint64_t(kMaxBatch) * sizeof(float));
+    uint64_t configs = aligned256(uint64_t(kMaxSessions) * sizeof(gpu::SampleConfig));
+    uint64_t token_array = aligned256(uint64_t(kMaxSessions) * kMaxPenaltyTokens * sizeof(uint32_t));
+    uint64_t lengths = aligned256(uint64_t(kMaxSessions) * sizeof(uint32_t));
+    uint64_t penalty = aligned256(uint64_t(kMaxSessions) * sizeof(float));
     uint64_t bytes() const {
         return plus64(plus64(configs, times64(2ull, token_array)),
                       plus64(lengths, times64(3ull, penalty)));
@@ -194,9 +194,9 @@ struct SamplingDeviceLayout31B {
 };
 
 struct DecodeWorkspaceLayout31B {
-    uint64_t x = 0, norm = 0, q = 0, k = 0, v = 0, att = 0, tmp = 0;
+    uint64_t x = 0, norm = 0, norm_fp16 = 0, q = 0, k = 0, v = 0, att = 0, tmp = 0;
     uint64_t ffn_gate = 0, logit = 0, pending_h = 0;
-    uint64_t tokens = 0, positions = 0, next = 0, kv_ptrs = 0;
+    uint64_t tokens = 0, positions = 0, next = 0, tree_mask = 0, tree_kv_base = 0, kv_ptrs = 0;
     uint64_t attn_ws = 0, attn_ws_bytes = 0;
     uint64_t total_bytes = 0;
 };
@@ -214,17 +214,20 @@ DecodeWorkspaceLayout31B make_decode_layout_31b(const ModelOptions& o) {
     };
     L.x = take(f32_rows(kH));
     L.norm = take(f32_rows(kH));
+    L.norm_fp16 = take(times64(times64(uint64_t(kMaxBatch), uint64_t(kH)), 2ull));
     L.q = take(f32_rows(uint64_t(kQH) * kGlobalDim)); // 16384
     L.k = take(f32_rows(uint64_t(kLocalKvh) * kLocalDim)); // 4096
     L.v = take(f32_rows(uint64_t(kLocalKvh) * kLocalDim)); // 4096
     L.att = take(f32_rows(uint64_t(kQH) * kGlobalDim)); // 16384
     L.tmp = take(f32_rows(kH));
-    L.ffn_gate = take(f32_rows(kFfn));
+    L.ffn_gate = take(f32_rows(kFfn)); // Also aliased as FP16 Q_eff [4, 128, 512] and FP16 GeGLU/att_o X
     L.logit = take(f32_rows(kVocab));
     L.pending_h = take(f32_rows(kH, o.sessions));
     L.tokens = take(uint64_t(kMaxBatch) * sizeof(uint32_t));
     L.positions = take(uint64_t(kMaxBatch) * sizeof(uint32_t));
     L.next = take(uint64_t(kMaxBatch) * sizeof(int32_t));
+    L.tree_mask = take(uint64_t(kMaxBatch) * sizeof(uint16_t));
+    L.tree_kv_base = take(sizeof(uint32_t));
     // Per-session device pointer tables for O(1) tree KV compaction:
     // [50 local K, 50 local V, 10 global K/S, 10 global V] = 120 void* per session.
     L.kv_ptrs = take(times64(times64(uint64_t(o.sessions), uint64_t(2 * kLayers)), sizeof(void*)));
@@ -239,23 +242,31 @@ DecodeWorkspaceLayout31B make_decode_layout_31b(const ModelOptions& o) {
     ap_local.ring = true;
     ap_local.splits = 16;
 
-    gpu::Attn31BParams ap_global{};
-    ap_global.batch = int(kMaxBatch);
-    ap_global.query_heads = int(kQH);
-    ap_global.kv_heads = int(kGlobalKvh);
-    ap_global.head_dim = int(kGlobalDim);
-    ap_global.capacity = o.context;
-    ap_global.position_upper_bound = o.context;
-    ap_global.window = 0;
-    ap_global.ring = false;
-    ap_global.keqv = o.keqv_global_kv;
-    ap_global.splits = 64;
+    // decode_attn_31b_splits enforces batch * splits <= 512 across all B = 1..16
+    // (B=1 -> S<=72, B=4 -> S<=72, B=16 -> S<=32). Never allocate 16*64=68 MiB!
+    gpu::Attn31BParams ap_global_b1{};
+    ap_global_b1.batch = 1;
+    ap_global_b1.query_heads = int(kQH);
+    ap_global_b1.kv_heads = int(kGlobalKvh);
+    ap_global_b1.head_dim = int(kGlobalDim);
+    ap_global_b1.capacity = o.context;
+    ap_global_b1.position_upper_bound = o.context;
+    ap_global_b1.window = 0;
+    ap_global_b1.ring = false;
+    ap_global_b1.keqv = o.keqv_global_kv;
+    ap_global_b1.splits = 72;
+
+    gpu::Attn31BParams ap_global_b16 = ap_global_b1;
+    ap_global_b16.batch = int(kMaxBatch);
+    ap_global_b16.splits = 32;
 
     const size_t attn_local_b = gpu::decode_attn_31b_workspace_bytes(ap_local);
-    const size_t attn_global_b = gpu::decode_attn_31b_workspace_bytes(ap_global);
-    const size_t argmax_b = std::max(gpu::argmax_fast_workspace_bytes(int(kVocab), int(kMaxBatch)),
-                                     gpu::argmax_batch_31b_workspace_bytes(int(kVocab), int(kMaxBatch)));
-    const size_t sample_b = gpu::sample_fast_workspace_bytes(int(kVocab), int(kMaxBatch));
+    const size_t attn_global_b = std::max(gpu::decode_attn_31b_workspace_bytes(ap_global_b1),
+                                          gpu::decode_attn_31b_workspace_bytes(ap_global_b16));
+    const size_t argmax_b = std::max({gpu::argmax_fast_workspace_bytes(int(kVocab), int(kMaxBatch)),
+                                      gpu::argmax_batch_31b_workspace_bytes(int(kVocab), int(kMaxBatch)),
+                                      gpu::m31b::q4_verify_lm_head_ws_bytes_31b(int(kVocab), int(kMaxBatch))});
+    const size_t sample_b = gpu::sample_fast_workspace_bytes(int(kVocab), int(kMaxSessions));
     L.attn_ws_bytes = aligned256(std::max({uint64_t(attn_local_b), uint64_t(attn_global_b),
                                            uint64_t(argmax_b), uint64_t(sample_b)}));
     L.attn_ws = take(L.attn_ws_bytes);
@@ -572,13 +583,14 @@ public:
             }
         }
 
-        // 3. Allocate decode + verify workspace (sized for B <= 8).
+        // 3. Allocate decode + verify workspace (sized for B <= 16).
         dec_layout_ = make_decode_layout_31b(options_);
         decode_work_ = DevBuffer(dec_layout_.total_bytes);
         auto* d_base = static_cast<unsigned char*>(decode_work_.p);
         auto df = [&](uint64_t off) { return reinterpret_cast<float*>(d_base + off); };
         d_x_ = df(dec_layout_.x);
         d_norm_ = df(dec_layout_.norm);
+        d_norm_fp16_ = reinterpret_cast<_Float16*>(d_base + dec_layout_.norm_fp16);
         d_q_ = df(dec_layout_.q);
         d_k_ = df(dec_layout_.k);
         d_v_ = df(dec_layout_.v);
@@ -590,6 +602,8 @@ public:
         d_tokens_ = reinterpret_cast<uint32_t*>(d_base + dec_layout_.tokens);
         d_positions_ = reinterpret_cast<uint32_t*>(d_base + dec_layout_.positions);
         d_next_ = reinterpret_cast<int32_t*>(d_base + dec_layout_.next);
+        d_tree_mask_ = reinterpret_cast<uint16_t*>(d_base + dec_layout_.tree_mask);
+        d_tree_kv_base_ = reinterpret_cast<uint32_t*>(d_base + dec_layout_.tree_kv_base);
         d_kv_ptrs_ = reinterpret_cast<void**>(d_base + dec_layout_.kv_ptrs);
         d_attn_ws_ = d_base + dec_layout_.attn_ws;
         d_attn_ws_bytes_ = size_t(dec_layout_.attn_ws_bytes);
@@ -645,21 +659,25 @@ public:
             const uint64_t o_tok = htake(uint64_t(kMaxBatch) * sizeof(uint32_t));
             const uint64_t o_pos = htake(uint64_t(kMaxBatch) * sizeof(uint32_t));
             const uint64_t o_chosen = htake(uint64_t(kMaxBatch) * sizeof(int32_t));
+            const uint64_t o_tmask = htake(uint64_t(kMaxBatch) * sizeof(uint16_t));
+            const uint64_t o_tkvb = htake(sizeof(uint32_t));
             const uint64_t o_status = htake(sizeof(uint32_t));
             const uint64_t o_pf_pos = htake(sizeof(uint32_t));
-            const uint64_t o_scfg = htake(uint64_t(kMaxBatch) * sizeof(gpu::SampleConfig));
-            const uint64_t o_pids = htake(uint64_t(kMaxBatch) * kMaxPenaltyTokens * sizeof(uint32_t));
-            const uint64_t o_pcnt = htake(uint64_t(kMaxBatch) * kMaxPenaltyTokens * sizeof(uint32_t));
-            const uint64_t o_plen = htake(uint64_t(kMaxBatch) * sizeof(uint32_t));
-            const uint64_t o_prp = htake(uint64_t(kMaxBatch) * sizeof(float));
-            const uint64_t o_ppp = htake(uint64_t(kMaxBatch) * sizeof(float));
-            const uint64_t o_pfp = htake(uint64_t(kMaxBatch) * sizeof(float));
+            const uint64_t o_scfg = htake(uint64_t(kMaxSessions) * sizeof(gpu::SampleConfig));
+            const uint64_t o_pids = htake(uint64_t(kMaxSessions) * kMaxPenaltyTokens * sizeof(uint32_t));
+            const uint64_t o_pcnt = htake(uint64_t(kMaxSessions) * kMaxPenaltyTokens * sizeof(uint32_t));
+            const uint64_t o_plen = htake(uint64_t(kMaxSessions) * sizeof(uint32_t));
+            const uint64_t o_prp = htake(uint64_t(kMaxSessions) * sizeof(float));
+            const uint64_t o_ppp = htake(uint64_t(kMaxSessions) * sizeof(float));
+            const uint64_t o_pfp = htake(uint64_t(kMaxSessions) * sizeof(float));
             pinned_host_work_ = PinnedBuffer(hoff);
             auto* hb = static_cast<unsigned char*>(pinned_host_work_.p);
             std::memset(hb, 0, size_t(hoff));
             h_tokens_ = reinterpret_cast<uint32_t*>(hb + o_tok);
             h_positions_ = reinterpret_cast<uint32_t*>(hb + o_pos);
             h_chosen_ = reinterpret_cast<int32_t*>(hb + o_chosen);
+            h_tree_mask_ = reinterpret_cast<uint16_t*>(hb + o_tmask);
+            h_tree_kv_base_ = reinterpret_cast<uint32_t*>(hb + o_tkvb);
             h_status_ = reinterpret_cast<uint32_t*>(hb + o_status);
             h_prefill_last_pos_ = reinterpret_cast<uint32_t*>(hb + o_pf_pos);
             h_sample_cfgs_ = reinterpret_cast<gpu::SampleConfig*>(hb + o_scfg);
@@ -680,6 +698,7 @@ public:
         use_prefill_wmma_ = has_wmma_arch_ && env_flag_31b("G4_31B_PREFILL_WMMA", true);
         use_verify_wmma_ = has_wmma_arch_ && env_flag_31b("G4_31B_VERIFY_WMMA", true);
         verify_fast_fp16_ = env_flag_31b("G4_31B_VERIFY_FAST", false);
+        verify_att_o_fp16_ = env_flag_31b("G4_31B_ATT_O_FP16", true);
 
         pf_layout_ = make_prefill_layout_31b(options_);
         if (pf_layout_.row_capacity > 0) {
@@ -1495,12 +1514,14 @@ public:
         return run_target_step_batch(std::span<const DecodeInput>(&in, 1))[0];
     }
 
-    VerifyResult31B step_verify(uint32_t session, std::span<const uint32_t> tokens) override {
+    VerifyResult31B step_verify(uint32_t session,
+                                std::span<const uint32_t> tokens,
+                                bool fused_greedy_argmax = false) override {
         require_healthy();
         if (session >= positions_.size()) throw std::out_of_range("session ID");
         if (failed_sessions_[session]) throw std::logic_error("session execution failed; reset required");
         if (tokens.empty() || tokens.size() > kMaxBatch) {
-            throw std::invalid_argument("step_verify batch must be in 1..8");
+            throw std::invalid_argument("step_verify batch must be in 1..16");
         }
         const uint32_t pos0 = positions_[session];
         validate_request(options_.context - pos0, tokens, 0);
@@ -1514,51 +1535,23 @@ public:
         }
         valid_logits_ = false;
         batch_rows_ = 0;
+        const bool use_fused_argmax = fused_greedy_argmax && (B <= 4u || has_wmma_arch_);
         try {
             hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
             hip_check(hipMemcpyAsync(d_positions_, h_positions_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
 
-            const bool use_wmma = use_verify_wmma_ && (B >= 2u);
-            const auto vprec = verify_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
-                                                 : gpu::m31b::WmmaPrecision31B::two_pass;
-            if (options_.decode_graph && options_.dump_dir.empty()) {
-                uint32_t bucket = 256;
-                while (bucket < pos0 + B) bucket *= 2u;
-                const uint64_t key = (uint64_t(session) << 41) | (uint64_t(B) << 33) |
-                                     (uint64_t(bucket) << 4) | (uint64_t(verify_fast_fp16_ ? 1u : 0u) << 3) |
-                                     (uint64_t(use_wmma ? 1u : 0u) << 2) |
-                                     (uint64_t(use_paged_kv_ ? 1u : 0u) << 1) | uint64_t(keqv_ ? 1u : 0u);
-                auto it = verify_graphs_.find(key);
-                if (it == verify_graphs_.end()) {
-                    hipGraph_t graph = nullptr;
-                    hip_check(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
-                    try {
-                        run_verify_layers(session, int(B), bucket, use_wmma, vprec);
-                    } catch (...) {
-                        (void)hipStreamEndCapture(stream_, &graph);
-                        if (graph) (void)hipGraphDestroy(graph);
-                        throw;
-                    }
-                    hip_check(hipStreamEndCapture(stream_, &graph));
-                    hipGraphExec_t exec = nullptr;
-                    const hipError_t st = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-                    (void)hipGraphDestroy(graph);
-                    hip_check(st);
-                    it = verify_graphs_.emplace(key, exec).first;
-                }
-                hip_check(hipGraphLaunch(it->second, stream_));
-            } else {
-                run_verify_layers(session, int(B), pos0 + B, use_wmma, vprec);
-            }
+            launch_verify_graph_or_eager(session, B, pos0 + B, /*is_tree=*/false, use_fused_argmax,
+                                         d_tokens_, d_positions_, nullptr, nullptr);
 
             // Advance KV position and physical local ring overwrite watermark (high-water mark).
             positions_[session] = pos0 + B;
             advance_local_ring_watermark(session, pos0 + B);
 
             VerifyResult31B out{};
-            out.d_logits = d_logit_;
+            out.d_logits = use_fused_argmax ? nullptr : d_logit_;
+            out.d_greedy_ids = use_fused_argmax ? d_next_ : nullptr;
             out.d_hidden = d_norm_;
             out.batch = B;
             out.start_pos = pos0;
@@ -1570,12 +1563,14 @@ public:
         }
     }
 
-    VerifyResult31B step_verify_tree(uint32_t session, const TreeVerifyBatch31B& batch) override {
+    VerifyResult31B step_verify_tree(uint32_t session,
+                                     const TreeVerifyBatch31B& batch,
+                                     bool fused_greedy_argmax = false) override {
         require_healthy();
         if (session >= positions_.size()) throw std::out_of_range("session ID");
         if (failed_sessions_[session]) throw std::logic_error("session execution failed; reset required");
         if (batch.count == 0 || batch.count > kMaxBatch) {
-            throw std::invalid_argument("step_verify_tree count must be in 1..8");
+            throw std::invalid_argument("step_verify_tree count must be in 1..16");
         }
         const uint32_t pos0 = positions_[session];
         const uint32_t B = batch.count;
@@ -1596,29 +1591,82 @@ public:
             if (batch.positions[i] > max_pos) max_pos = batch.positions[i];
             h_tokens_[i] = batch.tokens[i];
             h_positions_[i] = batch.positions[i];
+            h_tree_mask_[i] = batch.attention_mask[i];
         }
+        *h_tree_kv_base_ = pos0;
         const uint32_t needed_slots = std::max(pos0 + B, max_pos + 1u);
         const std::pair<uint32_t, uint32_t> page_req{session, needed_slots};
         ensure_global_pages_batch(std::span(&page_req, 1));
 
         valid_logits_ = false;
         batch_rows_ = 0;
+        const bool use_fused_argmax = fused_greedy_argmax && (B <= 4u || has_wmma_arch_);
         try {
             hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
             hip_check(hipMemcpyAsync(d_positions_, h_positions_, B * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_));
+            hip_check(hipMemcpyAsync(d_tree_mask_, h_tree_mask_, B * sizeof(uint16_t),
+                                     hipMemcpyHostToDevice, stream_));
+            hip_check(hipMemcpyAsync(d_tree_kv_base_, h_tree_kv_base_, sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_));
 
-            const bool use_wmma = use_verify_wmma_ && (B >= 2u);
-            const auto vprec = verify_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
-                                                 : gpu::m31b::WmmaPrecision31B::two_pass;
-            run_verify_layers(session, int(B), needed_slots, use_wmma, vprec, true, &batch, pos0);
+            launch_verify_graph_or_eager(session, B, needed_slots, /*is_tree=*/true, use_fused_argmax,
+                                         d_tokens_, d_positions_, d_tree_mask_, d_tree_kv_base_);
 
             positions_[session] = pos0 + B;
             advance_local_ring_watermark(session, pos0 + B);
 
             VerifyResult31B out{};
-            out.d_logits = d_logit_;
+            out.d_logits = use_fused_argmax ? nullptr : d_logit_;
+            out.d_greedy_ids = use_fused_argmax ? d_next_ : nullptr;
+            out.d_hidden = d_norm_;
+            out.batch = B;
+            out.start_pos = pos0;
+            return out;
+        } catch (...) {
+            failed_sessions_[session] = true;
+            (void)hipStreamSynchronize(stream_);
+            throw;
+        }
+    }
+
+    VerifyResult31B step_verify_tree_device(uint32_t session,
+                                            const DeviceTreeVerify31B& batch,
+                                            bool fused_greedy_argmax = false) override {
+        require_healthy();
+        if (session >= positions_.size()) throw std::out_of_range("session ID");
+        if (failed_sessions_[session]) throw std::logic_error("session execution failed; reset required");
+        if (batch.count == 0 || batch.count > kMaxBatch) {
+            throw std::invalid_argument("step_verify_tree_device count must be in 1..16");
+        }
+        if (!batch.d_tokens || !batch.d_positions || !batch.d_tree_mask || !batch.d_tree_kv_base) {
+            throw std::invalid_argument("step_verify_tree_device requires non-null device buffers");
+        }
+        const uint32_t pos0 = positions_[session];
+        const uint32_t B = batch.count;
+        const uint32_t needed_delta = std::max(B, batch.max_depth + 1u);
+        if (needed_delta > options_.context - pos0) {
+            throw std::invalid_argument("step_verify_tree_device exceeds context capacity");
+        }
+        const uint32_t needed_slots = pos0 + needed_delta;
+        const std::pair<uint32_t, uint32_t> page_req{session, needed_slots};
+        ensure_global_pages_batch(std::span(&page_req, 1));
+
+        valid_logits_ = false;
+        batch_rows_ = 0;
+        const bool use_fused_argmax = fused_greedy_argmax && (B <= 4u || has_wmma_arch_);
+        try {
+            launch_verify_graph_or_eager(session, B, needed_slots, /*is_tree=*/true, use_fused_argmax,
+                                         batch.d_tokens, batch.d_positions,
+                                         batch.d_tree_mask, batch.d_tree_kv_base);
+
+            positions_[session] = pos0 + B;
+            advance_local_ring_watermark(session, pos0 + B);
+
+            VerifyResult31B out{};
+            out.d_logits = use_fused_argmax ? nullptr : d_logit_;
+            out.d_greedy_ids = use_fused_argmax ? d_next_ : nullptr;
             out.d_hidden = d_norm_;
             out.batch = B;
             out.start_pos = pos0;
@@ -1636,7 +1684,7 @@ public:
         require_healthy();
         if (session >= positions_.size()) throw std::out_of_range("session ID");
         if (accepted_node_indices.empty() || accepted_node_indices.size() > kMaxBatch) {
-            throw std::invalid_argument("compact_tree_kv accepted_node_indices must have 1..8 elements");
+            throw std::invalid_argument("compact_tree_kv accepted_node_indices must have 1..16 elements");
         }
         if (accepted_node_indices[0] != 0u) {
             throw std::invalid_argument("compact_tree_kv must begin with root node 0");
@@ -1651,8 +1699,8 @@ public:
             }
         }
 
-        std::array<gpu::KvCompactMove31B, 7> local_moves{};
-        std::array<gpu::KvCompactMove31B, 7> global_moves{};
+        std::array<gpu::KvCompactMove31B, 15> local_moves{};
+        std::array<gpu::KvCompactMove31B, 15> global_moves{};
         int num_moves = 0;
         for (uint32_t k = 0; k < uint32_t(accepted_node_indices.size()); ++k) {
             const uint32_t node_idx = accepted_node_indices[k];
@@ -1988,10 +2036,13 @@ private:
             verify_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
                               : gpu::m31b::WmmaPrecision31B::two_pass,
             nullptr};
+        const bool use_fast_fp16_x = (B >= 2) && use_verify_wmma_ && verify_fast_fp16_;
+        _Float16* d_norm_fp16 = use_fast_fp16_x ? d_norm_fp16_ : nullptr;
+        _Float16* d_ffn_fp16 = use_fast_fp16_x ? reinterpret_cast<_Float16*>(d_ffn_gate_) : nullptr;
 
         gpu::embed_lookup_scaled_31b(embedding_, d_tokens_, d_x_, B, int(kVocab), int(kH),
                                      std::sqrt(float(kH)), stream_);
-        gpu::rms_norm_31b(d_x_, layers_[0].attn_norm, d_norm_, B, int(kH), kRmsEps, stream_);
+        gpu::rms_norm_31b(d_x_, layers_[0].attn_norm, d_norm_, B, int(kH), kRmsEps, stream_, d_norm_fp16);
 
         for (uint32_t l = 0; l < kLayers; ++l) {
             const auto& lw = layers_[l];
@@ -2024,7 +2075,7 @@ private:
                 qkv.rows_q = q_cols;
                 qkv.rows_k = kv_cols;
                 qkv.rows_v = full ? 0 : kv_cols;
-                gpu::m31b::q4_verify_qkv_31b(qkv, d_norm_, int(kH), B, vopts, stream_);
+                gpu::m31b::q4_verify_qkv_31b(qkv, d_norm_, int(kH), B, vopts, stream_, d_norm_fp16);
             } else if (!full) {
                 const gpu::Q4Proj31B projs[3] = {
                     {lw.attn_q, d_q_, q_cols},
@@ -2119,15 +2170,20 @@ private:
                 gpu::q4_matvec_batch_31b(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols, B, stream_);
             }
             gpu::post_attn_norm_dense_31b(d_tmp_, lw.post_attn_norm, d_x_, lw.ffn_norm,
-                                          d_x_, d_tmp_, B, int(kH), kRmsEps, stream_);
+                                          d_x_, d_tmp_, B, int(kH), kRmsEps, stream_, d_norm_fp16);
             if (B == 1) {
                 gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
                                                  int(kFfn), int(kH), stream_);
                 gpu::m31b::q4_gemv_b1_31b(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn), stream_);
             } else if (use_verify_wmma_) {
-                gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
-                                                     int(kFfn), int(kH), B, vopts, stream_);
-                gpu::m31b::q4_verify_gemm_31b(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn), B, vopts, stream_);
+                gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_,
+                                                     use_fast_fp16_x ? nullptr : d_ffn_gate_,
+                                                     int(kFfn), int(kH), B, vopts, stream_,
+                                                     d_norm_fp16, d_ffn_fp16);
+                gpu::m31b::q4_verify_gemm_31b(lw.ffn_down,
+                                              use_fast_fp16_x ? nullptr : d_ffn_gate_,
+                                              d_tmp_, int(kH), int(kFfn), B, vopts, stream_,
+                                              d_ffn_fp16);
             } else {
                 gpu::q4_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
                                          int(kFfn), int(kH), B, stream_);
@@ -2135,7 +2191,8 @@ private:
             }
             const float* next_norm_w = (l + 1u < kLayers) ? layers_[l + 1u].attn_norm : output_norm_;
             gpu::ffn_finish_dense_31b(d_tmp_, lw.post_ffw_norm, d_x_, lw.layer_output_scale,
-                                      next_norm_w, d_x_, d_norm_, B, int(kH), kRmsEps, stream_);
+                                      next_norm_w, d_x_, d_norm_, B, int(kH), kRmsEps, stream_,
+                                      (l + 1u < kLayers) ? d_norm_fp16 : nullptr);
         }
 
         if (compute_logits) {
@@ -2155,28 +2212,40 @@ private:
         }
     }
 
-    // Single-session causal or tree verify pass for B = 1..8 tokens (MTP verifier or short prefill).
-    // When compute_all_logits == true, leaves raw logits in d_logit_[0..B-1] and
-    // post-output_norm hidden states in d_norm_[0..B-1].
+    // Single-session causal or tree verify pass for B = 1..16 tokens (MTP verifier or short prefill).
+    // Uses device-resident tokens/positions/(optional tree_mask & kv_base) so BOTH causal and tree
+    // verify capture cleanly into a single HIP Graph with 0 host syncs.
     void run_verify_layers(uint32_t session, int B, uint32_t pos_upper_bound, bool use_wmma,
-                           gpu::m31b::WmmaPrecision31B wmma_prec = gpu::m31b::WmmaPrecision31B::two_pass,
-                           bool compute_all_logits = true,
-                           const TreeVerifyBatch31B* tree_batch = nullptr,
-                           uint32_t tree_pos0 = 0u) {
+                           gpu::m31b::WmmaPrecision31B wmma_prec,
+                           bool compute_all_logits,
+                           bool is_tree,
+                           bool fused_greedy_argmax,
+                           const uint32_t* tok_ptr,
+                           const uint32_t* pos_ptr,
+                           const uint16_t* mask_ptr,
+                           const uint32_t* kv_base_ptr) {
         const gpu::m31b::Verify31BOptions vopts{wmma_prec, nullptr};
-        auto proj = [&](const void* w, const float* x, float* y, int rows, int cols) {
+        const bool use_fast_fp16_x = use_wmma && (wmma_prec == gpu::m31b::WmmaPrecision31B::fast_fp16) && (B >= 2);
+        _Float16* d_norm_fp16 = use_fast_fp16_x ? d_norm_fp16_ : nullptr;
+        _Float16* d_ffn_fp16 = use_fast_fp16_x ? reinterpret_cast<_Float16*>(d_ffn_gate_) : nullptr;
+        _Float16* d_q_eff_buf = (keqv_ && B >= 2 && kv_k_fmt_ != KvFormat::f32 && has_wmma_arch_)
+                                    ? reinterpret_cast<_Float16*>(d_ffn_gate_)
+                                    : nullptr;
+
+        auto proj = [&](const void* w, const float* x, float* y, int rows, int cols,
+                        const _Float16* x_fp16 = nullptr) {
             if (B == 1) {
                 gpu::m31b::q4_gemv_b1_31b(w, x, y, rows, cols, stream_);
             } else if (use_wmma) {
-                gpu::m31b::q4_verify_gemm_31b(w, x, y, rows, cols, B, vopts, stream_);
+                gpu::m31b::q4_verify_gemm_31b(w, x, y, rows, cols, B, vopts, stream_, x_fp16);
             } else {
                 gpu::q4_matvec_batch_31b(w, x, y, rows, cols, B, stream_);
             }
         };
 
-        gpu::embed_lookup_scaled_31b(embedding_, d_tokens_, d_x_, B, int(kVocab), int(kH),
+        gpu::embed_lookup_scaled_31b(embedding_, tok_ptr, d_x_, B, int(kVocab), int(kH),
                                      std::sqrt(float(kH)), stream_);
-        gpu::rms_norm_31b(d_x_, layers_[0].attn_norm, d_norm_, B, int(kH), kRmsEps, stream_);
+        gpu::rms_norm_31b(d_x_, layers_[0].attn_norm, d_norm_, B, int(kH), kRmsEps, stream_, d_norm_fp16);
 
         for (uint32_t l = 0; l < kLayers; ++l) {
             const auto& lw = layers_[l];
@@ -2200,7 +2269,7 @@ private:
                 if (B == 1) {
                     gpu::m31b::q4_qkv_b1_31b(qkv, d_norm_, int(kH), stream_);
                 } else {
-                    gpu::m31b::q4_verify_qkv_31b(qkv, d_norm_, int(kH), B, vopts, stream_);
+                    gpu::m31b::q4_verify_qkv_31b(qkv, d_norm_, int(kH), B, vopts, stream_, d_norm_fp16);
                 }
             } else if (!full) {
                 const gpu::Q4Proj31B projs[3] = {
@@ -2233,9 +2302,9 @@ private:
             kp.v_fmt = kv_v_fmt_;
             kp.eps = kRmsEps;
             kp.rope_base = full ? kRopeBaseGlobal : kRopeBaseLocal;
-            if (tree_batch) {
+            if (is_tree) {
                 kp.separate_kv_slot_pos = true;
-                kp.kv_slot_base = tree_pos0;
+                kp.d_kv_slot_base = kv_base_ptr;
             }
             if (full && use_paged_kv_) {
                 kp.page_table = d_page_table_;
@@ -2259,53 +2328,143 @@ private:
             ap.page_table = kp.page_table;
             ap.page_table_stride = kp.page_table_stride;
             for (int r = 0; r < B; ++r) ap.sessions[r] = session;
-            if (tree_batch) {
+            if (is_tree) {
                 ap.use_tree_mask = true;
-                ap.tree_kv_base = tree_pos0;
-                for (int r = 0; r < B; ++r) ap.tree_mask[r] = tree_batch->attention_mask[r];
+                ap.d_tree_mask = mask_ptr;
+                ap.d_tree_kv_base = kv_base_ptr;
             }
-            if (options_.decode_graph && !tree_batch) {
+            if (options_.decode_graph) {
                 ap.splits = gpu::decode_attn_31b_splits(ap);
             }
 
+            const bool want_att_fp16 = use_fast_fp16_x && verify_att_o_fp16_ && B >= 3;
+            const bool fused_att_fp16 = want_att_fp16 &&
+                                        (full ? (keqv_ && d_q_eff_buf != nullptr && kv_k_fmt_ != KvFormat::f32)
+                                              : (kv_k_fmt_ == kv_v_fmt_ && kv_k_fmt_ != KvFormat::f32));
+            _Float16* att_fp16 = fused_att_fp16 ? reinterpret_cast<_Float16*>(d_att_) : nullptr;
+            ap.out_fp16 = att_fp16;
+
             if (!full) {
                 gpu::qkv_norm_rope_kvstore_local_31b(d_q_, d_k_, d_v_, lw.attn_q_norm, lw.attn_k_norm,
-                                                     base_k, base_v, d_positions_, kp, stream_);
+                                                     base_k, base_v, pos_ptr, kp, stream_);
                 gpu::decode_attn_local_31b(d_q_, base_k, base_v, kv_k_fmt_, kv_v_fmt_,
-                                           d_positions_, d_att_, d_attn_ws_, d_attn_ws_bytes_,
-                                           ap, stream_);
+                                           pos_ptr, fused_att_fp16 ? nullptr : d_att_,
+                                           d_attn_ws_, d_attn_ws_bytes_, ap, stream_);
             } else {
+                kp.q_eff_out = d_q_eff_buf;
+                ap.q_eff = d_q_eff_buf;
                 gpu::qkv_norm_rope_kvstore_global_keqv_31b(d_q_, d_k_, lw.attn_q_norm, lw.attn_k_norm,
-                                                           rope_freqs_, base_k, base_v, d_positions_,
-                                                           kp, stream_);
+                                                           rope_freqs_, base_k, base_v, pos_ptr,
+                                                           kp, stream_, d_q_eff_buf);
                 gpu::decode_attn_global_keqv_31b(d_q_, base_k, lw.attn_k_norm, kv_k_fmt_,
-                                                 d_positions_, d_att_, d_attn_ws_, d_attn_ws_bytes_,
+                                                 pos_ptr, fused_att_fp16 ? nullptr : d_att_,
+                                                 d_attn_ws_, d_attn_ws_bytes_,
                                                  ap, stream_, base_v, kv_v_fmt_);
             }
 
-            proj(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols);
+            if (fused_att_fp16) {
+                // Attention wrote FP16 directly into d_att_ (0 cast launch, 0 FP32 write!).
+                proj(lw.attn_output, nullptr, d_tmp_, int(kH), q_cols, att_fp16);
+            } else if (want_att_fp16) {
+                gpu::cast_fp32_to_half_31b(d_att_, reinterpret_cast<__half*>(d_ffn_gate_),
+                                           size_t(B) * size_t(q_cols), nullptr, stream_);
+                proj(lw.attn_output, nullptr, d_tmp_, int(kH), q_cols,
+                     reinterpret_cast<const _Float16*>(d_ffn_gate_));
+            } else {
+                proj(lw.attn_output, d_att_, d_tmp_, int(kH), q_cols);
+            }
             gpu::post_attn_norm_dense_31b(d_tmp_, lw.post_attn_norm, d_x_, lw.ffn_norm,
-                                          d_x_, d_tmp_, B, int(kH), kRmsEps, stream_);
+                                          d_x_, use_fast_fp16_x ? nullptr : d_tmp_,
+                                          B, int(kH), kRmsEps, stream_, d_norm_fp16);
 
             if (B == 1) {
                 gpu::m31b::q4_gate_up_gelu_b1_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
                                                  int(kFfn), int(kH), stream_);
+                proj(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn));
             } else if (use_wmma) {
-                gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
-                                                     int(kFfn), int(kH), B, vopts, stream_);
+                gpu::m31b::q4_verify_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up,
+                                                     use_fast_fp16_x ? nullptr : d_tmp_,
+                                                     use_fast_fp16_x ? nullptr : d_ffn_gate_,
+                                                     int(kFfn), int(kH), B, vopts, stream_,
+                                                     d_norm_fp16, d_ffn_fp16);
+                proj(lw.ffn_down, use_fast_fp16_x ? nullptr : d_ffn_gate_, d_tmp_,
+                     int(kH), int(kFfn), d_ffn_fp16);
             } else {
                 gpu::q4_gate_up_gelu_31b(lw.ffn_gate, lw.ffn_up, d_tmp_, d_ffn_gate_,
                                          int(kFfn), int(kH), B, stream_);
+                proj(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn));
             }
-            proj(lw.ffn_down, d_ffn_gate_, d_tmp_, int(kH), int(kFfn));
             const float* next_norm_w = (l + 1u < kLayers) ? layers_[l + 1u].attn_norm : output_norm_;
+            const bool want_lm_fp16 = use_fast_fp16_x && compute_all_logits && fused_greedy_argmax && (B >= 5);
             gpu::ffn_finish_dense_31b(d_tmp_, lw.post_ffw_norm, d_x_, lw.layer_output_scale,
-                                      next_norm_w, d_x_, d_norm_, B, int(kH), kRmsEps, stream_);
+                                      next_norm_w, d_x_,
+                                      (use_fast_fp16_x && l + 1u < kLayers) ? nullptr : d_norm_,
+                                      B, int(kH), kRmsEps, stream_,
+                                      (l + 1u < kLayers || want_lm_fp16) ? d_norm_fp16 : nullptr);
         }
 
-        // Compute all B rows of raw logits [B, 262144] (before softcap/penalties).
         if (compute_all_logits) {
-            proj(embedding_, d_norm_, d_logit_, int(kVocab), int(kH));
+            if (fused_greedy_argmax && (B <= 4 || has_wmma_arch_)) {
+                const bool use_lm_fp16 = use_fast_fp16_x && (B >= 5);
+                gpu::m31b::q4_verify_lm_head_argmax_31b(embedding_, d_norm_, int(kVocab), int(kH), B,
+                                                        d_next_, d_attn_ws_, d_attn_ws_bytes_,
+                                                        kSoftcap, /*nontemporal=*/true, stream_,
+                                                        wmma_prec, use_lm_fp16 ? d_norm_fp16 : nullptr);
+            } else {
+                proj(embedding_, d_norm_, d_logit_, int(kVocab), int(kH));
+            }
+        }
+    }
+
+    void launch_verify_graph_or_eager(uint32_t session, uint32_t B, uint32_t pos_upper_bound,
+                                      bool is_tree, bool fused_greedy_argmax,
+                                      const uint32_t* tok_ptr, const uint32_t* pos_ptr,
+                                      const uint16_t* mask_ptr, const uint32_t* kv_base_ptr) {
+        const bool use_wmma = use_verify_wmma_ && (B >= 2u);
+        const auto vprec = verify_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
+                                             : gpu::m31b::WmmaPrecision31B::two_pass;
+        if (options_.decode_graph && options_.dump_dir.empty()) {
+            uint32_t bucket = 256;
+            while (bucket < pos_upper_bound) bucket *= 2u;
+            VerifyGraphKey key{};
+            key.session = session;
+            key.batch = B;
+            key.bucket = bucket;
+            key.fast_fp16 = verify_fast_fp16_;
+            key.use_wmma = use_wmma;
+            key.paged_kv = use_paged_kv_;
+            key.keqv = keqv_;
+            key.is_tree = is_tree;
+            key.fused_argmax = fused_greedy_argmax;
+            key.tok_ptr = reinterpret_cast<uintptr_t>(tok_ptr);
+            key.pos_ptr = reinterpret_cast<uintptr_t>(pos_ptr);
+            key.mask_ptr = reinterpret_cast<uintptr_t>(mask_ptr);
+            key.kv_base_ptr = reinterpret_cast<uintptr_t>(kv_base_ptr);
+            auto it = verify_graphs_.find(key);
+            if (it == verify_graphs_.end()) {
+                hipGraph_t graph = nullptr;
+                hip_check(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
+                try {
+                    run_verify_layers(session, int(B), bucket, use_wmma, vprec,
+                                      /*compute_all_logits=*/true, is_tree, fused_greedy_argmax,
+                                      tok_ptr, pos_ptr, mask_ptr, kv_base_ptr);
+                } catch (...) {
+                    (void)hipStreamEndCapture(stream_, &graph);
+                    if (graph) (void)hipGraphDestroy(graph);
+                    throw;
+                }
+                hip_check(hipStreamEndCapture(stream_, &graph));
+                hipGraphExec_t exec = nullptr;
+                const hipError_t st = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                (void)hipGraphDestroy(graph);
+                hip_check(st);
+                it = verify_graphs_.emplace(key, exec).first;
+            }
+            hip_check(hipGraphLaunch(it->second, stream_));
+        } else {
+            run_verify_layers(session, int(B), pos_upper_bound, use_wmma, vprec,
+                              /*compute_all_logits=*/true, is_tree, fused_greedy_argmax,
+                              tok_ptr, pos_ptr, mask_ptr, kv_base_ptr);
         }
     }
 
@@ -2625,10 +2784,28 @@ private:
                 break;
             }
 
-            pf_gemm(lw.attn_q, pf_norm_, pf_q_, q_cols, int(kH));
-            pf_gemm(lw.attn_k, pf_norm_, pf_k_, kv_cols, int(kH));
-            if (!full) {
-                pf_gemm(lw.attn_v, pf_norm_, pf_v_, kv_cols, int(kH));
+            if (use_prefill_wmma_) {
+                gpu::m31b::QkvProj31B qkv{};
+                qkv.w_q = lw.attn_q;
+                qkv.w_k = lw.attn_k;
+                qkv.w_v = full ? nullptr : lw.attn_v;
+                qkv.y_q = pf_q_;
+                qkv.y_k = pf_k_;
+                qkv.y_v = full ? nullptr : pf_v_;
+                qkv.rows_q = q_cols;
+                qkv.rows_k = kv_cols;
+                qkv.rows_v = full ? 0 : kv_cols;
+                if (N >= 16) {
+                    gpu::m31b::q4_prefill_qkv_31b(qkv, pf_norm_, N, int(kH), popts, stream_);
+                } else {
+                    gpu::m31b::q4_verify_qkv_31b(qkv, pf_norm_, int(kH), N, vopts, stream_);
+                }
+            } else {
+                pf_gemm(lw.attn_q, pf_norm_, pf_q_, q_cols, int(kH));
+                pf_gemm(lw.attn_k, pf_norm_, pf_k_, kv_cols, int(kH));
+                if (!full) {
+                    pf_gemm(lw.attn_v, pf_norm_, pf_v_, kv_cols, int(kH));
+                }
             }
 
             gpu::KvStore31BParams kp{};
@@ -2821,8 +2998,23 @@ private:
                     const int c = int(std::min<uint32_t>(subtile, L - b));
                     float* x_sub = mm_x_ + size_t(b) * kH;
                     gpu::rms_norm_31b(x_sub, lw.attn_norm, work_norm, c, int(kH), kRmsEps, stream_);
-                    proj(lw.attn_k, work_norm, work_k, c, kv_cols, int(kH));
-                    proj(lw.attn_v, work_norm, work_v, c, kv_cols, int(kH));
+                    if (chunked && use_prefill_wmma_) {
+                        gpu::m31b::QkvProj31B kv2{};
+                        kv2.w_q = lw.attn_k;
+                        kv2.w_k = lw.attn_v;
+                        kv2.y_q = work_k;
+                        kv2.y_k = work_v;
+                        kv2.rows_q = kv_cols;
+                        kv2.rows_k = kv_cols;
+                        if (c >= 16) {
+                            gpu::m31b::q4_prefill_qkv_31b(kv2, work_norm, c, int(kH), popts, stream_);
+                        } else {
+                            gpu::m31b::q4_verify_qkv_31b(kv2, work_norm, int(kH), c, vopts, stream_);
+                        }
+                    } else {
+                        proj(lw.attn_k, work_norm, work_k, c, kv_cols, int(kH));
+                        proj(lw.attn_v, work_norm, work_v, c, kv_cols, int(kH));
+                    }
                     gpu::KvStore31BParams kp{};
                     kp.batch = c;
                     kp.query_heads = int(kQH);
@@ -2956,8 +3148,23 @@ private:
                     const uint32_t sub_pos = abs_start + b;
                     float* x_sub = mm_x_ + size_t(b) * kH;
                     gpu::rms_norm_31b(x_sub, lw.attn_norm, work_norm, c, int(kH), kRmsEps, stream_);
-                    proj(lw.attn_q, work_norm, work_q, c, q_cols, int(kH));
-                    proj(lw.attn_k, work_norm, work_k, c, kv_cols, int(kH));
+                    if (chunked && use_prefill_wmma_) {
+                        gpu::m31b::QkvProj31B qk{};
+                        qk.w_q = lw.attn_q;
+                        qk.w_k = lw.attn_k;
+                        qk.y_q = work_q;
+                        qk.y_k = work_k;
+                        qk.rows_q = q_cols;
+                        qk.rows_k = kv_cols;
+                        if (c >= 16) {
+                            gpu::m31b::q4_prefill_qkv_31b(qk, work_norm, c, int(kH), popts, stream_);
+                        } else {
+                            gpu::m31b::q4_verify_qkv_31b(qk, work_norm, int(kH), c, vopts, stream_);
+                        }
+                    } else {
+                        proj(lw.attn_q, work_norm, work_q, c, q_cols, int(kH));
+                        proj(lw.attn_k, work_norm, work_k, c, kv_cols, int(kH));
+                    }
 
                     gpu::KvStore31BParams kp{};
                     kp.batch = c;
@@ -3083,7 +3290,10 @@ private:
                     const auto pf_prec = prefill_fast_fp16_ ? gpu::m31b::WmmaPrecision31B::fast_fp16
                                                             : gpu::m31b::WmmaPrecision31B::two_pass;
                     run_verify_layers(session, int(count), sub_start + uint32_t(count),
-                                      use_verify_wmma_ && (count >= 2u), pf_prec, false);
+                                      use_verify_wmma_ && (count >= 2u), pf_prec,
+                                      /*compute_all_logits=*/false, /*is_tree=*/false,
+                                      /*fused_greedy_argmax=*/false,
+                                      d_tokens_, d_positions_, nullptr, nullptr);
                     if (want) {
                         const float* h_last = d_norm_ + (count - 1) * kH;
                         if (count > 1) {
@@ -3214,10 +3424,13 @@ private:
     DecodeWorkspaceLayout31B dec_layout_{};
     DevBuffer decode_work_;
     float *d_x_ = nullptr, *d_norm_ = nullptr, *d_q_ = nullptr, *d_k_ = nullptr, *d_v_ = nullptr;
+    _Float16* d_norm_fp16_ = nullptr;
     float *d_att_ = nullptr, *d_tmp_ = nullptr, *d_ffn_gate_ = nullptr;
     float *d_logit_ = nullptr, *d_pending_h_ = nullptr;
     uint32_t *d_tokens_ = nullptr, *d_positions_ = nullptr;
     int32_t* d_next_ = nullptr;
+    uint16_t* d_tree_mask_ = nullptr;
+    uint32_t* d_tree_kv_base_ = nullptr;
     void** d_kv_ptrs_ = nullptr;
     void* d_attn_ws_ = nullptr;
     size_t d_attn_ws_bytes_ = 0;
@@ -3233,6 +3446,8 @@ private:
     uint32_t* h_tokens_ = nullptr;
     uint32_t* h_positions_ = nullptr;
     int32_t* h_chosen_ = nullptr;
+    uint16_t* h_tree_mask_ = nullptr;
+    uint32_t* h_tree_kv_base_ = nullptr;
     uint32_t* h_status_ = nullptr;
     uint32_t* h_prefill_last_pos_ = nullptr;
     gpu::SampleConfig* h_sample_cfgs_ = nullptr;
@@ -3260,13 +3475,31 @@ private:
     void *mm_stage_k_ = nullptr, *mm_stage_v_ = nullptr;
     std::unique_ptr<gpu::BlasLocalAttn31B> mm_seq_local_attn_;
 
+    struct VerifyGraphKey {
+        uint32_t session = 0;
+        uint32_t batch = 0;
+        uint32_t bucket = 0;
+        bool fast_fp16 = false;
+        bool use_wmma = false;
+        bool paged_kv = false;
+        bool keqv = false;
+        bool is_tree = false;
+        bool fused_argmax = false;
+        uintptr_t tok_ptr = 0;
+        uintptr_t pos_ptr = 0;
+        uintptr_t mask_ptr = 0;
+        uintptr_t kv_base_ptr = 0;
+        auto operator<=>(const VerifyGraphKey&) const = default;
+    };
+
     bool has_wmma_arch_ = false;
     bool prefill_fast_fp16_ = false;
     bool use_prefill_wmma_ = false;
     bool use_verify_wmma_ = false;
     bool verify_fast_fp16_ = false;
+    bool verify_att_o_fp16_ = true;
     std::map<uint64_t, hipGraphExec_t> decode_graphs_;
-    std::map<uint64_t, hipGraphExec_t> verify_graphs_;
+    std::map<VerifyGraphKey, hipGraphExec_t> verify_graphs_;
 
     std::vector<uint32_t> stop_ids_;
     std::vector<uint32_t> positions_;

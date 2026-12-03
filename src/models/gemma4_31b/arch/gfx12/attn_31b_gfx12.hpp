@@ -761,7 +761,8 @@ void decode_attn_local_wmma_gfx12_kernel(const float* __restrict__ q,
                                          attn_common::Mask16 tree_mask,
                                          uint32_t tree_kv_base,
                                          const uint16_t* __restrict__ d_tree_mask,
-                                         const uint32_t* __restrict__ d_tree_kv_base) {
+                                         const uint32_t* __restrict__ d_tree_kv_base,
+                                         _Float16* __restrict__ out_fp16 = nullptr) {
 #if G4_ATTN_31B_GFX12_ACTIVE
     using namespace attn_common;
     constexpr int D = 256;
@@ -856,8 +857,16 @@ void decode_attn_local_wmma_gfx12_kernel(const float* __restrict__ q,
             const bool vb = (s_valid[b] != 0u);
             const float fill = vb ? 0.0f : NAN;
             if (splits == 1) {
-                float* dst = out_or_partials + (size_t(b) * qh + q_head) * D;
-                for (int d = lane; d < D; d += 32) dst[d] = fill;
+                const size_t base_off = (size_t(b) * qh + q_head) * D;
+                if (out_or_partials) {
+                    float* dst = out_or_partials + base_off;
+                    for (int d = lane; d < D; d += 32) dst[d] = fill;
+                }
+                if (out_fp16) {
+                    _Float16* dst_h = out_fp16 + base_off;
+                    const _Float16 fill_h = static_cast<_Float16>(fill);
+                    for (int d = lane; d < D; d += 32) dst_h[d] = fill_h;
+                }
             } else {
                 float* part = out_or_partials + ((size_t(b) * qh + q_head) * splits + sp) * (D + 2);
                 if (lane == 0) { part[0] = vb ? -INFINITY : NAN; part[1] = 0.0f; }
@@ -1105,15 +1114,24 @@ void decode_attn_local_wmma_gfx12_kernel(const float* __restrict__ q,
             const int q_head = kh * g + (q_idx - b * g);
             const bool vb = (s_valid[b] != 0u);
             if (splits == 1) {
-                float* dst = out_or_partials + (size_t(b) * qh + q_head) * D + d_base + l16;
+                const size_t base_off = (size_t(b) * qh + q_head) * D + d_base + l16;
+                float* dst = out_or_partials ? (out_or_partials + base_off) : nullptr;
+                _Float16* dst_h = out_fp16 ? (out_fp16 + base_off) : nullptr;
                 if (!vb) {
                     #pragma unroll
-                    for (int dt = 0; dt < 8; ++dt) dst[dt * 16] = NAN;
+                    for (int dt = 0; dt < 8; ++dt) {
+                        if (dst) dst[dt * 16] = NAN;
+                        if (dst_h) dst_h[dt * 16] = static_cast<_Float16>(NAN);
+                    }
                 } else {
                     const float l_fin = s_l[q_idx];
                     const float inv_l = (l_fin > 0.0f) ? (1.0f / l_fin) : 0.0f;
                     #pragma unroll
-                    for (int dt = 0; dt < 8; ++dt) dst[dt * 16] = out_acc[dt][i] * inv_l;
+                    for (int dt = 0; dt < 8; ++dt) {
+                        const float v = out_acc[dt][i] * inv_l;
+                        if (dst) dst[dt * 16] = v;
+                        if (dst_h) dst_h[dt * 16] = static_cast<_Float16>(v);
+                    }
                 }
             } else {
                 float* part = out_or_partials + ((size_t(b) * qh + q_head) * splits + sp) * (D + 2);
@@ -1136,7 +1154,7 @@ void decode_attn_local_wmma_gfx12_kernel(const float* __restrict__ q,
     (void)batch; (void)qh; (void)kvh; (void)capacity; (void)kv_begin;
     (void)window; (void)ring; (void)exclusive_kv_end; (void)splits;
     (void)k_offs; (void)v_offs; (void)tree_mask;
-    (void)tree_kv_base; (void)d_tree_mask; (void)d_tree_kv_base;
+    (void)tree_kv_base; (void)d_tree_mask; (void)d_tree_kv_base; (void)out_fp16;
 #if defined(__HIP_DEVICE_COMPILE__)
     __builtin_trap();
 #endif
@@ -1164,7 +1182,8 @@ void decode_attn_global_keqv_wmma_nk16_gfx12_kernel(const _Float16* __restrict__
                                                     attn_common::Mask16 tree_mask,
                                                     uint32_t tree_kv_base,
                                                     const uint16_t* __restrict__ d_tree_mask,
-                                                    const uint32_t* __restrict__ d_tree_kv_base) {
+                                                    const uint32_t* __restrict__ d_tree_kv_base,
+                                                    _Float16* __restrict__ out_fp16 = nullptr) {
 #if G4_ATTN_31B_GFX12_ACTIVE
     using namespace attn_common;
     static_assert(MaxQ == 32 || MaxQ == 64 || MaxQ == 128, "MaxQ must be 32, 64, or 128");
@@ -1262,8 +1281,16 @@ void decode_attn_global_keqv_wmma_nk16_gfx12_kernel(const _Float16* __restrict__
             const bool vb = (s_valid[b] != 0u);
             const float fill = vb ? 0.0f : NAN;
             if (splits == 1) {
-                float* dst = out_or_partials + (size_t(b) * qh + q_head) * D;
-                for (int d = lane; d < D; d += 32) dst[d] = fill;
+                const size_t base_off = (size_t(b) * qh + q_head) * D;
+                if (out_or_partials) {
+                    float* dst = out_or_partials + base_off;
+                    for (int d = lane; d < D; d += 32) dst[d] = fill;
+                }
+                if (out_fp16) {
+                    _Float16* dst_h = out_fp16 + base_off;
+                    const _Float16 fill_h = static_cast<_Float16>(fill);
+                    for (int d = lane; d < D; d += 32) dst_h[d] = fill_h;
+                }
             } else {
                 float* part = out_or_partials + ((size_t(b) * qh + q_head) * splits + sp) * (D + 2);
                 if (lane == 0) { part[0] = vb ? -INFINITY : NAN; part[1] = 0.0f; }
@@ -1646,15 +1673,24 @@ void decode_attn_global_keqv_wmma_nk16_gfx12_kernel(const _Float16* __restrict__
             const int q_head = kh * g + (q_idx - b * g);
             const bool vb = (s_valid[b] != 0u);
             if (splits == 1) {
-                float* dst = out_or_partials + (size_t(b) * qh + q_head) * D + d_base + l16;
+                const size_t base_off = (size_t(b) * qh + q_head) * D + d_base + l16;
+                float* dst = out_or_partials ? (out_or_partials + base_off) : nullptr;
+                _Float16* dst_h = out_fp16 ? (out_fp16 + base_off) : nullptr;
                 if (!vb) {
                     #pragma unroll
-                    for (int dt = 0; dt < kOutTiles; ++dt) dst[dt * 16] = NAN;
+                    for (int dt = 0; dt < kOutTiles; ++dt) {
+                        if (dst) dst[dt * 16] = NAN;
+                        if (dst_h) dst_h[dt * 16] = static_cast<_Float16>(NAN);
+                    }
                 } else {
                     const float l_fin = s_l[q_idx];
                     const float inv_l = (l_fin > 0.0f) ? (1.0f / l_fin) : 0.0f;
                     #pragma unroll
-                    for (int dt = 0; dt < kOutTiles; ++dt) dst[dt * 16] = out_acc[dt][i] * inv_l;
+                    for (int dt = 0; dt < kOutTiles; ++dt) {
+                        const float v = out_acc[dt][i] * inv_l;
+                        if (dst) dst[dt * 16] = v;
+                        if (dst_h) dst_h[dt * 16] = static_cast<_Float16>(v);
+                    }
                 }
             } else {
                 float* part = out_or_partials + ((size_t(b) * qh + q_head) * splits + sp) * (D + 2);
@@ -1677,7 +1713,7 @@ void decode_attn_global_keqv_wmma_nk16_gfx12_kernel(const _Float16* __restrict__
     (void)batch; (void)qh; (void)kvh; (void)capacity; (void)kv_begin;
     (void)exclusive_kv_end; (void)splits; (void)s_offs;
     (void)page_table; (void)page_table_stride; (void)sessions;
-    (void)tree_mask; (void)tree_kv_base; (void)d_tree_mask; (void)d_tree_kv_base;
+    (void)tree_mask; (void)tree_kv_base; (void)d_tree_mask; (void)d_tree_kv_base; (void)out_fp16;
 #if defined(__HIP_DEVICE_COMPILE__)
     __builtin_trap();
 #endif

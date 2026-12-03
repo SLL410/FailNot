@@ -3020,6 +3020,7 @@ template<int Dim>
 __global__ __launch_bounds__(64)
 void merge_attn_splits_kernel(const float* __restrict__ partials,
                               float* __restrict__ out,
+                              _Float16* __restrict__ out_fp16,
                               int qh, int splits) {
     __shared__ float s_w[128];
     __shared__ float s_wmax[2];
@@ -3068,18 +3069,20 @@ void merge_attn_splits_kernel(const float* __restrict__ partials,
 
     const float cd = s_wden[0] + s_wden[1];
     const float inv_l = (cd > 0.0f) ? (1.0f / cd) : 0.0f;
-    float* __restrict__ dst = out + (size_t(b) * qh + h) * Dim;
+    const size_t out_off = (size_t(b) * qh + h) * Dim;
+    float* __restrict__ dst = out ? (out + out_off) : nullptr;
+    _Float16* __restrict__ dst_h = out_fp16 ? (out_fp16 + out_off) : nullptr;
 
     if constexpr (Dim == 512) {
         const int col2 = chunk * 128 + tid * 2;
         if (has_nan) {
-            dst[col2] = NAN;
-            dst[col2 + 1] = NAN;
+            if (dst) { dst[col2] = NAN; dst[col2 + 1] = NAN; }
+            if (dst_h) { dst_h[col2] = static_cast<_Float16>(NAN); dst_h[col2 + 1] = static_cast<_Float16>(NAN); }
             return;
         }
         if (cd == 0.0f) {
-            dst[col2] = 0.0f;
-            dst[col2 + 1] = 0.0f;
+            if (dst) { dst[col2] = 0.0f; dst[col2 + 1] = 0.0f; }
+            if (dst_h) { dst_h[col2] = static_cast<_Float16>(0.0f); dst_h[col2 + 1] = static_cast<_Float16>(0.0f); }
             return;
         }
         float a0 = 0.0f, a1 = 0.0f;
@@ -3103,16 +3106,20 @@ void merge_attn_splits_kernel(const float* __restrict__ partials,
                 a1 = __builtin_fmaf(wt, r[1], a1);
             }
         }
-        dst[col2]     = a0 * inv_l;
-        dst[col2 + 1] = a1 * inv_l;
+        const float v0 = a0 * inv_l;
+        const float v1 = a1 * inv_l;
+        if (dst) { dst[col2] = v0; dst[col2 + 1] = v1; }
+        if (dst_h) { dst_h[col2] = static_cast<_Float16>(v0); dst_h[col2 + 1] = static_cast<_Float16>(v1); }
     } else {
         const int col = chunk * 64 + tid;
         if (has_nan) {
-            dst[col] = NAN;
+            if (dst) dst[col] = NAN;
+            if (dst_h) dst_h[col] = static_cast<_Float16>(NAN);
             return;
         }
         if (cd == 0.0f) {
-            dst[col] = 0.0f;
+            if (dst) dst[col] = 0.0f;
+            if (dst_h) dst_h[col] = static_cast<_Float16>(0.0f);
             return;
         }
         float a = 0.0f;
@@ -3129,7 +3136,9 @@ void merge_attn_splits_kernel(const float* __restrict__ partials,
             const float wt = s_w[s];
             if (wt != 0.0f) a = __builtin_fmaf(wt, base[size_t(s) * stride + 2 + col], a);
         }
-        dst[col] = a * inv_l;
+        const float v = a * inv_l;
+        if (dst) dst[col] = v;
+        if (dst_h) dst_h[col] = static_cast<_Float16>(v);
     }
 }
 
@@ -3186,18 +3195,19 @@ void launch_local_wmma_arch(g4::gpu_arch::WmmaArch arch, dim3 grid,
                             const uint32_t* d_pos, float* dst, const Attn31BParams& p,
                             int splits, bool aligned16, Offsets16 ko, Offsets16 vo,
                             Mask16 tm, hipStream_t stream) {
+    _Float16* out_fp16 = (splits == 1) ? p.out_fp16 : nullptr;
     if (arch == g4::gpu_arch::WmmaArch::rdna4) {
         hipLaunchKernelGGL((m31b::arch_gfx12::decode_attn_local_wmma_gfx12_kernel<Fmt, UseTreeMask>),
                            grid, dim3(128), 0, stream, q, ck, cv, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin, p.window,
                            p.ring, p.exclusive_kv_end, splits, aligned16,
-                           ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+                           ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base, out_fp16);
     } else {
         hipLaunchKernelGGL((m31b::arch_gfx11::decode_attn_local_wmma_gfx11_kernel<Fmt, UseTreeMask>),
                            grid, dim3(128), 0, stream, q, ck, cv, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin, p.window,
                            p.ring, p.exclusive_kv_end, splits, aligned16,
-                           ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+                           ko, vo, tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base, out_fp16);
     }
 }
 
@@ -3229,25 +3239,26 @@ void launch_global_wmma_nk16_arch(g4::gpu_arch::WmmaArch arch, dim3 grid,
                                   const Attn31BParams& p, int splits, bool aligned16,
                                   Offsets16 ko, Sessions16 sess, Mask16 tm, hipStream_t stream) {
     const dim3 block(static_cast<unsigned>((MaxQ == 128) ? 512 : 256));
+    _Float16* out_fp16 = (splits == 1) ? p.out_fp16 : nullptr;
     if (arch == g4::gpu_arch::WmmaArch::rdna4) {
         hipLaunchKernelGGL((m31b::arch_gfx12::decode_attn_global_keqv_wmma_nk16_gfx12_kernel<SFmt, UseTreeMask, MaxQ>),
                            grid, block, 0, stream, q_eff, csb, w_k_norm, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                            p.exclusive_kv_end, splits, aligned16, ko,
                            p.page_table, p.page_table_stride, sess,
-                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base, out_fp16);
     } else {
         hipLaunchKernelGGL((m31b::arch_gfx11::decode_attn_global_keqv_wmma_nk16_gfx11_kernel<SFmt, UseTreeMask, MaxQ>),
                            grid, block, 0, stream, q_eff, csb, w_k_norm, d_pos, dst,
                            p.batch, p.query_heads, p.kv_heads, p.capacity, p.kv_begin,
                            p.exclusive_kv_end, splits, aligned16, ko,
                            p.page_table, p.page_table_stride, sess,
-                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
+                           tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base, out_fp16);
     }
 }
 
 template<KvFormat SFmt, bool UseTreeMask>
-void launch_global_keqv_dispatch(const float* q, const unsigned char* csb, const float* w_k_norm,
+bool launch_global_keqv_dispatch(const float* q, const unsigned char* csb, const float* w_k_norm,
                                  const uint32_t* d_pos, float* dst, float* out, const Attn31BParams& p,
                                  int splits, bool aligned16, Offsets16 ko, Sessions16 sess,
                                  Mask16 tm, hipStream_t stream) {
@@ -3260,10 +3271,12 @@ void launch_global_keqv_dispatch(const float* q, const unsigned char* csb, const
 
     // B=1 or separate_caches: b1_cta8 (3 CTAs/CU, 0 pack kernel!).
     // Also supports grid.z=B for B=2 when splits==1 or q==out without p.q_eff.
+    const bool can_pack_to_out = (splits > 1 && out != nullptr && q != out);
     const bool can_wmma = (SFmt != KvFormat::f32) && default_rope && use_mq && aligned16 && (total_q <= 128) &&
                           (g4::gpu_arch::current_device_wmma_arch() != g4::gpu_arch::WmmaArch::unsupported) &&
-                          (p.q_eff != nullptr || (splits > 1 && q != out));
+                          (p.q_eff != nullptr || can_pack_to_out);
     if (!use_mq || (!can_wmma && p.batch == 2 && SFmt != KvFormat::f32 && default_rope)) {
+        require(dst != nullptr, "decode_attn_global_keqv_31b: fallback path requires non-null out when splits == 1");
         if constexpr (SFmt != KvFormat::f32) {
             if (default_rope) {
                 const dim3 grid(static_cast<unsigned>(splits),
@@ -3275,7 +3288,7 @@ void launch_global_keqv_dispatch(const float* q, const unsigned char* csb, const
                                    p.separate_caches, p.exclusive_kv_end, splits, aligned16,
                                    false, ko, p.page_table, p.page_table_stride, sess,
                                    tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
-                return;
+                return false;
             }
         }
         const dim3 grid(static_cast<unsigned>(splits),
@@ -3287,12 +3300,11 @@ void launch_global_keqv_dispatch(const float* q, const unsigned char* csb, const
                            p.separate_caches, p.exclusive_kv_end, splits, aligned16,
                            rope_mode, neg_2_over_dim_log_base, ko, p.page_table, p.page_table_stride, sess,
                            tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
-        return;
+        return false;
     }
 
     if constexpr (SFmt != KvFormat::f32) {
         const auto arch = g4::gpu_arch::current_device_wmma_arch();
-        const bool can_pack_to_out = (splits > 1 && q != out);
         if (default_rope && aligned16 && total_q <= 128 &&
             arch != g4::gpu_arch::WmmaArch::unsupported &&
             (p.q_eff != nullptr || can_pack_to_out)) {
@@ -3318,11 +3330,12 @@ void launch_global_keqv_dispatch(const float* q, const unsigned char* csb, const
                 launch_global_wmma_nk16_arch<SFmt, UseTreeMask, 128>(
                     arch, grid, q_eff_ptr, csb, w_k_norm, d_pos, dst, p, splits, aligned16, ko, sess, tm, stream);
             }
-            return;
+            return true;
         }
     }
 
     // Pure-FP32 (SFmt == f32), splits == 1 (without p.q_eff), custom rope_base, or q == out fallback.
+    require(dst != nullptr, "decode_attn_global_keqv_31b: fallback path requires non-null out when splits == 1");
     if (p.batch == 2) {
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
         hipLaunchKernelGGL((decode_attn_global_keqv_coop_kernel<SFmt, 4, 2, UseTreeMask>),
@@ -3358,6 +3371,7 @@ void launch_global_keqv_dispatch(const float* q, const unsigned char* csb, const
                            rope_mode, neg_2_over_dim_log_base, ko, p.page_table, p.page_table_stride, sess,
                            tm, p.tree_kv_base, p.d_tree_mask, p.d_tree_kv_base);
     }
+    return false;
 }
 
 template<bool UseTreeMask>
@@ -3847,20 +3861,21 @@ int decode_attn_31b_splits(const Attn31BParams& p) {
         require(p.splits <= 128, "decode_attn_31b_splits: splits must be in 1..128");
         return p.splits;
     }
-    const uint32_t bound = (p.window > 0)
-        ? p.window
-        : ((p.position_upper_bound > 0) ? p.position_upper_bound : p.capacity);
+    const uint32_t pos_bound = (p.position_upper_bound > 0) ? p.position_upper_bound : p.capacity;
+    const uint32_t bound = (p.window > 0) ? std::min(p.window, pos_bound) : pos_bound;
     if (p.window > 0) {
-        if (bound <= 128) return 1;
+        if (bound <= 32) return 1;
         if (!p.separate_caches && p.batch >= 2 && p.kv_heads >= 16) {
+            if (bound <= 256) return std::min(8, std::max(1, int((bound + 31u) / 32u)));
             return std::min(12, std::max(1, int((bound + 63u) / 64u)));
         }
-        return std::min(16, std::max(1, int((bound + 63u) / 64u)));
+        return std::min(16, std::max(1, int((bound + 15u) / 16u)));
     }
-    if (bound <= 128) return 1;
+    if (bound <= 32) return 1;
     // Scale splits for exact RX 7900 XTX (48 WGP / 96 CU) wave balance while keeping
     // batch * splits <= 512 so pre-allocated B=8/splits=64 or B=16/splits=32 workspaces always fit.
     if (p.batch <= 1 || p.separate_caches) {
+        if (bound <= 128) return 1;
         // CTA-coop 8-token kernel: 10.5 KB LDS -> 3 CTAs/CU = 288 CTAs (S=72 for KVH=4).
         const int max_sp = (p.kv_heads <= 1) ? 128
                          : (p.kv_heads <= 2) ? 96
@@ -3876,7 +3891,7 @@ int decode_attn_31b_splits(const Attn31BParams& p) {
                          : (p.kv_heads <= 2) ? 64
                          : 36;
         const int capped = std::min(max_sp, std::max(1, 512 / std::max(1, p.batch)));
-        return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
+        return std::min(capped, std::max(1, int((bound + 31u) / 32u)));
     }
     if (total_q <= 64) {
         // 256T wmma_nk16 MaxQ=64 (29.8 KB LDS -> 2 CTAs/WGP = 96 CTAs -> S=24 for KVH=4; cuts merge BW 33%).
@@ -3884,14 +3899,14 @@ int decode_attn_31b_splits(const Attn31BParams& p) {
                          : (p.kv_heads <= 2) ? 48
                          : 24;
         const int capped = std::min(max_sp, std::max(1, 512 / std::max(1, p.batch)));
-        return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
+        return std::min(capped, std::max(1, int((bound + 31u) / 32u)));
     }
     // 512T wmma_nk16 (MaxQ=128, 31.0 KB LDS <= 32 KB -> S=24 for KVH=4 = 96 CTAs = 100% CU fill, strictly 1x KV read!).
     const int max_sp = (p.kv_heads <= 1) ? 32
                      : (p.kv_heads <= 2) ? 32
                      : 24;
     const int capped = std::min(max_sp, std::max(1, 512 / std::max(1, p.batch)));
-    return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
+    return std::min(capped, std::max(1, int((bound + 31u) / 32u)));
 }
 
 size_t decode_attn_31b_workspace_bytes(const Attn31BParams& p) {
@@ -3904,7 +3919,7 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
                            KvFormat kf, KvFormat vf, const uint32_t* d_pos,
                            float* out, void* ws, size_t ws_b,
                            const Attn31BParams& p, hipStream_t stream) {
-    require(q && ck && cv && d_pos && out, "decode_attn_local_31b: null pointer");
+    require(q && ck && cv && d_pos && (out || p.out_fp16), "decode_attn_local_31b: null pointer");
     require(p.batch >= 1, "decode_attn_local_31b: batch must be >= 1");
     require(!p.separate_caches || p.batch <= kGemma4_31B_MaxBatch,
             "decode_attn_local_31b: separate_caches requires batch <= 16");
@@ -3942,8 +3957,10 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
     const auto arch = g4::gpu_arch::current_device_wmma_arch();
 
     // Cooperative LDS + WMMA fastpath (B=2..16, total_q <= 32, f16/q8_0/q4_0, 1 KV load across all queries!)
+    bool used_wmma = false;
     if (use_mq && aligned16 && total_q <= 32 && kf == vf && kf != KvFormat::f32 &&
         arch != g4::gpu_arch::WmmaArch::unsupported) {
+        used_wmma = true;
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
         if (p.use_tree_mask) {
             launch_local_wmma_dispatch<true>(arch, kf, grid, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
@@ -3951,6 +3968,7 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
             launch_local_wmma_dispatch<false>(arch, kf, grid, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
         }
     } else if (!use_mq) {
+        require(dst != nullptr, "decode_attn_local_31b: fallback path requires non-null out when splits == 1");
         const dim3 grid(static_cast<unsigned>(splits),
                         static_cast<unsigned>(p.kv_heads),
                         static_cast<unsigned>(p.batch));
@@ -3961,6 +3979,7 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
             launch_local_fmt_dispatch<1, false>(kf, vf, grid, block, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
         }
     } else if (p.batch == 2) {
+        require(dst != nullptr, "decode_attn_local_31b: fallback path requires non-null out when splits == 1");
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
         const dim3 block(static_cast<unsigned>(g * 32));
         if (p.use_tree_mask) {
@@ -3969,6 +3988,7 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
             launch_local_fmt_dispatch<2, false>(kf, vf, grid, block, q, ckb, cvb, d_pos, dst, p, splits, aligned16, ko, vo, tm, stream);
         }
     } else {
+        require(dst != nullptr, "decode_attn_local_31b: fallback path requires non-null out when splits == 1");
         const int b_groups = (p.batch + 3) / 4;
         if (b_groups * g * 32 <= 512) {
             const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
@@ -3994,7 +4014,10 @@ void decode_attn_local_31b(const float* q, const void* ck, const void* cv,
     if (splits > 1) {
         hipLaunchKernelGGL(merge_attn_splits_kernel<256>,
                            dim3(4u, static_cast<unsigned>(p.query_heads), static_cast<unsigned>(p.batch)),
-                           dim3(64), 0, stream, dst, out, p.query_heads, splits);
+                           dim3(64), 0, stream, dst, out, p.out_fp16, p.query_heads, splits);
+    } else if (!used_wmma && p.out_fp16 != nullptr) {
+        cast_fp32_to_half_31b(out, reinterpret_cast<__half*>(p.out_fp16),
+                              size_t(p.batch) * size_t(p.query_heads) * 256u, nullptr, stream);
     }
     check_hip(hipGetLastError());
 }
@@ -4005,7 +4028,7 @@ void decode_attn_global_keqv_31b(const float* q, const void* c_s,
                                  void* ws, size_t ws_b,
                                  const Attn31BParams& p, hipStream_t stream,
                                  const void* c_v_dual, KvFormat vf_dual) {
-    require(q && c_s && d_pos && out, "decode_attn_global_keqv_31b: null pointer");
+    require(q && c_s && d_pos && (out || p.out_fp16), "decode_attn_global_keqv_31b: null pointer");
     require(p.keqv || c_v_dual != nullptr,
             "decode_attn_global_keqv_31b: dual-KV fallback requires c_v_dual");
     require(p.batch >= 1, "decode_attn_global_keqv_31b: batch must be >= 1");
@@ -4037,26 +4060,28 @@ void decode_attn_global_keqv_31b(const float* q, const void* c_s,
     const Sessions16 sess = pack_sessions(p.sessions);
     const Mask16 tm = pack_masks(p.tree_mask);
 
+    bool used_wmma = false;
     if (p.keqv) {
         const bool aligned16 = p.page_table
             ? ((reinterpret_cast<uintptr_t>(c_s) & 15u) == 0)
             : ptr_and_offsets_aligned16(c_s, p.cache_k_byte_offsets, p.separate_caches, p.batch);
         if (p.use_tree_mask) {
             switch (sf) {
-                case KvFormat::f16:  launch_global_keqv_dispatch<KvFormat::f16,  true>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
-                case KvFormat::f32:  launch_global_keqv_dispatch<KvFormat::f32,  true>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
-                case KvFormat::q8_0: launch_global_keqv_dispatch<KvFormat::q8_0, true>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
-                case KvFormat::q4_0: launch_global_keqv_dispatch<KvFormat::q4_0, true>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
+                case KvFormat::f16:  used_wmma = launch_global_keqv_dispatch<KvFormat::f16,  true>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
+                case KvFormat::f32:  used_wmma = launch_global_keqv_dispatch<KvFormat::f32,  true>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
+                case KvFormat::q8_0: used_wmma = launch_global_keqv_dispatch<KvFormat::q8_0, true>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
+                case KvFormat::q4_0: used_wmma = launch_global_keqv_dispatch<KvFormat::q4_0, true>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
             }
         } else {
             switch (sf) {
-                case KvFormat::f16:  launch_global_keqv_dispatch<KvFormat::f16,  false>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
-                case KvFormat::f32:  launch_global_keqv_dispatch<KvFormat::f32,  false>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
-                case KvFormat::q8_0: launch_global_keqv_dispatch<KvFormat::q8_0, false>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
-                case KvFormat::q4_0: launch_global_keqv_dispatch<KvFormat::q4_0, false>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
+                case KvFormat::f16:  used_wmma = launch_global_keqv_dispatch<KvFormat::f16,  false>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
+                case KvFormat::f32:  used_wmma = launch_global_keqv_dispatch<KvFormat::f32,  false>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
+                case KvFormat::q8_0: used_wmma = launch_global_keqv_dispatch<KvFormat::q8_0, false>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
+                case KvFormat::q4_0: used_wmma = launch_global_keqv_dispatch<KvFormat::q4_0, false>(q, csb, w_k_norm, d_pos, dst, out, p, splits, aligned16, ko, sess, tm, stream); break;
             }
         }
     } else {
+        require(dst != nullptr, "decode_attn_global_keqv_31b: dual-KV fallback requires non-null out when splits == 1");
         const auto* cvb = static_cast<const unsigned char*>(c_v_dual);
         const bool aligned16 = p.page_table
             ? (((reinterpret_cast<uintptr_t>(c_s) & 15u) == 0) && ((reinterpret_cast<uintptr_t>(c_v_dual) & 15u) == 0))
@@ -4077,7 +4102,10 @@ void decode_attn_global_keqv_31b(const float* q, const void* c_s,
     if (splits > 1) {
         hipLaunchKernelGGL(merge_attn_splits_kernel<512>,
                            dim3(4u, static_cast<unsigned>(p.query_heads), static_cast<unsigned>(p.batch)),
-                           dim3(64), 0, stream, dst, out, p.query_heads, splits);
+                           dim3(64), 0, stream, dst, out, p.out_fp16, p.query_heads, splits);
+    } else if (!used_wmma && p.out_fp16 != nullptr) {
+        cast_fp32_to_half_31b(out, reinterpret_cast<__half*>(p.out_fp16),
+                              size_t(p.batch) * size_t(p.query_heads) * 512u, nullptr, stream);
     }
     check_hip(hipGetLastError());
 }

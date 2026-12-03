@@ -206,6 +206,17 @@ void mtp_spine_tree16_step_31b(SpineTree16State31B* st,
                                bool final_depth,
                                hipStream_t stream = nullptr);
 
+// Zero-sync GPU frontier preparation for SpineTree16 depths 1..6 (batch=2):
+// Reads st->frontier_tokens[0..1], selects each child's parent hidden state from
+// d_h_prev_pair[0..1] using (st->parents[st->frontier_idx[1]] == st->parents[st->frontier_idx[0]]),
+// embeds target_embd_q4[tok] * scale, and writes out_xh[2, 10752]. HIP-Graph safe.
+void mtp_spine_tree16_embed_concat_31b(const void* target_embd_q4,
+                                       const SpineTree16State31B* st,
+                                       const float* d_h_prev_pair,
+                                       float* out_xh,
+                                       float scale,
+                                       hipStream_t stream = nullptr);
+
 // Elementwise tanh-GeGLU for prefill FFN: out[i] = gelu_tanh(gate[i]) * up[i].
 // gate == out or up == out is permitted.
 void gelu_gate_31b(const float* gate, const float* up, float* out, size_t n,
@@ -338,6 +349,9 @@ struct Attn31BParams {
     const uint32_t* d_tree_kv_base = nullptr;
     // Optional pre-packed FP16 Q_eff[KVH, batch*G, 512] for global k_eq_v verify (skips pack_q_eff launch).
     const _Float16* q_eff = nullptr;
+    // Optional fused FP16 attention output [batch, QH, D] (skips cast_fp32_to_half launch before O-proj).
+    // When non-null on the WMMA fastpath (or splits > 1), `out` may be nullptr to skip FP32 writes.
+    _Float16* out_fp16 = nullptr;
 };
 
 int decode_attn_31b_splits(const Attn31BParams& p);
