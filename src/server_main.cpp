@@ -369,7 +369,17 @@ struct StreamEvent {
     uint32_t cached_tokens = 0;
     uint32_t completion_tokens = 0;
     uint32_t reasoning_tokens = 0;
+    std::vector<uint32_t> token_ids; // ids consumed since the previous event (opt-in).
+    bool wants_token_ids = false;    // client opted in: every text chunk must carry the key.
 };
+
+// llama.cpp-compatible choice-level "token_ids" array for token-per-timestamp tools.
+g4::JsonValue token_ids_json(const std::vector<uint32_t>& ids) {
+    g4::JsonValue::Array arr;
+    arr.reserve(ids.size());
+    for (const uint32_t id : ids) arr.push_back(g4::JsonValue(static_cast<int64_t>(id)));
+    return g4::JsonValue(std::move(arr));
+}
 
 struct CacheScope {
     std::string authorization_digest;
@@ -397,6 +407,10 @@ struct InferenceJob {
     std::vector<PendingImage> pending_images;
     g4::SamplingOptions sampling{};
     std::vector<std::string> stop_strings;
+    // llama.cpp-compatible benchmark controls.
+    uint32_t min_tokens = 0;      // suppress EOS-based finish until this many tokens generated.
+    bool ignore_eos = false;      // keep generating past EOS (its text stays suppressed).
+    bool return_token_ids = false; // attach generated token ids to streamed chunks.
 
     std::mutex mu;
     std::condition_variable cv;
@@ -532,6 +546,7 @@ private:
         uint32_t next_token = 0;
         uint32_t generated = 0;
         uint32_t cached_tokens = 0;
+        std::vector<uint32_t> pending_token_ids; // ids not yet delivered on an event.
         bool force_close_pending = false;
         bool budget_closed = false;
         bool saw_tool_call = false;
@@ -737,6 +752,8 @@ private:
         ev.prompt_tokens = sl.job->prompt_token_count;
         ev.cached_tokens = sl.cached_tokens;
         ev.completion_tokens = sl.generated;
+        ev.token_ids.swap(sl.pending_token_ids);
+        ev.wants_token_ids = sl.job->return_token_ids;
         sl.job->push_event(std::move(ev));
 
         if (reason == "error" || slot_caches_[idx].prompt_logits.empty() ||
@@ -758,28 +775,43 @@ private:
             finish_slot(idx, "stop");
             return true;
         }
-        if (model_.is_stop(tok_id)) {
+        const bool eos = model_.is_stop(tok_id);
+        // ignore_eos / min_tokens (llama.cpp-compatible): EOS still advances the KV
+        // context like any other token, but its finish and its text are suppressed
+        // while the forced-generation window is active.
+        if (eos && !job.ignore_eos && sl.generated >= job.min_tokens) {
             finish_slot(idx, "stop");
             return true;
         }
         ++sl.generated;
+        if (job.return_token_ids) sl.pending_token_ids.push_back(tok_id);
 
         StreamEvent ev;
-        if (job.is_chat) {
-            auto d = sl.parser->push(g4::TokenId(tok_id));
-            ev.reasoning_delta = std::move(d.reasoning);
-            ev.content_delta = sl.stop_buf->push(d.content);
-            if (!d.tool_calls.empty()) {
-                sl.saw_tool_call = true;
-                ev.tool_calls = std::move(d.tool_calls);
+        if (!eos) {
+            if (job.is_chat) {
+                auto d = sl.parser->push(g4::TokenId(tok_id));
+                ev.reasoning_delta = std::move(d.reasoning);
+                ev.content_delta = sl.stop_buf->push(d.content);
+                if (!d.tool_calls.empty()) {
+                    sl.saw_tool_call = true;
+                    ev.tool_calls = std::move(d.tool_calls);
+                }
+            } else {
+                auto d = sl.parser->push(g4::TokenId(tok_id));
+                ev.content_delta = sl.stop_buf->push(d.content);
             }
-        } else {
-            auto d = sl.parser->push(g4::TokenId(tok_id));
-            ev.content_delta = sl.stop_buf->push(d.content);
         }
+        // SSE contract (llama.cpp/benchy): every event that emits text must carry the
+        // ids of all consumed-but-unreported tokens. Keep ids pending until text
+        // actually surfaces, so a later stop-buffer flush never emits a text chunk
+        // whose ids were already consumed by an earlier ids-only event.
+        const bool has_text = !ev.reasoning_delta.empty() || !ev.content_delta.empty() ||
+                              !ev.tool_calls.empty();
+        if (has_text) ev.token_ids.swap(sl.pending_token_ids);
 
         const bool stop_hit = sl.stop_buf->hit;
-        if (!ev.reasoning_delta.empty() || !ev.content_delta.empty() || !ev.tool_calls.empty()) {
+        if (has_text) {
+            ev.wants_token_ids = job.return_token_ids;
             job.push_event(std::move(ev));
         }
 
@@ -830,23 +862,30 @@ private:
                 finish_reason = "stop";
                 break;
             }
-            if (model_.is_stop(tok_id)) {
+            const bool eos = model_.is_stop(tok_id);
+            // ignore_eos / min_tokens (llama.cpp-compatible): EOS still advances the KV
+            // context like any other token, but its finish and its text are suppressed
+            // while the forced-generation window is active.
+            if (eos && !job.ignore_eos && sl.generated >= job.min_tokens) {
                 finished = true;
                 finish_reason = "stop";
                 break;
             }
             ++sl.generated;
+            if (job.return_token_ids) sl.pending_token_ids.push_back(tok_id);
 
-            auto d = sl.parser->push(g4::TokenId(tok_id));
-            if (job.is_chat) {
-                ev.reasoning_delta += d.reasoning;
-                ev.content_delta += sl.stop_buf->push(d.content);
-                if (!d.tool_calls.empty()) {
-                    sl.saw_tool_call = true;
-                    for (auto& tc : d.tool_calls) ev.tool_calls.push_back(std::move(tc));
+            if (!eos) {
+                auto d = sl.parser->push(g4::TokenId(tok_id));
+                if (job.is_chat) {
+                    ev.reasoning_delta += d.reasoning;
+                    ev.content_delta += sl.stop_buf->push(d.content);
+                    if (!d.tool_calls.empty()) {
+                        sl.saw_tool_call = true;
+                        for (auto& tc : d.tool_calls) ev.tool_calls.push_back(std::move(tc));
+                    }
+                } else {
+                    ev.content_delta += sl.stop_buf->push(d.content);
                 }
-            } else {
-                ev.content_delta += sl.stop_buf->push(d.content);
             }
 
             if (sl.stop_buf->hit) {
@@ -877,7 +916,13 @@ private:
             }
         }
 
-        if (!ev.reasoning_delta.empty() || !ev.content_delta.empty() || !ev.tool_calls.empty()) {
+        // SSE contract (llama.cpp/benchy): attach all ids consumed since the previous
+        // text-bearing event, and never emit a text chunk without ids.
+        const bool has_text = !ev.reasoning_delta.empty() || !ev.content_delta.empty() ||
+                              !ev.tool_calls.empty();
+        if (has_text) {
+            ev.token_ids.swap(sl.pending_token_ids);
+            ev.wants_token_ids = job.return_token_ids;
             job.push_event(std::move(ev));
         }
         if (finished) {
@@ -1619,6 +1664,10 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
     job->thinking_budget = cfg.default_thinking_budget;
 
     job->cache_scope = request_cache_scope(cfg, req, body);
+    // cache_prompt=false: opt out of prefix-cache reuse AND retention for this request.
+    if (const auto* cp = body.find("cache_prompt"); cp && cp->is_bool() && !cp->as_bool()) {
+        job->cache_scope = std::nullopt;
+    }
 
     const bool stream = body.find("stream") ? body.find("stream")->as_bool(false) : false;
 
@@ -1656,6 +1705,15 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         }
         if (const auto* sd = body.find("seed"); sd && sd->is_number()) {
             job->sampling.seed = static_cast<uint64_t>(sd->as_int());
+        }
+        if (const auto* ieg = body.find("ignore_eos"); ieg && ieg->is_bool()) {
+            job->ignore_eos = ieg->as_bool();
+        }
+        if (const auto* mtb = body.find("min_tokens"); mtb && mtb->is_number()) {
+            job->min_tokens = static_cast<uint32_t>(std::max<int64_t>(0, mtb->as_int()));
+        }
+        if (const auto* rti = body.find("return_token_ids"); rti && rti->is_bool()) {
+            job->return_token_ids = rti->as_bool();
         }
         if (const auto* st = body.find("stop")) {
             if (st->is_string() && !st->as_string().empty()) {
@@ -1768,7 +1826,8 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
             }
 
             if (is_chat) {
-                if (!ev.reasoning_delta.empty() || !ev.content_delta.empty() || !ev.tool_calls.empty()) {
+                if (!ev.reasoning_delta.empty() || !ev.content_delta.empty() ||
+                    !ev.tool_calls.empty() || !ev.token_ids.empty()) {
                     g4::JsonValue::Object delta;
                     if (!sent_role) { delta["role"] = "assistant"; sent_role = true; }
                     if (!ev.reasoning_delta.empty()) delta["reasoning_content"] = ev.reasoning_delta;
@@ -1781,6 +1840,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     choice["index"] = 0;
                     choice["delta"] = std::move(delta);
                     choice["finish_reason"] = nullptr;
+                    if (ev.wants_token_ids || !ev.token_ids.empty()) choice["token_ids"] = token_ids_json(ev.token_ids);
                     g4::JsonValue::Array choices;
                     choices.push_back(std::move(choice));
                     g4::JsonValue::Object chunk;
@@ -1799,6 +1859,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     choice["index"] = 0;
                     choice["delta"] = g4::JsonValue::Object{};
                     choice["finish_reason"] = ev.finish_reason;
+                    if (ev.wants_token_ids || !ev.token_ids.empty()) choice["token_ids"] = token_ids_json(ev.token_ids);
                     g4::JsonValue::Array choices;
                     choices.push_back(std::move(choice));
                     g4::JsonValue::Object usage;
@@ -1820,11 +1881,12 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     return;
                 }
             } else {
-                if (!ev.content_delta.empty() || ev.done) {
+                if (!ev.content_delta.empty() || !ev.token_ids.empty() || ev.done) {
                     g4::JsonValue::Object choice;
                     choice["index"] = 0;
                     choice["text"] = ev.content_delta;
                     choice["finish_reason"] = ev.done ? g4::JsonValue(ev.finish_reason) : g4::JsonValue(nullptr);
+                    if (ev.wants_token_ids || !ev.token_ids.empty()) choice["token_ids"] = token_ids_json(ev.token_ids);
                     g4::JsonValue::Array choices;
                     choices.push_back(std::move(choice));
                     g4::JsonValue::Object chunk;
