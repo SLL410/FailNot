@@ -26,10 +26,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#ifdef __linux__
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
 namespace g4 {
 namespace {
@@ -457,33 +453,28 @@ public:
         uint64_t w_off = 0;
         std::map<std::string, const void*> tensor_map;
         {
-            constexpr size_t kStageBytes = 64ull << 20;
+            size_t stage_bytes = 64ull << 20;
+            if (const char* s = std::getenv("G4_STAGING_MIB")) {
+                const long v = std::atol(s);
+                if (v >= 4 && v <= 2048) stage_bytes = static_cast<size_t>(v) << 20;
+            }
             void* stage_ptr = nullptr;
-            hip_check(hipHostMalloc(&stage_ptr, kStageBytes));
+            hip_check(hipHostMalloc(&stage_ptr, stage_bytes));
             struct StageGuard {
                 void* p;
                 ~StageGuard() { if (p) (void)hipHostFree(p); }
             } stage_guard{stage_ptr};
-#ifdef __linux__
-            const size_t page_sz = static_cast<size_t>(std::max<long>(4096L, sysconf(_SC_PAGESIZE)));
-#endif
             for (const auto& t : r.tensors()) {
-                const auto bytes = r.tensor_data(t.name);
-                const auto* src = reinterpret_cast<const unsigned char*>(bytes.data());
+                const uint64_t t_begin = r.data_offset() + t.offset;
+                const size_t total = static_cast<size_t>(t.byte_size);
                 size_t copied = 0;
-                while (copied < bytes.size()) {
-                    const size_t n = std::min(kStageBytes, bytes.size() - copied);
-                    std::memcpy(stage_ptr, src + copied, n);
+                while (copied < total) {
+                    const size_t n = std::min(stage_bytes, total - copied);
+                    r.read_at(t_begin + copied, stage_ptr, n);
                     hip_check(hipMemcpyAsync(w_base + w_off + copied, stage_ptr, n,
                                              hipMemcpyHostToDevice, stream_));
                     hip_check(hipStreamSynchronize(stream_));
-#ifdef __linux__
-                    const uintptr_t p0 = (reinterpret_cast<uintptr_t>(src + copied) + page_sz - 1u) & ~(page_sz - 1u);
-                    const uintptr_t p1 = reinterpret_cast<uintptr_t>(src + copied + n) & ~(page_sz - 1u);
-                    if (p1 > p0) {
-                        (void)madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_DONTNEED);
-                    }
-#endif
+                    r.drop_cache(t_begin + copied, n);
                     copied += n;
                 }
                 tensor_map.emplace(std::string(t.name), w_base + w_off);

@@ -919,12 +919,28 @@ struct VisionEncoder::Impl {
 
     void upload_raw(const GgufReader& gguf, std::string_view name, const WeightSlot& slot) {
         if (!slot.present) return;
-        const auto bytes = gguf.tensor_data(name);
-        if (bytes.size() != slot.bytes) {
+        const TensorInfo* info = gguf.find_tensor(name);
+        if (!info) fail("missing tensor during upload: " + std::string(name));
+        if (static_cast<size_t>(info->byte_size) != slot.bytes) {
             fail("weight upload size mismatch for " + std::string(name));
         }
-        hip_check(hipMemcpy(weight_arena_ + slot.offset, bytes.data(), slot.bytes,
-                            hipMemcpyHostToDevice), "hipMemcpy weight");
+        const uint64_t foff = gguf.data_offset() + info->offset;
+        constexpr size_t kStageMax = 32ull << 20;
+        const size_t stage_bytes = std::min(slot.bytes, kStageMax);
+        void* stage = nullptr;
+        hip_check(hipHostMalloc(&stage, stage_bytes), "hipHostMalloc vision stage");
+        struct Guard {
+            void* p;
+            ~Guard() { if (p) (void)hipHostFree(p); }
+        } guard{stage};
+        for (size_t done = 0; done < slot.bytes;) {
+            const size_t c = std::min(slot.bytes - done, stage_bytes);
+            gguf.read_at(foff + done, stage, c);
+            hip_check(hipMemcpy(weight_arena_ + slot.offset + done, stage, c,
+                                hipMemcpyHostToDevice), "hipMemcpy weight");
+            gguf.drop_cache(foff + done, c);
+            done += c;
+        }
     }
 
     void upload_fp32(const GgufReader& gguf, std::string_view name, const WeightSlot& slot) {

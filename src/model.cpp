@@ -1879,9 +1879,32 @@ struct Gemma4_26B_Impl {
             offload.cpu_pool=std::make_unique<CpuMoePool>(
                 options.cpu_threads,detected_isa,detect_cpu_moe_precision(detected_isa));
         }
+        // Streamed H2D upload through an RAII pinned staging buffer (64 MiB default,
+        // configurable via G4_STAGING_MIB=4..2048). Avoids faulting the 14+ GiB GGUF
+        // mmap into host RAM / amdgpu svm_range_restore livelocks on 16 GiB RAM hosts.
+        uint64_t stage_bytes = 64ull << 20;
+        if (const char* s = std::getenv("G4_STAGING_MIB")) {
+            const long v = std::atol(s);
+            if (v >= 4 && v <= 2048) stage_bytes = uint64_t(v) << 20;
+        }
+        PinnedHostBuf stage_buf(stage_bytes);
+        auto* stage = static_cast<std::byte*>(stage_buf.p);
+        auto file_copy = [&](void* dst, uint64_t file_off, uint64_t n) {
+            r.read_at(file_off, dst, size_t(n));
+            r.drop_cache(file_off, size_t(n));
+        };
+        auto gpu_upload = [&](std::byte* dst, uint64_t file_off, uint64_t n) {
+            for (uint64_t done = 0; done < n;) {
+                const uint64_t c = std::min(n - done, stage_bytes);
+                r.read_at(file_off + done, stage, size_t(c));
+                check(hipMemcpy(dst + done, stage, size_t(c), hipMemcpyHostToDevice));
+                r.drop_cache(file_off + done, size_t(c));
+                done += c;
+            }
+        };
         uint64_t offset=0;
         for(const auto& t:r.tensors()) {
-            auto source=r.tensor_data(t.name);
+            const uint64_t t_begin=r.data_offset()+t.offset;
             int el=0;bool is_gu=false;
             if(offload.active && parse_expert_tensor_name(t.name,el,is_gu)){
                 const uint64_t per_exp=is_gu?kExpertGateUpBytes:kExpertDownBytes;
@@ -1898,12 +1921,12 @@ struct Gemma4_26B_Impl {
                 if(elastic.active){
                     const size_t part_off=is_gu?0u:size_t(kExpertGateUpBytes);
                     for(uint32_t e=0;e<128;++e){
-                        const std::byte* src=source.data()+size_t(e)*per_exp;
+                        const uint64_t src=t_begin+uint64_t(e)*per_exp;
                         const int32_t code=elastic.expert_to_slab[el][e];
                         if(code<0){
                             const int16_t sm=offload.slot_map[el][e];
                             std::byte* dst=gbase+size_t(sm)*per_exp;
-                            check(hipMemcpy(dst,src,per_exp,hipMemcpyHostToDevice));
+                            gpu_upload(dst,src,per_exp);
                             if(is_gu)offload.dev_gu_ptrs_host[el][e]=dst;
                             else offload.dev_dn_ptrs_host[el][e]=dst;
                         }else{
@@ -1912,11 +1935,16 @@ struct Gemma4_26B_Impl {
                             auto& es=elastic.exp_slabs[s_idx];
                             const size_t sub_off=size_t(es.experts[in_idx].offset)+part_off;
                             if(es.host_valid){
-                                std::memcpy(static_cast<std::byte*>(es.host_buf.p)+sub_off,src,per_exp);
-                            }
-                            if(es.phys_slab>=0){
-                                check(hipMemcpy(static_cast<std::byte*>(elastic.exp_slab_va(s_idx))+sub_off,
-                                                src,per_exp,hipMemcpyHostToDevice));
+                                auto* hdst=static_cast<std::byte*>(es.host_buf.p)+sub_off;
+                                r.read_at(src,hdst,size_t(per_exp));
+                                if(es.phys_slab>=0){
+                                    check(hipMemcpy(static_cast<std::byte*>(elastic.exp_slab_va(s_idx))+sub_off,
+                                                    hdst,size_t(per_exp),hipMemcpyHostToDevice));
+                                }
+                                r.drop_cache(src,size_t(per_exp));
+                            }else if(es.phys_slab>=0){
+                                gpu_upload(static_cast<std::byte*>(elastic.exp_slab_va(s_idx))+sub_off,
+                                           src,per_exp);
                             }
                         }
                     }
@@ -1924,21 +1952,21 @@ struct Gemma4_26B_Impl {
                     auto* hbase=static_cast<std::byte*>(is_gu?offload.host_gu[el].p:offload.host_dn[el].p);
                     for(uint32_t e=0;e<128;++e){
                         const int16_t sm=offload.slot_map[el][e];
-                        const std::byte* src=source.data()+size_t(e)*per_exp;
+                        const uint64_t src=t_begin+uint64_t(e)*per_exp;
                         if(sm>=0){
                             std::byte* dst=gbase+size_t(sm)*per_exp;
-                            check(hipMemcpy(dst,src,per_exp,hipMemcpyHostToDevice));
+                            gpu_upload(dst,src,per_exp);
                             if(is_gu)offload.dev_gu_ptrs_host[el][e]=dst;
                             else offload.dev_dn_ptrs_host[el][e]=dst;
                         }else{
                             const size_t hidx=size_t(-int(sm)-1);
-                            std::memcpy(hbase+hidx*per_exp,src,per_exp);
+                            file_copy(hbase+hidx*per_exp,src,per_exp);
                         }
                     }
                 }
             }else{
                 auto p=static_cast<std::byte*>(weights.p)+offset;tensors.emplace(t.name,p);
-                check(hipMemcpy(p,source.data(),source.size(),hipMemcpyHostToDevice));
+                gpu_upload(p,t_begin,t.byte_size);
                 offset+=aligned(t.byte_size);
             }
         }

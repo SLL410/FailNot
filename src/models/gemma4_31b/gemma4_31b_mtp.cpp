@@ -1113,14 +1113,31 @@ struct MtpAssistant31B::Impl {
         weight_slab = DeviceSlab(total_aligned);
         auto* base = static_cast<uint8_t*>(weight_slab.ptr);
         const hipStream_t stream = host.execution_stream();
+        const size_t stage_bytes = std::min<size_t>(total_aligned, 16ull << 20);
+        void* stage_ptr = nullptr;
+        hip_check(hipHostMalloc(&stage_ptr, stage_bytes), "hipHostMalloc(mtp31b upload staging)");
+        struct StageGuard {
+            void* p;
+            ~StageGuard() { if (p) (void)hipHostFree(p); }
+        } stage_guard{stage_ptr};
 
         size_t off = 0;
         auto upload_tensor = [&](std::string_view name) -> const void* {
-            const auto data = gguf.tensor_data(name);
-            void* dst = base + off;
-            hip_check(hipMemcpyAsync(dst, data.data(), data.size(), hipMemcpyHostToDevice, stream),
-                      "hipMemcpyAsync(mtp weights)");
-            off += align_up(data.size());
+            const TensorInfo* ti = gguf.find_tensor(name);
+            if (!ti) throw std::out_of_range("GGUF: tensor not found: " + std::string(name));
+            const uint64_t foff = gguf.data_offset() + ti->offset;
+            const size_t sz = static_cast<size_t>(ti->byte_size);
+            uint8_t* dst = base + off;
+            for (size_t done = 0; done < sz;) {
+                const size_t c = std::min(sz - done, stage_bytes);
+                gguf.read_at(foff + done, stage_ptr, c);
+                hip_check(hipMemcpyAsync(dst + done, stage_ptr, c, hipMemcpyHostToDevice, stream),
+                          "hipMemcpyAsync(mtp weights)");
+                hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(mtp weights)");
+                gguf.drop_cache(foff + done, c);
+                done += c;
+            }
+            off += align_up(sz);
             return dst;
         };
 

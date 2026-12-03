@@ -130,31 +130,39 @@ TypeLayout ggml_type_layout(std::uint32_t t) {
 struct GgufReader::Impl {
     std::filesystem::path path;
     void* mapping = MAP_FAILED;
+    int fd = -1; // Kept open after load() for pread-based streaming reads.
     std::size_t size = 0;
     Metadata meta;
     std::vector<TensorInfo> tensors;
     std::map<std::string_view, std::size_t, std::less<>> tensor_index;
     std::uint64_t data_start = 0, payload_bytes = 0;
     std::uint32_t align = 32;
-    ~Impl() { if (mapping != MAP_FAILED) ::munmap(mapping, size); }
+    ~Impl() {
+        if (mapping != MAP_FAILED) ::munmap(mapping, size);
+        if (fd >= 0) ::close(fd);
+    }
     void load(const std::filesystem::path& p) {
         path = std::filesystem::absolute(p);
-        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) fail("open " + path.string() + ": " + std::strerror(errno));
+        int opened_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (opened_fd < 0) fail("open " + path.string() + ": " + std::strerror(errno));
         struct stat st{};
-        if (::fstat(fd, &st) != 0) {
-            auto error = std::string(std::strerror(errno)); ::close(fd); fail("fstat: " + error);
+        if (::fstat(opened_fd, &st) != 0) {
+            auto error = std::string(std::strerror(errno)); ::close(opened_fd); fail("fstat: " + error);
         }
         if (!S_ISREG(st.st_mode) || st.st_size < 24 ||
             static_cast<std::uintmax_t>(st.st_size) > std::numeric_limits<std::size_t>::max() ||
             static_cast<std::uintmax_t>(st.st_size) > static_cast<std::uintmax_t>(PTRDIFF_MAX)) {
-            ::close(fd); fail("invalid file size or file kind");
+            ::close(opened_fd); fail("invalid file size or file kind");
         }
         size = static_cast<std::size_t>(st.st_size);
-        mapping = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        mapping = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, opened_fd, 0);
         int error = errno;
-        ::close(fd);
-        if (mapping == MAP_FAILED) fail("mmap: " + std::string(std::strerror(error)));
+        if (mapping == MAP_FAILED) {
+            ::close(opened_fd);
+            fail("mmap: " + std::string(std::strerror(error)));
+        }
+        fd = opened_fd; // Retained for read_at()/drop_cache().
+        (void)::madvise(mapping, size, MADV_RANDOM);
         Cursor c{{static_cast<const std::byte*>(mapping), size}};
         if (c.read<std::uint32_t>() != 0x46554747) fail("invalid magic (only little-endian GGUF supported)");
         if (c.read<std::uint32_t>() != 3) fail("only GGUF v3 supported");
@@ -232,6 +240,39 @@ std::span<const std::byte> GgufReader::tensor_data(std::string_view name) const 
     if (!t) throw std::out_of_range("GGUF: tensor not found: " + std::string(name));
     return {static_cast<const std::byte*>(impl_->mapping) + impl_->data_start + t->offset,
             static_cast<std::size_t>(t->byte_size)};
+}
+std::uint64_t GgufReader::tensor_file_offset(std::string_view name) const {
+    auto t = find_tensor(name);
+    if (!t) throw std::out_of_range("GGUF: tensor not found: " + std::string(name));
+    return impl_->data_start + t->offset;
+}
+void GgufReader::read_at(std::uint64_t file_offset, void* dst, std::size_t n) const {
+    if (n == 0) return;
+    if (!dst) fail("read_at: null destination buffer");
+    if (impl_->fd < 0) fail("read_at: file descriptor not open");
+    if (file_offset > impl_->size || n > impl_->size - file_offset) {
+        fail("read_at out of bounds at " + std::to_string(file_offset) + " (" + std::to_string(n) + " bytes)");
+    }
+    auto* out = static_cast<std::byte*>(dst);
+    while (n > 0) {
+        const ssize_t got = ::pread(impl_->fd, out, n, static_cast<off_t>(file_offset));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            fail("pread at " + std::to_string(file_offset) + ": " + std::strerror(errno));
+        }
+        if (got == 0) fail("unexpected EOF at " + std::to_string(file_offset));
+        file_offset += static_cast<std::uint64_t>(got);
+        out += got;
+        n -= static_cast<std::size_t>(got);
+    }
+}
+void GgufReader::drop_cache(std::uint64_t file_offset, std::size_t n) const {
+    if (n == 0 || impl_->fd < 0) return;
+    if (file_offset >= impl_->size) return;
+    const std::size_t clamped = std::min<std::size_t>(n, impl_->size - static_cast<std::size_t>(file_offset));
+    // Best-effort: keep multi-GiB tensor payloads from evicting working pages on low-RAM hosts.
+    (void)::posix_fadvise(impl_->fd, static_cast<off_t>(file_offset), static_cast<off_t>(clamped),
+                          POSIX_FADV_DONTNEED);
 }
 std::optional<std::uint64_t> GgufReader::get_uint(std::string_view key) const {
     auto it = impl_->meta.find(key);

@@ -67,6 +67,12 @@ public:
     std::span<const TensorInfo> tensors() const;
     const TensorInfo* find_tensor(std::string_view name) const;
     std::span<const std::byte> tensor_data(std::string_view name) const;
+    // Streamed access for low-RAM hosts: pread into a caller-owned buffer without
+    // faulting tensor payloads through the mapping (mmap stays for header/metadata).
+    std::uint64_t tensor_file_offset(std::string_view name) const;
+    void read_at(std::uint64_t file_offset, void* dst, std::size_t n) const;
+    // Best-effort hint for the OS to drop page cache for a payload range we will not re-read.
+    void drop_cache(std::uint64_t file_offset, std::size_t n) const;
     // Missing keys return nullopt; present keys of incompatible type throw.
     // get_uint also accepts nonnegative signed integers; get_float accepts f32/f64.
     std::optional<std::uint64_t> get_uint(std::string_view key) const;

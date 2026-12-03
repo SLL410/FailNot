@@ -70,10 +70,20 @@ void synthetic() {
         require(a.values.size()==2 && std::get<std::string_view>(a.values[1])=="two");
         require(r.tensors().size()==1 && r.find_tensor("weight")->element_count==64);
         auto bytes=r.tensor_data("weight"); require(bytes.size()==36 && bytes[0]==std::byte{0x5a});
+        require(r.tensor_file_offset("weight")==f.data);
+        std::vector<std::byte> streamed(36);
+        r.read_at(r.tensor_file_offset("weight"), streamed.data(), streamed.size());
+        require(std::equal(streamed.begin(), streamed.end(), bytes.begin(), bytes.end()));
+        r.drop_cache(r.tensor_file_offset("weight"), streamed.size());
         auto moved=std::move(r); require(moved.tensor_data("weight").data()==bytes.data());
+        std::vector<std::byte> moved_streamed(36);
+        moved.read_at(moved.tensor_file_offset("weight"), moved_streamed.data(), moved_streamed.size());
+        require(moved_streamed == streamed);
         bool threw=false; try { (void)moved.get_uint("flag"); } catch(const std::runtime_error&) { threw=true; }
         require(threw);
         threw=false; try { (void)moved.tensor_data("missing"); } catch(const std::out_of_range&) { threw=true; }
+        require(threw);
+        threw=false; try { moved.read_at(moved.file_byte_size(), moved_streamed.data(), 1); } catch(const std::runtime_error&) { threw=true; }
         require(threw);
     }
     // Every proper prefix is invalid, including partial payloads and padding.

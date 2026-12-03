@@ -1137,8 +1137,10 @@ struct MtpAssistant26B::Impl {
         };
 
         auto upload_tensor = [&](std::string_view name) -> const void* {
-            const auto data = gguf.tensor_data(name);
-            const size_t sz = data.size();
+            const TensorInfo* ti = gguf.find_tensor(name);
+            if (!ti) throw std::out_of_range("GGUF: tensor not found: " + std::string(name));
+            const uint64_t foff = gguf.data_offset() + ti->offset;
+            const size_t sz = static_cast<size_t>(ti->byte_size);
             const size_t aligned_sz = align_up(sz);
             void* dst = dev_base + dev_off;
 
@@ -1149,7 +1151,8 @@ struct MtpAssistant26B::Impl {
                 if (staged_used == 0) {
                     staged_dev_start = dev_off;
                 }
-                std::memcpy(host_buf + staged_used, data.data(), sz);
+                gguf.read_at(foff, host_buf + staged_used, sz);
+                gguf.drop_cache(foff, sz);
                 if (aligned_sz > sz) {
                     std::memset(host_buf + staged_used + sz, 0, aligned_sz - sz);
                 }
@@ -1157,14 +1160,14 @@ struct MtpAssistant26B::Impl {
             } else {
                 flush_staged();
                 size_t copied = 0;
-                const auto* src = reinterpret_cast<const uint8_t*>(data.data());
                 while (copied < sz) {
                     const size_t chunk = std::min(sz - copied, staging.bytes);
-                    std::memcpy(host_buf, src + copied, chunk);
+                    gguf.read_at(foff + copied, host_buf, chunk);
                     hip_check(hipMemcpyAsync(dev_base + dev_off + copied, host_buf, chunk,
                                              hipMemcpyHostToDevice, stream),
                               "hipMemcpyAsync(mtp26b weight chunk)");
                     hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(mtp26b weight chunk)");
+                    gguf.drop_cache(foff + copied, chunk);
                     copied += chunk;
                 }
             }
