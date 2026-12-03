@@ -1627,10 +1627,17 @@ void verify_gate_up_gelu_gfx12(const unsigned char* __restrict__ w_gate,
                 const int b = half * 8 + g;
                 if (b < B) {
                     const float v = gelu_tanh_exact(acc_g[g]) * acc_u[g];
-                    if (__builtin_expect(!__builtin_isfinite(v), 0)) err_bits |= kStatusNonFinite;
+                    const bool v_fin = __builtin_isfinite(v);
+                    if (__builtin_expect(!v_fin, 0)) err_bits |= kStatusNonFinite;
                     const size_t out_idx = size_t(b) * M + wr;
                     if (y) y[out_idx] = v;
-                    if (out_fp16) out_fp16[out_idx] = _Float16(v);
+                    if (out_fp16) {
+                        const _Float16 h = static_cast<_Float16>(v);
+                        if (__builtin_expect(!__builtin_isfinite(static_cast<float>(h)), 0)) {
+                            err_bits |= v_fin ? kStatusHalfOverflow : kStatusNonFinite;
+                        }
+                        out_fp16[out_idx] = h;
+                    }
                 }
             }
         }
@@ -1658,10 +1665,17 @@ void verify_gate_up_gelu_gfx12(const unsigned char* __restrict__ w_gate,
                         su += smem.s_red.u[kw][local_r * MaxB + b];
                     }
                     const float v = gelu_tanh_exact(sg) * su;
-                    if (__builtin_expect(!__builtin_isfinite(v), 0)) err_bits |= kStatusNonFinite;
+                    const bool v_fin = __builtin_isfinite(v);
+                    if (__builtin_expect(!v_fin, 0)) err_bits |= kStatusNonFinite;
                     const size_t out_idx = size_t(b) * M + wr;
                     if (y) y[out_idx] = v;
-                    if (out_fp16) out_fp16[out_idx] = _Float16(v);
+                    if (out_fp16) {
+                        const _Float16 h = static_cast<_Float16>(v);
+                        if (__builtin_expect(!__builtin_isfinite(static_cast<float>(h)), 0)) {
+                            err_bits |= v_fin ? kStatusHalfOverflow : kStatusNonFinite;
+                        }
+                        out_fp16[out_idx] = h;
+                    }
                 }
             }
         }
@@ -2260,10 +2274,17 @@ void verify_gate_up_gelu_fast_dx_gfx12(const unsigned char* __restrict__ w_gate,
                 su += smem.red.u[k][lm][b];
             }
             const float v = gelu_tanh_exact(sg) * su;
-            if (__builtin_expect(!__builtin_isfinite(v), 0)) err_bits |= kStatusNonFinite;
+            const bool v_fin = __builtin_isfinite(v);
+            if (__builtin_expect(!v_fin, 0)) err_bits |= kStatusNonFinite;
             const size_t oi = size_t(b) * M + row;
             if (y) y[oi] = v;
-            if (out_fp16) out_fp16[oi] = _Float16(v);
+            if (out_fp16) {
+                const _Float16 h = static_cast<_Float16>(v);
+                if (__builtin_expect(!__builtin_isfinite(static_cast<float>(h)), 0)) {
+                    err_bits |= v_fin ? kStatusHalfOverflow : kStatusNonFinite;
+                }
+                out_fp16[oi] = h;
+            }
         }
     }
     if (__builtin_expect(err_bits != 0u, 0)) flag_status(err_bits, status);
@@ -2274,227 +2295,8 @@ void verify_gate_up_gelu_fast_dx_gfx12(const unsigned char* __restrict__ w_gate,
 #endif
 }
 
-// ============================================================================
-// 6. Fused Non-Temporal Verify LM Head + Softcap + Exact Argmax Stage 1 (B=1..16, gfx12)
-//    High-occupancy 128T (BM=64, TB=8, MaxB in {8,16}) + w_next NT register prefetch!
-// ============================================================================
-template <int MaxB, bool Aligned4, bool NonTemporal>
-__global__ __launch_bounds__(128)
-void verify_lm_head_argmax_stage1_gfx12(const unsigned char* __restrict__ w_embd,
-                                        const float* __restrict__ x,
-                                        int vocab, int K, int B,
-                                        float softcap,
-                                        LmArgmaxPartial31B* __restrict__ partials) {
-#if G4_DEVICE_WMMA_GFX12
-    constexpr int kThreads = 128;
-    constexpr int BM = 64;
-    constexpr int TileBlocks = 8;
-    constexpr int kXBlocks = Aligned4 ? 8 : 4;
-    constexpr int kLdsStride = 37;
-
-    __shared__ uint4 s_xh[kXBlocks][MaxB * 4];
-    __shared__ uint4 s_xl[kXBlocks][MaxB * 4];
-    __shared__ union {
-        uint32_t s_w[Aligned4 ? BM : 1][Aligned4 ? kLdsStride : 1];
-        LmArgmaxPartial31B red[4][MaxB];
-    } smem;
-
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wave = tid >> 5;
-    const int lane16 = lane & 15;
-    const int half = lane >> 4;
-    const int local_r = wave * 16 + lane16;
-    const int blocks = K >> 5;
-    const size_t row_bytes = size_t(blocks) * 18;
-
-    const int tok_safe = lane & (MaxB - 1);
-    const int lds_row0 = tok_safe * 4;
-    const int swz_shift = (tok_safe >> 1) & 3;
-
-    float best_v[8];
-    float best_raw[8];
-    int32_t best_i[8];
-    uint32_t bad_mask = 0u;
-    #pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        best_v[g] = -INFINITY;
-        best_raw[g] = -INFINITY;
-        best_i[g] = -1;
-    }
-
-    const int stride_m = int(gridDim.x) * BM;
-    for (int m0 = int(blockIdx.x) * BM; m0 < vocab; m0 += stride_m) {
-        const int wr = m0 + local_r;
-        const unsigned char* __restrict__ row_base_w = (wr < vocab) ? (w_embd + size_t(wr) * row_bytes) : nullptr;
-        Float8 acc{};
-        uint32_t err_bits = 0u;
-
-        if constexpr (Aligned4) {
-            constexpr int kWRegs = (BM * 9 + kThreads - 1) / kThreads;
-            const int num_full_tiles = blocks / TileBlocks;
-            const int rem_blocks = blocks - num_full_tiles * TileBlocks;
-
-            if (num_full_tiles > 0) {
-                stage_w_tile_lds<BM, kThreads, TileBlocks, kLdsStride, NonTemporal>(
-                    w_embd, row_bytes, m0, vocab, 0, smem.s_w, tid);
-                stage_x_tile_lds<true, MaxB, kThreads>(
-                    x, nullptr, K, B, 0, TileBlocks, tid, s_xh, s_xl, err_bits, false);
-                __syncthreads();
-
-                const uint32_t* row_dw = &smem.s_w[local_r][0];
-                for (int tile = 0; tile < num_full_tiles; ++tile) {
-                    const bool has_next = (tile + 1 < num_full_tiles);
-                    uint4 w_next[kWRegs];
-                    if (has_next) {
-                        load_w_tile_regs<BM, kThreads, TileBlocks, NonTemporal>(
-                            w_embd, row_bytes, m0, vocab, (tile + 1) * TileBlocks, tid, w_next);
-                    }
-                    #pragma unroll 1
-                    for (int pair = 0; pair < 4; ++pair) {
-                        const int kb0 = pair * 2;
-                        uint16_t s0, s1;
-                        uint32_t w0[2], w1[2];
-                        load_q4_pair_lds_gfx12(row_dw + pair * 9, half, s0, s1, w0, w1);
-                        wmma_verify_lds_block_gfx12<true>(
-                            acc, s0, w0, &s_xh[kb0][lds_row0], &s_xl[kb0][lds_row0], swz_shift, half, err_bits, false);
-                        wmma_verify_lds_block_gfx12<true>(
-                            acc, s1, w1, &s_xh[kb0 + 1][lds_row0], &s_xl[kb0 + 1][lds_row0], swz_shift, half, err_bits, false);
-                    }
-                    if (has_next) {
-                        __syncthreads();
-                        store_w_tile_lds<BM, kThreads, TileBlocks, kLdsStride>(w_next, smem.s_w, tid);
-                        stage_x_tile_lds<true, MaxB, kThreads>(
-                            x, nullptr, K, B, (tile + 1) * TileBlocks, TileBlocks, tid, s_xh, s_xl, err_bits, false);
-                        __syncthreads();
-                    }
-                }
-                __syncthreads();
-            }
-            if (__builtin_expect(rem_blocks > 0, 0)) {
-                const int blk0 = num_full_tiles * TileBlocks;
-                stage_x_tile_lds<true, MaxB, kThreads>(
-                    x, nullptr, K, B, blk0, rem_blocks, tid, s_xh, s_xl, err_bits, false);
-                __syncthreads();
-                const int num_pairs = rem_blocks >> 1;
-                for (int pair = 0; pair < num_pairs; ++pair) {
-                    const unsigned char* p = row_base_w ? (row_base_w + size_t(blk0 + pair * 2) * 18) : nullptr;
-                    uint4 v0, v1;
-                    uint32_t v4;
-                    load_q4_pair_aligned4_gfx12(p, lane, v0, v4, v1);
-                    uint16_t s0, s1;
-                    uint32_t w0[2], w1[2];
-                    shfl_q4_even_gfx12(v0, v4, lane, s0, s1, w0);
-                    const int kb0 = pair * 2;
-                    wmma_verify_lds_block_gfx12<true>(
-                        acc, s0, w0, &s_xh[kb0][lds_row0], &s_xl[kb0][lds_row0], swz_shift, half, err_bits, false);
-                    shfl_q4_odd_gfx12(v1, lane, w1);
-                    wmma_verify_lds_block_gfx12<true>(
-                        acc, s1, w1, &s_xh[kb0 + 1][lds_row0], &s_xl[kb0 + 1][lds_row0], swz_shift, half, err_bits, false);
-                }
-                __syncthreads();
-            }
-        } else {
-            for (int blk0 = 0; blk0 < blocks; blk0 += kXBlocks) {
-                const int nb = min(kXBlocks, blocks - blk0);
-                stage_x_tile_lds<true, MaxB, kThreads>(
-                    x, nullptr, K, B, blk0, nb, tid, s_xh, s_xl, err_bits, false);
-                __syncthreads();
-                for (int kb = 0; kb < nb; ++kb) {
-                    const unsigned char* p = row_base_w ? (row_base_w + size_t(blk0 + kb) * 18) : nullptr;
-                    uint16_t s0;
-                    uint32_t w0[2];
-                    load_q4_single_gfx12(p, lane, s0, w0);
-                    wmma_verify_lds_block_gfx12<true>(
-                        acc, s0, w0, &s_xh[kb][lds_row0], &s_xl[kb][lds_row0], swz_shift, half, err_bits, false);
-                }
-                __syncthreads();
-            }
-        }
-
-        if ((MaxB == 16 || half == 0) && wr < vocab) {
-            #pragma unroll
-            for (int g = 0; g < 8; ++g) {
-                const int b = half * 8 + g;
-                if (b < B) {
-                    const float raw = acc[g];
-                    if (__builtin_expect(!__builtin_isfinite(raw), 0)) {
-                        bad_mask |= (1u << g);
-                    } else if (best_i[g] < 0) {
-                        best_raw[g] = raw;
-                        best_v[g] = (softcap > 0.0f) ? (softcap * tanhf(raw / softcap)) : raw;
-                        best_i[g] = wr;
-                    } else if (raw > best_raw[g]) {
-                        if (softcap > 0.0f) {
-                            const float val = softcap * tanhf(raw / softcap);
-                            if (val > best_v[g]) {
-                                best_v[g] = val;
-                                best_raw[g] = raw;
-                                best_i[g] = wr;
-                            } else {
-                                best_raw[g] = (val >= softcap) ? INFINITY : raw;
-                            }
-                        } else {
-                            best_v[g] = raw;
-                            best_raw[g] = raw;
-                            best_i[g] = wr;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        float bv = best_v[g];
-        int32_t bi = best_i[g];
-        uint32_t bd = (bad_mask >> g) & 1u;
-        #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(bv, off, 32);
-            const int32_t oi = __shfl_xor(bi, off, 32);
-            const uint32_t ob = __shfl_xor(bd, off, 32);
-            bd |= ob;
-            if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        best_v[g] = bv;
-        best_i[g] = bi;
-        if (bd) bad_mask |= (1u << g);
-    }
-
-    __syncthreads();
-    if (lane16 == 0 && (MaxB == 16 || half == 0)) {
-        #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const int b = half * 8 + g;
-            smem.red[wave][b] = LmArgmaxPartial31B{best_v[g], best_i[g], (bad_mask >> g) & 1u, 0u};
-        }
-    }
-    __syncthreads();
-
-    if (tid < B) {
-        LmArgmaxPartial31B p0 = smem.red[0][tid];
-        #pragma unroll
-        for (int wv = 1; wv < 4; ++wv) {
-            const LmArgmaxPartial31B p1 = smem.red[wv][tid];
-            p0.bad |= p1.bad;
-            if (p1.best_id >= 0 &&
-                (p0.best_id < 0 || p1.max_v > p0.max_v || (p1.max_v == p0.max_v && p1.best_id < p0.best_id))) {
-                p0.max_v = p1.max_v;
-                p0.best_id = p1.best_id;
-            }
-        }
-        partials[size_t(tid) * gridDim.x + blockIdx.x] = p0;
-    }
-#else
-    (void)w_embd; (void)x; (void)vocab; (void)K; (void)B; (void)softcap; (void)partials;
-    __builtin_trap();
-#endif
-}
+// (Note: two_pass LM head uses 24-bit FP32-exact multi-vector NT GEMV in gemma4_31b_wmma.hip
+//  to prevent ~22-bit hi/lo FP16 WMMA near-tie reversals; fast_fp16 keeps fast_dx below.)
 
 // ============================================================================
 // 6b. Fast Direct-X 1-Pass Verify LM Head + Softcap + Exact Argmax (B=1..16, gfx12)

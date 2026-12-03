@@ -854,6 +854,175 @@ void test_lm_heads() {
 }
 
 // ============================================================================
+// Test 4: Audit Regressions (26B):
+//   1. [P2] LM Head 1-ULP near-tie (1.000360012 vs 1.000360131 -> ID 1) across B=1,4,5,8
+//   2. [P2] Fused GeGLU out_fp16 overflow (FP32=262144 -> +inf -> status != 0)
+//   3. [P3] Verify GEMM / QKV / GateUpGeGLU B=1,2,3 honors explicit x_fp16
+// ============================================================================
+void test_audit_regressions() {
+    std::cout << "[Test 4] 26B Audit Regressions (LM near-tie, GeGLU out_fp16 overflow, B=1..3 x_fp16)...\n";
+
+    // Regression 1: 1-ULP near-tie ordering (1.000360012 vs 1.000360131) across B=1,4,5,8
+    {
+        const int V = 128, K = 512;
+        const size_t rb = size_t(K / 32) * 18u;
+        std::vector<uint8_t> h_w(size_t(V) * rb, 0u);
+        const uint16_t sc1 = float_to_f16_bits(1.0f);
+        auto set_row_unit = [&](int row, int blk) {
+            uint8_t* p = h_w.data() + size_t(row) * rb + size_t(blk) * 18u;
+            p[0] = uint8_t(sc1 & 0xFFu); p[1] = uint8_t(sc1 >> 8);
+            for (int j = 0; j < 16; ++j) p[2 + j] = 0x88u;
+            p[2] = 0x89u; // elem 0 = +1
+        };
+        set_row_unit(0, 0); // row 0 dot = x[0]  = 1.000360012f
+        set_row_unit(1, 1); // row 1 dot = x[32] = 1.000360131f
+        DevBuf<uint8_t> d_w(h_w.size()); d_w.upload(h_w);
+
+        for (float cap : {0.0f, 30.0f}) {
+            for (int B : {1, 4, 5, 8}) {
+                std::vector<float> h_x(size_t(B) * K, 0.0f);
+                for (int b = 0; b < B; ++b) {
+                    h_x[size_t(b) * K + 0] = 1.000360012f;
+                    h_x[size_t(b) * K + 32] = 1.000360131f;
+                }
+                const size_t ws_bytes = q4_verify_lm_head_ws_bytes_26b(V, B);
+                DevBuf<float> d_x(h_x.size()); d_x.upload(h_x);
+                DevBuf<int32_t> d_ids(B);
+                DevBuf<float> d_vals(B), d_probs(B);
+                DevBuf<uint8_t> d_ws(ws_bytes);
+                q4_verify_lm_head_argmax_26b(d_w.p, d_x.p, V, K, B,
+                                             d_ids.p, d_vals.p, d_probs.p,
+                                             d_ws.p, ws_bytes, cap, true, nullptr);
+                CHECK_HIP(hipDeviceSynchronize());
+                auto got_ids = d_ids.download(B);
+                for (int b = 0; b < B; ++b) {
+                    if (got_ids[b] != 1) {
+                        std::cerr << "  FAIL [AUDIT-1] 26B LM head near-tie B=" << B
+                                  << " cap=" << cap << " got=" << got_ids[b] << " (expected 1)\n";
+                        std::exit(1);
+                    }
+                }
+            }
+        }
+        std::cout << "  PASS AUDIT-1: 26B LM head 1-ULP near-tie (1.000360012 vs 1.000360131 -> ID 1) B=1,4,5,8\n";
+    }
+
+    // Regression 2: Fused GeGLU out_fp16 overflow (FP32=262144 -> out_fp16=+inf -> status != 0)
+    {
+        const int M = 32, K = 512;
+        const size_t rb = size_t(K / 32) * 18u;
+        std::vector<uint8_t> h_wg(size_t(M) * rb, 0u), h_wu(size_t(M) * rb, 0u);
+        const uint16_t sc1 = float_to_f16_bits(1.0f);
+        auto fill_unit_8 = [&](std::vector<uint8_t>& buf, int row) {
+            uint8_t* p = buf.data() + size_t(row) * rb;
+            p[0] = uint8_t(sc1 & 0xFFu); p[1] = uint8_t(sc1 >> 8);
+            for (int j = 0; j < 16; ++j) p[2 + j] = 0x88u;
+            for (int j = 0; j < 8; ++j) p[2 + j] = 0x89u;
+        };
+        fill_unit_8(h_wg, 0);
+        fill_unit_8(h_wu, 0);
+        DevBuf<uint8_t> d_wg(h_wg.size()), d_wu(h_wu.size());
+        d_wg.upload(h_wg); d_wu.upload(h_wu);
+
+        for (WmmaPrecision26B prec : {WmmaPrecision26B::two_pass, WmmaPrecision26B::fast_fp16}) {
+            for (int B : {1, 4, 5, 8}) {
+                std::vector<float> h_x(size_t(B) * K, 0.0f);
+                std::vector<_Float16> h_xh(size_t(B) * K, _Float16(0.0f));
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < 8; ++j) {
+                        h_x[size_t(b) * K + j] = 64.0f;
+                        h_xh[size_t(b) * K + j] = _Float16(64.0f);
+                    }
+                }
+                DevBuf<float> d_x(h_x.size()), d_y(size_t(B) * M);
+                DevBuf<_Float16> d_xh(h_xh.size()), d_yh(size_t(B) * M);
+                DevBuf<uint32_t> d_stat(1);
+                d_x.upload(h_x); d_xh.upload(h_xh); d_stat.zero();
+
+                Verify26BOptions opts{};
+                opts.precision = prec;
+                opts.status = d_stat.p;
+                opts.x_fp16 = (prec == WmmaPrecision26B::fast_fp16) ? d_xh.p : nullptr;
+                opts.out_fp16 = d_yh.p;
+                q4_verify_gate_up_gelu_26b(d_wg.p, d_wu.p, d_x.p, d_y.p, M, K, B, opts);
+                CHECK_HIP(hipDeviceSynchronize());
+
+                auto gy = d_y.download(size_t(B) * M);
+                auto gyh = d_yh.download(size_t(B) * M);
+                auto gst = d_stat.download(1);
+                bool ok = (gst[0] != 0u) && ((gst[0] & kStatusHalfOverflow) != 0u);
+                for (int b = 0; b < B; ++b) {
+                    const float vf = gy[size_t(b) * M];
+                    const float vh = float(gyh[size_t(b) * M]);
+                    ok &= (std::fabs(vf - 262144.0f) < 1.0f);
+                    ok &= (std::isinf(vh) && vh > 0.0f);
+                }
+                if (!ok) {
+                    std::cerr << "  FAIL [AUDIT-2] 26B GeGLU out_fp16 overflow prec=" << int(prec)
+                              << " B=" << B << " st=0x" << std::hex << gst[0] << std::dec
+                              << " y0=" << gy[0] << " yh0=" << float(gyh[0]) << "\n";
+                    std::exit(1);
+                }
+            }
+        }
+        std::cout << "  PASS AUDIT-2: 26B GeGLU out_fp16 overflow (262144 -> +inf -> status != 0)\n";
+    }
+
+    // Regression 3: Verify GEMM / QKV / GateUpGeGLU at B=1,2,3 honors explicit x_fp16 (distinct from FP32 x)
+    {
+        const int M = 64, K = 128;
+        const size_t rb = size_t(K / 32) * 18u;
+        auto h_w = make_random_q4(M, K, 9201u, 0.1f);
+        auto h_wk = make_random_q4(M, K, 9202u, 0.1f);
+        auto h_wv = make_random_q4(M, K, 9203u, 0.1f);
+        auto h_wu = make_random_q4(M, K, 9204u, 0.1f);
+        DevBuf<uint8_t> d_w(h_w.size()), d_wk(h_wk.size()), d_wv(h_wv.size()), d_wu(h_wu.size());
+        d_w.upload(h_w); d_wk.upload(h_wk); d_wv.upload(h_wv); d_wu.upload(h_wu);
+
+        for (int B : {1, 2, 3}) {
+            std::vector<float> h_x_f32(size_t(B) * K, 1.25f);
+            std::vector<_Float16> h_x_fp16(size_t(B) * K, _Float16(-1.5f));
+
+            std::vector<double> ref_gemm(size_t(B) * M), ref_k(size_t(B) * M), ref_v(size_t(B) * M), ref_gu(size_t(B) * M);
+            for (int b = 0; b < B; ++b) {
+                const _Float16* xb = h_x_fp16.data() + size_t(b) * K;
+                for (int r = 0; r < M; ++r) {
+                    const double g = q4_row_dot_f16x_f64(h_w.data() + size_t(r) * rb, xb, K);
+                    const double u = q4_row_dot_f16x_f64(h_wu.data() + size_t(r) * rb, xb, K);
+                    ref_gemm[size_t(b) * M + r] = g;
+                    ref_k[size_t(b) * M + r] = q4_row_dot_f16x_f64(h_wk.data() + size_t(r) * rb, xb, K);
+                    ref_v[size_t(b) * M + r] = q4_row_dot_f16x_f64(h_wv.data() + size_t(r) * rb, xb, K);
+                    ref_gu[size_t(b) * M + r] = gelu_tanh_f64(g) * u;
+                }
+            }
+
+            DevBuf<float> d_x(h_x_f32.size()), d_y(size_t(B) * M), d_yk(size_t(B) * M), d_yv(size_t(B) * M);
+            DevBuf<_Float16> d_xh(h_x_fp16.size());
+            d_x.upload(h_x_f32); d_xh.upload(h_x_fp16);
+
+            Verify26BOptions vo{};
+            vo.precision = WmmaPrecision26B::fast_fp16;
+            vo.x_fp16 = d_xh.p;
+
+            q4_verify_gemm_26b(d_w.p, d_x.p, d_y.p, M, K, B, vo);
+            CHECK_HIP(hipDeviceSynchronize());
+            assert_close("AUDIT-3 26B verify_gemm x_fp16", d_y.download(size_t(B) * M), ref_gemm, 2e-3, 2e-3);
+
+            q4_verify_qkv_26b(d_w.p, d_wk.p, d_wv.p, d_x.p, d_y.p, d_yk.p, d_yv.p, M, M, K, B, vo);
+            CHECK_HIP(hipDeviceSynchronize());
+            assert_close("AUDIT-3 26B verify_qkv Q x_fp16", d_y.download(size_t(B) * M), ref_gemm, 2e-3, 2e-3);
+            assert_close("AUDIT-3 26B verify_qkv K x_fp16", d_yk.download(size_t(B) * M), ref_k, 2e-3, 2e-3);
+            assert_close("AUDIT-3 26B verify_qkv V x_fp16", d_yv.download(size_t(B) * M), ref_v, 2e-3, 2e-3);
+
+            q4_verify_gate_up_gelu_26b(d_w.p, d_wu.p, d_x.p, d_y.p, M, K, B, vo);
+            CHECK_HIP(hipDeviceSynchronize());
+            assert_close("AUDIT-3 26B verify_gate_up_gelu x_fp16", d_y.download(size_t(B) * M), ref_gu, 5e-3, 5e-3);
+        }
+        std::cout << "  PASS AUDIT-3: 26B verify_gemm/qkv/gate_up_gelu B=1,2,3 honors explicit x_fp16\n";
+    }
+}
+
+// ============================================================================
 // Cold-VRAM 5-Trial Microbenchmarks (--bench)
 // ============================================================================
 
@@ -1183,6 +1352,7 @@ int main(int argc, char** argv) {
         test_grouped_moe();
         test_verify_linear();
         test_lm_heads();
+        test_audit_regressions();
         std::cout << "\nALL GEMMA4 26B VERIFY LINEAR & MOE TESTS PASSED!\n";
     }
     if (do_bench) {
