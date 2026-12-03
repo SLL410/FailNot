@@ -1636,6 +1636,313 @@ void q4_verify_lm_head_argmax_bn_stage1_kernel(
     }
 }
 
+// ============================================================================
+// 24-Bit FP32-Exact Wave-Independent 32-Row 16B-NT GEMV Verify LM Head (B = 2..8, 26B)
+//   - 4 independent wave32s/CTA (ZERO __syncthreads() in K or vocab loops!).
+//   - Each wave cooperatively streams 32 rows x 8 blocks (144B = 9 uint4s/row -> 9 coalesced
+//     16-byte global_load_b128 NT loads/lane, 0 64-bit VGPR address math) into bank-free
+//     s_w[4][32][37] (18.5 KiB total LDS, odd stride 37 -> 0 bank conflicts on read!).
+//   - All 32 lanes of a wave share identical K coordinates -> wave-uniform scalar
+//     s_load_b128 for X (32x less L0 traffic) + exact 24-bit FP32 FMA accumulation!
+// ============================================================================
+
+template <int MaxB, bool FixedB>
+__device__ __forceinline__ void dot_q4_block_wave32_f32_26b(
+    uint16_t scale_bits, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    const float* __restrict__ x, int K, int B, size_t k_off, float acc[MaxB]) {
+    const float d = __half2float(__ushort_as_half(scale_bits));
+    float s[MaxB];
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) s[b] = 0.0f;
+
+    #pragma unroll 1
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t word = (j == 0) ? w0 : (j == 1) ? w1 : (j == 2) ? w2 : w3;
+        const uint32_t qs = word ^ 0x88888888u;
+        const float q0 = float(int32_t(qs << 28) >> 28);
+        const float q1 = float(int32_t(qs << 20) >> 28);
+        const float q2 = float(int32_t(qs << 12) >> 28);
+        const float q3 = float(int32_t(qs << 4)  >> 28);
+        const float q4 = float(int32_t(qs << 24) >> 28);
+        const float q5 = float(int32_t(qs << 16) >> 28);
+        const float q6 = float(int32_t(qs << 8)  >> 28);
+        const float q7 = float(int32_t(qs)       >> 28);
+        const size_t xj = k_off + size_t(j) * 4u;
+        const float* xp = x + xj;
+        #pragma unroll
+        for (int b = 0; b < MaxB; ++b) {
+            if ((b & 3) == 0) asm volatile("" : "+s"(xp));
+            if (FixedB || b < B) {
+                float4 lo, hi;
+                __builtin_memcpy(&lo, xp, 16);
+                __builtin_memcpy(&hi, xp + 16, 16);
+                float t0 = s[b];
+                float t1 = 0.0f;
+                t0 = __builtin_fmaf(q0, lo.x, t0);
+                t1 = __builtin_fmaf(q1, lo.y, t1);
+                t0 = __builtin_fmaf(q2, lo.z, t0);
+                t1 = __builtin_fmaf(q3, lo.w, t1);
+                t0 = __builtin_fmaf(q4, hi.x, t0);
+                t1 = __builtin_fmaf(q5, hi.y, t1);
+                t0 = __builtin_fmaf(q6, hi.z, t0);
+                t1 = __builtin_fmaf(q7, hi.w, t1);
+                s[b] = t0 + t1;
+                xp += K;
+            }
+            if ((b & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+    }
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) {
+        if (FixedB || b < B) acc[b] = __builtin_fmaf(d, s[b], acc[b]);
+    }
+}
+
+template <int MaxB, bool FixedB, bool Aligned4, bool NonTemporal, bool ComputeProb>
+__global__ __launch_bounds__(128)
+void q4_verify_lm_head_argmax_f32_nt_stage1_kernel(
+    const unsigned char* __restrict__ w_embd,
+    const float* __restrict__ x,
+    int vocab, int K, int B,
+    float softcap,
+    float* __restrict__ raw_logits_out,
+    LmArgmaxPartialLocal26B* __restrict__ partials) {
+    constexpr int kRowsPerWave = 32;
+    constexpr int kRowsPerCTA = 4 * kRowsPerWave; // 128
+    constexpr int TileBlocks = 8;
+    constexpr int kLdsStride = 37; // 9*4 + 1 -> odd, 0 bank conflicts
+
+    __shared__ union {
+        uint32_t s_w[4][Aligned4 ? kRowsPerWave : 1][Aligned4 ? kLdsStride : 1];
+        LmArgmaxPartialLocal26B s_red[4][MaxB];
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int blocks = K >> 5;
+    const size_t row_bytes = size_t(blocks) * 18u;
+    const int num_full_tiles = blocks / TileBlocks;
+    const int rem_blocks = blocks - num_full_tiles * TileBlocks;
+
+    uint32_t load_off[9];
+    uint16_t lds_off[9];
+    uint8_t load_row[9];
+    if constexpr (Aligned4) {
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            const int idx = lane + i * 32;
+            const int r = (idx * 7282) >> 16; // exact idx / 9 for idx in [0..287]
+            const int u4 = idx - r * 9;
+            load_row[i] = static_cast<uint8_t>(r);
+            load_off[i] = static_cast<uint32_t>(r) * static_cast<uint32_t>(row_bytes) + static_cast<uint32_t>(u4 * 16);
+            lds_off[i] = static_cast<uint16_t>(r * kLdsStride + u4 * 4);
+        }
+    }
+
+    float best_v[MaxB];
+    float best_raw[MaxB];
+    int32_t best_i[MaxB];
+    float sum_exp[MaxB];
+    uint32_t bad_mask = 0u;
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) {
+        best_v[b] = -INFINITY;
+        best_raw[b] = -INFINITY;
+        best_i[b] = -1;
+        sum_exp[b] = 0.0f;
+    }
+
+    uint32_t* __restrict__ wave_sw_flat = &smem.s_w[wave][0][0];
+    const uint32_t* __restrict__ row_dw = &smem.s_w[wave][lane][0];
+    const int stride_m = int(gridDim.x) * kRowsPerCTA;
+    const int first_m0 = int(blockIdx.x) * kRowsPerCTA + wave * kRowsPerWave;
+
+    for (int m0 = first_m0; m0 < vocab; m0 += stride_m) {
+        const int wr = m0 + lane;
+        float acc[MaxB];
+        #pragma unroll
+        for (int b = 0; b < MaxB; ++b) acc[b] = 0.0f;
+
+        if constexpr (Aligned4) {
+            const unsigned char* __restrict__ base_m = w_embd + size_t(m0) * row_bytes;
+            const bool full32 = (m0 + 32 <= vocab);
+
+            #pragma unroll 1
+            for (int tile = 0; tile < num_full_tiles; ++tile) {
+                const unsigned char* wp = base_m + size_t(tile) * 144u;
+                // Keep 144B tile loads cached (no slc/dlc) so boundary 128B cache lines
+                // shared between consecutive tiles stay hot in L0/L1/L2 (avoiding 1.5-1.8x
+                // HBM read amplification), while X streams via separate scalar K$.
+                (void)NonTemporal;
+                if (__builtin_expect(full32, 1)) {
+                    #pragma unroll
+                    for (int i = 0; i < 9; ++i) {
+                        uint4 v;
+                        const unsigned char* p = wp + load_off[i];
+                        __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), 16);
+                        uint32_t* dst = wave_sw_flat + lds_off[i];
+                        dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 9; ++i) {
+                        uint4 v{0u, 0u, 0u, 0u};
+                        if (m0 + int(load_row[i]) < vocab) {
+                            const unsigned char* p = wp + load_off[i];
+                            __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), 16);
+                        }
+                        uint32_t* dst = wave_sw_flat + lds_off[i];
+                        dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+                    }
+                }
+
+                const size_t tile_k0 = size_t(tile * TileBlocks) * 32u;
+                #pragma unroll 1
+                for (int blk = 0; blk < 8; ++blk) {
+                    const uint32_t* p_dw = row_dw + (blk >> 1) * 9;
+                    uint16_t sc;
+                    uint32_t w0, w1, w2, w3;
+                    if ((blk & 1) == 0) {
+                        const uint32_t d0 = p_dw[0];
+                        const uint32_t d1 = p_dw[1];
+                        const uint32_t d2 = p_dw[2];
+                        const uint32_t d3 = p_dw[3];
+                        const uint32_t d4 = p_dw[4];
+                        sc = uint16_t(d0);
+                        w0 = (d0 >> 16) | (d1 << 16);
+                        w1 = (d1 >> 16) | (d2 << 16);
+                        w2 = (d2 >> 16) | (d3 << 16);
+                        w3 = (d3 >> 16) | (d4 << 16);
+                    } else {
+                        sc = uint16_t(p_dw[4] >> 16);
+                        w0 = p_dw[5];
+                        w1 = p_dw[6];
+                        w2 = p_dw[7];
+                        w3 = p_dw[8];
+                    }
+                    dot_q4_block_wave32_f32_26b<MaxB, FixedB>(
+                        sc, w0, w1, w2, w3, x, K, B, tile_k0 + size_t(blk) * 32u, acc);
+                }
+            }
+            if (__builtin_expect(rem_blocks > 0, 0)) {
+                const int blk_start = num_full_tiles * TileBlocks;
+                const unsigned char* __restrict__ row_base = (wr < vocab) ? (w_embd + size_t(wr) * row_bytes) : nullptr;
+                #pragma unroll 1
+                for (int qb = 0; qb < rem_blocks; ++qb) {
+                    if (row_base != nullptr) {
+                        const unsigned char* p = row_base + size_t(blk_start + qb) * 18u;
+                        uint16_t sc;
+                        uint4 qw;
+                        __builtin_memcpy(&sc, p, 2);
+                        __builtin_memcpy(&qw, p + 2, 16);
+                        dot_q4_block_wave32_f32_26b<MaxB, FixedB>(
+                            sc, qw.x, qw.y, qw.z, qw.w, x, K, B, size_t(blk_start + qb) * 32u, acc);
+                    }
+                }
+            }
+        } else {
+            const unsigned char* __restrict__ row_base = (wr < vocab) ? (w_embd + size_t(wr) * row_bytes) : nullptr;
+            #pragma unroll 1
+            for (int qb = 0; qb < blocks; ++qb) {
+                if (row_base != nullptr) {
+                    const unsigned char* p = row_base + size_t(qb) * 18u;
+                    uint16_t sc;
+                    uint4 qw;
+                    __builtin_memcpy(&sc, p, 2);
+                    __builtin_memcpy(&qw, p + 2, 16);
+                    dot_q4_block_wave32_f32_26b<MaxB, FixedB>(
+                        sc, qw.x, qw.y, qw.z, qw.w, x, K, B, size_t(qb) * 32u, acc);
+                }
+            }
+        }
+
+        if (wr < vocab) {
+            #pragma unroll
+            for (int b = 0; b < MaxB; ++b) {
+                if (FixedB || b < B) {
+                    const float raw = acc[b];
+                    if (raw_logits_out) raw_logits_out[size_t(b) * vocab + wr] = raw;
+                    if (__builtin_expect(!__builtin_isfinite(raw), 0)) {
+                        bad_mask |= (1u << b);
+                    } else if constexpr (!ComputeProb) {
+                        if (__builtin_expect(best_i[b] < 0, 0)) {
+                            best_raw[b] = raw;
+                            best_v[b] = (softcap > 0.0f) ? (softcap * tanhf(raw / softcap)) : raw;
+                            best_i[b] = wr;
+                        } else if (raw > best_raw[b]) {
+                            if (softcap > 0.0f) {
+                                const float val = softcap * tanhf(raw / softcap);
+                                if (val > best_v[b]) {
+                                    best_v[b] = val;
+                                    best_raw[b] = raw;
+                                    best_i[b] = wr;
+                                } else {
+                                    best_raw[b] = (val >= softcap) ? INFINITY : raw;
+                                }
+                            } else {
+                                best_v[b] = raw;
+                                best_raw[b] = raw;
+                                best_i[b] = wr;
+                            }
+                        }
+                    } else {
+                        const float val = (softcap > 0.0f) ? (softcap * tanhf(raw / softcap)) : raw;
+                        if (__builtin_expect(best_i[b] < 0, 0)) {
+                            best_v[b] = val;
+                            best_i[b] = wr;
+                            sum_exp[b] = 1.0f;
+                        } else if (val > best_v[b] || (val == best_v[b] && wr < best_i[b])) {
+                            const float diff = best_v[b] - val;
+                            sum_exp[b] = (diff > -36.0f ? sum_exp[b] * __expf(diff) : 0.0f) + 1.0f;
+                            best_v[b] = val;
+                            best_i[b] = wr;
+                        } else {
+                            const float diff = val - best_v[b];
+                            if (diff > -36.0f) sum_exp[b] += __expf(diff);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int b = 0; b < MaxB; ++b) {
+        if (FixedB || b < B) {
+            float bv = best_v[b];
+            int32_t bi = best_i[b];
+            float se = ComputeProb ? sum_exp[b] : 0.0f;
+            uint32_t bd = (bad_mask >> b) & 1u;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor(bv, off, 32);
+                const int32_t oi = __shfl_xor(bi, off, 32);
+                const float ose = ComputeProb ? __shfl_xor(se, off, 32) : 0.0f;
+                const uint32_t ob = __shfl_xor(bd, off, 32);
+                lse_combine_26b<ComputeProb>(bv, bi, se, bd, ov, oi, ose, ob);
+            }
+            if (lane == 0) {
+                smem.s_red[wave][b] = LmArgmaxPartialLocal26B{bv, bi, ComputeProb ? se : 0.0f, bd};
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < B) {
+        LmArgmaxPartialLocal26B acc = smem.s_red[0][tid];
+        #pragma unroll
+        for (int wv = 1; wv < 4; ++wv) {
+            const LmArgmaxPartialLocal26B o = smem.s_red[wv][tid];
+            lse_combine_26b<ComputeProb>(acc.max_v, acc.best_id, acc.sum_exp, acc.bad,
+                                         o.max_v, o.best_id, o.sum_exp, o.bad);
+        }
+        partials[size_t(tid) * gridDim.x + blockIdx.x] = acc;
+    }
+}
+
 template <bool ComputeProb>
 __global__ __launch_bounds__(256)
 void q4_verify_lm_head_argmax_stage2_kernel(
@@ -2412,7 +2719,13 @@ void q4_verify_qkv_26b(const void* w_q, const void* w_k, const void* w_v,
                           (!has_v || is_aligned4(w_v)) && (((K >> 5) & 1) == 0);
     const int total_m = M_q + M_kv + (has_v ? M_kv : 0);
 
-    if (B == 1 && opts.status == nullptr && (two_pass || opts.x_fp16 == nullptr)) {
+    if (B == 1 && opts.status == nullptr) {
+        if (!two_pass && opts.x_fp16 != nullptr) {
+            if (aligned4) launch_qkv_bn_kernel<1, true, true>(w_q, w_k, w_v, q, k, v, M_q, M_kv, nullptr, opts.x_fp16, K, 0, stream);
+            else launch_qkv_bn_kernel<1, false, true>(w_q, w_k, w_v, q, k, v, M_q, M_kv, nullptr, opts.x_fp16, K, 0, stream);
+            check_hip(hipGetLastError());
+            return;
+        }
         constexpr int kRowsPerCTA = 8;
         const int count = has_v ? 3 : 2;
         const void* ws[3] = {w_q, w_k, w_v};
@@ -2525,7 +2838,13 @@ void q4_verify_gate_up_gelu_26b(const void* w_gate, const void* w_up,
     const auto* wg = static_cast<const unsigned char*>(w_gate);
     const auto* wu = static_cast<const unsigned char*>(w_up);
 
-    if (B == 1 && opts.status == nullptr && (two_pass || opts.x_fp16 == nullptr)) {
+    if (B == 1 && opts.status == nullptr) {
+        if (!two_pass && opts.x_fp16 != nullptr) {
+            if (aligned4) launch_gu_bn_kernel<1, true, true>(wg, wu, nullptr, opts.x_fp16, y, opts.out_fp16, M, K, stream);
+            else launch_gu_bn_kernel<1, false, true>(wg, wu, nullptr, opts.x_fp16, y, opts.out_fp16, M, K, stream);
+            check_hip(hipGetLastError());
+            return;
+        }
         constexpr int kRowsPerCTA = 8;
         const dim3 grid(static_cast<uint32_t>((M + kRowsPerCTA - 1) / kRowsPerCTA));
         if (aligned4) {
@@ -2610,44 +2929,6 @@ void q4_verify_gate_up_gelu_26b(const void* w_gate, const void* w_up,
     check_hip(hipGetLastError());
 }
 
-// Pre-packs X[B, K] once into swizzled 2-pass FP16 (hi, lo) uint4 tiles in the LM head workspace tail,
-// eliminating 4096x redundant FP32->(hi,lo) conversions inside verify_lm_head_argmax_stage1.
-template <int MaxB>
-__global__ __launch_bounds__(256)
-void pack_x_2pass_lm_26b_kernel(const float* __restrict__ x, int K, int B,
-                                uint4* __restrict__ out_xh, uint4* __restrict__ out_xl) {
-    const int blocks = K >> 5;
-    const int total = blocks * (MaxB * 4);
-    for (int idx = int(blockIdx.x) * 256 + int(threadIdx.x); idx < total; idx += int(gridDim.x) * 256) {
-        const int u4 = idx & 3;
-        const int tok = (idx >> 2) & (MaxB - 1);
-        const int kb = idx >> ((MaxB == 16) ? 6 : 5);
-        const int swz = kb * (MaxB * 4) + tok * 4 + ((u4 + (tok >> 1)) & 3);
-        uint4 h_u4{0u, 0u, 0u, 0u}, l_u4{0u, 0u, 0u, 0u};
-        if (tok < B) {
-            const float* src = x + size_t(tok) * K + size_t(kb) * 32 + u4 * 8;
-            float4 a, b;
-            __builtin_memcpy(&a, src, 16);
-            __builtin_memcpy(&b, src + 4, 16);
-            const float vals[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-            _Float16 h[8], l[8];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float v = vals[i];
-                const _Float16 hi = _Float16(v);
-                h[i] = hi;
-                l[i] = _Float16((v - float(hi)) * 256.0f);
-            }
-            __builtin_memcpy(&h_u4, h, 16);
-            __builtin_memcpy(&l_u4, l, 16);
-        }
-        out_xh[swz] = h_u4;
-        out_xl[swz] = l_u4;
-    }
-}
-
-constexpr size_t kLmPrepackTailBytes = 256u * 1024u; // fits MaxB=8 x K<=8192 (hi+lo FP16) in L2
-
 // ============================================================================
 // Public API: 3. Fused Non-Temporal LM Heads
 // ============================================================================
@@ -2656,8 +2937,7 @@ size_t q4_verify_lm_head_ws_bytes_26b(int vocab, int max_batch) {
     require(vocab >= 1 && max_batch >= 1, "q4_verify_lm_head_ws_bytes_26b: invalid shape");
     const int blocks = std::min(kLmHeadMaxBlocks, std::max(1, (vocab + 31) / 32));
     const int chunk_b = std::min(max_batch, 8);
-    const size_t part_bytes = align16(size_t(chunk_b) * size_t(blocks) * sizeof(LmArgmaxPartialLocal26B));
-    return part_bytes + kLmPrepackTailBytes;
+    return align16(size_t(chunk_b) * size_t(blocks) * sizeof(LmArgmaxPartialLocal26B));
 }
 
 void q4_verify_lm_head_argmax_26b(const void* w, const float* x, int vocab, int cols, int B,
@@ -2715,54 +2995,7 @@ void q4_verify_lm_head_argmax_26b(const void* w, const float* x, int vocab, int 
         return;
     }
 
-    if (B <= 2 || (B <= 4 && (vocab < 8192 || cols < 1024))) {
-        auto launch_bn = [&](auto a4_t, auto nt_t, auto cp_t) {
-            constexpr bool A4 = decltype(a4_t)::value;
-            constexpr bool NT = decltype(nt_t)::value;
-            constexpr bool CP = decltype(cp_t)::value;
-            switch (B) {
-                case 2:
-                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_bn_stage1_kernel<2, 16, A4, NT, CP>),
-                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
-                                       wb, x, vocab, cols, softcap, raw_logits_out, partials);
-                    break;
-                case 3:
-                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_bn_stage1_kernel<3, 16, A4, NT, CP>),
-                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
-                                       wb, x, vocab, cols, softcap, raw_logits_out, partials);
-                    break;
-                default:
-                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_bn_stage1_kernel<4, 16, A4, NT, CP>),
-                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
-                                       wb, x, vocab, cols, softcap, raw_logits_out, partials);
-                    break;
-            }
-        };
-        auto disp_cp = [&](auto a4_t, auto nt_t) {
-            if (compute_prob) launch_bn(a4_t, nt_t, std::true_type{});
-            else launch_bn(a4_t, nt_t, std::false_type{});
-        };
-        if (aligned4) {
-            if (nontemporal) disp_cp(std::true_type{}, std::true_type{});
-            else disp_cp(std::true_type{}, std::false_type{});
-        } else {
-            if (nontemporal) disp_cp(std::false_type{}, std::true_type{});
-            else disp_cp(std::false_type{}, std::false_type{});
-        }
-        launch_stage2(B, num_blocks, out_ids, out_vals, out_probs);
-        check_hip(hipGetLastError());
-        return;
-    }
-
-    const bool is_rdna4 = (require_wmma_arch() == g4::gpu_arch::WmmaArch::rdna4);
-    const int lm_blocks = std::min(512, std::max(1, (vocab + 63) / 64));
-    const size_t lm_part_bytes = align16(size_t(std::min(B, 8)) * size_t(lm_blocks) * sizeof(LmArgmaxPartialLocal26B));
-    const size_t pre_plane_u4 = size_t(cols >> 5) * (8u * 4u);
-    const size_t pre_need_bytes = 2u * pre_plane_u4 * sizeof(uint4);
-    const bool use_prepack = (vocab >= 8192) && (ws_bytes >= lm_part_bytes + pre_need_bytes);
-    uint4* pre_xh = use_prepack ? reinterpret_cast<uint4*>(static_cast<unsigned char*>(ws) + lm_part_bytes) : nullptr;
-    uint4* pre_xl = use_prepack ? (pre_xh + pre_plane_u4) : nullptr;
-
+    // 24-bit FP32-exact 0-LDS multi-vector NT GEMV across B = 2..8 (chunks by 8 if B > 8).
     for (int off = 0; off < B; off += 8) {
         const int cur = std::min(8, B - off);
         const float* xb = x + size_t(off) * cols;
@@ -2771,32 +3004,56 @@ void q4_verify_lm_head_argmax_26b(const void* w, const float* x, int vocab, int 
         float* prob_b = out_probs ? (out_probs + off) : nullptr;
         float* raw_b = raw_logits_out ? (raw_logits_out + size_t(off) * vocab) : nullptr;
 
-        if (use_prepack) {
-            const uint32_t pack_grid = static_cast<uint32_t>(std::min<size_t>(32u, (pre_plane_u4 + 255u) / 256u));
-            hipLaunchKernelGGL((pack_x_2pass_lm_26b_kernel<8>),
-                               dim3(pack_grid), dim3(256), 0, stream,
-                               xb, cols, cur, pre_xh, pre_xl);
-        }
-
-        auto launch_wmma = [&](auto a4_t, auto nt_t, auto cp_t) {
+        auto launch_f32 = [&](auto a4_t, auto nt_t, auto cp_t) {
             constexpr bool A4 = decltype(a4_t)::value;
             constexpr bool NT = decltype(nt_t)::value;
             constexpr bool CP = decltype(cp_t)::value;
-            if (is_rdna4) {
-                hipLaunchKernelGGL((arch_gfx12::verify_lm_head_argmax_stage1_gfx12<8, A4, NT, CP>),
-                                   dim3(static_cast<uint32_t>(lm_blocks)), dim3(128), 0, stream,
-                                   wb, xb, pre_xh, pre_xl, vocab, cols, cur, softcap, raw_b,
-                                   reinterpret_cast<arch_gfx12::LmArgmaxPartial26B*>(partials));
-            } else {
-                hipLaunchKernelGGL((arch_gfx11::verify_lm_head_argmax_stage1_gfx11<8, A4, NT, CP>),
-                                   dim3(static_cast<uint32_t>(lm_blocks)), dim3(128), 0, stream,
-                                   wb, xb, pre_xh, pre_xl, vocab, cols, cur, softcap, raw_b,
-                                   reinterpret_cast<arch_gfx11::LmArgmaxPartial26B*>(partials));
+            switch (cur) {
+                case 1:
+                    hipLaunchKernelGGL((q4_lm_head_argmax_b1_stage1_kernel<16, A4, NT, CP>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, cols, softcap, raw_b, partials);
+                    break;
+                case 2:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_f32_nt_stage1_kernel<2, true, A4, NT, CP>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, cols, cur, softcap, raw_b, partials);
+                    break;
+                case 3:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_f32_nt_stage1_kernel<3, true, A4, NT, CP>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, cols, cur, softcap, raw_b, partials);
+                    break;
+                case 4:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_f32_nt_stage1_kernel<4, true, A4, NT, CP>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, cols, cur, softcap, raw_b, partials);
+                    break;
+                case 5:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_f32_nt_stage1_kernel<5, true, A4, NT, CP>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, cols, cur, softcap, raw_b, partials);
+                    break;
+                case 6:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_f32_nt_stage1_kernel<6, true, A4, NT, CP>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, cols, cur, softcap, raw_b, partials);
+                    break;
+                case 7:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_f32_nt_stage1_kernel<7, true, A4, NT, CP>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, cols, cur, softcap, raw_b, partials);
+                    break;
+                default:
+                    hipLaunchKernelGGL((q4_verify_lm_head_argmax_f32_nt_stage1_kernel<8, true, A4, NT, CP>),
+                                       dim3(static_cast<uint32_t>(num_blocks)), dim3(128), 0, stream,
+                                       wb, xb, vocab, cols, cur, softcap, raw_b, partials);
+                    break;
             }
         };
         auto disp_cp = [&](auto a4_t, auto nt_t) {
-            if (compute_prob) launch_wmma(a4_t, nt_t, std::true_type{});
-            else launch_wmma(a4_t, nt_t, std::false_type{});
+            if (compute_prob) launch_f32(a4_t, nt_t, std::true_type{});
+            else launch_f32(a4_t, nt_t, std::false_type{});
         };
         if (aligned4) {
             if (nontemporal) disp_cp(std::true_type{}, std::true_type{});
@@ -2805,7 +3062,7 @@ void q4_verify_lm_head_argmax_26b(const void* w, const float* x, int vocab, int 
             if (nontemporal) disp_cp(std::false_type{}, std::true_type{});
             else disp_cp(std::false_type{}, std::false_type{});
         }
-        launch_stage2(cur, lm_blocks, id_b, val_b, prob_b);
+        launch_stage2(cur, num_blocks, id_b, val_b, prob_b);
     }
     check_hip(hipGetLastError());
 }

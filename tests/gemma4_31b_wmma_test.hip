@@ -959,6 +959,212 @@ void run_accuracy_suite() {
         }
     }
 
+    // ========================================================================
+    // Audit Regression Suite (31B):
+    //   1. [P2] two_pass LM Head 1-ULP near-tie (1.000360012 vs 1.000360131 -> ID 1)
+    //   2. [P2] Fused GeGLU out_fp16 overflow (FP32=262144 -> +inf -> status != 0)
+    //   3. [P3] Verify GEMM / QKV / GateUpGeGLU B=1,2,3 honors explicit x_fp16
+    // ========================================================================
+    {
+        // Regression 1: two_pass LM Head near-tie ordering reversal (1.000360012 vs 1.000360131)
+        // Both values round identically in 2-pass hi/lo FP16 (~22-bit mantissa), but differ by
+        // 1 FP32 ULP (0x3f800bcc vs 0x3f800bcd). ID 1 MUST win identically to B=1 across B=1,4,5,8,16!
+        const int V = 128, K = 512;
+        const size_t rb = size_t(K / 32) * 18;
+        std::vector<uint8_t> hw(size_t(V) * rb, 0);
+        const uint16_t sc1 = float_to_f16_bits(1.0f);
+        auto set_row_unit = [&](int row, int blk) {
+            uint8_t* p = hw.data() + size_t(row) * rb + size_t(blk) * 18;
+            std::memcpy(p, &sc1, 2);
+            for (int j = 0; j < 16; ++j) p[2 + j] = 0x88u; // 0 everywhere
+            p[2] = 0x89u; // elem 0 = +1 (lo=9 -> 9-8=+1, hi=8 -> 0)
+        };
+        set_row_unit(0, 0); // row 0 dot = x[0]  = 1.000360012f
+        set_row_unit(1, 1); // row 1 dot = x[32] = 1.000360131f
+        DevBuf dw(hw.size());
+        dw.upload(hw.data(), hw.size());
+
+        for (float cap : {0.0f, 30.0f}) {
+            for (int B : {1, 4, 5, 8, 16}) {
+                std::vector<float> hx(size_t(B) * K, 0.0f);
+                for (int b = 0; b < B; ++b) {
+                    hx[size_t(b) * K + 0] = 1.000360012f;
+                    hx[size_t(b) * K + 32] = 1.000360131f;
+                }
+                const size_t wsb = q4_verify_lm_head_ws_bytes_31b(V, B);
+                DevBuf dx(hx.size() * 4), dids(size_t(B) * 4), dws(wsb);
+                dx.upload(hx.data(), hx.size() * 4);
+                q4_verify_lm_head_argmax_31b(dw.ptr, static_cast<float*>(dx.ptr), V, K, B,
+                                             static_cast<int32_t*>(dids.ptr), dws.ptr, wsb,
+                                             cap, true, nullptr, WmmaPrecision31B::two_pass, nullptr);
+                HIP_CHECK(hipDeviceSynchronize());
+                std::vector<int32_t> got(B, -1);
+                dids.download(got.data(), size_t(B) * 4);
+                bool ok = true;
+                for (int b = 0; b < B; ++b) ok &= (got[b] == 1);
+                if (!ok) {
+                    std::fprintf(stderr, "  FAIL [AUDIT-1] 31B LM head near-tie B=%d cap=%.0f got[0]=%d (expected 1)\n",
+                                 B, cap, got[0]);
+                    std::exit(1);
+                }
+            }
+        }
+        std::printf("  [ACC] %-44s PASS\n", "AUDIT-1: 31B LM head 1-ULP near-tie B=1..16");
+    }
+
+    {
+        // Regression 2: Fused GeGLU out_fp16 overflow (FP32 = 262144.0f -> out_fp16 = +inf -> status != 0)
+        const int M = 32, K = 512;
+        const size_t rb = size_t(K / 32) * 18;
+        std::vector<uint8_t> hwg(size_t(M) * rb, 0), hwu(size_t(M) * rb, 0);
+        const uint16_t sc1 = float_to_f16_bits(1.0f);
+        auto fill_unit_8 = [&](std::vector<uint8_t>& buf, int row) {
+            uint8_t* p = buf.data() + size_t(row) * rb;
+            std::memcpy(p, &sc1, 2);
+            for (int j = 0; j < 16; ++j) p[2 + j] = 0x88u;
+            // elements 0..7 = +1 (lo nibbles of bytes 0..7)
+            for (int j = 0; j < 8; ++j) p[2 + j] = 0x89u;
+        };
+        fill_unit_8(hwg, 0);
+        fill_unit_8(hwu, 0);
+        DevBuf dwg(hwg.size()), dwu(hwu.size());
+        dwg.upload(hwg.data(), hwg.size());
+        dwu.upload(hwu.data(), hwu.size());
+
+        for (WmmaPrecision31B prec : {WmmaPrecision31B::two_pass, WmmaPrecision31B::fast_fp16}) {
+            for (int B : {1, 4, 5, 8}) {
+                std::vector<float> hx(size_t(B) * K, 0.0f);
+                std::vector<_Float16> hxh(size_t(B) * K, _Float16(0.0f));
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < 8; ++j) {
+                        hx[size_t(b) * K + j] = 64.0f; // dot = 8 * 64 = 512 -> GeGLU = 512 * 512 = 262144
+                        hxh[size_t(b) * K + j] = _Float16(64.0f);
+                    }
+                }
+                DevBuf dx(hx.size() * 4), dxh(hxh.size() * 2);
+                DevBuf dy(size_t(B) * M * 4), dyh(size_t(B) * M * 2), dstat(4);
+                dx.upload(hx.data(), hx.size() * 4);
+                dxh.upload(hxh.data(), hxh.size() * 2);
+                uint32_t zero = 0u;
+                dstat.upload(&zero, 4);
+
+                Verify31BOptions opts{prec, static_cast<uint32_t*>(dstat.ptr)};
+                const _Float16* xh_ptr = (prec == WmmaPrecision31B::fast_fp16)
+                                             ? static_cast<const _Float16*>(dxh.ptr)
+                                             : nullptr;
+                q4_verify_gate_up_gelu_31b(dwg.ptr, dwu.ptr,
+                                           static_cast<const float*>(dx.ptr),
+                                           static_cast<float*>(dy.ptr),
+                                           M, K, B, opts, nullptr,
+                                           xh_ptr, static_cast<_Float16*>(dyh.ptr));
+                HIP_CHECK(hipDeviceSynchronize());
+
+                std::vector<float> gy(size_t(B) * M);
+                std::vector<_Float16> gyh(size_t(B) * M);
+                uint32_t st = 0u;
+                dy.download(gy.data(), gy.size() * 4);
+                dyh.download(gyh.data(), gyh.size() * 2);
+                dstat.download(&st, 4);
+
+                bool ok = (st != 0u) && ((st & kStatusHalfOverflow) != 0u);
+                for (int b = 0; b < B; ++b) {
+                    const float vf = gy[size_t(b) * M];
+                    const float vh = float(gyh[size_t(b) * M]);
+                    ok &= (std::fabs(vf - 262144.0f) < 1.0f);
+                    ok &= (std::isinf(vh) && vh > 0.0f);
+                }
+                if (!ok) {
+                    std::fprintf(stderr, "  FAIL [AUDIT-2] 31B GeGLU out_fp16 overflow prec=%d B=%d st=0x%x y0=%.1f yh0=%.1f\n",
+                                 int(prec), B, st, gy[0], float(gyh[0]));
+                    std::exit(1);
+                }
+            }
+        }
+        std::printf("  [ACC] %-44s PASS\n", "AUDIT-2: 31B GeGLU out_fp16 overflow status");
+    }
+
+    {
+        // Regression 3: Verify GEMM / QKV / GateUpGeGLU at B=1,2,3 honors explicit x_fp16 (distinct from FP32 x)
+        const int M = 64, K = 128;
+        auto hw = make_random_q4(M, K, 9101);
+        auto hwk = make_random_q4(M, K, 9102);
+        auto hwv = make_random_q4(M, K, 9103);
+        auto hwu = make_random_q4(M, K, 9104);
+        DevBuf dw(hw.size()), dwk(hwk.size()), dwv(hwv.size()), dwu(hwu.size());
+        dw.upload(hw.data(), hw.size());
+        dwk.upload(hwk.data(), hwk.size());
+        dwv.upload(hwv.data(), hwv.size());
+        dwu.upload(hwu.data(), hwu.size());
+
+        for (int B : {1, 2, 3}) {
+            // Distinct FP32 x (+1.25f) vs explicit x_fp16 (-1.5f)
+            std::vector<float> hx_f32(size_t(B) * K, 1.25f);
+            std::vector<float> hx_ref_from_h16(size_t(B) * K, -1.5f);
+            std::vector<_Float16> hx_fp16(size_t(B) * K, _Float16(-1.5f));
+
+            std::vector<double> ref_gemm, ref_k, ref_v, ref_u, ref_gu(size_t(B) * M);
+            cpu_q4_gemm_f64(hw.data(), hx_ref_from_h16.data(), ref_gemm, M, B, K);
+            cpu_q4_gemm_f64(hwk.data(), hx_ref_from_h16.data(), ref_k, M, B, K);
+            cpu_q4_gemm_f64(hwv.data(), hx_ref_from_h16.data(), ref_v, M, B, K);
+            cpu_q4_gemm_f64(hwu.data(), hx_ref_from_h16.data(), ref_u, M, B, K);
+            for (size_t i = 0; i < ref_gu.size(); ++i) {
+                ref_gu[i] = gelu_tanh_f64(ref_gemm[i]) * ref_u[i];
+            }
+
+            DevBuf dx(hx_f32.size() * 4), dxh(hx_fp16.size() * 2);
+            DevBuf dy(size_t(B) * M * 4), dyk(size_t(B) * M * 4), dyv(size_t(B) * M * 4);
+            dx.upload(hx_f32.data(), hx_f32.size() * 4);
+            dxh.upload(hx_fp16.data(), hx_fp16.size() * 2);
+
+            Verify31BOptions vo{WmmaPrecision31B::fast_fp16, nullptr};
+
+            // verify_gemm
+            q4_verify_gemm_31b(dw.ptr, static_cast<const float*>(dx.ptr), static_cast<float*>(dy.ptr),
+                               M, K, B, vo, nullptr, static_cast<const _Float16*>(dxh.ptr));
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<float> got(size_t(B) * M);
+            dy.download(got.data(), got.size() * 4);
+            const auto st_g = compare_f64(got, ref_gemm);
+            if (!st_g.all_finite || st_g.max_abs > 2e-3) {
+                std::fprintf(stderr, "  FAIL [AUDIT-3] 31B verify_gemm B=%d ignored x_fp16 (err=%.3e)\n",
+                             B, st_g.max_abs);
+                std::exit(1);
+            }
+
+            // verify_qkv
+            QkvProj31B qkv{dw.ptr, dwk.ptr, dwv.ptr,
+                           static_cast<float*>(dy.ptr), static_cast<float*>(dyk.ptr), static_cast<float*>(dyv.ptr),
+                           M, M, M};
+            q4_verify_qkv_31b(qkv, static_cast<const float*>(dx.ptr), K, B, vo, nullptr,
+                              static_cast<const _Float16*>(dxh.ptr));
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<float> gq(size_t(B) * M), gk(size_t(B) * M), gv(size_t(B) * M);
+            dy.download(gq.data(), gq.size() * 4);
+            dyk.download(gk.data(), gk.size() * 4);
+            dyv.download(gv.data(), gv.size() * 4);
+            const auto sq = compare_f64(gq, ref_gemm);
+            const auto sk = compare_f64(gk, ref_k);
+            const auto sv = compare_f64(gv, ref_v);
+            if (!sq.all_finite || sq.max_abs > 2e-3 || !sk.all_finite || sk.max_abs > 2e-3 || !sv.all_finite || sv.max_abs > 2e-3) {
+                std::fprintf(stderr, "  FAIL [AUDIT-3] 31B verify_qkv B=%d ignored x_fp16\n", B);
+                std::exit(1);
+            }
+
+            // verify_gate_up_gelu
+            q4_verify_gate_up_gelu_31b(dw.ptr, dwu.ptr, static_cast<const float*>(dx.ptr), static_cast<float*>(dy.ptr),
+                                       M, K, B, vo, nullptr, static_cast<const _Float16*>(dxh.ptr), nullptr);
+            HIP_CHECK(hipDeviceSynchronize());
+            dy.download(got.data(), got.size() * 4);
+            const auto sgu = compare_f64(got, ref_gu);
+            if (!sgu.all_finite || sgu.max_abs > 5e-3) {
+                std::fprintf(stderr, "  FAIL [AUDIT-3] 31B verify_gate_up_gelu B=%d ignored x_fp16 (err=%.3e)\n",
+                             B, sgu.max_abs);
+                std::exit(1);
+            }
+        }
+        std::printf("  [ACC] %-44s PASS\n", "AUDIT-3: 31B B=1,2,3 honors explicit x_fp16");
+    }
+
     std::printf("ALL FP64-ORACLE ACCURACY TESTS PASSED!\n\n");
 }
 
