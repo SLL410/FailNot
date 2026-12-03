@@ -1,11 +1,12 @@
 #include "g4/model.hpp"
 #include "g4/model_engine.hpp"
 #include "g4/models/gemma4_31b.hpp"
-#ifndef G4_HAS_GEMMA4_31B
 #include "g4/models/gemma4_31b_mtp.hpp"
-#endif
+#include "g4/models/gemma4_26b_mtp.hpp"
 #include "g4/kernels.hpp"
 #ifdef G4_HAS_GEMMA4_26B
+#include "g4/models/gemma4_26b_verify_attn.hpp"
+#include "g4/models/gemma4_26b_verify_linear.hpp"
 #include "reference_fp16.hpp"
 #include "g4/batch_kernels.hpp"
 #include "g4/blas.hpp"
@@ -598,6 +599,62 @@ bool supports_gemma4_31b() noexcept {
     return false;
 #endif
 }
+bool is_mtp_model(const GgufReader& r) {
+    if(r.get_string("general.architecture")!="gemma4-assistant") return false;
+    const auto h_out=r.get_uint("gemma4-assistant.embedding_length_out");
+    if(!h_out) return false;
+#ifdef G4_HAS_GEMMA4_26B
+    if(*h_out==2816u) return is_gemma4_26b_mtp(r);
+#endif
+#ifdef G4_HAS_GEMMA4_31B
+    if(*h_out==5376u) return is_gemma4_31b_mtp(r);
+#endif
+    return *h_out==2816u || *h_out==5376u;
+}
+MtpInspection inspect_mtp(const GgufReader& r) {
+    const auto arch=r.get_string("general.architecture");
+    if(!arch || *arch!="gemma4-assistant")
+        throw std::invalid_argument("MTP GGUF general.architecture must be \"gemma4-assistant\"");
+    const auto h_out=r.get_uint("gemma4-assistant.embedding_length_out");
+    if(!h_out)
+        throw std::invalid_argument("MTP GGUF missing gemma4-assistant.embedding_length_out");
+    MtpInspection out{};
+    if(*h_out==2816u) {
+#ifdef G4_HAS_GEMMA4_26B
+        const auto p=inspect_gemma4_26b_mtp(r);
+        out.block_count=p.block_count;
+        out.hidden_dim=p.hidden_dim;
+        out.backbone_hidden_dim=p.backbone_hidden_dim;
+        out.ffn_dim=p.ffn_dim;
+        out.query_heads=p.query_heads;
+        out.vocab_size=p.vocab_size;
+        out.tensor_count=p.tensor_count;
+        out.weight_bytes=p.weight_bytes;
+        out.kv_bytes=p.kv_bytes;
+        return out;
+#else
+        throw std::logic_error("Gemma 4 26B-A4B + MTP support is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_26B=ON)");
+#endif
+    }
+    if(*h_out==5376u) {
+#ifdef G4_HAS_GEMMA4_31B
+        const auto p=inspect_gemma4_31b_mtp(r);
+        out.block_count=p.block_count;
+        out.hidden_dim=p.hidden_dim;
+        out.backbone_hidden_dim=p.backbone_hidden_dim;
+        out.ffn_dim=p.ffn_dim;
+        out.query_heads=p.query_heads;
+        out.vocab_size=p.vocab_size;
+        out.tensor_count=p.tensor_count;
+        out.weight_bytes=p.weight_bytes;
+        out.kv_bytes=p.kv_bytes;
+        return out;
+#else
+        throw std::logic_error("Gemma 4 31B + MTP support is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_31B=ON)");
+#endif
+    }
+    throw std::invalid_argument("unsupported MTP gemma4-assistant.embedding_length_out: "+std::to_string(*h_out));
+}
 uint64_t ModelInspection::total_bytes() const {
     return plus(plus(weight_bytes,kv_bytes),plus(workspace_bytes,reserve_bytes));
 }
@@ -841,6 +898,50 @@ struct Gemma4_26B_Impl {
     float *dense_pf_gate=nullptr,*dense_pf_up=nullptr;
     std::unique_ptr<gpu::Q4Blas> dense_blas;
     std::map<uint64_t,hipGraphExec_t> decode_graphs;
+
+    // Lazy 26B-A4B MTP speculative verify workspace (0 B VRAM when MTP is detached!).
+    struct VerifyGraphKey {
+        uint32_t session=0;
+        uint32_t batch=0;
+        uint32_t bucket=0;
+        bool fast_fp16=false;
+        bool paged_kv=false;
+        bool offload_ptr=false;
+        bool is_tree=false;
+        bool fused_argmax=false;
+        uintptr_t tok_ptr=0;
+        uintptr_t pos_ptr=0;
+        uintptr_t mask_ptr=0;
+        uintptr_t kv_base_ptr=0;
+        auto operator<=>(const VerifyGraphKey&) const = default;
+    };
+    struct VerifyWorkspace {
+        Buffer slab;
+        Buffer logit_buf;       // Lazy [8, V] FP32 (0 B in greedy mode!).
+        Buffer swa_backup_buf;  // Lazy 25L SWA ring rollback backup when local_cap < min(ctx, 1031).
+        PinnedHostBuf h_stage;
+        float *x=nullptr,*norm=nullptr,*q=nullptr,*k=nullptr,*v=nullptr,*att=nullptr;
+        float *tmp=nullptr,*dense=nullptr,*gate=nullptr,*router=nullptr,*route_weights=nullptr;
+        float *exact=nullptr,*exdown=nullptr,*pending_h=nullptr;
+        _Float16 *norm_fp16=nullptr,*gate_fp16=nullptr;
+        int32_t *ids=nullptr,*next=nullptr;
+        uint32_t *tokens=nullptr,*positions=nullptr,*tree_kv_base=nullptr,*router_sync=nullptr;
+        uint16_t *tree_mask=nullptr;
+        void *route_ws=nullptr,*attn_ws=nullptr,*lm_ws=nullptr;
+        size_t route_ws_bytes=0,attn_ws_bytes=0,lm_ws_bytes=0,total_slab_bytes=0;
+        size_t swa_backup_bytes=0,logit_buf_bytes=0;
+        uint32_t *h_tokens=nullptr,*h_positions=nullptr,*h_tree_kv_base=nullptr;
+        uint16_t *h_tree_mask=nullptr;
+    } vw{};
+    struct SwaBackupState {
+        bool active=false;
+        uint32_t pos0=0;
+        uint32_t count=0;
+        uint32_t prev_valid_from=0;
+    };
+    std::vector<SwaBackupState> swa_backup;
+    std::vector<bool> pending_h_valid;
+    std::map<VerifyGraphKey,hipGraphExec_t> verify_graphs;
 
     // Hybrid CPU-GPU MoE offload state (allocated ONLY when offload_experts_per_layer > 0; 0 B when 100% GPU).
     struct OffloadState {
@@ -1161,6 +1262,8 @@ struct Gemma4_26B_Impl {
         if(dense_stream)(void)hipStreamSynchronize(dense_stream);
         offload.teardown();
         for(auto [key,graph]:decode_graphs){(void)key;(void)hipGraphExecDestroy(graph);}
+        for(auto& [key,graph]:verify_graphs){(void)key;(void)hipGraphExecDestroy(graph);}
+        verify_graphs.clear();
         elastic.teardown();
 #ifdef G4_HAS_GGML_PREFILL
         // The adapter borrows execution_stream and must release it before destruction.
@@ -1344,6 +1447,8 @@ struct Gemma4_26B_Impl {
         session_recent_tokens.resize(options.sessions);
         local_ring_valid_from.assign(options.sessions,0);
         session_image_spans.resize(options.sessions);
+        pending_h_valid.assign(options.sessions,false);
+        swa_backup.resize(options.sessions);
         integer(r,"tokenizer.ggml.eos_token_id",1);
         stop_ids.push_back(1);
         auto tok=r.metadata().find("tokenizer.ggml.tokens");
@@ -3867,6 +3972,12 @@ struct Gemma4_26B_Impl {
             check(hipMemcpyAsync(batch_tokens,tokens.data(),inputs.size()*4,hipMemcpyHostToDevice,execution_stream));
             check(hipMemcpyAsync(batch_positions,starts.data(),inputs.size()*4,hipMemcpyHostToDevice,execution_stream));
             run_model_batch(inputs);
+            if(vw.pending_h){
+                for(size_t row=0;row<inputs.size();++row){
+                    check(hipMemcpyAsync(vw.pending_h+size_t(inputs[row].session)*H,
+                                         this->norm+row*H,H*sizeof(float),hipMemcpyDeviceToDevice,execution_stream));
+                }
+            }
             // The only completion/readback in the production batch path.
             check(hipMemcpyAsync(chosen.data(),next,inputs.size()*4,hipMemcpyDeviceToHost,execution_stream));check(hipStreamSynchronize(execution_stream));
             check_offload_mailbox_timeout();
@@ -3878,6 +3989,8 @@ struct Gemma4_26B_Impl {
                 const uint32_t np=starts[row]+1;
                 positions[inputs[row].session]=np;
                 advance_local_ring_watermark(inputs[row].session,np);
+                if(vw.pending_h)pending_h_valid[inputs[row].session]=true;
+                swa_backup[inputs[row].session].active=false;
             }
             batch_rows=uint32_t(inputs.size());valid_logits=batch_rows==1;
             return result;
@@ -3970,6 +4083,10 @@ struct Gemma4_26B_Impl {
                 }
             }else for(size_t i=0;i<tokens.size();++i)
                 run_model(session,tokens[i],start+uint32_t(i),i+1==tokens.size(),raw_logits);
+            if(vw.pending_h){
+                check(hipMemcpyAsync(vw.pending_h+size_t(session)*H,
+                                     this->norm,H*sizeof(float),hipMemcpyDeviceToDevice,execution_stream));
+            }
             // This single synchronous readback completes all tokens in the chunk.
             int32_t chosen=-1;check(hipMemcpyAsync(&chosen,next,sizeof(chosen),hipMemcpyDeviceToHost,execution_stream));check(hipStreamSynchronize(execution_stream));
             check_offload_mailbox_timeout();
@@ -3981,6 +4098,8 @@ struct Gemma4_26B_Impl {
             const uint32_t np=start+uint32_t(tokens.size());
             positions[session]=np;
             advance_local_ring_watermark(session,np);
+            if(vw.pending_h)pending_h_valid[session]=true;
+            swa_backup[session].active=false;
             valid_logits=true;
             return uint32_t(chosen);
         } catch(...) {
@@ -5061,6 +5180,10 @@ struct Gemma4_26B_Impl {
                 }
             }
 
+            if(vw.pending_h){
+                check(hipMemcpyAsync(vw.pending_h+size_t(session)*H,
+                                     this->norm,H*sizeof(float),hipMemcpyDeviceToDevice,execution_stream));
+            }
             int32_t chosen=-1;
             check(hipMemcpyAsync(&chosen,next,sizeof(chosen),hipMemcpyDeviceToHost,execution_stream));
             check(hipStreamSynchronize(execution_stream));
@@ -5073,6 +5196,8 @@ struct Gemma4_26B_Impl {
             const uint32_t np=start+uint32_t(tokens.size());
             positions[session]=np;
             advance_local_ring_watermark(session,np);
+            if(vw.pending_h)pending_h_valid[session]=true;
+            swa_backup[session].active=false;
             auto& rec_spans=session_image_spans[session];
             for(const auto& sp:image_spans)
                 rec_spans.emplace_back(start+sp.token_offset,start+sp.token_offset+sp.token_count);
@@ -5092,6 +5217,8 @@ struct Gemma4_26B_Impl {
         if(!position || failed_sessions[session])throw std::logic_error("no committed prompt for sampling");
         if(raw_logits.size()!=V)throw std::invalid_argument("prefill logits must match vocabulary size");
         valid_logits=false;batch_rows=0;
+        pending_h_valid[session]=false;
+        swa_backup[session].active=false;
         try{
             (void)prepare_sampling_rows(std::span(&session,1));
             check(hipMemcpyAsync(logit,raw_logits.data(),raw_logits.size_bytes(),hipMemcpyHostToDevice,execution_stream));
@@ -5121,6 +5248,8 @@ struct Gemma4_26B_Impl {
         check(hipMemcpyAsync(batch_tokens,&token,4,hipMemcpyHostToDevice,execution_stream));
         check(hipMemcpyAsync(batch_positions,&start,4,hipMemcpyHostToDevice,execution_stream));
         valid_logits=false;batch_rows=0;
+        pending_h_valid[session]=false;
+        swa_backup[session].active=false;
         try{
             OffloadState::WakeGuard mb_guard(offload);
             for(uint32_t i=0;i<steps;++i){
@@ -5156,6 +5285,8 @@ struct Gemma4_26B_Impl {
         session_recent_tokens[session].clear();
         session_image_spans[session].clear();
         local_ring_valid_from[session]=0;
+        pending_h_valid[session]=false;
+        swa_backup[session].active=false;
         positions[session]=0;failed_sessions[session]=false;valid_logits=false;batch_rows=0;
     }
     bool can_truncate(uint32_t session,uint32_t new_position) const{
@@ -5195,13 +5326,514 @@ struct Gemma4_26B_Impl {
             else rec.resize(rec.size()-delta);
         }
         positions[session]=new_position;valid_logits=false;batch_rows=0;
+        pending_h_valid[session]=false;
+        swa_backup[session].active=false;
+    }
+
+    // ========================================================================
+    // Dedicated Gemma 4 26B-A4B MTP Verify Workspace & Execution (Lazy: 0 B when detached)
+    // ========================================================================
+    static bool verify_fast_fp16_enabled() noexcept {
+        if(const char* v=std::getenv("G4_26B_VERIFY_FAST"); v && *v)
+            return std::strcmp(v,"0")!=0 && std::strcmp(v,"false")!=0 && std::strcmp(v,"off")!=0;
+        if(const char* v=std::getenv("G4_VERIFY_FAST"); v && *v)
+            return std::strcmp(v,"0")!=0 && std::strcmp(v,"false")!=0 && std::strcmp(v,"off")!=0;
+        return false;
+    }
+    bool swa_needs_backup() const noexcept {
+        const uint32_t lcap=local_capacity(options);
+        const uint32_t need=std::min<uint32_t>(options.context,kLocalAttentionWindow+kMtp26B_MaxVerifyBatch-1u);
+        return lcap<need;
+    }
+    uint32_t max_safe_verify_batch(uint32_t pos0) const noexcept {
+        const uint32_t lcap=local_capacity(options);
+        if(lcap>=options.context)return kMtp26B_MaxVerifyBatch;
+        const uint32_t slack=(lcap>=kLocalAttentionWindow)?(lcap-kLocalAttentionWindow+1u):1u;
+        const uint32_t pre_wrap=(pos0<lcap)?(lcap-pos0):1u;
+        return std::min<uint32_t>(kMtp26B_MaxVerifyBatch,std::max<uint32_t>(slack,pre_wrap));
+    }
+    bool would_trigger_elastic_eviction(uint32_t session,uint32_t needed_tokens) const noexcept {
+        if(!use_paged_kv || !elastic.active || session>=session_global_pages.size())return false;
+        const uint32_t cur_pages=uint32_t(session_global_pages[session].size());
+        const uint32_t need_pages=kv_pages_for_tokens(std::min<uint32_t>(options.context,needed_tokens));
+        const uint32_t extra=(need_pages>cur_pages)?(need_pages-cur_pages):0u;
+        return extra>uint32_t(free_global_pages.size());
+    }
+    uint64_t ensure_verify_workspace(){
+        if(vw.slab.p)return vw.total_slab_bytes+vw.swa_backup_bytes;
+        constexpr uint32_t kMaxB=kMtp26B_MaxVerifyBatch; // 8
+        const size_t route_b=gpu::m26b::moe_verify_route_ws_bytes_26b(int(kMaxB));
+        const size_t lm_b=gpu::m26b::q4_verify_lm_head_ws_bytes_26b(int(V),int(kMaxB));
+        size_t attn_b=0;
+        uint32_t max_bucket=256u;
+        while(max_bucket<options.context && max_bucket<(1u<<30))max_bucket*=2u;
+        for(int b=1;b<=int(kMaxB);++b){
+            for(uint32_t ub=256u;;ub*=2u){
+                gpu::m26b::Attn26BParams pl{};
+                pl.batch=b;pl.query_heads=16;pl.kv_heads=8;pl.head_dim=256;
+                pl.capacity=local_capacity(options);
+                pl.position_upper_bound=std::min<uint32_t>(ub,kLocalAttentionWindow);
+                pl.window=kLocalAttentionWindow;pl.ring=true;
+                attn_b=std::max(attn_b,gpu::m26b::verify_attn_26b_ws_bytes(pl));
+
+                gpu::m26b::Attn26BParams pg{};
+                pg.batch=b;pg.query_heads=16;pg.kv_heads=2;pg.head_dim=512;
+                pg.capacity=use_paged_kv?global_pool_tokens:options.context;
+                pg.position_upper_bound=ub;pg.window=0;pg.ring=false;
+                attn_b=std::max(attn_b,gpu::m26b::verify_attn_26b_ws_bytes(pg));
+                if(ub>=max_bucket)break;
+            }
+        }
+        size_t total=0;
+        auto plan_off=[&](size_t bytes){const size_t off=total;total+=aligned(bytes);return off;};
+        const size_t off_x=plan_off(size_t(kMaxB)*H*sizeof(float));
+        const size_t off_norm=plan_off(size_t(kMaxB)*H*sizeof(float));
+        const size_t off_norm_fp16=plan_off(size_t(kMaxB)*H*sizeof(_Float16));
+        const size_t off_q=plan_off(size_t(kMaxB)*8192u*sizeof(float));
+        const size_t off_k=plan_off(size_t(kMaxB)*2048u*sizeof(float));
+        const size_t off_v=plan_off(size_t(kMaxB)*2048u*sizeof(float));
+        const size_t off_att=plan_off(size_t(kMaxB)*8192u*sizeof(float));
+        const size_t off_tmp=plan_off(size_t(kMaxB)*H*sizeof(float));
+        const size_t off_dense=plan_off(size_t(kMaxB)*H*sizeof(float));
+        const size_t off_gate=plan_off(size_t(kMaxB)*2112u*sizeof(float));
+        const size_t off_gate_fp16=plan_off(size_t(kMaxB)*2112u*sizeof(_Float16));
+        const size_t off_router=plan_off(size_t(kMaxB)*128u*sizeof(float));
+        const size_t off_rw=plan_off(size_t(kMaxB)*8u*sizeof(float));
+        const size_t off_ids=plan_off(size_t(kMaxB)*8u*sizeof(int32_t));
+        const size_t off_exact=plan_off(size_t(kMaxB)*8u*704u*sizeof(float));
+        const size_t off_exdown=plan_off(size_t(kMaxB)*8u*H*sizeof(float));
+        const size_t off_next=plan_off(size_t(kMaxB)*sizeof(int32_t));
+        const size_t off_tok=plan_off(size_t(kMaxB)*sizeof(uint32_t));
+        const size_t off_pos=plan_off(size_t(kMaxB)*sizeof(uint32_t));
+        const size_t off_tmask=plan_off(size_t(kMaxB)*sizeof(uint16_t));
+        const size_t off_tbase=plan_off(sizeof(uint32_t));
+        const size_t off_rsync=plan_off(2u*sizeof(uint32_t));
+        const size_t off_ph=plan_off(size_t(options.sessions)*H*sizeof(float));
+        const size_t off_rws=plan_off(route_b);
+        const size_t off_aws=plan_off(attn_b);
+        const size_t off_lws=plan_off(lm_b);
+
+        vw.slab=Buffer(total);
+        auto* base=static_cast<std::byte*>(vw.slab.p);
+        vw.x=reinterpret_cast<float*>(base+off_x);
+        vw.norm=reinterpret_cast<float*>(base+off_norm);
+        vw.norm_fp16=reinterpret_cast<_Float16*>(base+off_norm_fp16);
+        vw.q=reinterpret_cast<float*>(base+off_q);
+        vw.k=reinterpret_cast<float*>(base+off_k);
+        vw.v=reinterpret_cast<float*>(base+off_v);
+        vw.att=reinterpret_cast<float*>(base+off_att);
+        vw.tmp=reinterpret_cast<float*>(base+off_tmp);
+        vw.dense=reinterpret_cast<float*>(base+off_dense);
+        vw.gate=reinterpret_cast<float*>(base+off_gate);
+        vw.gate_fp16=reinterpret_cast<_Float16*>(base+off_gate_fp16);
+        vw.router=reinterpret_cast<float*>(base+off_router);
+        vw.route_weights=reinterpret_cast<float*>(base+off_rw);
+        vw.ids=reinterpret_cast<int32_t*>(base+off_ids);
+        vw.exact=reinterpret_cast<float*>(base+off_exact);
+        vw.exdown=reinterpret_cast<float*>(base+off_exdown);
+        vw.next=reinterpret_cast<int32_t*>(base+off_next);
+        vw.tokens=reinterpret_cast<uint32_t*>(base+off_tok);
+        vw.positions=reinterpret_cast<uint32_t*>(base+off_pos);
+        vw.tree_mask=reinterpret_cast<uint16_t*>(base+off_tmask);
+        vw.tree_kv_base=reinterpret_cast<uint32_t*>(base+off_tbase);
+        vw.router_sync=reinterpret_cast<uint32_t*>(base+off_rsync);
+        vw.pending_h=reinterpret_cast<float*>(base+off_ph);
+        vw.route_ws=base+off_rws;
+        vw.attn_ws=base+off_aws;
+        vw.lm_ws=base+off_lws;
+        vw.route_ws_bytes=route_b;
+        vw.attn_ws_bytes=attn_b;
+        vw.lm_ws_bytes=lm_b;
+        vw.total_slab_bytes=total;
+        check(hipMemset(vw.router_sync,0,2u*sizeof(uint32_t)));
+        if(!dense_stream){
+            check(hipStreamCreateWithFlags(&dense_stream,hipStreamNonBlocking));
+            check(hipEventCreateWithFlags(&dense_ready,hipEventDisableTiming));
+            check(hipEventCreateWithFlags(&dense_done,hipEventDisableTiming));
+        }
+
+        vw.h_stage=PinnedHostBuf(256u);
+        auto* hb=static_cast<std::byte*>(vw.h_stage.p);
+        vw.h_tokens=reinterpret_cast<uint32_t*>(hb+0u);
+        vw.h_positions=reinterpret_cast<uint32_t*>(hb+64u);
+        vw.h_tree_mask=reinterpret_cast<uint16_t*>(hb+128u);
+        vw.h_tree_kv_base=reinterpret_cast<uint32_t*>(hb+160u);
+
+        if(swa_needs_backup()){
+            const size_t k_tok=kv_token_bytes(options.effective_kv_k_format(),8u,256u);
+            const size_t v_tok=kv_token_bytes(options.effective_kv_v_format(),8u,256u);
+            const size_t bbytes=25ull*size_t(kMaxB)*(k_tok+v_tok);
+            vw.swa_backup_buf=Buffer(bbytes);
+            vw.swa_backup_bytes=bbytes;
+        }
+        return vw.total_slab_bytes+vw.swa_backup_bytes;
+    }
+    float* ensure_verify_logit_buf(){
+        if(!vw.logit_buf.p){
+            const size_t lbytes=size_t(kMtp26B_MaxVerifyBatch)*size_t(V)*sizeof(float);
+            vw.logit_buf=Buffer(lbytes);
+            vw.logit_buf_bytes=lbytes;
+        }
+        return vw.logit_buf.f();
+    }
+    void backup_swa_slots(uint32_t session,uint32_t pos0,uint32_t B){
+        swa_backup[session].active=false;
+        if(!vw.swa_backup_buf.p || B==0u)return;
+        const uint32_t lcap=local_capacity(options);
+        if(pos0+B<=lcap)return;
+        const size_t k_tok=kv_token_bytes(options.effective_kv_k_format(),8u,256u);
+        const size_t v_tok=kv_token_bytes(options.effective_kv_v_format(),8u,256u);
+        const size_t layer_stride=size_t(kMtp26B_MaxVerifyBatch)*(k_tok+v_tok);
+        auto* dst_base=static_cast<std::byte*>(vw.swa_backup_buf.p);
+        const uint32_t start_slot=pos0%lcap;
+        const uint32_t first_run=std::min<uint32_t>(B,lcap-start_slot);
+        const uint32_t second_run=B-first_run;
+        uint32_t li=0;
+        for(int l=0;l<30;++l){
+            if(l%6==5)continue;
+            auto* ck=static_cast<const std::byte*>(kv[session][l].first);
+            auto* cv=static_cast<const std::byte*>(kv[session][l].second);
+            auto* dk=dst_base+size_t(li)*layer_stride;
+            auto* dv=dk+size_t(kMtp26B_MaxVerifyBatch)*k_tok;
+            check(hipMemcpyAsync(dk,ck+size_t(start_slot)*k_tok,size_t(first_run)*k_tok,
+                                 hipMemcpyDeviceToDevice,execution_stream));
+            check(hipMemcpyAsync(dv,cv+size_t(start_slot)*v_tok,size_t(first_run)*v_tok,
+                                 hipMemcpyDeviceToDevice,execution_stream));
+            if(second_run>0u){
+                check(hipMemcpyAsync(dk+size_t(first_run)*k_tok,ck,size_t(second_run)*k_tok,
+                                     hipMemcpyDeviceToDevice,execution_stream));
+                check(hipMemcpyAsync(dv+size_t(first_run)*v_tok,cv,size_t(second_run)*v_tok,
+                                     hipMemcpyDeviceToDevice,execution_stream));
+            }
+            ++li;
+        }
+        swa_backup[session]={true,pos0,B,local_ring_valid_from[session]};
+    }
+    void restore_swa_slots(uint32_t session,uint32_t new_pos){
+        if(!swa_backup[session].active)return;
+        const auto sb=swa_backup[session];
+        swa_backup[session].active=false;
+        if(!vw.swa_backup_buf.p)return;
+        if(new_pos<sb.pos0 || new_pos>=sb.pos0+sb.count)return;
+        const uint32_t lcap=local_capacity(options);
+        const uint32_t off=new_pos-sb.pos0;
+        const uint32_t count=sb.count-off;
+        const size_t k_tok=kv_token_bytes(options.effective_kv_k_format(),8u,256u);
+        const size_t v_tok=kv_token_bytes(options.effective_kv_v_format(),8u,256u);
+        const size_t layer_stride=size_t(kMtp26B_MaxVerifyBatch)*(k_tok+v_tok);
+        auto* src_base=static_cast<const std::byte*>(vw.swa_backup_buf.p);
+        const uint32_t start_slot=new_pos%lcap;
+        const uint32_t first_run=std::min<uint32_t>(count,lcap-start_slot);
+        const uint32_t second_run=count-first_run;
+        uint32_t li=0;
+        for(int l=0;l<30;++l){
+            if(l%6==5)continue;
+            auto* ck=static_cast<std::byte*>(kv[session][l].first);
+            auto* cv=static_cast<std::byte*>(kv[session][l].second);
+            auto* sk=src_base+size_t(li)*layer_stride+size_t(off)*k_tok;
+            auto* sv=src_base+size_t(li)*layer_stride+size_t(kMtp26B_MaxVerifyBatch)*k_tok+size_t(off)*v_tok;
+            check(hipMemcpyAsync(ck+size_t(start_slot)*k_tok,sk,size_t(first_run)*k_tok,
+                                 hipMemcpyDeviceToDevice,execution_stream));
+            check(hipMemcpyAsync(cv+size_t(start_slot)*v_tok,sv,size_t(first_run)*v_tok,
+                                 hipMemcpyDeviceToDevice,execution_stream));
+            if(second_run>0u){
+                check(hipMemcpyAsync(ck,sk+size_t(first_run)*k_tok,size_t(second_run)*k_tok,
+                                     hipMemcpyDeviceToDevice,execution_stream));
+                check(hipMemcpyAsync(cv,sv+size_t(first_run)*v_tok,size_t(second_run)*v_tok,
+                                     hipMemcpyDeviceToDevice,execution_stream));
+            }
+            ++li;
+        }
+        const uint32_t new_wm=(new_pos>lcap)?(new_pos-lcap):0u;
+        local_ring_valid_from[session]=std::max(sb.prev_valid_from,new_wm);
+    }
+    void run_verify_layers_26b(uint32_t session,int B,uint32_t pos_upper_bound,
+                               bool fast_fp16,bool is_tree,bool fused_greedy_argmax,
+                               const uint32_t* tok_ptr,const uint32_t* pos_ptr,
+                               const uint16_t* mask_ptr,const uint32_t* kv_base_ptr){
+        const auto kv_k_fmt=options.effective_kv_k_format();
+        const auto kv_v_fmt=options.effective_kv_v_format();
+        const uint32_t lcap=local_capacity(options);
+        const uint32_t gcap=use_paged_kv?global_pool_tokens:options.context;
+        const auto vprec=fast_fp16?gpu::m26b::WmmaPrecision26B::fast_fp16
+                                  :gpu::m26b::WmmaPrecision26B::two_pass;
+        const bool parallel_dense=(dense_stream!=nullptr) && env_flag("G4_26B_VERIFY_PARALLEL_DENSE",true);
+
+        gpu::embedding_batch_q4(embedding,tok_ptr,vw.x,int(V),int(H),B,execution_stream);
+        gpu::scale(vw.x,std::sqrt(float(H)),vw.x,size_t(B)*H,execution_stream);
+        gpu::m26b::rms_norm_26b(vw.x,static_cast<const float*>(layers[0].attn_norm_weight),
+                                vw.norm,fast_fp16?vw.norm_fp16:nullptr,B,int(H),1e-6f,execution_stream);
+
+        for(int l=0;l<30;++l){
+            const auto& lw=layers[l];
+            const bool full=(l%6==5);
+            const int qh=16;
+            const int kvh=full?2:8;
+            const int dim=full?512:256;
+            const int M_q=qh*dim;
+            const int M_kv=kvh*dim;
+            void* ck=kv[session][l].first;
+            void* cv=kv[session][l].second;
+            const uint32_t cap=full?gcap:lcap;
+
+            gpu::m26b::Verify26BOptions vopts_norm{};
+            vopts_norm.precision=vprec;
+            vopts_norm.x_fp16=fast_fp16?vw.norm_fp16:nullptr;
+            gpu::m26b::q4_verify_qkv_26b(
+                lw.attn_q_weight,lw.attn_k_weight,full?nullptr:lw.attn_v_weight,
+                vw.norm,vw.q,vw.k,full?nullptr:vw.v,
+                M_q,M_kv,int(H),B,vopts_norm,execution_stream);
+
+            gpu::m26b::qkv_norm_rope_kvstore_verify_26b(
+                vw.q,vw.k,full?nullptr:vw.v,
+                static_cast<const float*>(lw.attn_q_norm_weight),
+                static_cast<const float*>(lw.attn_k_norm_weight),
+                full?rope_factors:nullptr,
+                ck,cv,kv_k_fmt,kv_v_fmt,
+                pos_ptr,is_tree?kv_base_ptr:nullptr,
+                B,qh,kvh,dim,cap,
+                /*ring=*/!full,/*copy_v_from_k=*/full,
+                1e-6f,full?1000000.0:10000.0,
+                (full && use_paged_kv)?d_page_table:nullptr,
+                (full && use_paged_kv)?max_logical_pages:0u,
+                session,execution_stream);
+
+            gpu::m26b::Attn26BParams ap{};
+            ap.batch=B;
+            ap.query_heads=qh;
+            ap.kv_heads=kvh;
+            ap.head_dim=dim;
+            ap.capacity=cap;
+            ap.position_upper_bound=full?pos_upper_bound:std::min<uint32_t>(pos_upper_bound,kLocalAttentionWindow);
+            ap.kv_begin=0u;
+            ap.window=full?0u:kLocalAttentionWindow;
+            ap.ring=!full;
+            ap.exclusive_kv_end=false;
+            ap.splits=0;
+            ap.page_table=(full && use_paged_kv)?d_page_table:nullptr;
+            ap.page_table_stride=(full && use_paged_kv)?max_logical_pages:0u;
+            ap.session=session;
+            ap.d_tree_mask=is_tree?mask_ptr:nullptr;
+            ap.d_tree_kv_base=is_tree?kv_base_ptr:nullptr;
+
+            if(full){
+                gpu::m26b::verify_attn_global_26b(vw.q,ck,cv,kv_k_fmt,kv_v_fmt,pos_ptr,
+                                                  vw.att,vw.attn_ws,vw.attn_ws_bytes,ap,execution_stream);
+            }else{
+                gpu::m26b::verify_attn_local_26b(vw.q,ck,cv,kv_k_fmt,kv_v_fmt,pos_ptr,
+                                                 vw.att,vw.attn_ws,vw.attn_ws_bytes,ap,execution_stream);
+            }
+
+            gpu::m26b::Verify26BOptions vopts_o{};
+            vopts_o.precision=vprec;
+            gpu::m26b::q4_verify_gemm_26b(lw.attn_output_weight,vw.att,vw.tmp,
+                                          int(H),M_q,B,vopts_o,execution_stream);
+
+            gpu::m26b::post_attn_norm_three_verify_26b(
+                vw.tmp,vw.x,
+                static_cast<const float*>(lw.post_attention_norm_weight),
+                static_cast<const float*>(lw.ffn_norm_weight),
+                static_cast<const float*>(lw.pre_ffw_norm_2_weight),
+                static_cast<const float*>(lw.ffn_gate_inp_scale),
+                vw.x,vw.norm,fast_fp16?vw.norm_fp16:nullptr,
+                vw.tmp,vw.att,
+                B,int(H),1e-6f,1.0f/std::sqrt(float(H)),execution_stream);
+
+            // Fork Dense FFN onto dense_stream immediately after post_attn_norm_three so it overlaps
+            // with Router + 1-CTA moe_compact_routes_26b + MoE inside the captured HIP Graph!
+            hipStream_t d_stream=parallel_dense?dense_stream:execution_stream;
+            if(parallel_dense){
+                check(hipEventRecord(dense_ready,execution_stream));
+                check(hipStreamWaitEvent(dense_stream,dense_ready,0));
+            }
+            gpu::m26b::Verify26BOptions vopts_gu{};
+            vopts_gu.precision=vprec;
+            vopts_gu.x_fp16=fast_fp16?vw.norm_fp16:nullptr;
+            vopts_gu.out_fp16=fast_fp16?vw.gate_fp16:nullptr;
+            gpu::m26b::q4_verify_gate_up_gelu_26b(
+                lw.ffn_gate_weight,lw.ffn_up_weight,
+                vw.norm,fast_fp16?nullptr:vw.gate,
+                2112,int(H),B,vopts_gu,d_stream);
+
+            gpu::m26b::Verify26BOptions vopts_dn{};
+            vopts_dn.precision=vprec;
+            vopts_dn.x_fp16=fast_fp16?vw.gate_fp16:nullptr;
+            gpu::m26b::q4_verify_gemm_26b(
+                lw.ffn_down_weight,fast_fp16?nullptr:vw.gate,vw.dense,
+                int(H),2112,B,vopts_dn,d_stream);
+            if(parallel_dense){
+                check(hipEventRecord(dense_done,dense_stream));
+            }
+
+            // Fused vec4 Router + Top-8 (split into <=4 chunks so B=5..8 avoids scalar mv fallback).
+            if(B<=4){
+                gpu::fast_f32_router_top8(
+                    static_cast<const float*>(lw.ffn_gate_inp_weight),vw.att,
+                    vw.router,vw.ids,vw.route_weights,vw.router_sync,
+                    128,int(H),B,int(H),execution_stream);
+            }else{
+                gpu::fast_f32_router_top8(
+                    static_cast<const float*>(lw.ffn_gate_inp_weight),vw.att,
+                    vw.router,vw.ids,vw.route_weights,vw.router_sync,
+                    128,int(H),4,int(H),execution_stream);
+                gpu::fast_f32_router_top8(
+                    static_cast<const float*>(lw.ffn_gate_inp_weight),vw.att+size_t(4)*H,
+                    vw.router+size_t(4)*128u,vw.ids+size_t(4)*8u,vw.route_weights+size_t(4)*8u,
+                    vw.router_sync+1,128,int(H),B-4,int(H),execution_stream);
+            }
+
+            const void* const* gu_ptrs=offload.active?(offload.d_gu_ptrs+size_t(l)*128u):nullptr;
+            const void* const* dn_ptrs=offload.active?(offload.d_dn_ptrs+size_t(l)*128u):nullptr;
+            const void* gu_contig=offload.active?nullptr:lw.ffn_gate_up_exps_weight;
+            const void* dn_contig=offload.active?nullptr:lw.ffn_down_exps_weight;
+
+            gpu::m26b::moe_compact_routes_26b(
+                vw.ids,vw.route_ws,vw.route_ws_bytes,B,128,8,gu_ptrs,execution_stream);
+            gpu::m26b::verify_moe_gate_up_gelu_26b(
+                gu_contig,gu_ptrs,vw.tmp,vw.route_ws,vw.exact,B,128,8,704,int(H),execution_stream);
+            gpu::m26b::verify_moe_down_26b(
+                dn_contig,dn_ptrs,vw.exact,
+                static_cast<const float*>(lw.ffn_down_exps_scale),
+                vw.route_ws,vw.exdown,B,128,8,int(H),704,execution_stream);
+
+            if(parallel_dense){
+                check(hipStreamWaitEvent(execution_stream,dense_done,0));
+            }
+            const float* next_norm_w=(l==29)?output_norm
+                                            :static_cast<const float*>(layers[l+1].attn_norm_weight);
+            gpu::m26b::moe_reduce_ffn_finish_verify_26b(
+                vw.exdown,vw.route_weights,vw.dense,vw.x,
+                static_cast<const float*>(lw.post_ffw_norm_1_weight),
+                static_cast<const float*>(lw.post_ffw_norm_2_weight),
+                static_cast<const float*>(lw.post_ffw_norm_weight),
+                static_cast<const float*>(lw.layer_output_scale_weight),
+                next_norm_w,vw.x,vw.norm,(fast_fp16 && l<29)?vw.norm_fp16:nullptr,
+                B,8,int(H),1e-6f,execution_stream);
+        }
+
+        float* raw_logits_out=fused_greedy_argmax?nullptr:ensure_verify_logit_buf();
+        gpu::m26b::q4_verify_lm_head_argmax_26b(
+            embedding,vw.norm,int(V),int(H),B,
+            vw.next,nullptr,nullptr,
+            vw.lm_ws,vw.lm_ws_bytes,
+            30.0f,/*nontemporal=*/true,raw_logits_out,execution_stream);
+    }
+    void launch_verify_graph_or_eager(uint32_t session,uint32_t B,uint32_t pos_upper_bound,
+                                      bool is_tree,bool fused_greedy_argmax,
+                                      const uint32_t* tok_ptr,const uint32_t* pos_ptr,
+                                      const uint16_t* mask_ptr,const uint32_t* kv_base_ptr){
+        if(!fused_greedy_argmax)(void)ensure_verify_logit_buf();
+        const bool fast_fp16=verify_fast_fp16_enabled();
+        if(options.decode_graph && options.dump_dir.empty()){
+            uint32_t bucket=256u;
+            while(bucket<pos_upper_bound)bucket*=2u;
+            VerifyGraphKey key{};
+            key.session=session;
+            key.batch=B;
+            key.bucket=bucket;
+            key.fast_fp16=fast_fp16;
+            key.paged_kv=use_paged_kv;
+            key.offload_ptr=offload.active;
+            key.is_tree=is_tree;
+            key.fused_argmax=fused_greedy_argmax;
+            key.tok_ptr=reinterpret_cast<uintptr_t>(tok_ptr);
+            key.pos_ptr=reinterpret_cast<uintptr_t>(pos_ptr);
+            key.mask_ptr=reinterpret_cast<uintptr_t>(mask_ptr);
+            key.kv_base_ptr=reinterpret_cast<uintptr_t>(kv_base_ptr);
+            auto it=verify_graphs.find(key);
+            if(it==verify_graphs.end()){
+                hipGraph_t graph=nullptr;
+                check(hipStreamBeginCapture(execution_stream,hipStreamCaptureModeThreadLocal));
+                try{
+                    run_verify_layers_26b(session,int(B),bucket,fast_fp16,is_tree,fused_greedy_argmax,
+                                          tok_ptr,pos_ptr,mask_ptr,kv_base_ptr);
+                }catch(...){
+                    (void)hipStreamEndCapture(execution_stream,&graph);
+                    if(graph)(void)hipGraphDestroy(graph);
+                    throw;
+                }
+                check(hipStreamEndCapture(execution_stream,&graph));
+                hipGraphExec_t exec=nullptr;
+                const hipError_t st=hipGraphInstantiate(&exec,graph,nullptr,nullptr,0);
+                (void)hipGraphDestroy(graph);
+                check(st);
+                it=verify_graphs.emplace(key,exec).first;
+            }
+            check(hipGraphLaunch(it->second,execution_stream));
+        }else{
+            run_verify_layers_26b(session,int(B),pos_upper_bound,fast_fp16,is_tree,fused_greedy_argmax,
+                                  tok_ptr,pos_ptr,mask_ptr,kv_base_ptr);
+        }
+    }
+    void rollback_kv(uint32_t session,uint32_t new_pos){
+        require_model_healthy();
+        if(session>=positions.size())throw std::out_of_range("session ID");
+        if(new_pos>positions[session])throw std::invalid_argument("rollback_kv new_pos exceeds current KV position");
+        restore_swa_slots(session,new_pos);
+        if(use_paged_kv){
+            const uint32_t need=kv_pages_for_tokens(new_pos);
+            auto& sp=session_global_pages[session];
+            while(sp.size()>need){
+                push_free_global_page(sp.back());
+                sp.pop_back();
+            }
+        }
+        positions[session]=new_pos;
+        valid_logits=false;batch_rows=0;
+    }
+    void compact_tree_kv(uint32_t session,uint32_t pos0,std::span<const uint32_t> accepted_node_indices){
+        require_model_healthy();
+        if(session>=positions.size())throw std::out_of_range("session ID");
+        if(accepted_node_indices.empty() || accepted_node_indices.size()>kMtp26B_MaxVerifyBatch)
+            throw std::invalid_argument("compact_tree_kv accepted_node_indices must have 1..8 elements");
+        if(accepted_node_indices[0]!=0u)
+            throw std::invalid_argument("compact_tree_kv must begin with root node 0");
+        const uint32_t cur_pos=positions[session];
+        for(size_t k=0;k<accepted_node_indices.size();++k){
+            if(k>0 && accepted_node_indices[k]<=accepted_node_indices[k-1])
+                throw std::invalid_argument("compact_tree_kv node indices must be strictly increasing");
+            if(accepted_node_indices[k]>=kMtp26B_MaxVerifyBatch || pos0+accepted_node_indices[k]>=cur_pos)
+                throw std::invalid_argument("compact_tree_kv node index out of range");
+        }
+        std::array<uint32_t,7> src_off{};
+        std::array<uint32_t,7> dst_off{};
+        int num_moves=0;
+        for(uint32_t k=0;k<uint32_t(accepted_node_indices.size());++k){
+            const uint32_t node_idx=accepted_node_indices[k];
+            if(node_idx==k)continue;
+            src_off[size_t(num_moves)]=node_idx;
+            dst_off[size_t(num_moves)]=k;
+            ++num_moves;
+        }
+        if(num_moves>0){
+            std::array<void*,30> lk{};
+            std::array<void*,30> lv{};
+            std::array<uint8_t,30> is_g{};
+            for(int l=0;l<30;++l){
+                lk[size_t(l)]=kv[session][l].first;
+                lv[size_t(l)]=kv[session][l].second;
+                is_g[size_t(l)]=(l%6==5)?1u:0u;
+            }
+            gpu::m26b::compact_kv_slots_26b(
+                lk.data(),lv.data(),is_g.data(),30,
+                options.effective_kv_k_format(),options.effective_kv_v_format(),
+                local_capacity(options),use_paged_kv?global_pool_tokens:options.context,
+                use_paged_kv?d_page_table:nullptr,use_paged_kv?max_logical_pages:0u,
+                session,pos0,src_off.data(),dst_off.data(),num_moves,execution_stream);
+        }
+        rollback_kv(session,pos0+uint32_t(accepted_node_indices.size()));
     }
 };
 
-// Thin polymorphic wrapper around the untouched Gemma 4 26B-A4B MoE runtime.
-class Gemma4_26B_Engine final : public IModelEngine {
+// Polymorphic Gemma 4 26B-A4B MoE engine with dedicated MTP speculative decoding host.
+class Gemma4_26B_Engine final : public IModelEngine, public Gemma4_26B_MtpHost {
 public:
-    explicit Gemma4_26B_Engine(const GgufReader& r,ModelOptions o):impl_(r,std::move(o)){}
+    explicit Gemma4_26B_Engine(const GgufReader& r,ModelOptions o)
+        : impl_(r,std::move(o)), mtp_queue_(impl_.options.sessions) {}
+    ~Gemma4_26B_Engine() override {
+        if(impl_.execution_stream)(void)hipStreamSynchronize(impl_.execution_stream);
+        mtp_.reset();
+    }
     const ModelInspection& inspection() const override{return impl_.plan;}
     bool healthy() const noexcept override{
         return impl_.model_corrupted_reason.load(std::memory_order_acquire)==nullptr;
@@ -5254,23 +5886,147 @@ public:
     SamplingOptions session_sampling(uint32_t session) const override{
         return impl_.session_sampling.at(session);
     }
-    void reset(uint32_t s) override{impl_.reset(s);}
+    void reset(uint32_t s) override{
+        if(s<mtp_queue_.size())mtp_queue_[s].clear();
+        impl_.reset(s);
+        if(mtp_)mtp_->on_session_reset(s);
+    }
     uint32_t local_cache_capacity() const override{return local_capacity(impl_.options);}
     uint32_t multimodal_staging_capacity() const noexcept override{return impl_.mm_staging_tokens;}
     uint32_t hidden_dim() const noexcept override{return H;}
     hipStream_t execution_stream() const noexcept override{return impl_.execution_stream;}
     uint32_t rebalance_expert_cache() override{return impl_.rebalance_expert_cache();}
-    bool can_truncate(uint32_t s,uint32_t new_pos) const override{return impl_.can_truncate(s,new_pos);}
+    bool can_truncate(uint32_t s,uint32_t new_pos) const override{
+        if(impl_.model_corrupted_reason.load(std::memory_order_acquire) || s>=impl_.positions.size() || impl_.failed_sessions[s])return false;
+        const uint32_t cur=position(s);
+        if(new_pos>cur)return false;
+        if(new_pos==0)return true;
+        if(!Model::is_valid_image_boundary(new_pos,impl_.session_image_spans[s]))return false;
+        return impl_.local_ring_valid_from[s]<=local_attention_begin(new_pos);
+    }
     void truncate(uint32_t s,uint32_t new_pos,std::span<const uint32_t> retained_prefix_tail) override{
+        flush_mtp_lookahead(s);
         impl_.truncate(s,new_pos,retained_prefix_tail);
     }
-    uint32_t position(uint32_t s) const override{return impl_.positions.at(s);}
+    uint32_t position(uint32_t s) const override{
+        if(s>=impl_.positions.size())throw std::out_of_range("session ID");
+        if(mtp_queue_[s].active)return mtp_queue_[s].logical_pos;
+        return impl_.positions[s];
+    }
     bool is_stop(uint32_t t) const noexcept override{
         return std::find(impl_.stop_ids.begin(),impl_.stop_ids.end(),t)!=impl_.stop_ids.end();
     }
-    uint32_t step(uint32_t s,uint32_t t) override{return impl_.append(s,std::span<const uint32_t>(&t,1));}
-    std::vector<uint32_t> step_batch(std::span<const DecodeInput> inputs) override{return impl_.append_batch(inputs);}
+    void attach_mtp(const GgufReader& mtp_gguf,const MtpOptions& opts={}) override{
+        impl_.require_model_healthy();
+        for(uint32_t s=0;s<impl_.options.sessions;++s)flush_mtp_lookahead(s);
+        check(hipStreamSynchronize(impl_.execution_stream));
+        const uint64_t verify_bytes=impl_.ensure_verify_workspace();
+        mtp_=make_mtp_assistant_26b(*this,mtp_gguf,opts);
+        const auto st=mtp_->stats();
+        impl_.plan.mtp_weight_bytes=st.weight_bytes;
+        impl_.plan.mtp_scratch_bytes=st.scratch_bytes+verify_bytes;
+    }
+    bool has_mtp() const noexcept override{return mtp_!=nullptr;}
+    MtpStats mtp_stats() const override{
+        if(!mtp_)return {};
+        auto st=mtp_->stats();
+        st.scratch_bytes+=impl_.vw.total_slab_bytes+impl_.vw.swa_backup_bytes+impl_.vw.logit_buf_bytes;
+        return st;
+    }
+    uint32_t step(uint32_t s,uint32_t t) override{
+        impl_.require_model_healthy();
+        if(s>=impl_.positions.size())throw std::out_of_range("session ID");
+        if(impl_.failed_sessions[s])throw std::logic_error("session execution failed; reset required");
+        if(mtp_queue_[s].active){
+            auto& q=mtp_queue_[s];
+            if(t==q.expected_input && q.cursor<q.tokens.size()){
+                const uint32_t out=q.tokens[q.cursor++];
+                q.logical_pos+=1u;
+                if(q.cursor>=q.tokens.size())q.clear();
+                else q.expected_input=out;
+                return out;
+            }
+            flush_mtp_lookahead(s);
+        }
+        if(mtp_ && impl_.options.dump_dir.empty()){
+            const uint32_t pos0=impl_.positions[s];
+            validate_request(impl_.options.context-pos0,std::span<const uint32_t>(&t,1),0);
+            const uint32_t b_safe=impl_.max_safe_verify_batch(pos0);
+            const uint32_t rem=std::min<uint32_t>(impl_.options.context-pos0,b_safe);
+            const uint32_t max_need=std::min<uint32_t>(kMtp26B_MaxVerifyBatch,rem);
+            const bool tree_blocked=mtp_->options().use_tree && b_safe<kMtp26B_MaxVerifyBatch;
+            if(!tree_blocked && rem>=2u && impl_.pending_h_valid[s] && !impl_.offload.has_any_cold() &&
+               !impl_.would_trigger_elastic_eviction(s,pos0+max_need)){
+                auto emitted=mtp_->step_burst(s,t,rem,impl_.session_sampling[s]);
+                if(emitted.empty())throw std::runtime_error("26B MTP step_burst returned empty token list");
+                const uint32_t first=emitted[0];
+                if(emitted.size()>1u){
+                    auto& q=mtp_queue_[s];
+                    q.active=true;
+                    q.expected_input=first;
+                    q.logical_pos=pos0+1u;
+                    q.cursor=0;
+                    q.tokens.assign(emitted.begin()+1,emitted.end());
+                }
+                return first;
+            }
+        }
+        return step_target_single(s,t);
+    }
+    std::vector<uint32_t> step_burst(uint32_t s,uint32_t t,uint32_t max_remaining) override{
+        impl_.require_model_healthy();
+        if(s>=impl_.positions.size())throw std::out_of_range("session ID");
+        if(impl_.failed_sessions[s])throw std::logic_error("session execution failed; reset required");
+        if(max_remaining==0u)return {};
+        if(mtp_queue_[s].active){
+            auto& q=mtp_queue_[s];
+            if(t==q.expected_input && q.cursor<q.tokens.size()){
+                std::vector<uint32_t> out;
+                const size_t avail=q.tokens.size()-q.cursor;
+                const size_t take=std::min<size_t>(avail,size_t(max_remaining));
+                out.reserve(take);
+                for(size_t i=0;i<take;++i){
+                    const uint32_t tok=q.tokens[q.cursor++];
+                    q.logical_pos+=1u;
+                    out.push_back(tok);
+                    if(is_stop(tok))break;
+                }
+                if(q.cursor>=q.tokens.size())q.clear();
+                else q.expected_input=out.back();
+                return out;
+            }
+            flush_mtp_lookahead(s);
+        }
+        if(mtp_ && impl_.options.dump_dir.empty()){
+            const uint32_t pos0=impl_.positions[s];
+            validate_request(impl_.options.context-pos0,std::span<const uint32_t>(&t,1),0);
+            const uint32_t b_safe=impl_.max_safe_verify_batch(pos0);
+            const uint32_t rem=std::min<uint32_t>({impl_.options.context-pos0,max_remaining,b_safe});
+            const uint32_t max_need=std::min<uint32_t>({kMtp26B_MaxVerifyBatch,impl_.options.context-pos0,b_safe});
+            const bool tree_blocked=mtp_->options().use_tree && b_safe<kMtp26B_MaxVerifyBatch;
+            if(!tree_blocked && rem>=2u && impl_.pending_h_valid[s] && !impl_.offload.has_any_cold() &&
+               !impl_.would_trigger_elastic_eviction(s,pos0+max_need)){
+                auto emitted=mtp_->step_burst(s,t,rem,impl_.session_sampling[s]);
+                if(emitted.empty())throw std::runtime_error("26B MTP step_burst returned empty token list");
+                return emitted;
+            }
+        }
+        return {step_target_single(s,t)};
+    }
+    std::vector<uint32_t> step_batch(std::span<const DecodeInput> inputs) override{
+        impl_.require_model_healthy();
+        if(inputs.empty() || inputs.size()>impl_.options.sessions)
+            throw std::invalid_argument("batch size must be 1..configured sessions");
+        if(inputs.size()==1u && mtp_ && impl_.options.dump_dir.empty()){
+            return {step(inputs[0].session,inputs[0].token)};
+        }
+        for(const auto& in:inputs){
+            if(in.session<impl_.options.sessions)flush_mtp_lookahead(in.session);
+        }
+        return impl_.append_batch(inputs);
+    }
     std::vector<uint32_t> decode_fixed(uint32_t session,uint32_t token,uint32_t steps) override{
+        if(session<mtp_queue_.size())flush_mtp_lookahead(session);
         return impl_.decode_fixed(session,token,steps);
     }
     std::vector<float> batch_logits() const override{
@@ -5280,29 +6036,66 @@ public:
         return result;
     }
     uint32_t prefill(uint32_t s,std::span<const uint32_t> tokens,std::span<float> raw_logits={}) override{
+        if(s<mtp_queue_.size())flush_mtp_lookahead(s);
         return impl_.append(s,tokens,true,raw_logits);
     }
     uint32_t prefill_multimodal(uint32_t s,std::span<const uint32_t> tokens,
                                 std::span<const ImageEmbeddingSpan> image_spans,
                                 std::span<float> raw_logits={}) override{
+        if(s<mtp_queue_.size())flush_mtp_lookahead(s);
         return impl_.append_multimodal(s,tokens,image_spans,raw_logits);
     }
     uint32_t sample_prefill_logits(uint32_t s,std::span<const float> raw_logits) override{
+        if(s<mtp_queue_.size())flush_mtp_lookahead(s);
         return impl_.sample_prefill_logits(s,raw_logits);
     }
     GenerationResult generate(uint32_t s,std::span<const uint32_t> prompt,uint32_t n) override{
         validate_request(impl_.options.context,prompt,n);reset(s);GenerationResult result;
         if(!n)return result;
+        result.tokens.reserve(n);
         auto start=std::chrono::steady_clock::now();
         uint32_t token=prefill(s,prompt);
         auto prefilled=std::chrono::steady_clock::now();
         result.prefill_seconds=std::chrono::duration<double>(prefilled-start).count();
-        for(uint32_t i=0;i<n;++i){
-            result.tokens.push_back(token);
-            if(is_stop(token)){result.stopped_eos=true;break;}
-            if(i+1<n)token=step(s,token);
+        result.tokens.push_back(token);
+        if(is_stop(token)){
+            result.stopped_eos=true;
+            result.decode_seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-prefilled).count();
+            return result;
         }
-        result.decode_seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-prefilled).count();return result;
+        if(mtp_ && impl_.options.dump_dir.empty()){
+            while(result.tokens.size()<n){
+                const uint32_t pos0=impl_.positions[s];
+                const uint32_t b_safe=impl_.max_safe_verify_batch(pos0);
+                const uint32_t rem=std::min<uint32_t>(n-uint32_t(result.tokens.size()),b_safe);
+                const uint32_t max_need=std::min<uint32_t>({kMtp26B_MaxVerifyBatch,impl_.options.context-pos0,b_safe});
+                const bool tree_blocked=mtp_->options().use_tree && b_safe<kMtp26B_MaxVerifyBatch;
+                if(tree_blocked || rem<2u || !impl_.pending_h_valid[s] || impl_.offload.has_any_cold() ||
+                   impl_.would_trigger_elastic_eviction(s,pos0+max_need)){
+                    token=step_target_single(s,token);
+                    result.tokens.push_back(token);
+                    if(is_stop(token)){result.stopped_eos=true;break;}
+                    continue;
+                }
+                auto emitted=mtp_->step_burst(s,token,rem,impl_.session_sampling[s]);
+                if(emitted.empty())throw std::runtime_error("26B MTP step_burst returned empty tokens");
+                for(uint32_t tok:emitted){
+                    result.tokens.push_back(tok);
+                    token=tok;
+                    if(is_stop(tok)){result.stopped_eos=true;break;}
+                    if(result.tokens.size()>=n)break;
+                }
+                if(result.stopped_eos)break;
+            }
+        }else{
+            while(result.tokens.size()<n){
+                token=step_target_single(s,token);
+                result.tokens.push_back(token);
+                if(is_stop(token)){result.stopped_eos=true;break;}
+            }
+        }
+        result.decode_seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-prefilled).count();
+        return result;
     }
     std::vector<GenerationResult> generate_batch(std::span<const GenerationRequest> requests) override{
         if(requests.empty() || requests.size()>impl_.options.sessions)
@@ -5362,16 +6155,291 @@ public:
         std::vector<float> v(V);check(hipMemcpy(v.data(),impl_.logit,V*4,hipMemcpyDeviceToHost));return v;
     }
     std::vector<float> forward_logits(uint32_t session,uint32_t token) override{
-        step(session,token);return logits();
+        if(session<mtp_queue_.size())flush_mtp_lookahead(session);
+        step_target_single(session,token);
+        return logits();
     }
     std::vector<float> final_hidden() const override{
         if(!impl_.valid_logits)throw std::logic_error("no completed step hidden state");
         std::vector<float> result(H);check(hipMemcpy(result.data(),impl_.norm,H*4,hipMemcpyDeviceToHost));return result;
     }
+
+    // ========================================================================
+    // Gemma4_26B_MtpHost interface
+    // ========================================================================
+    uint32_t context_length() const noexcept override{return impl_.options.context;}
+    uint32_t sessions() const noexcept override{return impl_.options.sessions;}
+    bool is_offload_active() const noexcept override{return impl_.offload.has_any_cold();}
+    std::span<const uint32_t> recent_tokens(uint32_t session) const override{
+        if(session>=impl_.session_recent_tokens.size())throw std::out_of_range("session ID");
+        return impl_.session_recent_tokens[session];
+    }
+    void commit_recent_tokens(uint32_t session,std::span<const uint32_t> tokens) override{
+        if(session>=impl_.session_recent_tokens.size())throw std::out_of_range("session ID");
+        impl_.record_recent_tokens(session,tokens);
+    }
+    const void* target_token_embd_q4() const noexcept override{return impl_.embedding;}
+    const float* target_rope_freqs() const noexcept override{return impl_.rope_factors;}
+    KvLayerView26B kv_layer_view_28(uint32_t session) const override{
+        if(session>=impl_.kv.size())throw std::out_of_range("session ID");
+        KvLayerView26B v{};
+        v.is_global=false;
+        v.ring=true;
+        v.paged=false;
+        v.kv_heads=8;
+        v.head_dim=256;
+        v.window=kLocalAttentionWindow;
+        v.capacity=local_capacity(impl_.options);
+        v.k_fmt=impl_.options.effective_kv_k_format();
+        v.v_fmt=impl_.options.effective_kv_v_format();
+        v.cache_k=impl_.kv[session][28].first;
+        v.cache_v=impl_.kv[session][28].second;
+        v.page_table=nullptr;
+        v.page_table_stride=0;
+        v.session=session;
+        v.rope_base=10000.0;
+        return v;
+    }
+    KvLayerView26B kv_layer_view_29(uint32_t session) const override{
+        if(session>=impl_.kv.size())throw std::out_of_range("session ID");
+        KvLayerView26B v{};
+        v.is_global=true;
+        v.ring=false;
+        v.paged=impl_.use_paged_kv;
+        v.kv_heads=2;
+        v.head_dim=512;
+        v.window=0;
+        v.capacity=impl_.use_paged_kv?impl_.global_pool_tokens:impl_.options.context;
+        v.k_fmt=impl_.options.effective_kv_k_format();
+        v.v_fmt=impl_.options.effective_kv_v_format();
+        v.cache_k=impl_.kv[session][29].first;
+        v.cache_v=impl_.kv[session][29].second;
+        v.page_table=impl_.use_paged_kv?impl_.d_page_table:nullptr;
+        v.page_table_stride=impl_.use_paged_kv?impl_.max_logical_pages:0u;
+        v.session=session;
+        v.rope_base=1000000.0;
+        return v;
+    }
+    const float* pending_hidden_device(uint32_t session) const override{
+        if(session>=impl_.pending_h_valid.size())throw std::out_of_range("session ID");
+        if(!impl_.vw.pending_h || !impl_.pending_h_valid[session])return nullptr;
+        return impl_.vw.pending_h+size_t(session)*H;
+    }
+    void set_pending_hidden_device(uint32_t session,const float* d_h2816) override{
+        if(session>=impl_.pending_h_valid.size())throw std::out_of_range("session ID");
+        if(!d_h2816 || !impl_.vw.pending_h){
+            impl_.pending_h_valid[session]=false;
+            return;
+        }
+        check(hipMemcpyAsync(impl_.vw.pending_h+size_t(session)*H,d_h2816,
+                             H*sizeof(float),hipMemcpyDeviceToDevice,impl_.execution_stream));
+        impl_.pending_h_valid[session]=true;
+    }
+    void invalidate_pending_hidden(uint32_t session) noexcept override{
+        if(session<impl_.pending_h_valid.size())impl_.pending_h_valid[session]=false;
+    }
+    uint32_t step_target_single(uint32_t session,uint32_t token) override{
+        return impl_.append(session,std::span<const uint32_t>(&token,1));
+    }
+    VerifyResult26B step_verify(uint32_t session,std::span<const uint32_t> tokens,
+                                bool fused_greedy_argmax=false) override{
+        impl_.require_model_healthy();
+        if(session>=impl_.positions.size())throw std::out_of_range("session ID");
+        if(impl_.failed_sessions[session])throw std::logic_error("session execution failed; reset required");
+        if(tokens.empty() || tokens.size()>kMtp26B_MaxVerifyBatch)
+            throw std::invalid_argument("26B step_verify batch must be in 1..8");
+        if(impl_.offload.has_any_cold())
+            throw std::logic_error("26B step_verify requires 0/128 cold offloaded experts");
+        (void)impl_.ensure_verify_workspace();
+        const uint32_t pos0=impl_.positions[session];
+        validate_request(impl_.options.context-pos0,tokens,0);
+        const uint32_t B=uint32_t(tokens.size());
+        const std::pair<uint32_t,uint32_t> page_req{session,pos0+B};
+        impl_.ensure_global_pages_batch(std::span(&page_req,1));
+        if(impl_.offload.has_any_cold())
+            throw std::logic_error("26B step_verify aborted: elastic VMM evicted cold experts");
+
+        for(uint32_t i=0;i<B;++i){
+            impl_.vw.h_tokens[i]=tokens[i];
+            impl_.vw.h_positions[i]=pos0+i;
+        }
+        impl_.valid_logits=false;impl_.batch_rows=0;
+        try{
+            impl_.backup_swa_slots(session,pos0,B);
+            check(hipMemcpyAsync(impl_.vw.tokens,impl_.vw.h_tokens,B*sizeof(uint32_t),
+                                 hipMemcpyHostToDevice,impl_.execution_stream));
+            check(hipMemcpyAsync(impl_.vw.positions,impl_.vw.h_positions,B*sizeof(uint32_t),
+                                 hipMemcpyHostToDevice,impl_.execution_stream));
+            impl_.launch_verify_graph_or_eager(session,B,pos0+B,/*is_tree=*/false,fused_greedy_argmax,
+                                               impl_.vw.tokens,impl_.vw.positions,nullptr,nullptr);
+            impl_.positions[session]=pos0+B;
+            impl_.advance_local_ring_watermark(session,pos0+B);
+
+            VerifyResult26B out{};
+            out.d_logits=fused_greedy_argmax?nullptr:impl_.vw.logit_buf.f();
+            out.d_greedy_ids=fused_greedy_argmax?impl_.vw.next:nullptr;
+            out.d_hidden=impl_.vw.norm;
+            out.batch=B;
+            out.start_pos=pos0;
+            return out;
+        }catch(...){
+            impl_.failed_sessions[session]=true;
+            (void)hipStreamSynchronize(impl_.execution_stream);
+            throw;
+        }
+    }
+    VerifyResult26B step_verify_tree(uint32_t session,const TreeVerifyBatch26B& batch,
+                                     bool fused_greedy_argmax=false) override{
+        impl_.require_model_healthy();
+        if(session>=impl_.positions.size())throw std::out_of_range("session ID");
+        if(impl_.failed_sessions[session])throw std::logic_error("session execution failed; reset required");
+        if(batch.count==0 || batch.count>kMtp26B_MaxVerifyBatch)
+            throw std::invalid_argument("26B step_verify_tree count must be in 1..8");
+        if(impl_.offload.has_any_cold())
+            throw std::logic_error("26B step_verify_tree requires 0/128 cold offloaded experts");
+        (void)impl_.ensure_verify_workspace();
+        const uint32_t pos0=impl_.positions[session];
+        const uint32_t B=batch.count;
+        if(B>impl_.options.context-pos0)throw std::invalid_argument("26B step_verify_tree exceeds context capacity");
+        if(batch.positions[0]!=pos0 || (batch.attention_mask[0]&1u)==0u)
+            throw std::invalid_argument("26B step_verify_tree node 0 must be root at pos0 with bit 0 set");
+        uint32_t max_pos=pos0;
+        for(uint32_t i=0;i<B;++i){
+            if(batch.tokens[i]>=V)throw std::invalid_argument("26B step_verify_tree token out of range");
+            if(batch.positions[i]<pos0 || batch.positions[i]>=impl_.options.context)
+                throw std::invalid_argument("26B step_verify_tree position out of range");
+            if(batch.positions[i]>max_pos)max_pos=batch.positions[i];
+            impl_.vw.h_tokens[i]=batch.tokens[i];
+            impl_.vw.h_positions[i]=batch.positions[i];
+            impl_.vw.h_tree_mask[i]=batch.attention_mask[i];
+        }
+        *impl_.vw.h_tree_kv_base=pos0;
+        const uint32_t needed_slots=std::max(pos0+B,max_pos+1u);
+        const std::pair<uint32_t,uint32_t> page_req{session,needed_slots};
+        impl_.ensure_global_pages_batch(std::span(&page_req,1));
+        if(impl_.offload.has_any_cold())
+            throw std::logic_error("26B step_verify_tree aborted: elastic VMM evicted cold experts");
+
+        impl_.valid_logits=false;impl_.batch_rows=0;
+        try{
+            impl_.backup_swa_slots(session,pos0,B);
+            check(hipMemcpyAsync(impl_.vw.tokens,impl_.vw.h_tokens,B*sizeof(uint32_t),
+                                 hipMemcpyHostToDevice,impl_.execution_stream));
+            check(hipMemcpyAsync(impl_.vw.positions,impl_.vw.h_positions,B*sizeof(uint32_t),
+                                 hipMemcpyHostToDevice,impl_.execution_stream));
+            check(hipMemcpyAsync(impl_.vw.tree_mask,impl_.vw.h_tree_mask,B*sizeof(uint16_t),
+                                 hipMemcpyHostToDevice,impl_.execution_stream));
+            check(hipMemcpyAsync(impl_.vw.tree_kv_base,impl_.vw.h_tree_kv_base,sizeof(uint32_t),
+                                 hipMemcpyHostToDevice,impl_.execution_stream));
+            impl_.launch_verify_graph_or_eager(session,B,needed_slots,/*is_tree=*/true,fused_greedy_argmax,
+                                               impl_.vw.tokens,impl_.vw.positions,
+                                               impl_.vw.tree_mask,impl_.vw.tree_kv_base);
+            impl_.positions[session]=pos0+B;
+            impl_.advance_local_ring_watermark(session,pos0+B);
+
+            VerifyResult26B out{};
+            out.d_logits=fused_greedy_argmax?nullptr:impl_.vw.logit_buf.f();
+            out.d_greedy_ids=fused_greedy_argmax?impl_.vw.next:nullptr;
+            out.d_hidden=impl_.vw.norm;
+            out.batch=B;
+            out.start_pos=pos0;
+            return out;
+        }catch(...){
+            impl_.failed_sessions[session]=true;
+            (void)hipStreamSynchronize(impl_.execution_stream);
+            throw;
+        }
+    }
+    VerifyResult26B step_verify_tree_device(uint32_t session,const DeviceTreeVerify26B& batch,
+                                            bool fused_greedy_argmax=false) override{
+        impl_.require_model_healthy();
+        if(session>=impl_.positions.size())throw std::out_of_range("session ID");
+        if(impl_.failed_sessions[session])throw std::logic_error("session execution failed; reset required");
+        if(batch.count==0 || batch.count>kMtp26B_MaxVerifyBatch)
+            throw std::invalid_argument("26B step_verify_tree_device count must be in 1..8");
+        if(!batch.d_tokens || !batch.d_positions || !batch.d_tree_mask || !batch.d_tree_kv_base)
+            throw std::invalid_argument("26B step_verify_tree_device requires non-null device buffers");
+        if(impl_.offload.has_any_cold())
+            throw std::logic_error("26B step_verify_tree_device requires 0/128 cold offloaded experts");
+        (void)impl_.ensure_verify_workspace();
+        const uint32_t pos0=impl_.positions[session];
+        const uint32_t B=batch.count;
+        const uint32_t needed_delta=std::max(B,batch.max_depth+1u);
+        if(needed_delta>impl_.options.context-pos0)
+            throw std::invalid_argument("26B step_verify_tree_device exceeds context capacity");
+        const uint32_t needed_slots=pos0+needed_delta;
+        const std::pair<uint32_t,uint32_t> page_req{session,needed_slots};
+        impl_.ensure_global_pages_batch(std::span(&page_req,1));
+        if(impl_.offload.has_any_cold())
+            throw std::logic_error("26B step_verify_tree_device aborted: elastic VMM evicted cold experts");
+
+        impl_.valid_logits=false;impl_.batch_rows=0;
+        try{
+            impl_.backup_swa_slots(session,pos0,B);
+            impl_.launch_verify_graph_or_eager(session,B,needed_slots,/*is_tree=*/true,fused_greedy_argmax,
+                                               batch.d_tokens,batch.d_positions,
+                                               batch.d_tree_mask,batch.d_tree_kv_base);
+            impl_.positions[session]=pos0+B;
+            impl_.advance_local_ring_watermark(session,pos0+B);
+
+            VerifyResult26B out{};
+            out.d_logits=fused_greedy_argmax?nullptr:impl_.vw.logit_buf.f();
+            out.d_greedy_ids=fused_greedy_argmax?impl_.vw.next:nullptr;
+            out.d_hidden=impl_.vw.norm;
+            out.batch=B;
+            out.start_pos=pos0;
+            return out;
+        }catch(...){
+            impl_.failed_sessions[session]=true;
+            (void)hipStreamSynchronize(impl_.execution_stream);
+            throw;
+        }
+    }
+    void compact_tree_kv(uint32_t session,uint32_t pos0,
+                         std::span<const uint32_t> accepted_node_indices) override{
+        impl_.compact_tree_kv(session,pos0,accepted_node_indices);
+    }
+    void rollback_kv(uint32_t session,uint32_t new_pos) override{
+        impl_.rollback_kv(session,new_pos);
+    }
+
 private:
+    struct MtpLookaheadQueue {
+        bool active=false;
+        uint32_t expected_input=0;
+        uint32_t logical_pos=0;
+        size_t cursor=0;
+        std::vector<uint32_t> tokens;
+        void clear() noexcept {
+            active=false;expected_input=0;logical_pos=0;cursor=0;tokens.clear();
+        }
+    };
+    void flush_mtp_lookahead(uint32_t session){
+        if(session>=mtp_queue_.size() || !mtp_queue_[session].active)return;
+        const uint32_t target_pos=mtp_queue_[session].logical_pos;
+        const uint32_t kv_pos=impl_.positions[session];
+        mtp_queue_[session].clear();
+        if(kv_pos>target_pos){
+            impl_.rollback_kv(session,target_pos);
+            auto& rec=impl_.session_recent_tokens[session];
+            const size_t delta=kv_pos-target_pos;
+            if(delta>=rec.size())rec.clear();
+            else rec.resize(rec.size()-delta);
+        }
+        impl_.pending_h_valid[session]=false;
+    }
     Gemma4_26B_Impl impl_;
+    std::vector<MtpLookaheadQueue> mtp_queue_;
+    std::unique_ptr<IMtpAssistant26B> mtp_;
 };
 #endif // G4_HAS_GEMMA4_26B
+
+#ifndef G4_HAS_GEMMA4_26B
+bool is_gemma4_26b_mtp(const GgufReader&) { return false; }
+MtpInspection26B inspect_gemma4_26b_mtp(const GgufReader&) {
+    throw std::logic_error("Gemma 4 26B-A4B + MTP support is not enabled in this build (rebuild with -DG4_ENABLE_GEMMA4_26B=ON)");
+}
+#endif
 
 #ifndef G4_HAS_GEMMA4_31B
 bool is_gemma4_31b_mtp(const GgufReader&) { return false; }

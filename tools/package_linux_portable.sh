@@ -237,7 +237,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 source "$ROOT/lib/resolve_rocm_env.sh"
 
-if [[ $# -lt 1 || "$1" == "--help" || "$1" == "-h" ]]; then
+if [[ $# -ge 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
   cat << 'USAGE'
 Usage: ./run_gemma4.sh [model_path_or_name] [extra g4_infer args...]
 
@@ -248,9 +248,12 @@ Model & projector discovery:
   --model-dir <DIR>            Override model directory (env: G4_MODEL_DIR)
   --mmproj-dir <DIR>           Override mmproj directory (env: G4_MMPROJ_DIR)
 
-Prefill modes (default: skip0 full 2-pass + FP16 WMMA attention):
-  G4_ULTRA_FAST=1              Ultra-fast skip3 1-pass mode
-  G4_FP16_PREFILL_FAST_WMMA=0  0-bit exact FP32 mode
+Speed & MTP speculative modes (default: lossless skip0 prefill + two_pass verify):
+  --fast | --no-fast           Unified fast mode (env: G4_FAST=1): enables ULTRA_FAST prefill
+                               and, when --mtp-model is attached, fast_fp16 verify + fastest MTP schedule
+  --mtp-model <path|name|auto> Opt-in Gemma 4 26B/31B MTP assistant GGUF (omitted = +0 B VRAM)
+  G4_ULTRA_FAST=1              Ultra-fast skip3 1-pass prefill mode
+  G4_FP16_PREFILL_FAST_WMMA=0  0-bit exact FP32 prefill mode
 
 Sampling modes (default: non-greedy --temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05):
   --greedy                     Deterministic exact argmax decoding
@@ -262,11 +265,13 @@ KV cache quantization & paged global KV pool (default: --kv-format f16, max cont
 Opt-in multimodal vision (omitted = strictly text-only, +0 B VRAM):
   --mmproj <path|name|auto> --image <path> [--vision-max-tokens <70|140|280|560|1120>]
 USAGE
-  [[ $# -ge 1 ]] && exit 0 || exit 1
+  exit 0
 fi
 
 MODEL_ARGS=()
-if [[ "$1" != -* ]]; then
+if [[ $# -eq 0 ]]; then
+  MODEL_ARGS=(--model auto)
+elif [[ "$1" != -* ]]; then
   MODEL_ARGS=(--model "$1")
   shift
 fi
@@ -319,6 +324,8 @@ Model & projector discovery:
 
 Default: OpenAI-compatible HTTP/SSE server on http://127.0.0.1:8080
   --host 0.0.0.0 --port 8080
+  --fast | --no-fast           Unified fast mode (env: G4_FAST=1; opt-in --mtp-model stays explicit)
+  --mtp-model <path|name|auto> Opt-in Gemma 4 26B/31B MTP assistant GGUF
   --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144
   --prefix-cache | --no-prefix-cache | --shared-prefix-cache
   --mmproj <path|name|auto> [--vision-max-tokens <70|140|280|560|1120>]

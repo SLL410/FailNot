@@ -135,9 +135,24 @@ struct ModelInspection {
     uint64_t mtp_weight_bytes = 0;
     uint64_t mtp_scratch_bytes = 0;
 };
+struct MtpInspection {
+    uint32_t block_count = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t backbone_hidden_dim = 0;
+    uint32_t ffn_dim = 0;
+    uint32_t query_heads = 0;
+    uint32_t vocab_size = 0;
+    uint32_t tensor_count = 0;
+    uint64_t weight_bytes = 0;
+    uint64_t kv_bytes = 0; // Always 0: MTP shares target backbone KV layers.
+};
 // Compile-time / build-time model family support queries.
 bool supports_gemma4_26b() noexcept;
 bool supports_gemma4_31b() noexcept;
+// Host-only model-agnostic MTP assistant GGUF detection and validation.
+// Dispatches to Gemma 4 26B-A4B (backbone_hidden_dim=2816) or 31B Dense (5376).
+bool is_mtp_model(const GgufReader&);
+MtpInspection inspect_mtp(const GgufReader&);
 // Host inspection returns the minimum admitted plan. Model::inspection() includes
 // a second prefill lane when the device can hold it in addition to the reserve.
 ModelInspection inspect_model(const GgufReader&, const ModelOptions& = {});
@@ -220,8 +235,8 @@ public:
     uint32_t multimodal_staging_capacity() const noexcept;
     // Model hidden dimension (embedding width: 2816 for Gemma 4 26B-A4B, 5376 for Gemma 4 31B Dense).
     uint32_t hidden_dim() const noexcept;
-    // Attaches a compatible MTP speculative assistant checkpoint (e.g. gemma4-assistant
-    // for Gemma 4 31B Dense). Throws std::logic_error on models that do not support MTP.
+    // Attaches a compatible MTP speculative assistant checkpoint (gemma4-assistant
+    // for Gemma 4 26B-A4B or Gemma 4 31B Dense). Throws on mismatched/unsupported models.
     void attach_mtp(const GgufReader& mtp_gguf, const MtpOptions& opts = {});
     bool has_mtp() const noexcept;
     MtpStats mtp_stats() const;

@@ -4,7 +4,6 @@
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/model_registry.hpp"
-#include "g4/models/gemma4_31b_mtp.hpp"
 #include "g4/tokenizer.hpp"
 #include "g4/vision.hpp"
 
@@ -395,6 +394,9 @@ struct ServerConfig {
     std::string model_dir;
     std::string mtp_model_path;
     g4::MtpOptions mtp_opts{};
+    bool mtp_draft_tokens_set = false;
+    bool mtp_tree_set = false;
+    bool fast_mode = false;
     std::string mmproj_path;
     std::string mmproj_dir;
     std::optional<g4::ModelRegistry> registry;
@@ -1913,11 +1915,12 @@ void print_help() {
         << "  --paged-kv                   Enable 64-token shared paged global KV pool\n"
         << "  --kv-pool-tokens N|auto      Shared global KV pool size (implies --paged-kv)\n"
         << "  --no-keqv-kv                 Disable single-tensor k_eq_v global KV sharing (dual K/V fallback)\n"
-        << "  --mtp-model PATH|NAME        Optional Gemma 4 31B MTP assistant GGUF (path or name/stem in model/)\n"
-        << "  --mtp-draft-tokens 1..15     Speculative tokens drafted per MTP round (default: 6)\n"
+        << "  --mtp-model PATH|NAME|auto   Optional Gemma 4 26B/31B MTP assistant GGUF (path, name/stem, or auto)\n"
+        << "  --mtp-draft-tokens 1..15     Speculative tokens per MTP round (26B: 1..7 default 4; 31B: 1..15 default 6)\n"
         << "  --mtp-min-prob F             Early-stop MTP drafting below max draft prob F in [0,1] (default: 0.0)\n"
         << "  --no-mtp-graph               Disable HIP Graph capture for MTP draft passes\n"
-        << "  --mtp-tree | --no-mtp-tree   Enable/disable 0-sync SpineTree16 (B=16) speculative tree drafting (or G4_MTP_TREE=0|1)\n"
+        << "  --mtp-tree | --no-mtp-tree   Enable/disable 0-sync speculative tree drafting (26B: SpineTree8; 31B: SpineTree16; or G4_MTP_TREE=0|1)\n"
+        << "  --fast | --no-fast           Unified fast mode (or G4_FAST=1): ULTRA_FAST prefill + fast_fp16 MTP verify & fastest schedule when --mtp-model is attached\n"
         << "  --thinking | --no-thinking   Default thinking mode (default: off)\n"
         << "  --thinking-budget N          Default max thinking tokens before force-closing (0=unlimited)\n"
         << "  --temp F                     Default temperature (default: 1.0, official Gemma 4)\n"
@@ -1948,8 +1951,23 @@ void print_help() {
 int main(int argc, char** argv) {
     try {
         ServerConfig cfg;
+        auto env_truthy = [](const char* v) {
+            return v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+        };
+        auto set_env_if_unset = [](const char* name, const char* val) {
+            if (const char* cur = std::getenv(name); cur && *cur) return;
+#ifdef _WIN32
+            _putenv_s(name, val);
+#else
+            ::setenv(name, val, 0);
+#endif
+        };
         if (const char* v = std::getenv("G4_MTP_TREE"); v && *v) {
-            cfg.mtp_opts.use_tree = (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0);
+            cfg.mtp_opts.use_tree = env_truthy(v);
+            cfg.mtp_tree_set = true;
+        }
+        if (const char* v = std::getenv("G4_FAST"); v && *v) {
+            cfg.fast_mode = env_truthy(v);
         }
         cfg.model_opts.context = 32768;
         cfg.model_opts.sessions = 4;
@@ -1985,6 +2003,7 @@ int main(int argc, char** argv) {
                 const uint32_t k = parse_u32(value());
                 if (k < 1u || k > 15u) throw std::invalid_argument("--mtp-draft-tokens must be 1..15");
                 cfg.mtp_opts.draft_tokens = k;
+                cfg.mtp_draft_tokens_set = true;
             } else if (a == "--mtp-min-prob") {
                 const float p = parse_f32(value());
                 if (!std::isfinite(p) || p < 0.0f || p > 1.0f)
@@ -1992,8 +2011,10 @@ int main(int argc, char** argv) {
                 cfg.mtp_opts.min_prob = p;
             } else if (a == "--no-mtp-graph") cfg.mtp_opts.use_graph = false;
             else if (a == "--mtp-graph") cfg.mtp_opts.use_graph = true;
-            else if (a == "--mtp-tree") cfg.mtp_opts.use_tree = true;
-            else if (a == "--no-mtp-tree") cfg.mtp_opts.use_tree = false;
+            else if (a == "--mtp-tree") { cfg.mtp_opts.use_tree = true; cfg.mtp_tree_set = true; }
+            else if (a == "--no-mtp-tree") { cfg.mtp_opts.use_tree = false; cfg.mtp_tree_set = true; }
+            else if (a == "--fast") cfg.fast_mode = true;
+            else if (a == "--no-fast") cfg.fast_mode = false;
             else if (a == "--no-keqv-kv") cfg.model_opts.keqv_global_kv = false;
             else if (a == "--keqv-kv") cfg.model_opts.keqv_global_kv = true;
             else if (a == "--model-dir") cfg.model_dir = value();
@@ -2125,21 +2146,43 @@ int main(int argc, char** argv) {
         }
 
         cfg.model_path = cfg.registry->resolve_model(cfg.model_path).string();
-        if (!cfg.mtp_model_path.empty()) {
-            cfg.mtp_model_path = cfg.registry->resolve_model(cfg.mtp_model_path).string();
-        }
         if (auto resolved_mmproj = cfg.registry->resolve_mmproj(cfg.mmproj_path)) {
             cfg.mmproj_path = resolved_mmproj->string();
         }
         if (cfg.model_name.empty()) cfg.model_name = basename_of(cfg.model_path);
 
         auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);
+        const uint32_t target_hidden_dim =
+            static_cast<uint32_t>(reader->get_uint("gemma4.embedding_length").value_or(0u));
+        if (cfg.fast_mode) {
+            set_env_if_unset("G4_ULTRA_FAST", "1");
+        }
         std::unique_ptr<g4::GgufReader> mtp_reader;
         uint64_t mtp_reserve_bytes = 0;
         if (!cfg.mtp_model_path.empty()) {
+            if (auto resolved_mtp = cfg.registry->resolve_mtp(cfg.mtp_model_path, target_hidden_dim)) {
+                cfg.mtp_model_path = resolved_mtp->string();
+            }
             mtp_reader = std::make_unique<g4::GgufReader>(cfg.mtp_model_path);
-            const auto mtp_plan = g4::inspect_gemma4_31b_mtp(*mtp_reader);
-            mtp_reserve_bytes = mtp_plan.weight_bytes + (8ull << 20);
+            const auto mtp_plan = g4::inspect_mtp(*mtp_reader);
+            if (target_hidden_dim != 0u && mtp_plan.backbone_hidden_dim != target_hidden_dim) {
+                throw std::invalid_argument(
+                    "MTP checkpoint backbone_hidden_dim (" + std::to_string(mtp_plan.backbone_hidden_dim) +
+                    ") does not match target model embedding_length (" + std::to_string(target_hidden_dim) + ")");
+            }
+            if (cfg.fast_mode) {
+                if (mtp_plan.backbone_hidden_dim == 5376u) {
+                    set_env_if_unset("G4_31B_VERIFY_FAST", "1");
+                    if (!cfg.mtp_tree_set) cfg.mtp_opts.use_tree = true;
+                } else if (mtp_plan.backbone_hidden_dim == 2816u) {
+                    set_env_if_unset("G4_26B_VERIFY_FAST", "1");
+                }
+            }
+            if (!cfg.mtp_draft_tokens_set && mtp_plan.backbone_hidden_dim == 2816u) {
+                cfg.mtp_opts.draft_tokens = 4u;
+            }
+            const uint64_t verify_ws_reserve = (mtp_plan.backbone_hidden_dim == 2816u) ? (24ull << 20) : (8ull << 20);
+            mtp_reserve_bytes = mtp_plan.weight_bytes + verify_ws_reserve;
         }
 
         // Opt-in vision encoder: validate projector width BEFORE GPU upload, and load BEFORE

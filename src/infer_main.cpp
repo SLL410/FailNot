@@ -4,7 +4,6 @@
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/model_registry.hpp"
-#include "g4/models/gemma4_31b_mtp.hpp"
 #include "g4/tokenizer.hpp"
 #include "g4/vision.hpp"
 #include <hip/hip_runtime.h>
@@ -62,8 +61,27 @@ int main(int argc, char** argv) {
         std::string path, mtp_model_path, mmproj_path, model_dir, mmproj_dir, text, system_text, tools_json_path, dump_prefix;
         bool list_models = false;
         g4::MtpOptions mtp_opts{};
+        bool mtp_draft_tokens_set = false;
+        bool mtp_tree_set = false;
+        bool fast_mode = false;
+        bool prefill_passes_set = false;
+        auto env_truthy = [](const char* v) {
+            return v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+        };
+        auto set_env_if_unset = [](const char* name, const char* val) {
+            if (const char* cur = std::getenv(name); cur && *cur) return;
+#ifdef _WIN32
+            _putenv_s(name, val);
+#else
+            ::setenv(name, val, 0);
+#endif
+        };
         if (const char* v = std::getenv("G4_MTP_TREE"); v && *v) {
-            mtp_opts.use_tree = (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0);
+            mtp_opts.use_tree = env_truthy(v);
+            mtp_tree_set = true;
+        }
+        if (const char* v = std::getenv("G4_FAST"); v && *v) {
+            fast_mode = env_truthy(v);
         }
         std::vector<std::string> image_paths;
         uint32_t vision_max_tokens = 280;
@@ -99,6 +117,7 @@ int main(int argc, char** argv) {
                 const uint32_t k = number(value());
                 if (k < 1u || k > 15u) throw std::invalid_argument("--mtp-draft-tokens must be 1..15");
                 mtp_opts.draft_tokens = k;
+                mtp_draft_tokens_set = true;
             } else if (a == "--mtp-min-prob") {
                 const float p = real_number(value());
                 if (!std::isfinite(p) || p < 0.0f || p > 1.0f)
@@ -106,8 +125,10 @@ int main(int argc, char** argv) {
                 mtp_opts.min_prob = p;
             } else if (a == "--no-mtp-graph") mtp_opts.use_graph = false;
             else if (a == "--mtp-graph") mtp_opts.use_graph = true;
-            else if (a == "--mtp-tree") mtp_opts.use_tree = true;
-            else if (a == "--no-mtp-tree") mtp_opts.use_tree = false;
+            else if (a == "--mtp-tree") { mtp_opts.use_tree = true; mtp_tree_set = true; }
+            else if (a == "--no-mtp-tree") { mtp_opts.use_tree = false; mtp_tree_set = true; }
+            else if (a == "--fast") fast_mode = true;
+            else if (a == "--no-fast") fast_mode = false;
             else if (a == "--no-keqv-kv") options.keqv_global_kv = false;
             else if (a == "--keqv-kv") options.keqv_global_kv = true;
             else if (a == "--model-dir") model_dir = value();
@@ -195,7 +216,7 @@ int main(int argc, char** argv) {
             else if (a == "--local-attention-splits") options.local_attention_splits = number(value());
             else if (a == "--global-attention-splits") options.global_attention_splits = number(value());
             else if (a == "--prefill-chunk") { options.prefill_chunk = number(value()); prefill_chunk_given = true; }
-            else if (a == "--prefill-passes") options.prefill_passes = number(value());
+            else if (a == "--prefill-passes") { options.prefill_passes = number(value()); prefill_passes_set = true; }
             else if (a == "--dump-dir") { options.dump_dir = value(); }
             else if (a == "--dump-prefix") { dump_prefix = value(); }
             else if (a == "--backend") {
@@ -226,7 +247,7 @@ int main(int argc, char** argv) {
                 while (in >> v) tokens.push_back(number(v));
             } else if (a == "--help" || a == "-h") {
                 std::cout << "[--model PATH|NAME|auto] [--model-dir DIR] [--mmproj PATH|NAME|auto] [--mmproj-dir DIR] [--list-models]\n"
-                          << "[--mtp-model PATH|NAME] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--no-keqv-kv]\n"
+                          << "[--mtp-model PATH|NAME|auto] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--fast | --no-fast] [--no-keqv-kv]\n"
                           << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
                           << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..128] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"
@@ -250,9 +271,6 @@ int main(int argc, char** argv) {
         }
         if (options.prefill_backend == g4::PrefillBackend::ggml && !prefill_chunk_given) options.prefill_chunk = 512;
         path = registry.resolve_model(path).string();
-        if (!mtp_model_path.empty()) {
-            mtp_model_path = registry.resolve_model(mtp_model_path).string();
-        }
         if (!image_paths.empty() && mmproj_path.empty()) {
             throw std::invalid_argument("--image requires --mmproj PATH|NAME|auto");
         }
@@ -291,14 +309,40 @@ int main(int argc, char** argv) {
         std::optional<g4::VisionInspection> vision_plan;
         g4::VisionOptions vision_options;
         vision_options.max_soft_tokens = vision_max_tokens;
-        auto reader = std::make_unique<g4::GgufReader>(path);
-        std::unique_ptr<g4::GgufReader> mtp_reader;
-        std::optional<g4::MtpInspection31B> mtp_plan;
-        if (!mtp_model_path.empty()) {
-            mtp_reader = std::make_unique<g4::GgufReader>(mtp_model_path);
-            mtp_plan = g4::inspect_gemma4_31b_mtp(*mtp_reader);
+        if (fast_mode && !prefill_passes_set) {
+            set_env_if_unset("G4_ULTRA_FAST", "1");
         }
-        const uint64_t mtp_reserve_bytes = mtp_plan ? (mtp_plan->weight_bytes + (8ull << 20)) : 0;
+        auto reader = std::make_unique<g4::GgufReader>(path);
+        const uint32_t target_hidden_dim =
+            static_cast<uint32_t>(reader->get_uint("gemma4.embedding_length").value_or(0u));
+        std::unique_ptr<g4::GgufReader> mtp_reader;
+        std::optional<g4::MtpInspection> mtp_plan;
+        if (!mtp_model_path.empty()) {
+            if (auto resolved_mtp = registry.resolve_mtp(mtp_model_path, target_hidden_dim)) {
+                mtp_model_path = resolved_mtp->string();
+            }
+            mtp_reader = std::make_unique<g4::GgufReader>(mtp_model_path);
+            mtp_plan = g4::inspect_mtp(*mtp_reader);
+            if (target_hidden_dim != 0u && mtp_plan->backbone_hidden_dim != target_hidden_dim) {
+                throw std::invalid_argument(
+                    "MTP checkpoint backbone_hidden_dim (" + std::to_string(mtp_plan->backbone_hidden_dim) +
+                    ") does not match target model embedding_length (" + std::to_string(target_hidden_dim) + ")");
+            }
+            if (fast_mode) {
+                if (mtp_plan->backbone_hidden_dim == 5376u) {
+                    set_env_if_unset("G4_31B_VERIFY_FAST", "1");
+                    if (!mtp_tree_set) mtp_opts.use_tree = true;
+                } else if (mtp_plan->backbone_hidden_dim == 2816u) {
+                    set_env_if_unset("G4_26B_VERIFY_FAST", "1");
+                }
+            }
+            if (!mtp_draft_tokens_set && mtp_plan->backbone_hidden_dim == 2816u) {
+                mtp_opts.draft_tokens = 4u;
+            }
+        }
+        const uint64_t mtp_reserve_bytes = mtp_plan
+            ? (mtp_plan->weight_bytes + (mtp_plan->backbone_hidden_dim == 2816u ? (24ull << 20) : (8ull << 20)))
+            : 0;
         const auto device_free_bytes = [] {
             size_t free_bytes = 0, total_bytes = 0;
             const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
