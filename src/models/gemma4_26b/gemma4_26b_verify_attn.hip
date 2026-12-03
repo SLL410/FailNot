@@ -1505,13 +1505,13 @@ void launch_local_wmma_arch(g4::gpu_arch::WmmaArch arch, dim3 grid,
                             int splits, Mask8 tm, hipStream_t stream) {
     if (arch == g4::gpu_arch::WmmaArch::rdna4) {
         hipLaunchKernelGGL((arch_gfx12::verify_attn_local_wmma_gfx12_kernel<Fmt, UseTreeMask>),
-                           grid, dim3(128), 0, stream,
+                           grid, dim3(256), 0, stream,
                            q, ck, cv, d_pos, dst, p.batch, p.query_heads, p.kv_heads, p.capacity,
                            p.kv_begin, p.window, p.ring, p.exclusive_kv_end, splits,
                            tm, p.d_tree_mask, p.d_tree_kv_base);
     } else {
         hipLaunchKernelGGL((arch_gfx11::verify_attn_local_wmma_gfx11_kernel<Fmt, UseTreeMask>),
-                           grid, dim3(128), 0, stream,
+                           grid, dim3(256), 0, stream,
                            q, ck, cv, d_pos, dst, p.batch, p.query_heads, p.kv_heads, p.capacity,
                            p.kv_begin, p.window, p.ring, p.exclusive_kv_end, splits,
                            tm, p.d_tree_mask, p.d_tree_kv_base);
@@ -2760,36 +2760,22 @@ int verify_attn_26b_splits(const Attn26BParams& p) {
         return p.splits;
     }
     const int kvh = std::max(1, p.kv_heads);
-    const int batch = std::max(1, p.batch);
     if (p.window > 0) {
         const uint32_t bound = (p.position_upper_bound > 0)
             ? std::min(p.window, p.position_upper_bound)
             : p.window;
         if (bound <= 128u) return 1;
-        // Exact RX 7900 XTX (96 CU) wave balance: kvh=8 -> 12 splits (96 CTAs), kvh=4 -> 24, kvh<=2 -> 48.
+        // Exact RX 7900 XTX (96 CU) wave balance: kvh=8 -> 12 splits (96 CTAs x 8 waves = 768 waves = 2 waves/SIMD),
+        // kvh=4 -> 24 splits (96 CTAs), kvh<=2 -> 48 splits (96 CTAs).
         const int max_sp = (kvh >= 8) ? 12 : (kvh >= 4 ? 24 : 48);
         return std::min(max_sp, std::max(1, int((bound + 63u) / 64u)));
     }
     const uint32_t bound = (p.position_upper_bound > 0) ? p.position_upper_bound : p.capacity;
     if (bound <= 256u) return 1;
 
-    // Global D=512 (26B: KVH=2, G=8): avoid wave quantization on 96 CUs AND keep workspace bounded.
-    if (batch == 1) {
-        const int max_sp = (kvh <= 1) ? 72 : (kvh <= 2 ? 48 : 36);
-        return std::min(max_sp, std::max(1, int((bound + 127u) / 128u)));
-    }
-    const int g = (p.query_heads > 0 && kvh > 0) ? (p.query_heads / kvh) : 8;
-    const int total_q = batch * g;
-    if (total_q <= 32) {
-        // MaxQ=32 (B=2..4, 20.9 KB LDS -> 6 CTAs/WGP): 48 splits x 2 KVH = 96 CTAs = 1.0 CTA/CU!
-        const int max_sp = (kvh <= 1) ? 72 : (kvh <= 2 ? 48 : 36);
-        const int capped = std::min(max_sp, std::max(1, 256 / batch));
-        return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
-    }
-    // MaxQ=64 (B=5..8, 25.2 KB LDS -> 4-5 CTAs/WGP): 48 splits @ B=5 (96 CTAs), 32..48 @ B=6..8.
-    const int max_sp = (kvh <= 1) ? 64 : (kvh <= 2 ? 48 : 24);
-    const int capped = std::min(max_sp, std::max(1, 256 / batch));
-    return std::min(capped, std::max(1, int((bound + 127u) / 128u)));
+    // Global D=512 (26B: KVH=2, G=8): 48 splits x 2 KVH = 96 CTAs = 100% CU fill across B=1..8 (0 wave quantization!).
+    const int max_sp = (kvh <= 1) ? 72 : (kvh <= 2 ? 48 : 36);
+    return std::min(max_sp, std::max(1, int((bound + 127u) / 128u)));
 }
 
 size_t verify_attn_26b_ws_bytes(const Attn26BParams& p) {
@@ -2868,7 +2854,7 @@ void verify_attn_local_26b(const float* q, const void* cache_k, const void* cach
     const int total_q = p.batch * g;
     const auto arch = g4::gpu::query_gpu_arch(-1).wmma_arch;
 
-    if (p.batch >= 2 && total_q <= 16 && aligned16 && k_fmt == v_fmt && k_fmt != KvFormat::f32 &&
+    if (total_q <= 16 && aligned16 && k_fmt == v_fmt && k_fmt != KvFormat::f32 &&
         arch != g4::gpu_arch::WmmaArch::unsupported) {
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
         if (use_tree_mask) {
@@ -2928,7 +2914,7 @@ void verify_attn_global_26b(const float* q, const void* cache_k, const void* cac
     const int total_q = p.batch * g;
     const auto arch = g4::gpu::query_gpu_arch(-1).wmma_arch;
 
-    if (p.batch >= 2 && total_q <= 64 && aligned16 && k_fmt == v_fmt && k_fmt != KvFormat::f32 &&
+    if (total_q <= 64 && aligned16 && k_fmt == v_fmt && k_fmt != KvFormat::f32 &&
         arch != g4::gpu_arch::WmmaArch::unsupported) {
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(p.kv_heads), 1u);
         if (total_q <= 32) {

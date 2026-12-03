@@ -39,6 +39,23 @@ __device__ __forceinline__ Float8 wmma_f16_gfx11(Half16 a, Half16 b, Float8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
 
+__device__ __forceinline__ Half16 load_f32_to_half16_gfx11(const float* src) {
+    union { __half2 h[8]; Half16 f; } u;
+    const float4 a = *reinterpret_cast<const float4*>(src + 0);
+    const float4 b = *reinterpret_cast<const float4*>(src + 4);
+    const float4 c = *reinterpret_cast<const float4*>(src + 8);
+    const float4 d = *reinterpret_cast<const float4*>(src + 12);
+    u.h[0] = __floats2half2_rn(a.x, a.y);
+    u.h[1] = __floats2half2_rn(a.z, a.w);
+    u.h[2] = __floats2half2_rn(b.x, b.y);
+    u.h[3] = __floats2half2_rn(b.z, b.w);
+    u.h[4] = __floats2half2_rn(c.x, c.y);
+    u.h[5] = __floats2half2_rn(c.z, c.w);
+    u.h[6] = __floats2half2_rn(d.x, d.y);
+    u.h[7] = __floats2half2_rn(d.z, d.w);
+    return u.f;
+}
+
 __device__ __forceinline__ Half16 load_half16_u4(const _Float16* p) {
     Half16 f;
     const uint4 v0 = *reinterpret_cast<const uint4*>(p);
@@ -149,11 +166,11 @@ __device__ __forceinline__ float fast_wave_sum_32(float v) {
 
 // ============================================================================
 // 1. Cooperative Single-KV-Read Local SWA Verify & MTP Attention (D=256, NK=32, MAX_Q=16)
-//    4 waves (128T): 2x2 split on (D_half, NK_half) for QK, 4-way D split (64 cols/wave) for PV!
-//    20.7 KB LDS <= 21.8 KB -> 6 CTAs/WGP (288 CTAs), 0 spills!
+//    8 waves (256T): 4x2 split on (D_part, NK_half) for QK (q_reg[4]), 8-way D split (out_acc[2]) for PV!
+//    Single-pass K & V burst loads, balanced NK=32 tile splits, 24.8 KB LDS, ~112 VGPRs -> 0 spills!
 // ============================================================================
 template<KvFormat Fmt, bool UseTreeMask>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
                                          const unsigned char* __restrict__ ck,
                                          const unsigned char* __restrict__ cv,
@@ -179,8 +196,8 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
     const int lane = tid & 31;
     const int l16 = lane & 15;
     const int half_w = lane >> 4;
-    const int d_half = wave & 1;   // 0: D[0..127], 1: D[128..255]
-    const int n_half = wave >> 1;  // 0: K[0..15],  1: K[16..31]
+    const int d_part = wave & 3;   // 0..3: D[d_part*64 .. d_part*64 + 63]
+    const int n_half = wave >> 2;  // 0: K[0..15], 1: K[16..31]
 
     const int g = qh / kvh;
     const int total_q = batch * g;
@@ -189,8 +206,7 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
         _Float16 k[NK][D];      // 16,384 B
         _Float16 v_t[D][NK];    // 16,384 B
     } s_kv;
-    alignas(16) __shared__ float s_scores0[MAX_Q][NK]; // 2,048 B (s_scores0[row][0] holds alpha)
-    alignas(16) __shared__ float s_scores1[MAX_Q][NK]; // 2,048 B (overwritten in-place with _Float16 P)
+    alignas(16) __shared__ float s_scores[4][MAX_Q][NK]; // 8,192 B (s_scores[0][r][0]=alpha, s_scores[1][r]=_Float16 P)
     __shared__ float s_m[MAX_Q];
     __shared__ float s_l[MAX_Q];
     __shared__ uint32_t s_start[kMaxVerifyBatch26B];
@@ -247,12 +263,19 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
     const uint32_t union_end = s_union[1];
     const uint32_t kv_base_eff = s_union[2];
     const uint32_t total_keys = (union_end > union_start) ? (union_end - union_start) : 0u;
-    const uint32_t chunk_sz = (total_keys + uint32_t(splits) - 1u) / uint32_t(splits);
-    const uint32_t k0 = union_start + uint32_t(sp) * chunk_sz;
-    const uint32_t k1 = (k0 < union_end) ? min(union_end, k0 + chunk_sz) : k0;
+    // Balanced NK=32 tile-aligned split assignment eliminates per-CTA partial-tile slowdowns!
+    const uint32_t total_tiles = (total_keys + uint32_t(NK - 1)) >> 5;
+    const uint32_t u_splits = uint32_t(splits);
+    const uint32_t base_tiles = total_tiles / u_splits;
+    const uint32_t rem_tiles = total_tiles - base_tiles * u_splits;
+    const uint32_t u_sp = uint32_t(sp);
+    const uint32_t tile_start = u_sp * base_tiles + min(u_sp, rem_tiles);
+    const uint32_t my_tiles = base_tiles + ((u_sp < rem_tiles) ? 1u : 0u);
+    const uint32_t k0 = union_start + (tile_start << 5);
+    const uint32_t k1 = (k0 < union_end) ? min(union_end, k0 + (my_tiles << 5)) : k0;
 
     if (k0 >= k1) {
-        for (int q_idx = wave; q_idx < total_q; q_idx += 4) {
+        for (int q_idx = wave; q_idx < total_q; q_idx += 8) {
             const int b = q_idx / g;
             const int q_head = kh * g + (q_idx - b * g);
             const bool vb = (s_valid[b] != 0u);
@@ -269,17 +292,15 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
         return;
     }
 
-    Half16 q_reg[8]{};
+    Half16 q_reg[4]{};
     if (l16 < total_q) {
         const int b = l16 / g;
         if (s_valid[b]) {
             const int gl = l16 - b * g;
-            const float* qp = q + (size_t(b) * qh + kh * g + gl) * D + d_half * 128;
+            const float* qp = q + (size_t(b) * qh + kh * g + gl) * D + d_part * 64;
             #pragma unroll
-            for (int kk = 0; kk < 8; ++kk) {
-                const float* src = qp + kk * 16;
-                #pragma unroll
-                for (int c = 0; c < 16; ++c) q_reg[kk][c] = static_cast<_Float16>(src[c]);
+            for (int kk = 0; kk < 4; ++kk) {
+                q_reg[kk] = load_f32_to_half16_gfx11(qp + kk * 16);
             }
         }
     }
@@ -299,73 +320,61 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
     const size_t kv_stride = size_t(kvh) * kv_rb;
     const int d_blk = lane;
     const int d0 = d_blk * 8;
+    const int t_base = wave * 4;
 
-    Float8 out_acc[4]{};
+    Float8 out_acc[2]{};
 
     for (uint32_t ptile = k0; ptile < k1; ptile += uint32_t(NK)) {
         const int tile_n = int(min(uint32_t(NK), k1 - ptile));
         const uint32_t slot0 = ring ? (ptile % capacity) : ptile;
         const bool fast_tile = (tile_n == NK) && (!ring || (slot0 + uint32_t(NK) <= capacity));
 
-        // Step 1: Burst load K[32][256] into swizzled LDS.
+        // Step 1: Single-pass 8-wave burst load K[32][256] into swizzled LDS.
         if (fast_tile) {
+            const unsigned char* kp = ck + (size_t(slot0 + uint32_t(t_base)) * kvh + kh) * kv_rb;
+            RawVec8<Fmt> rk[4];
             #pragma unroll
-            for (int grp = 0; grp < 2; ++grp) {
-                const int t_base = (grp * 4 + wave) * 4;
-                const unsigned char* kp = ck + (size_t(slot0 + uint32_t(t_base)) * kvh + kh) * kv_rb;
-                RawVec8<Fmt> rk[4];
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) rk[u] = load_kv_raw8<Fmt, D, true>(kp + size_t(u) * kv_stride, 0, d_blk);
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const int t = t_base + u;
-                    *reinterpret_cast<uint4*>(&s_kv.k[t][(d_blk ^ (t & 7)) << 3]) = pack_raw8_to_half8<Fmt>(rk[u]);
-                }
+            for (int u = 0; u < 4; ++u) rk[u] = load_kv_raw8<Fmt, D, true>(kp + size_t(u) * kv_stride, 0, d_blk);
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int t = t_base + u;
+                *reinterpret_cast<uint4*>(&s_kv.k[t][(d_blk ^ (t & 7)) << 3]) = pack_raw8_to_half8<Fmt>(rk[u]);
             }
         } else {
             #pragma unroll
-            for (int grp = 0; grp < 2; ++grp) {
-                const int t_base = (grp * 4 + wave) * 4;
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const int t = t_base + u;
-                    uint4 kv = make_uint4(0u, 0u, 0u, 0u);
-                    if (t < tile_n) {
-                        uint32_t rs = slot0 + uint32_t(t);
-                        if (ring && rs >= capacity) rs -= capacity;
-                        const unsigned char* kp = ck + (size_t(rs) * kvh + kh) * kv_rb;
-                        kv = pack_raw8_to_half8<Fmt>(load_kv_raw8<Fmt, D, true>(kp, 0, d_blk));
-                    }
-                    *reinterpret_cast<uint4*>(&s_kv.k[t][(d_blk ^ (t & 7)) << 3]) = kv;
+            for (int u = 0; u < 4; ++u) {
+                const int t = t_base + u;
+                uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+                if (t < tile_n) {
+                    uint32_t rs = slot0 + uint32_t(t);
+                    if (ring && rs >= capacity) rs -= capacity;
+                    const unsigned char* kp = ck + (size_t(rs) * kvh + kh) * kv_rb;
+                    kv = pack_raw8_to_half8<Fmt>(load_kv_raw8<Fmt, D, true>(kp, 0, d_blk));
                 }
+                *reinterpret_cast<uint4*>(&s_kv.k[t][(d_blk ^ (t & 7)) << 3]) = kv;
             }
         }
         __syncthreads();
 
-        // Step 2: Parallel 2x2 (D_half x NK_half) QK WMMA (1 loop per wave, 0 spills!).
+        // Step 2: Parallel 4x2 (D_part x NK_half) QK WMMA (only 4 WMMAs/wave!).
         {
-            const int k_base = d_half * 128;
+            const int k_base = d_part * 64;
             const int n_base = n_half * 16;
             Float8 qk{};
             #pragma unroll
-            for (int kk = 0; kk < 8; ++kk) {
+            for (int kk = 0; kk < 4; ++kk) {
                 qk = wmma_f16_gfx11(q_reg[kk], load_k256_swiz(s_kv.k, n_base + l16, k_base + kk * 16), qk);
-                if ((kk & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int row = 2 * i + half_w;
-                if (d_half == 0) s_scores0[row][n_base + l16] = qk[i];
-                else             s_scores1[row][n_base + l16] = qk[i];
+                s_scores[d_part][row][n_base + l16] = qk[i];
             }
         }
         __syncthreads();
 
-        // Step 3 (SIMULTANEOUS): Burst load & transpose V -> s_kv.v_t + Fast DPP Softmax.
-        #pragma unroll
-        for (int grp = 0; grp < 2; ++grp) {
-            const int q_grp = grp * 4 + wave;
-            const int t_base = q_grp * 4;
+        // Step 3 (SIMULTANEOUS): Single-pass 8-wave burst load & transpose V + 8-wave DPP Softmax.
+        {
             uint4 vr[4];
             if (fast_tile) {
                 const unsigned char* vp = cv + (size_t(slot0 + uint32_t(t_base)) * kvh + kh) * kv_rb;
@@ -396,7 +405,7 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
                 uint2 pa;
                 pa.x = uint32_t(a0.h[c]) | (uint32_t(a1.h[c]) << 16);
                 pa.y = uint32_t(a2.h[c]) | (uint32_t(a3.h[c]) << 16);
-                reinterpret_cast<uint2*>(&s_kv.v_t[col][0])[q_grp ^ sw] = pa;
+                reinterpret_cast<uint2*>(&s_kv.v_t[col][0])[wave ^ sw] = pa;
             }
         }
 
@@ -404,7 +413,7 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
                                     (ptile >= common_start) &&
                                     (ptile + uint32_t(NK) <= common_end) &&
                                     (!UseTreeMask || (ptile + uint32_t(NK) <= kv_base_eff));
-        for (int row = wave; row < total_q; row += 4) {
+        for (int row = wave; row < total_q; row += 8) {
             const int b = row / g;
             float sc = -INFINITY;
             if (lane < tile_n && s_valid[b]) {
@@ -422,13 +431,16 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
                         attend = (pk_t >= s_start[b]) && (pk_t < s_end[b]);
                     }
                 }
-                if (attend) sc = s_scores0[row][lane] + s_scores1[row][lane];
+                if (attend) {
+                    sc = (s_scores[0][row][lane] + s_scores[1][row][lane]) +
+                         (s_scores[2][row][lane] + s_scores[3][row][lane]);
+                }
             }
             __builtin_amdgcn_wave_barrier();
             const float m_tile_v = fast_wave_max_32(sc);
             const float m_old = s_m[row];
             const float l_old = s_l[row];
-            auto* p_row = reinterpret_cast<_Float16*>(&s_scores1[row][0]);
+            auto* p_row = reinterpret_cast<_Float16*>(&s_scores[1][row][0]);
             if (m_tile_v > -INFINITY) {
                 const float m_new = fmaxf(m_old, m_tile_v);
                 const float alpha = (l_old > 0.0f) ? fast_expf(m_old - m_new) : 0.0f;
@@ -438,52 +450,46 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
                 if (lane == 0) {
                     s_m[row] = m_new;
                     s_l[row] = l_old * alpha + l_tile;
-                    s_scores0[row][0] = alpha;
+                    s_scores[0][row][0] = alpha;
                 }
             } else {
                 p_row[lane] = static_cast<_Float16>(0.0f);
-                if (lane == 0) s_scores0[row][0] = 1.0f;
+                if (lane == 0) s_scores[0][row][0] = 1.0f;
             }
         }
-        for (int row = total_q + wave; row < MAX_Q; row += 4) {
-            reinterpret_cast<_Float16*>(&s_scores1[row][0])[lane] = static_cast<_Float16>(0.0f);
+        for (int row = total_q + wave; row < MAX_Q; row += 8) {
+            reinterpret_cast<_Float16*>(&s_scores[1][row][0])[lane] = static_cast<_Float16>(0.0f);
         }
         __syncthreads();
 
-        // Step 4: 4-way D-split PV WMMA (each wave owns 64 cols = 4 Float8 accumulators!).
+        // Step 4: 8-way D-split PV WMMA (each wave owns 32 cols = only 2 Float8 accumulators!).
         {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int row = 2 * i + half_w;
-                const float al = (row < total_q) ? s_scores0[row][0] : 1.0f;
-                #pragma unroll
-                for (int dt = 0; dt < 4; ++dt) out_acc[dt][i] *= al;
+                const float al = (row < total_q) ? s_scores[0][row][0] : 1.0f;
+                out_acc[0][i] *= al;
+                out_acc[1][i] *= al;
             }
-            const auto* p_ptr = reinterpret_cast<const _Float16*>(&s_scores1[l16][0]);
-            const int d_base = wave * 64;
+            const auto* p_ptr = reinterpret_cast<const _Float16*>(&s_scores[1][l16][0]);
+            const int d_base = wave * 32;
             {
                 const Half16 p_frag = load_half16_u4(p_ptr);
-                #pragma unroll
-                for (int dt = 0; dt < 4; ++dt) {
-                    out_acc[dt] = wmma_f16_gfx11(p_frag, load_vt32_swiz(s_kv.v_t, d_base + dt * 16 + l16, 0), out_acc[dt]);
-                    if ((dt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
-                }
+                out_acc[0] = wmma_f16_gfx11(p_frag, load_vt32_swiz(s_kv.v_t, d_base + l16, 0), out_acc[0]);
+                out_acc[1] = wmma_f16_gfx11(p_frag, load_vt32_swiz(s_kv.v_t, d_base + 16 + l16, 0), out_acc[1]);
             }
             {
                 const Half16 p_frag = load_half16_u4(p_ptr + 16);
-                #pragma unroll
-                for (int dt = 0; dt < 4; ++dt) {
-                    out_acc[dt] = wmma_f16_gfx11(p_frag, load_vt32_swiz(s_kv.v_t, d_base + dt * 16 + l16, 4), out_acc[dt]);
-                    if ((dt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
-                }
+                out_acc[0] = wmma_f16_gfx11(p_frag, load_vt32_swiz(s_kv.v_t, d_base + l16, 4), out_acc[0]);
+                out_acc[1] = wmma_f16_gfx11(p_frag, load_vt32_swiz(s_kv.v_t, d_base + 16 + l16, 4), out_acc[1]);
             }
         }
         __syncthreads();
     }
 
-    // Epilogue: 4 waves write their 64-col D slices.
+    // Epilogue: 8 waves write their 32-col D slices.
     {
-        const int d_base = wave * 64;
+        const int d_base = wave * 32;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int q_idx = 2 * i + half_w;
@@ -494,13 +500,13 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
             if (splits == 1) {
                 float* dst = out_or_partials + (size_t(b) * qh + q_head) * D + d_base + l16;
                 if (!vb) {
-                    #pragma unroll
-                    for (int dt = 0; dt < 4; ++dt) dst[dt * 16] = NAN;
+                    dst[0] = NAN;
+                    dst[16] = NAN;
                 } else {
                     const float l_fin = s_l[q_idx];
                     const float inv_l = (l_fin > 0.0f) ? (1.0f / l_fin) : 0.0f;
-                    #pragma unroll
-                    for (int dt = 0; dt < 4; ++dt) dst[dt * 16] = out_acc[dt][i] * inv_l;
+                    dst[0]  = out_acc[0][i] * inv_l;
+                    dst[16] = out_acc[1][i] * inv_l;
                 }
             } else {
                 float* part = out_or_partials + ((size_t(b) * qh + q_head) * splits + sp) * (D + 2);
@@ -513,8 +519,8 @@ void verify_attn_local_wmma_gfx11_kernel(const float* __restrict__ q,
                     }
                 }
                 float* dst = part + 2 + d_base + l16;
-                #pragma unroll
-                for (int dt = 0; dt < 4; ++dt) dst[dt * 16] = vb ? out_acc[dt][i] : NAN;
+                dst[0]  = vb ? out_acc[0][i] : NAN;
+                dst[16] = vb ? out_acc[1][i] : NAN;
             }
         }
     }
@@ -664,9 +670,7 @@ void verify_attn_global_wmma_gfx11_kernel(const float* __restrict__ q,
             const float* qp = q_row_ptr + d_part * 128;
             #pragma unroll
             for (int kk = 0; kk < 8; ++kk) {
-                const float* src = qp + kk * 16;
-                #pragma unroll
-                for (int c = 0; c < 16; ++c) q_reg[kk][c] = static_cast<_Float16>(src[c]);
+                q_reg[kk] = load_f32_to_half16_gfx11(qp + kk * 16);
             }
         }
     }
@@ -772,9 +776,7 @@ void verify_attn_global_wmma_gfx11_kernel(const float* __restrict__ q,
                     for (int kk = 0; kk < 16; ++kk) {
                         Half16 af{};
                         if (q_row_ptr) {
-                            const float* src = q_row_ptr + k_base + kk * 16;
-                            #pragma unroll
-                            for (int c = 0; c < 16; ++c) af[c] = static_cast<_Float16>(src[c]);
+                            af = load_f32_to_half16_gfx11(q_row_ptr + k_base + kk * 16);
                         }
                         qk = wmma_f16_gfx11(af, load_k512_swiz(s_kv.k, l16, k_base + kk * 16), qk);
                     }
