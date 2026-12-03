@@ -1203,20 +1203,8 @@ private:
             try_admit_queued();
 
             // Check for any force-close thinking budget transitions or cancelled slots.
-            std::vector<g4::DecodeInput> batch;
-            std::vector<uint32_t> batch_slots;
-            std::vector<bool> is_force_commit;
-            uint32_t reserved_pages_in_batch = 0;
-            const bool paged_kv_enabled = cfg_.model_opts.effective_paged_kv();
-            g4::Model::PagedKvStats kv_stats{};
-            bool kv_stats_loaded = false;
-            auto ensure_kv_stats = [&]() -> const g4::Model::PagedKvStats& {
-                if (!kv_stats_loaded) {
-                    kv_stats = model_.paged_kv_stats();
-                    kv_stats_loaded = true;
-                }
-                return kv_stats;
-            };
+            std::vector<uint32_t> candidates;
+            candidates.reserve(slots_.size());
             for (uint32_t i = 0; i < slots_.size(); ++i) {
                 auto& sl = slots_[i];
                 if (!sl.job) continue;
@@ -1229,15 +1217,71 @@ private:
                     finish_slot(i, "length");
                     continue;
                 }
+                candidates.push_back(i);
+            }
+
+            std::vector<g4::DecodeInput> batch;
+            std::vector<uint32_t> batch_slots;
+            std::vector<bool> is_force_commit;
+            std::vector<uint32_t> batch_max_rem;
+            uint32_t reserved_pages_in_batch = 0;
+            const bool paged_kv_enabled = cfg_.model_opts.effective_paged_kv();
+            const bool single_candidate = (candidates.size() == 1);
+            const uint32_t max_verify_batch = (model_.hidden_dim() == 2816u) ? 8u : 16u;
+            g4::Model::PagedKvStats kv_stats{};
+            bool kv_stats_loaded = false;
+            auto ensure_kv_stats = [&]() -> const g4::Model::PagedKvStats& {
+                if (!kv_stats_loaded) {
+                    kv_stats = model_.paged_kv_stats();
+                    kv_stats_loaded = true;
+                }
+                return kv_stats;
+            };
+            for (const uint32_t i : candidates) {
+                auto& sl = slots_[i];
+                const auto& job = *sl.job;
+                const uint32_t cur_pos = model_.position(i);
+                const uint32_t ctx_headroom = cfg_.model_opts.context - cur_pos;
+                const uint32_t ctx_rem = (ctx_headroom > 1u) ? (ctx_headroom - 1u) : 1u;
+                const uint32_t out_rem = (job.max_tokens > sl.generated)
+                    ? (job.max_tokens - sl.generated) : 1u;
+                uint32_t step_max_rem = std::min(out_rem, ctx_rem);
+                if (job.is_chat && job.enable_thinking && job.thinking_budget > 0 && !sl.budget_closed &&
+                    sl.parser && sl.parser->in_thinking()) {
+                    const uint32_t think_rem = (job.thinking_budget > sl.parser->thinking_tokens())
+                        ? (job.thinking_budget - sl.parser->thinking_tokens()) : 1u;
+                    step_max_rem = std::min(step_max_rem, think_rem);
+                }
+                if (!single_candidate) {
+                    // Multi-session ticks execute step_batch (1 token/session); clamping step_max_rem
+                    // also keeps single-slot fallback safe if another candidate hits KV OOM below.
+                    step_max_rem = 1u;
+                }
+
                 if (paged_kv_enabled && ensure_kv_stats().enabled) {
                     const uint32_t cur_pages = kv_stats.session_pages[i];
-                    const uint32_t out_rem = (sl.job->max_tokens > sl.generated)
-                        ? (sl.job->max_tokens - sl.generated) : 1u;
-                    const uint32_t max_step_tokens = (model_.has_mtp() && !sl.force_close_pending && out_rem >= 2u)
-                        ? (cfg_.mtp_opts.use_tree
-                               ? std::max<uint32_t>(cfg_.mtp_opts.draft_tokens + 1u, 16u)
-                               : std::min<uint32_t>(cfg_.mtp_opts.draft_tokens + 1u, out_rem))
-                        : 1u;
+                    uint32_t max_step_tokens = 1u;
+                    if (model_.has_mtp() && !sl.force_close_pending && step_max_rem >= 2u && cur_pos > 0u) {
+                        const bool use_tree_path = job.sampling.is_greedy() &&
+                                                   cfg_.mtp_opts.use_tree &&
+                                                   cfg_.mtp_opts.draft_tokens >= 2u &&
+                                                   ctx_headroom >= 3u &&
+                                                   step_max_rem >= 3u;
+                        if (use_tree_path) {
+                            if (cfg_.mtp_opts.min_prob == 0.0f && ctx_headroom >= max_verify_batch) {
+                                max_step_tokens = max_verify_batch;
+                            } else {
+                                max_step_tokens = std::min({cfg_.mtp_opts.draft_tokens + 1u,
+                                                            max_verify_batch,
+                                                            ctx_headroom});
+                            }
+                        } else {
+                            max_step_tokens = std::min({cfg_.mtp_opts.draft_tokens + 1u,
+                                                        max_verify_batch,
+                                                        ctx_headroom,
+                                                        step_max_rem});
+                        }
+                    }
                     const uint32_t need_pages = g4::kv_pages_for_tokens(
                         std::min<uint32_t>(cfg_.model_opts.context, cur_pos + max_step_tokens));
                     const uint32_t extra = (need_pages > cur_pages) ? (need_pages - cur_pages) : 0;
@@ -1247,15 +1291,33 @@ private:
                             kv_stats = model_.paged_kv_stats();
                         }
                         if (kv_stats.free_pages < reserved_pages_in_batch + extra) {
-                            finish_slot(i, "length");
-                            continue;
+                            if (max_step_tokens > 1u) {
+                                // Gracefully downgrade speculative burst to a 1-token target step
+                                // before ever terminating early when >= 1 KV slot is available.
+                                step_max_rem = 1u;
+                                const uint32_t need_pages_1 = g4::kv_pages_for_tokens(
+                                    std::min<uint32_t>(cfg_.model_opts.context, cur_pos + 1u));
+                                const uint32_t extra_1 = (need_pages_1 > cur_pages) ? (need_pages_1 - cur_pages) : 0;
+                                if (kv_stats.free_pages < reserved_pages_in_batch + extra_1) {
+                                    finish_slot(i, "length");
+                                    kv_stats_loaded = false;
+                                    continue;
+                                }
+                                reserved_pages_in_batch += extra_1;
+                            } else {
+                                finish_slot(i, "length");
+                                kv_stats_loaded = false;
+                                continue;
+                            }
+                        } else {
+                            reserved_pages_in_batch += extra;
                         }
-                        reserved_pages_in_batch += extra;
                     }
                 }
                 batch.push_back({i, sl.next_token});
                 batch_slots.push_back(i);
                 is_force_commit.push_back(sl.force_close_pending);
+                batch_max_rem.push_back(step_max_rem);
             }
 
             if (batch.empty()) {
@@ -1300,19 +1362,8 @@ private:
             try {
                 if (batch.size() == 1 && !is_force_commit[0] && model_.has_mtp()) {
                     const uint32_t sidx = batch_slots[0];
-                    auto& sl = slots_[sidx];
-                    auto& job = *sl.job;
                     const uint32_t pos0 = model_.position(sidx);
-                    uint32_t max_rem = (job.max_tokens > sl.generated) ? (job.max_tokens - sl.generated) : 1u;
-                    const uint32_t ctx_rem = (cfg_.model_opts.context > pos0 + 1u)
-                        ? (cfg_.model_opts.context - pos0 - 1u) : 1u;
-                    max_rem = std::min(max_rem, ctx_rem);
-                    if (job.is_chat && job.enable_thinking && job.thinking_budget > 0 && !sl.budget_closed &&
-                        sl.parser && sl.parser->in_thinking()) {
-                        const uint32_t think_rem = (job.thinking_budget > sl.parser->thinking_tokens())
-                            ? (job.thinking_budget - sl.parser->thinking_tokens()) : 1u;
-                        max_rem = std::min(max_rem, think_rem);
-                    }
+                    const uint32_t max_rem = batch_max_rem[0];
                     const auto burst = model_.step_burst(sidx, batch[0].token, max_rem);
                     {
                         const auto ms = model_.mtp_stats();
