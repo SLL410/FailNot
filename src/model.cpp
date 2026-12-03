@@ -877,6 +877,7 @@ struct Gemma4_26B_Impl {
     Buffer wmma_status,decode_counters;
     DecodeAttnConfig decode_attn_cfg{};
     bool fused_qkv_global=true,fused_qkv_local=false;
+    bool quant_b1_verify_attn=true,quant_b1_fused_qkv=true;
     int fused_down_top8_mode=-1; // -1: default ON for B<=2, OFF for B>2; 0/1: explicit override
     bool fused_attn_out=false,fused_down_finish=false;
     int parallel_dense_mode=-1; // -1: default ON for B>=4, OFF for B<4; 0/1: explicit override
@@ -1661,6 +1662,8 @@ struct Gemma4_26B_Impl {
         const int qkv_all=env_tristate("G4_FUSED_QKV");
         fused_qkv_global=env_flag("G4_FUSED_QKV_GLOBAL",qkv_all<0?true:(qkv_all!=0));
         fused_qkv_local=env_flag("G4_FUSED_QKV_LOCAL",qkv_all<0?false:(qkv_all!=0));
+        quant_b1_verify_attn=env_flag("G4_26B_QUANT_B1_VERIFY_ATTN",true);
+        quant_b1_fused_qkv=env_flag("G4_26B_QUANT_B1_FUSED_QKV",true);
         fused_down_top8_mode=env_tristate("G4_FUSED_DOWN_TOP8");
         fused_attn_out=env_flag("G4_FUSED_ATTN_OUT",false);
         fused_down_finish=offload.active?false:env_flag("G4_FUSED_DOWN_FINISH",false);
@@ -3033,6 +3036,12 @@ struct Gemma4_26B_Impl {
             // is its KV cache. Tensor diagnostics still execute every operation.
             const bool cache_only=Prefill && !compute_logits && l==29 && options.dump_dir.empty();
             const bool paged_global=use_paged_kv && full;
+            const bool quant_b1_attn=!Prefill && options.fast_attention && quant_b1_verify_attn && (n==1) &&
+                (kv_k_fmt==KvFormat::q8_0 || kv_k_fmt==KvFormat::q4_0 ||
+                 kv_v_fmt==KvFormat::q8_0 || kv_v_fmt==KvFormat::q4_0) &&
+                (kv_k_fmt!=KvFormat::f32 && kv_v_fmt!=KvFormat::f32);
+            const bool fused_quant_qkv=Batched && quant_b1_attn && quant_b1_fused_qkv &&
+                options.dump_dir.empty() && (paged_global || custom_kv);
             const bool fused_projection=!Prefill && gpu::linear_backend()==gpu::LinearBackend::packed4 && options.decode_rows_per_wave==1;
             const bool fused_qkv=Batched && !Prefill && options.fast_attention && options.dump_dir.empty() && !custom_kv && !paged_global;
             const int pattn_limit=persistent_attn_max_batch>=0?persistent_attn_max_batch:(persistent_attn_mode>0?4:0);
@@ -3121,6 +3130,23 @@ struct Gemma4_26B_Impl {
                     static_cast<const float*>(lw.attn_q_norm_weight),static_cast<const float*>(lw.attn_k_norm_weight),
                     1,16,heads,dim,full?options.context:local_capacity(options),!full,
                     options.kv_format==KvFormat::f32,full,execution_stream);
+            }else if(fused_quant_qkv){
+                const auto session=inputs.front().session;
+                auto [ck,cv]=paged_global?global_pool_kv[l/6]:kv[session][l];
+                const uint32_t capacity=paged_global?global_pool_tokens:(full?options.context:local_capacity(options));
+                gpu::m26b::qkv_norm_rope_kvstore_verify_26b(
+                    q,k,full?nullptr:v,
+                    static_cast<const float*>(lw.attn_q_norm_weight),
+                    static_cast<const float*>(lw.attn_k_norm_weight),
+                    full?rope_factors:nullptr,
+                    ck,cv,kv_k_fmt,kv_v_fmt,
+                    device_positions,nullptr,
+                    1,16,heads,dim,capacity,
+                    /*ring=*/!full,/*copy_v_from_k=*/full,
+                    1e-6f,full?1000000.0:10000.0,
+                    paged_global?d_page_table:nullptr,
+                    paged_global?max_logical_pages:0u,
+                    session,execution_stream);
             }else if(!fused_qkv){
             if(full)check(hipMemcpyAsync(v,k,n*heads*dim*4,hipMemcpyDeviceToDevice,execution_stream));
             if(!cache_only)normalize(q,static_cast<const float*>(lw.attn_q_norm_weight),q,n,16,dim);
@@ -3298,17 +3324,19 @@ struct Gemma4_26B_Impl {
                 if constexpr(!Batched){
                     check(hipMemcpyAsync(batch_positions,&serial_pos,sizeof(uint32_t),hipMemcpyHostToDevice,execution_stream));
                 }
-                gpu::KvStoreDecodeParams sp{};
-                sp.batch=n;sp.kv_heads=heads;sp.head_dim=dim;sp.capacity=global_pool_tokens;sp.ring=false;
-                sp.k_fmt=kv_k_fmt;sp.v_fmt=kv_v_fmt;
-                sp.page_table=d_page_table;sp.page_table_stride=max_logical_pages;
                 uint32_t maximum=0;
                 for(int row=0;row<n;++row){
                     const uint32_t p_row=Batched?positions[inputs[row].session]:serial_pos;
                     maximum=std::max(maximum,p_row+1);
-                    sp.sessions[row]=inputs[row].session;
                 }
-                gpu::kv_store_decode_quant(k,v,ck,cv,pos_dev,sp,execution_stream);
+                if(!fused_quant_qkv){
+                    gpu::KvStoreDecodeParams sp{};
+                    sp.batch=n;sp.kv_heads=heads;sp.head_dim=dim;sp.capacity=global_pool_tokens;sp.ring=false;
+                    sp.k_fmt=kv_k_fmt;sp.v_fmt=kv_v_fmt;
+                    sp.page_table=d_page_table;sp.page_table_stride=max_logical_pages;
+                    for(int row=0;row<n;++row)sp.sessions[row]=inputs[row].session;
+                    gpu::kv_store_decode_quant(k,v,ck,cv,pos_dev,sp,execution_stream);
+                }
                 if(!options.dump_dir.empty()){
                     const auto session=inputs[0].session;
                     const auto suffix="_layer_"+std::to_string(l)+".f32";
@@ -3327,6 +3355,20 @@ struct Gemma4_26B_Impl {
                     decode_attention_f16(q,static_cast<const __half*>(ck),static_cast<const __half*>(cv),
                         pos_dev,att,attention_work,attention_bytes,fa,
                         static_cast<uint32_t*>(decode_counters.p),decode_attn_cfg,execution_stream);
+                }else if(quant_b1_attn){
+                    gpu::m26b::Attn26BParams ap{};
+                    ap.batch=1;ap.query_heads=16;ap.kv_heads=heads;ap.head_dim=dim;
+                    ap.capacity=global_pool_tokens;
+                    ap.position_upper_bound=graph_bucket?std::min(graph_bucket,options.context):maximum;
+                    ap.kv_begin=0u;ap.window=0u;ap.ring=false;ap.exclusive_kv_end=false;
+                    ap.page_table=d_page_table;ap.page_table_stride=max_logical_pages;
+                    ap.session=inputs[0].session;
+                    ap.splits=gpu::m26b::verify_attn_26b_splits(ap);
+                    const size_t per_split=size_t(ap.batch)*size_t(ap.query_heads)*size_t(ap.head_dim+2)*sizeof(float);
+                    const size_t max_fit_splits=per_split>0?(attention_bytes/per_split):1u;
+                    if(ap.splits>1 && size_t(ap.splits)>max_fit_splits)ap.splits=std::max(1,int(max_fit_splits));
+                    gpu::m26b::verify_attn_global_26b(q,ck,cv,kv_k_fmt,kv_v_fmt,pos_dev,
+                        att,attention_work,attention_bytes,ap,execution_stream);
                 }else{
                     gpu::DecodeAttnQuantParams dp{};
                     dp.batch=n;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
@@ -3347,26 +3389,52 @@ struct Gemma4_26B_Impl {
                 if constexpr(!Batched){
                     check(hipMemcpyAsync(batch_positions,&serial_pos,sizeof(uint32_t),hipMemcpyHostToDevice,execution_stream));
                 }
-                gpu::KvStoreDecodeParams sp{};
-                sp.batch=n;sp.kv_heads=heads;sp.head_dim=dim;sp.capacity=capacity;sp.ring=!full;
-                sp.k_fmt=kv_k_fmt;sp.v_fmt=kv_v_fmt;
-                gpu::DecodeAttnQuantParams dp{};
-                dp.batch=n;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
-                dp.capacity=capacity;dp.window=full?0:1024;dp.ring=!full;
-                dp.splits=full?std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits):options.local_attention_splits;
-                dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
                 uint32_t maximum=0;
                 for(int row=0;row<n;++row){
                     const uint32_t p_row=Batched?positions[inputs[row].session]:serial_pos;
                     maximum=std::max(maximum,p_row+1);
-                    const int64_t k_off=static_cast<const std::byte*>(kv[inputs[row].session][l].first)-static_cast<const std::byte*>(ck);
-                    const int64_t v_off=static_cast<const std::byte*>(kv[inputs[row].session][l].second)-static_cast<const std::byte*>(cv);
-                    sp.cache_k_byte_offsets[row]=k_off;sp.cache_v_byte_offsets[row]=v_off;
-                    dp.cache_k_byte_offsets[row]=k_off;dp.cache_v_byte_offsets[row]=v_off;
                 }
-                dp.position_upper_bound=graph_bucket?std::min(graph_bucket,options.context):maximum;
-                gpu::kv_store_decode_quant(k,v,ck,cv,pos_dev,sp,execution_stream);
-                gpu::decode_attention_quant(q,ck,cv,pos_dev,att,attention_work,attention_bytes,dp,execution_stream);
+                if(!fused_quant_qkv){
+                    gpu::KvStoreDecodeParams sp{};
+                    sp.batch=n;sp.kv_heads=heads;sp.head_dim=dim;sp.capacity=capacity;sp.ring=!full;
+                    sp.k_fmt=kv_k_fmt;sp.v_fmt=kv_v_fmt;
+                    for(int row=0;row<n;++row){
+                        sp.cache_k_byte_offsets[row]=static_cast<const std::byte*>(kv[inputs[row].session][l].first)-static_cast<const std::byte*>(ck);
+                        sp.cache_v_byte_offsets[row]=static_cast<const std::byte*>(kv[inputs[row].session][l].second)-static_cast<const std::byte*>(cv);
+                    }
+                    gpu::kv_store_decode_quant(k,v,ck,cv,pos_dev,sp,execution_stream);
+                }
+                if(quant_b1_attn){
+                    gpu::m26b::Attn26BParams ap{};
+                    ap.batch=1;ap.query_heads=16;ap.kv_heads=heads;ap.head_dim=dim;
+                    ap.capacity=capacity;
+                    ap.position_upper_bound=graph_bucket?std::min(graph_bucket,options.context):maximum;
+                    if(!full)ap.position_upper_bound=std::min<uint32_t>(ap.position_upper_bound,kLocalAttentionWindow);
+                    ap.kv_begin=0u;ap.window=full?0u:kLocalAttentionWindow;ap.ring=!full;ap.exclusive_kv_end=false;
+                    ap.splits=gpu::m26b::verify_attn_26b_splits(ap);
+                    const size_t per_split=size_t(ap.batch)*size_t(ap.query_heads)*size_t(ap.head_dim+2)*sizeof(float);
+                    const size_t max_fit_splits=per_split>0?(attention_bytes/per_split):1u;
+                    if(ap.splits>1 && size_t(ap.splits)>max_fit_splits)ap.splits=std::max(1,int(max_fit_splits));
+                    if(full){
+                        gpu::m26b::verify_attn_global_26b(q,ck,cv,kv_k_fmt,kv_v_fmt,pos_dev,
+                            att,attention_work,attention_bytes,ap,execution_stream);
+                    }else{
+                        gpu::m26b::verify_attn_local_26b(q,ck,cv,kv_k_fmt,kv_v_fmt,pos_dev,
+                            att,attention_work,attention_bytes,ap,execution_stream);
+                    }
+                }else{
+                    gpu::DecodeAttnQuantParams dp{};
+                    dp.batch=n;dp.query_heads=16;dp.kv_heads=heads;dp.head_dim=dim;
+                    dp.capacity=capacity;dp.window=full?0:1024;dp.ring=!full;
+                    dp.splits=full?std::max(options.global_attention_splits,decode_attn_cfg.global_wave_splits):options.local_attention_splits;
+                    dp.k_fmt=kv_k_fmt;dp.v_fmt=kv_v_fmt;
+                    for(int row=0;row<n;++row){
+                        dp.cache_k_byte_offsets[row]=static_cast<const std::byte*>(kv[inputs[row].session][l].first)-static_cast<const std::byte*>(ck);
+                        dp.cache_v_byte_offsets[row]=static_cast<const std::byte*>(kv[inputs[row].session][l].second)-static_cast<const std::byte*>(cv);
+                    }
+                    dp.position_upper_bound=graph_bucket?std::min(graph_bucket,options.context):maximum;
+                    gpu::decode_attention_quant(q,ck,cv,pos_dev,att,attention_work,attention_bytes,dp,execution_stream);
+                }
             }else if(fused_qkv && n>1){
                 const auto capacity=full?options.context:local_capacity(options);
                 gpu::FastAttention fa;fa.query_heads=16;fa.kv_heads=heads;fa.key_dim=fa.value_dim=dim;
