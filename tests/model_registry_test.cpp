@@ -1,9 +1,11 @@
 #include "g4/model_registry.hpp"
 
 #include <cstdlib>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -381,6 +383,179 @@ void test_symlink_and_inventory_format() {
     require(inv.find("vision-proj.gguf (4.00 KiB)") != std::string::npos, "inventory lists mmproj with size");
 }
 
+void append_u32_le(std::vector<uint8_t>& buf, uint32_t v) {
+    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+}
+
+void append_u64_le(std::vector<uint8_t>& buf, uint64_t v) {
+    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+}
+
+void append_gguf_string(std::vector<uint8_t>& buf, std::string_view s) {
+    append_u64_le(buf, s.size());
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+
+std::filesystem::path write_minimal_gguf(
+    const TempDir& root,
+    const std::filesystem::path& rel,
+    std::string_view arch,
+    std::optional<uint32_t> embedding_length_out,
+    bool include_arrays = true) {
+    std::vector<uint8_t> buf;
+    // GGUF v3 header: magic, version=3, n_tensors=0, n_kv=...
+    append_u32_le(buf, 0x46554747u);
+    append_u32_le(buf, 3u);
+    append_u64_le(buf, 0u);
+    const uint64_t n_kv = 1u + (include_arrays ? 2u : 0u) + (embedding_length_out.has_value() ? 1u : 0u);
+    append_u64_le(buf, n_kv);
+
+    // KV 1: general.architecture (STRING = 8)
+    append_gguf_string(buf, "general.architecture");
+    append_u32_le(buf, 8u);
+    append_gguf_string(buf, arch);
+
+    if (include_arrays) {
+        // KV 2: uint32 array (ARRAY = 9, elem = UINT32 = 4) to exercise scalar-array skip
+        append_gguf_string(buf, "gemma4-assistant.attention.head_count_kv");
+        append_u32_le(buf, 9u);
+        append_u32_le(buf, 4u);
+        append_u64_le(buf, 4u);
+        append_u32_le(buf, 8u);
+        append_u32_le(buf, 8u);
+        append_u32_le(buf, 8u);
+        append_u32_le(buf, 2u);
+
+        // KV 3: string array (ARRAY = 9, elem = STRING = 8) to exercise string-array skip
+        append_gguf_string(buf, "dummy.tags");
+        append_u32_le(buf, 9u);
+        append_u32_le(buf, 8u);
+        append_u64_le(buf, 2u);
+        append_gguf_string(buf, "alpha");
+        append_gguf_string(buf, "beta");
+    }
+
+    if (embedding_length_out.has_value()) {
+        append_gguf_string(buf, "gemma4-assistant.embedding_length_out");
+        append_u32_le(buf, 4u); // UINT32
+        append_u32_le(buf, *embedding_length_out);
+    }
+
+    const auto full = root.path / rel;
+    std::filesystem::create_directories(full.parent_path());
+    std::ofstream out(full, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    if (!out) throw std::runtime_error("failed writing minimal GGUF: " + full.string());
+    return full;
+}
+
+void test_resolve_mtp_disambiguation() {
+    TempDir root;
+    const auto cwd = root.path / "work";
+
+    // Populate model/ with base 26B & 31B checkpoints, BOTH 26B & 31B MTP checkpoints, and a dummy non-GGUF.
+    write_minimal_gguf(root, "work/model/gemma-4-26B-A4B-it-Q4_0.gguf", "gemma4", std::nullopt);
+    write_minimal_gguf(root, "work/model/gemma-4-31B-it-Q4_0.gguf", "gemma4", std::nullopt);
+    const auto mtp_26b = write_minimal_gguf(
+        root, "work/model/mtp-gemma-4-26B-A4B-it-Q4_0.gguf", "gemma4-assistant", 2816u);
+    const auto mtp_31b = write_minimal_gguf(
+        root, "work/model/mtp-gemma-4-31B-it-Q4_0.gguf", "gemma4-assistant", 5376u);
+    root.write_file("work/model/not-a-real-gguf.gguf", 128);
+    const auto ext_mtp = write_minimal_gguf(
+        root, "external/custom-mtp.gguf", "gemma4-assistant", 2816u, false);
+
+    g4::ModelRegistryConfig cfg;
+    cfg.cwd = cwd;
+    cfg.exe_dir = root.path / "bin";
+    cfg.allow_env = false;
+    g4::ModelRegistry reg(cfg);
+
+    // Empty arg MUST remain std::nullopt (MTP detached, +0 B VRAM).
+    require(!reg.resolve_mtp("", 2816u).has_value(), "empty --mtp-model returns nullopt (26B)");
+    require(!reg.resolve_mtp("", 5376u).has_value(), "empty --mtp-model returns nullopt (31B)");
+    require(!reg.resolve_mtp("", 0u).has_value(), "empty --mtp-model returns nullopt (0)");
+
+    // "auto" disambiguates 26B (2816) vs 31B (5376) cleanly via GGUF header metadata!
+    require(reg.resolve_mtp("auto", 2816u) == mtp_26b.lexically_normal(),
+            "--mtp-model auto selects 26B MTP for hidden_dim=2816");
+    require(reg.resolve_mtp("AUTO", 5376u) == mtp_31b.lexically_normal(),
+            "--mtp-model AUTO selects 31B MTP for hidden_dim=5376");
+
+    // "auto" with target_hidden_dim=0 sees both MTP checkpoints and throws ambiguous (excluding base models).
+    const std::string err_auto_0 = expect_invalid_arg(
+        [&]() { (void)reg.resolve_mtp("auto", 0u); }, "--mtp-model auto with hidden_dim=0 and 2 MTPs");
+    require(err_auto_0.find("mtp-gemma-4-26B-A4B-it-Q4_0.gguf") != std::string::npos, "auto(0) lists 26B MTP");
+    require(err_auto_0.find("mtp-gemma-4-31B-it-Q4_0.gguf") != std::string::npos, "auto(0) lists 31B MTP");
+    require(err_auto_0.find("gemma-4-26B-A4B-it-Q4_0.gguf") == std::string::npos ||
+            err_auto_0.find("mtp-gemma-4-26B-A4B-it-Q4_0.gguf") != std::string::npos,
+            "auto(0) reports MTP candidates");
+
+    // "auto" with mismatched hidden_dim throws clearly.
+    const std::string err_auto_miss = expect_invalid_arg(
+        [&]() { (void)reg.resolve_mtp("auto", 4096u); }, "--mtp-model auto with unmatched hidden_dim");
+    require(err_auto_miss.find("embedding_length_out=4096") != std::string::npos,
+            "unmatched auto error mentions requested embedding_length_out");
+    require(err_auto_miss.find("embedding_length_out=2816") != std::string::npos,
+            "unmatched auto error lists discovered 2816 MTP");
+
+    // Shorthand disambiguation ("mtp", "q4_0", "26b", "31b"):
+    require(reg.resolve_mtp("mtp", 2816u) == mtp_26b.lexically_normal(),
+            "shorthand 'mtp' disambiguates to 26B MTP");
+    require(reg.resolve_mtp("mtp", 5376u) == mtp_31b.lexically_normal(),
+            "shorthand 'mtp' disambiguates to 31B MTP");
+    require(reg.resolve_mtp("q4_0", 2816u) == mtp_26b.lexically_normal(),
+            "shorthand 'q4_0' ignores base models & 31B MTP");
+    require(reg.resolve_mtp("26b", 2816u) == mtp_26b.lexically_normal(),
+            "shorthand '26b' ignores base 26B model");
+    require(reg.resolve_mtp("31b", 5376u) == mtp_31b.lexically_normal(),
+            "shorthand '31b' ignores base 31B model");
+
+    // Shorthand matching only wrong-hidden-dim MTP fails cleanly!
+    const std::string err_mismatch = expect_invalid_arg(
+        [&]() { (void)reg.resolve_mtp("31b", 2816u); }, "shorthand 31b with target_hidden_dim=2816");
+    require(err_mismatch.find("embedding_length_out=2816") != std::string::npos,
+            "mismatched shorthand mentions expected embedding_length_out");
+
+    // Shorthand with target_hidden_dim=0 and 2 MTPs throws ambiguous.
+    (void)expect_invalid_arg(
+        [&]() { (void)reg.resolve_mtp("mtp", 0u); }, "shorthand 'mtp' ambiguous when hidden_dim=0");
+
+    // Exact path (outside model_dir_), direct lookup in model_dir_, and exact CI stem:
+    require(reg.resolve_mtp(ext_mtp.string(), 2816u) == ext_mtp,
+            "exact absolute path returned as-is");
+    require(reg.resolve_mtp("mtp-gemma-4-26B-A4B-it-Q4_0.gguf", 2816u) == mtp_26b.lexically_normal(),
+            "direct basename lookup in model_dir_");
+    require(reg.resolve_mtp("mtp-gemma-4-26B-A4B-it-Q4_0", 2816u) == mtp_26b.lexically_normal(),
+            "direct stem lookup in model_dir_");
+    require(reg.resolve_mtp("MTP-GEMMA-4-31B-IT-Q4_0", 5376u) == mtp_31b.lexically_normal(),
+            "case-insensitive exact stem match");
+
+    // Nonexistent explicit path with slash must not match shorthand.
+    (void)expect_invalid_arg(
+        [&]() { (void)reg.resolve_mtp("/no/such/mtp.gguf", 2816u); },
+        "missing explicit path with separator");
+
+    // Single MTP file in directory works with target_hidden_dim=0 and matching dim, rejects wrong dim.
+    {
+        TempDir single_root;
+        write_minimal_gguf(single_root, "model/gemma-4-26B-A4B-it-Q4_0.gguf", "gemma4", std::nullopt);
+        const auto only_mtp = write_minimal_gguf(
+            single_root, "model/mtp-gemma-4-26B-A4B-it-Q4_0.gguf", "gemma4-assistant", 2816u);
+        g4::ModelRegistryConfig scfg;
+        scfg.cwd = single_root.path;
+        scfg.exe_dir = single_root.path / "bin";
+        scfg.allow_env = false;
+        g4::ModelRegistry sreg(scfg);
+        require(sreg.resolve_mtp("auto", 0u) == only_mtp.lexically_normal(),
+                "single MTP resolves with auto and hidden_dim=0");
+        require(sreg.resolve_mtp("auto", 2816u) == only_mtp.lexically_normal(),
+                "single MTP resolves with auto and hidden_dim=2816");
+        (void)expect_invalid_arg(
+            [&]() { (void)sreg.resolve_mtp("auto", 5376u); },
+            "single 26B MTP rejected when target_hidden_dim=5376");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -390,6 +565,7 @@ int main() {
         test_shorthand_and_ambiguity();
         test_mmproj_omitted_vs_auto();
         test_symlink_and_inventory_format();
+        test_resolve_mtp_disambiguation();
         std::cout << "Model registry tests passed\n";
         return 0;
     } catch (const std::exception& e) {

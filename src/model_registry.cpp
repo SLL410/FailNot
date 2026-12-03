@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -150,6 +152,274 @@ std::string format_candidate_list(const std::vector<ModelEntry>& entries) {
     for (size_t i = 0; i < entries.size(); ++i) {
         if (i > 0) oss << '\n';
         oss << "  - " << entries[i].name << " (" << format_byte_size(entries[i].size_bytes) << ")";
+    }
+    return oss.str();
+}
+
+struct GgufMtpHeaderInfo {
+    bool valid_gguf = false;
+    bool is_mtp_assistant = false;
+    bool has_embedding_length_out = false;
+    uint32_t embedding_length_out = 0;
+};
+
+constexpr uint32_t kGgufTypeUint8 = 0;
+constexpr uint32_t kGgufTypeInt8 = 1;
+constexpr uint32_t kGgufTypeUint16 = 2;
+constexpr uint32_t kGgufTypeInt16 = 3;
+constexpr uint32_t kGgufTypeUint32 = 4;
+constexpr uint32_t kGgufTypeInt32 = 5;
+constexpr uint32_t kGgufTypeFloat32 = 6;
+constexpr uint32_t kGgufTypeBool = 7;
+constexpr uint32_t kGgufTypeString = 8;
+constexpr uint32_t kGgufTypeArray = 9;
+constexpr uint32_t kGgufTypeUint64 = 10;
+constexpr uint32_t kGgufTypeInt64 = 11;
+constexpr uint32_t kGgufTypeFloat64 = 12;
+
+template <typename UnsignedT>
+bool read_le_uint(std::ifstream& in, UnsignedT& out) {
+    unsigned char buf[sizeof(UnsignedT)]{};
+    in.read(reinterpret_cast<char*>(buf), static_cast<std::streamsize>(sizeof(UnsignedT)));
+    if (!in) return false;
+    UnsignedT val = 0;
+    for (size_t i = 0; i < sizeof(UnsignedT); ++i) {
+        val |= static_cast<UnsignedT>(buf[i]) << (8u * i);
+    }
+    out = val;
+    return true;
+}
+
+bool skip_bytes(std::ifstream& in, uint64_t n) {
+    if (n == 0) return true;
+    const uint64_t max_step = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+    uint64_t rem = n;
+    while (rem > 0) {
+        const uint64_t step = std::min(rem, max_step);
+        in.seekg(static_cast<std::streamoff>(step), std::ios::cur);
+        if (!in) return false;
+        rem -= step;
+    }
+    return true;
+}
+
+uint64_t gguf_scalar_byte_width(uint32_t vtype) noexcept {
+    switch (vtype) {
+        case kGgufTypeUint8:
+        case kGgufTypeInt8:
+        case kGgufTypeBool:
+            return 1u;
+        case kGgufTypeUint16:
+        case kGgufTypeInt16:
+            return 2u;
+        case kGgufTypeUint32:
+        case kGgufTypeInt32:
+        case kGgufTypeFloat32:
+            return 4u;
+        case kGgufTypeUint64:
+        case kGgufTypeInt64:
+        case kGgufTypeFloat64:
+            return 8u;
+        default:
+            return 0u;
+    }
+}
+
+bool skip_gguf_string(std::ifstream& in) {
+    uint64_t len = 0;
+    if (!read_le_uint(in, len)) return false;
+    return skip_bytes(in, len);
+}
+
+bool read_gguf_string_bounded(std::ifstream& in, std::string& out, uint64_t max_len) {
+    uint64_t len = 0;
+    if (!read_le_uint(in, len)) return false;
+    if (len > max_len) return false;
+    out.resize(static_cast<size_t>(len));
+    if (len > 0) {
+        in.read(out.data(), static_cast<std::streamsize>(len));
+        if (!in) return false;
+    }
+    return true;
+}
+
+bool read_gguf_nonneg_uint32(std::ifstream& in, uint32_t vtype, uint32_t& out) {
+    switch (vtype) {
+        case kGgufTypeUint8: {
+            uint8_t v = 0;
+            if (!read_le_uint(in, v)) return false;
+            out = v;
+            return true;
+        }
+        case kGgufTypeInt8: {
+            uint8_t raw = 0;
+            if (!read_le_uint(in, raw)) return false;
+            const auto v = static_cast<int8_t>(raw);
+            if (v < 0) return false;
+            out = static_cast<uint32_t>(v);
+            return true;
+        }
+        case kGgufTypeUint16: {
+            uint16_t v = 0;
+            if (!read_le_uint(in, v)) return false;
+            out = v;
+            return true;
+        }
+        case kGgufTypeInt16: {
+            uint16_t raw = 0;
+            if (!read_le_uint(in, raw)) return false;
+            const auto v = static_cast<int16_t>(raw);
+            if (v < 0) return false;
+            out = static_cast<uint32_t>(v);
+            return true;
+        }
+        case kGgufTypeUint32: {
+            uint32_t v = 0;
+            if (!read_le_uint(in, v)) return false;
+            out = v;
+            return true;
+        }
+        case kGgufTypeInt32: {
+            uint32_t raw = 0;
+            if (!read_le_uint(in, raw)) return false;
+            const auto v = static_cast<int32_t>(raw);
+            if (v < 0) return false;
+            out = static_cast<uint32_t>(v);
+            return true;
+        }
+        case kGgufTypeUint64: {
+            uint64_t v = 0;
+            if (!read_le_uint(in, v) || v > std::numeric_limits<uint32_t>::max()) return false;
+            out = static_cast<uint32_t>(v);
+            return true;
+        }
+        case kGgufTypeInt64: {
+            uint64_t raw = 0;
+            if (!read_le_uint(in, raw)) return false;
+            const auto v = static_cast<int64_t>(raw);
+            if (v < 0 || static_cast<uint64_t>(v) > std::numeric_limits<uint32_t>::max()) return false;
+            out = static_cast<uint32_t>(v);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool skip_gguf_value(std::ifstream& in, uint32_t vtype) {
+    if (vtype == kGgufTypeString) {
+        return skip_gguf_string(in);
+    }
+    if (vtype == kGgufTypeArray) {
+        uint32_t elem_type = 0;
+        uint64_t count = 0;
+        if (!read_le_uint(in, elem_type) || !read_le_uint(in, count)) return false;
+        if (elem_type == kGgufTypeArray) return false;
+        if (elem_type == kGgufTypeString) {
+            for (uint64_t i = 0; i < count; ++i) {
+                if (!skip_gguf_string(in)) return false;
+            }
+            return true;
+        }
+        const uint64_t w = gguf_scalar_byte_width(elem_type);
+        if (w == 0) return false;
+        if (count > std::numeric_limits<uint64_t>::max() / w) return false;
+        return skip_bytes(in, count * w);
+    }
+    const uint64_t w = gguf_scalar_byte_width(vtype);
+    if (w == 0) return false;
+    return skip_bytes(in, w);
+}
+
+// Lightweight header-only GGUF metadata peek (no mmap, no tensor table or payload reads).
+// Exits immediately once general.architecture is non-MTP or both architecture and
+// gemma4-assistant.embedding_length_out have been observed.
+GgufMtpHeaderInfo peek_gguf_mtp_header(const std::filesystem::path& path) {
+    GgufMtpHeaderInfo info{};
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return info;
+
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint64_t n_tensors = 0;
+    uint64_t n_kv = 0;
+    if (!read_le_uint(in, magic) || magic != 0x46554747u) return info;
+    if (!read_le_uint(in, version) || (version != 2u && version != 3u)) return info;
+    if (!read_le_uint(in, n_tensors) || !read_le_uint(in, n_kv)) return info;
+    if (n_kv > 1000000ull) return info;
+
+    info.valid_gguf = true;
+    bool seen_arch = false;
+    std::string key;
+    std::string str_val;
+
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        if (!read_gguf_string_bounded(in, key, 4096u)) {
+            info.valid_gguf = false;
+            info.is_mtp_assistant = false;
+            info.has_embedding_length_out = false;
+            return info;
+        }
+        uint32_t vtype = 0;
+        if (!read_le_uint(in, vtype) || vtype > kGgufTypeFloat64) {
+            info.valid_gguf = false;
+            info.is_mtp_assistant = false;
+            info.has_embedding_length_out = false;
+            return info;
+        }
+
+        if (key == "general.architecture" && vtype == kGgufTypeString) {
+            if (!read_gguf_string_bounded(in, str_val, 256u)) {
+                info.valid_gguf = false;
+                return info;
+            }
+            seen_arch = true;
+            info.is_mtp_assistant = (str_val == "gemma4-assistant");
+            if (!info.is_mtp_assistant) {
+                return info;
+            }
+        } else if (key == "gemma4-assistant.embedding_length_out") {
+            uint32_t dim = 0;
+            if (read_gguf_nonneg_uint32(in, vtype, dim)) {
+                info.has_embedding_length_out = true;
+                info.embedding_length_out = dim;
+            } else {
+                // Incompatible type for embedding_length_out; treat as non-matching.
+                return info;
+            }
+        } else {
+            if (!skip_gguf_value(in, vtype)) {
+                return info;
+            }
+        }
+
+        if (seen_arch && info.is_mtp_assistant && info.has_embedding_length_out) {
+            return info;
+        }
+    }
+    return info;
+}
+
+bool matches_mtp_header(const GgufMtpHeaderInfo& hdr, uint32_t target_hidden_dim) noexcept {
+    if (!hdr.valid_gguf || !hdr.is_mtp_assistant) return false;
+    if (target_hidden_dim != 0u) {
+        return hdr.has_embedding_length_out && hdr.embedding_length_out == target_hidden_dim;
+    }
+    return true;
+}
+
+std::string format_mtp_candidate_list(
+    const std::vector<std::pair<ModelEntry, GgufMtpHeaderInfo>>& entries) {
+    if (entries.empty()) return "  (none)";
+    std::ostringstream oss;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) oss << '\n';
+        oss << "  - " << entries[i].first.name
+            << " (" << format_byte_size(entries[i].first.size_bytes);
+        if (entries[i].second.is_mtp_assistant && entries[i].second.has_embedding_length_out) {
+            oss << ", embedding_length_out=" << entries[i].second.embedding_length_out;
+        }
+        oss << ")";
     }
     return oss.str();
 }
@@ -353,6 +623,166 @@ std::optional<std::filesystem::path> ModelRegistry::resolve_mmproj(std::string_v
     }
     return resolve_required_in_dir(
         arg, mmproj_dir_, "mmproj", "--mmproj", "--mmproj-dir", "G4_MMPROJ_DIR");
+}
+
+std::optional<std::filesystem::path> ModelRegistry::resolve_mtp(
+    std::string_view arg,
+    uint32_t target_hidden_dim) const {
+    if (arg.empty()) {
+        return std::nullopt;
+    }
+
+    const std::string lower_arg = to_lower_ascii(arg);
+
+    // "auto": inspect GGUF headers in model_dir_ and select the unique matching gemma4-assistant.
+    if (lower_arg == "auto") {
+        const auto entries = discover_gguf_entries(model_dir_);
+        std::vector<std::pair<ModelEntry, GgufMtpHeaderInfo>> matched;
+        std::vector<std::pair<ModelEntry, GgufMtpHeaderInfo>> all_mtp;
+        for (const auto& entry : entries) {
+            const GgufMtpHeaderInfo hdr = peek_gguf_mtp_header(entry.path);
+            if (hdr.valid_gguf && hdr.is_mtp_assistant) {
+                all_mtp.emplace_back(entry, hdr);
+                if (matches_mtp_header(hdr, target_hidden_dim)) {
+                    matched.emplace_back(entry, hdr);
+                }
+            }
+        }
+        if (matched.size() == 1) {
+            return matched[0].first.path;
+        }
+        std::ostringstream oss;
+        if (matched.empty()) {
+            oss << "no compatible MTP assistant .gguf (general.architecture=\"gemma4-assistant\"";
+            if (target_hidden_dim != 0u) {
+                oss << ", embedding_length_out=" << target_hidden_dim;
+            }
+            oss << ") found in \"" << model_dir_.string() << "\".";
+            if (!all_mtp.empty()) {
+                oss << " Discovered MTP assistant files:\n" << format_mtp_candidate_list(all_mtp);
+            } else {
+                oss << " Available .gguf files in \"" << model_dir_.string() << "\":\n"
+                    << format_candidate_list(entries);
+            }
+        } else {
+            oss << "multiple compatible MTP assistant files found in \"" << model_dir_.string()
+                << "\"; select one explicitly with --mtp-model <name|path>:\n"
+                << format_mtp_candidate_list(matched);
+        }
+        throw std::invalid_argument(oss.str());
+    }
+
+    // (a) Exact file path (returned as-is; caller validates compatibility).
+    const std::filesystem::path exact = resolve_exact_path(arg);
+    if (is_regular_file_noexcept(exact)) {
+        return exact;
+    }
+
+    // (b) Direct lookup inside model_dir_: <model-dir>/<arg> and <model-dir>/<arg>.gguf.
+    if (!model_dir_.empty() && !has_path_separator(arg) &&
+        arg != "." && arg != ".." && lower_arg != ".gguf") {
+        const std::filesystem::path direct = (model_dir_ / std::filesystem::path(arg)).lexically_normal();
+        if (is_regular_file_noexcept(direct)) {
+            return direct;
+        }
+        if (!ends_with_ci(arg, ".gguf")) {
+            const std::filesystem::path with_ext =
+                (model_dir_ / std::filesystem::path(std::string(arg) + ".gguf")).lexically_normal();
+            if (is_regular_file_noexcept(with_ext)) {
+                return with_ext;
+            }
+        }
+    }
+
+    // (c) Case-insensitive basename / stem match & MTP-filtered shorthand match in model_dir_.
+    const auto entries = discover_gguf_entries(model_dir_);
+    const std::string query_stem =
+        ends_with_ci(lower_arg, ".gguf") ? lower_arg.substr(0, lower_arg.size() - 5) : lower_arg;
+
+    std::vector<ModelEntry> exact_ci_matches;
+    for (const auto& entry : entries) {
+        const std::string name_l = to_lower_ascii(entry.name);
+        const std::string stem_l = to_lower_ascii(entry.stem);
+        if (name_l == lower_arg || stem_l == lower_arg || stem_l == query_stem) {
+            exact_ci_matches.push_back(entry);
+        }
+    }
+    if (exact_ci_matches.size() == 1) {
+        return exact_ci_matches[0].path;
+    }
+    if (exact_ci_matches.size() > 1) {
+        std::vector<std::pair<ModelEntry, GgufMtpHeaderInfo>> filtered;
+        for (const auto& entry : exact_ci_matches) {
+            const GgufMtpHeaderInfo hdr = peek_gguf_mtp_header(entry.path);
+            if (matches_mtp_header(hdr, target_hidden_dim)) {
+                filtered.emplace_back(entry, hdr);
+            }
+        }
+        if (filtered.size() == 1) {
+            return filtered[0].first.path;
+        }
+        std::ostringstream oss;
+        oss << "ambiguous MTP assistant \"" << arg << "\" in \"" << model_dir_.string()
+            << "\"; matching candidates:\n"
+            << (filtered.size() > 1 ? format_mtp_candidate_list(filtered)
+                                    : format_candidate_list(exact_ci_matches));
+        throw std::invalid_argument(oss.str());
+    }
+
+    // Shorthand stem substring match (bare stems without path separators or explicit ".gguf"),
+    // filtered by lightweight GGUF header metadata (gemma4-assistant + target_hidden_dim).
+    if (!has_path_separator(arg) && !ends_with_ci(arg, ".gguf") && !query_stem.empty()) {
+        std::vector<std::pair<ModelEntry, GgufMtpHeaderInfo>> stem_candidates;
+        std::vector<std::pair<ModelEntry, GgufMtpHeaderInfo>> compat_matches;
+        for (const auto& entry : entries) {
+            const std::string stem_l = to_lower_ascii(entry.stem);
+            if (stem_l.find(query_stem) != std::string::npos) {
+                const GgufMtpHeaderInfo hdr = peek_gguf_mtp_header(entry.path);
+                stem_candidates.emplace_back(entry, hdr);
+                if (matches_mtp_header(hdr, target_hidden_dim)) {
+                    compat_matches.emplace_back(entry, hdr);
+                }
+            }
+        }
+        if (compat_matches.size() == 1) {
+            return compat_matches[0].first.path;
+        }
+        if (compat_matches.size() > 1) {
+            std::ostringstream oss;
+            oss << "ambiguous MTP assistant \"" << arg << "\" in \"" << model_dir_.string()
+                << "\"; matching candidates:\n"
+                << format_mtp_candidate_list(compat_matches);
+            throw std::invalid_argument(oss.str());
+        }
+        if (!stem_candidates.empty()) {
+            std::ostringstream oss;
+            oss << "no compatible MTP assistant matching \"" << arg << "\"";
+            if (target_hidden_dim != 0u) {
+                oss << " for embedding_length_out=" << target_hidden_dim;
+            }
+            oss << " in \"" << model_dir_.string() << "\"; inspected candidates:\n"
+                << format_mtp_candidate_list(stem_candidates);
+            throw std::invalid_argument(oss.str());
+        }
+    }
+
+    std::vector<std::pair<ModelEntry, GgufMtpHeaderInfo>> all_mtp;
+    for (const auto& entry : entries) {
+        const GgufMtpHeaderInfo hdr = peek_gguf_mtp_header(entry.path);
+        if (hdr.valid_gguf && hdr.is_mtp_assistant) {
+            all_mtp.emplace_back(entry, hdr);
+        }
+    }
+    std::ostringstream oss;
+    oss << "MTP assistant \"" << arg << "\" not found (checked exact path and \""
+        << model_dir_.string() << "\").";
+    if (!all_mtp.empty()) {
+        oss << " Discovered MTP assistant files:\n" << format_mtp_candidate_list(all_mtp);
+    } else {
+        oss << " Available .gguf files in \"" << model_dir_.string() << "\":\n"
+            << format_candidate_list(entries);
+    }
+    throw std::invalid_argument(oss.str());
 }
 
 std::string format_discovered_inventory(const ModelRegistry& registry) {

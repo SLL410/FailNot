@@ -57,6 +57,19 @@ public:
     // Throws std::invalid_argument with discovered candidates when missing or ambiguous.
     std::optional<std::filesystem::path> resolve_mmproj(std::string_view arg) const;
 
+    // Resolves --mtp-model <arg> (model-aware speculative assistant checkpoint).
+    //   - Empty: returns std::nullopt (keeps MTP detached, +0 B VRAM).
+    //   - Exact file path: returns as-is (caller validates architecture/hidden dim).
+    //   - Direct lookup inside model_dir_: <model-dir>/<arg> or <model-dir>/<arg>.gguf.
+    //   - "auto" or case-insensitive basename/stem/shorthand match inside model_dir_:
+    //     filters discovered .gguf files via a lightweight header-only GGUF metadata peek
+    //     checking general.architecture == "gemma4-assistant" and (when target_hidden_dim != 0)
+    //     gemma4-assistant.embedding_length_out == target_hidden_dim.
+    // Throws std::invalid_argument with discovered candidates when missing or ambiguous.
+    std::optional<std::filesystem::path> resolve_mtp(
+        std::string_view arg,
+        uint32_t target_hidden_dim = 0) const;
+
 private:
     std::filesystem::path cwd_;
     bool custom_cwd_ = false;
