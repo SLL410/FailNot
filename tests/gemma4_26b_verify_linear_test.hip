@@ -857,16 +857,23 @@ void test_lm_heads() {
 // Cold-VRAM 5-Trial Microbenchmarks (--bench)
 // ============================================================================
 
-__global__ void flush_cache_kernel(uint4* __restrict__ buf, size_t n, uint32_t salt) {
+// Read-only 256 MiB cache-eviction sweep: evicts L2 (6 MiB) and MALL (96 MiB) cleanly
+// without leaving dirty writebacks that pollute subsequent HBM read measurements.
+__global__ void flush_cache_ro_kernel(const uint4* __restrict__ buf, size_t n, uint32_t* __restrict__ sink) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = size_t(gridDim.x) * blockDim.x;
+    uint32_t acc = 0u;
     for (size_t i = idx; i < n; i += stride) {
-        buf[i] = uint4{salt + uint32_t(i), salt ^ uint32_t(i), uint32_t(i), salt};
+        const uint4 v = buf[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
     }
+    if (acc == 0xdeadbeefu) *sink = acc;
 }
 
 template <typename Fn>
 double bench_cold_median_ms(DevBuf<uint4>& flush_buf, Fn&& fn, int trials = 5) {
+    DevBuf<uint32_t> sink(1);
+    sink.zero();
     // 1 warmup
     fn();
     CHECK_HIP(hipDeviceSynchronize());
@@ -878,7 +885,8 @@ double bench_cold_median_ms(DevBuf<uint4>& flush_buf, Fn&& fn, int trials = 5) {
     CHECK_HIP(hipEventCreate(&e1));
 
     for (int t = 0; t < trials; ++t) {
-        flush_cache_kernel<<<2048, 256>>>(flush_buf.p, flush_buf.n, uint32_t(t + 1));
+        flush_cache_ro_kernel<<<2048, 256>>>(flush_buf.p, flush_buf.n, sink.p);
+        CHECK_HIP(hipDeviceSynchronize());
         CHECK_HIP(hipEventRecord(e0));
         fn();
         CHECK_HIP(hipEventRecord(e1));
@@ -974,17 +982,39 @@ void run_benchmarks() {
             uint32_t U = 0;
             CHECK_HIP(hipMemcpy(&U, pub.unique_count, sizeof(uint32_t), hipMemcpyDeviceToHost));
 
+            hipStream_t st{};
+            CHECK_HIP(hipStreamCreate(&st));
+            hipGraph_t g{};
+            hipGraphExec_t ge{};
+            CHECK_HIP(hipStreamBeginCapture(st, hipStreamCaptureModeGlobal));
+            moe_compact_routes_26b(d_ids.p, d_ws.p, ws_bytes, B, E, top_k, nullptr, st);
+            verify_moe_gate_up_gelu_26b(d_gu.p, nullptr, d_x.p, d_ws.p, d_exact.p, B, E, top_k, M_exp, H, st);
+            verify_moe_down_26b(d_dn.p, nullptr, d_exact.p, d_scales.p, d_ws.p, d_exdown.p, B, E, top_k, H, M_exp, st);
+            CHECK_HIP(hipStreamEndCapture(st, &g));
+            CHECK_HIP(hipGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+
             const double ms = bench_cold_median_ms(flush_buf, [&]() {
-                moe_compact_routes_26b(d_ids.p, d_ws.p, ws_bytes, B, E, top_k, nullptr);
+                CHECK_HIP(hipGraphLaunch(ge, nullptr));
+            });
+            const double ms_gu = bench_cold_median_ms(flush_buf, [&]() {
                 verify_moe_gate_up_gelu_26b(d_gu.p, nullptr, d_x.p, d_ws.p, d_exact.p, B, E, top_k, M_exp, H);
+            });
+            const double ms_dn = bench_cold_median_ms(flush_buf, [&]() {
                 verify_moe_down_26b(d_dn.p, nullptr, d_exact.p, d_scales.p, d_ws.p, d_exdown.p, B, E, top_k, H, M_exp);
             });
+            CHECK_HIP(hipGraphExecDestroy(ge));
+            CHECK_HIP(hipGraphDestroy(g));
+            CHECK_HIP(hipStreamDestroy(st));
+
             const double uniq_gb = (double(U) * bytes_per_expert) / 1e9;
             const double gbps = uniq_gb / (ms * 1e-3);
+            const double gu_gbps = (double(U) * double(size_t(2 * M_exp) * (H / 32) * 18u) / 1e9) / (ms_gu * 1e-3);
+            const double dn_gbps = (double(U) * double(size_t(H) * (M_exp / 32) * 18u) / 1e9) / (ms_dn * 1e-3);
             std::cout << "  B=" << B << " U=" << std::setw(2) << U
-                      << " | 1L=" << std::fixed << std::setprecision(4) << ms << " ms"
+                      << " | 1L_graph=" << std::fixed << std::setprecision(4) << ms << " ms"
                       << " | 30L_est=" << std::setprecision(2) << (ms * 30.0) << " ms"
-                      << " | eff_BW=" << std::setprecision(1) << gbps << " GB/s\n";
+                      << " | eff_BW=" << std::setprecision(1) << gbps << " GB/s"
+                      << " (gu=" << gu_gbps << ", dn=" << dn_gbps << " GB/s)\n";
         }
     }
 
