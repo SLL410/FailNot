@@ -173,10 +173,40 @@ __device__ __forceinline__ uint16_t dev_load_u16(const void* p) {
     return v;
 }
 
+using nt_u32x4    = uint32_t __attribute__((ext_vector_type(4)));
+using nt_u32x4_u1 = nt_u32x4 __attribute__((aligned(1)));
+using nt_u16_u1   = uint16_t __attribute__((aligned(1)));
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint4 dev_load_u4_nt(const void* p) {
+    if constexpr (NonTemporal) {
+        const nt_u32x4 v = __builtin_nontemporal_load(static_cast<const nt_u32x4_u1*>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    } else {
+        return dev_load_u4(p);
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint16_t dev_load_u16_nt(const void* p) {
+    if constexpr (NonTemporal) {
+        return __builtin_nontemporal_load(static_cast<const nt_u16_u1*>(p));
+    } else {
+        return dev_load_u16(p);
+    }
+}
+
 __device__ __forceinline__ float dev_fp16_bits_to_f32(uint16_t bits) {
     __half_raw raw;
     raw.x = bits;
     return __half2float(static_cast<__half>(raw));
+}
+
+// Loads BlockQ8_0 FP16 scale d for a 2-lane-per-block pair (branchless NT avoids s_and_saveexec + vmcnt stalls).
+template <bool NonTemporal>
+__device__ __forceinline__ float dev_load_q8_0_d_pair(const void* p, int sub2, int lane) {
+    (void)sub2; (void)lane;
+    return dev_fp16_bits_to_f32(dev_load_u16_nt<NonTemporal>(p));
 }
 
 __device__ __forceinline__ uint16_t dev_f32_to_fp16_bits(float v) {
@@ -474,7 +504,7 @@ void hc_combine_and_norm_2048_kernel(float* __restrict__ res_hc,
 //   grid_bar[2]: kernel generation counter, incremented ONLY when all 64 CTAs reach Phase-1 end,
 //                so every CTA reads the exact same kgen at entry regardless of launch stagger.
 // MUST only be launched when all 64 CTAs are guaranteed co-resident on an otherwise idle GPU.
-template <bool HasCombine, bool HasBlockOut2, bool HasInject>
+template <bool HasCombine, bool HasBlockOut2, bool HasInject, bool NonTemporal = false>
 __global__ __launch_bounds__(512)
 void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
                                             const float* __restrict__ block_out,
@@ -573,10 +603,10 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
     const uint8_t* wb2 = wb1 + kDownRowBytes;
     const uint8_t* wb3 = wb2 + kDownRowBytes;
 
-    const float wd0 = dev_fp16_bits_to_f32(dev_load_u16(wb0)); const uint4 w0 = dev_load_u4(wb0 + 2 + sub2 * 16);
-    const float wd1 = dev_fp16_bits_to_f32(dev_load_u16(wb1)); const uint4 w1 = dev_load_u4(wb1 + 2 + sub2 * 16);
-    const float wd2 = dev_fp16_bits_to_f32(dev_load_u16(wb2)); const uint4 w2 = dev_load_u4(wb2 + 2 + sub2 * 16);
-    const float wd3 = dev_fp16_bits_to_f32(dev_load_u16(wb3)); const uint4 w3 = dev_load_u4(wb3 + 2 + sub2 * 16);
+    const float wd0 = dev_load_q8_0_d_pair<NonTemporal>(wb0, sub2, lane); const uint4 w0 = dev_load_u4_nt<NonTemporal>(wb0 + 2 + sub2 * 16);
+    const float wd1 = dev_load_q8_0_d_pair<NonTemporal>(wb1, sub2, lane); const uint4 w1 = dev_load_u4_nt<NonTemporal>(wb1 + 2 + sub2 * 16);
+    const float wd2 = dev_load_q8_0_d_pair<NonTemporal>(wb2, sub2, lane); const uint4 w2 = dev_load_u4_nt<NonTemporal>(wb2 + 2 + sub2 * 16);
+    const float wd3 = dev_load_q8_0_d_pair<NonTemporal>(wb3, sub2, lane); const uint4 w3 = dev_load_u4_nt<NonTemporal>(wb3 + 2 + sub2 * 16);
 
     auto dot_down = [&](uint4 wv, float wd) -> float {
         int32_t id = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(x4.x), 0);
@@ -610,8 +640,8 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
         if (c_p0 >= 0 && c_p0 < 4) {
             const uint8_t* wbi = w_down_q8_0 + static_cast<size_t>(256 + c_p0) * kDownRowBytes +
                                  static_cast<size_t>(blk) * sizeof(g4::quant::BlockQ8_0);
-            const float wdi = dev_fp16_bits_to_f32(dev_load_u16(wbi));
-            const uint4 wi  = dev_load_u4(wbi + 2 + sub2 * 16);
+            const float wdi = dev_load_q8_0_d_pair<NonTemporal>(wbi, sub2, lane);
+            const uint4 wi  = dev_load_u4_nt<NonTemporal>(wbi + 2 + sub2 * 16);
             const float ai  = dot_down(wi, wdi);
             __syncthreads();
             if (lane == 0) s_down[0][wave] = ai;
@@ -662,14 +692,14 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
     const uint8_t* uwb = w_up_q8_0 + static_cast<size_t>(d) * kUpRowBytes +
                          static_cast<size_t>(ub) * sizeof(g4::quant::BlockQ8_0);
 
-    const float uwd0 = dev_fp16_bits_to_f32(dev_load_u16(uwb + 0u * kUpStrBytes));
-    const uint4 uw0  = dev_load_u4(uwb + 0u * kUpStrBytes + 2 + sub2 * 16);
-    const float uwd1 = dev_fp16_bits_to_f32(dev_load_u16(uwb + 1u * kUpStrBytes));
-    const uint4 uw1  = dev_load_u4(uwb + 1u * kUpStrBytes + 2 + sub2 * 16);
-    const float uwd2 = dev_fp16_bits_to_f32(dev_load_u16(uwb + 2u * kUpStrBytes));
-    const uint4 uw2  = dev_load_u4(uwb + 2u * kUpStrBytes + 2 + sub2 * 16);
-    const float uwd3 = dev_fp16_bits_to_f32(dev_load_u16(uwb + 3u * kUpStrBytes));
-    const uint4 uw3  = dev_load_u4(uwb + 3u * kUpStrBytes + 2 + sub2 * 16);
+    const float uwd0 = dev_load_q8_0_d_pair<NonTemporal>(uwb + 0u * kUpStrBytes, sub2, lane);
+    const uint4 uw0  = dev_load_u4_nt<NonTemporal>(uwb + 0u * kUpStrBytes + 2 + sub2 * 16);
+    const float uwd1 = dev_load_q8_0_d_pair<NonTemporal>(uwb + 1u * kUpStrBytes, sub2, lane);
+    const uint4 uw1  = dev_load_u4_nt<NonTemporal>(uwb + 1u * kUpStrBytes + 2 + sub2 * 16);
+    const float uwd2 = dev_load_q8_0_d_pair<NonTemporal>(uwb + 2u * kUpStrBytes, sub2, lane);
+    const uint4 uw2  = dev_load_u4_nt<NonTemporal>(uwb + 2u * kUpStrBytes + 2 + sub2 * 16);
+    const float uwd3 = dev_load_q8_0_d_pair<NonTemporal>(uwb + 3u * kUpStrBytes, sub2, lane);
+    const uint4 uw3  = dev_load_u4_nt<NonTemporal>(uwb + 3u * kUpStrBytes + 2 + sub2 * 16);
 
     auto dot_up = [&](uint4 wv, float wd) -> float {
         int32_t id = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(ux4.x), 0);
@@ -760,6 +790,7 @@ void hc_grouped_rmsnorm_generic_kernel(const float* __restrict__ res_hc,
 // High-BW coalesced 1-pass Q8_0 hc_down_inject + (1/hc) scale + SiLU(lo) + inject split.
 // 1 CTA per row (260 CTAs x 8 waves = 2,080 waves saturating all 96 CUs), 2 lanes/block uint4 loads!
 // Grid: (rows, tokens), Block: 256 (8 waves/row -> only 2 loop iterations for K=8192!). Zero extra scratch!
+template <bool NonTemporal = false>
 __global__ __launch_bounds__(256)
 void hc_down_inject_silu_q8_0_1pass_kernel(const uint8_t* __restrict__ w_q8_0,
                                            const g4::quant::BlockQ8_1* __restrict__ xn_q8,
@@ -786,8 +817,8 @@ void hc_down_inject_silu_q8_0_1pass_kernel(const uint8_t* __restrict__ w_q8_0,
     float acc = 0.0f;
     for (int b = blk_off; b < num_blocks; b += 128) {
         const uint8_t* wb = w_row + static_cast<size_t>(b) * sizeof(g4::quant::BlockQ8_0);
-        const float wd = dev_fp16_bits_to_f32(dev_load_u16(wb));
-        const uint4 w4 = dev_load_u4(wb + 2 + sub2 * 16);
+        const float wd = dev_load_q8_0_d_pair<NonTemporal>(wb, sub2, lane);
+        const uint4 w4 = dev_load_u4_nt<NonTemporal>(wb + 2 + sub2 * 16);
 
         const g4::quant::BlockQ8_1* xb = x_row + b;
         const float xd = dev_fp16_bits_to_f32(xb->d);
@@ -828,6 +859,7 @@ void hc_down_inject_silu_q8_0_1pass_kernel(const uint8_t* __restrict__ w_q8_0,
 // Each wave32 processes 2 consecutive d-columns across all 4 streams using 128-bit uint4 loads,
 // with each lane's constant half-block of quantized lo_silu cached in 5 VGPRs (0 LDS in inner loop!).
 // Grid: (d_model / 32, tokens), Block: 512 (16 waves = 32 d-cols/CTA -> 1,024 waves total!).
+template <bool NonTemporal = false>
 __global__ __launch_bounds__(512)
 void hc_up_sigmoid_mix_q8_0_32d_kernel(const uint8_t* __restrict__ w_up_q8_0,
                                        const float* __restrict__ lo_silu,
@@ -868,14 +900,14 @@ void hc_up_sigmoid_mix_q8_0_32d_kernel(const uint8_t* __restrict__ w_up_q8_0,
     const float* xn_base = xn + static_cast<size_t>(t) * 4u * static_cast<size_t>(d_model) + d;
 
     // Preload all 4 streams' weights upfront (4x MLP) before subwarp reductions!
-    const float wd0 = dev_fp16_bits_to_f32(dev_load_u16(w_base + 0u * stream_stride_bytes));
-    const uint4 w0  = dev_load_u4(w_base + 0u * stream_stride_bytes + 2 + sub2 * 16);
-    const float wd1 = dev_fp16_bits_to_f32(dev_load_u16(w_base + 1u * stream_stride_bytes));
-    const uint4 w1  = dev_load_u4(w_base + 1u * stream_stride_bytes + 2 + sub2 * 16);
-    const float wd2 = dev_fp16_bits_to_f32(dev_load_u16(w_base + 2u * stream_stride_bytes));
-    const uint4 w2  = dev_load_u4(w_base + 2u * stream_stride_bytes + 2 + sub2 * 16);
-    const float wd3 = dev_fp16_bits_to_f32(dev_load_u16(w_base + 3u * stream_stride_bytes));
-    const uint4 w3  = dev_load_u4(w_base + 3u * stream_stride_bytes + 2 + sub2 * 16);
+    const float wd0 = dev_load_q8_0_d_pair<NonTemporal>(w_base + 0u * stream_stride_bytes, sub2, lane);
+    const uint4 w0  = dev_load_u4_nt<NonTemporal>(w_base + 0u * stream_stride_bytes + 2 + sub2 * 16);
+    const float wd1 = dev_load_q8_0_d_pair<NonTemporal>(w_base + 1u * stream_stride_bytes, sub2, lane);
+    const uint4 w1  = dev_load_u4_nt<NonTemporal>(w_base + 1u * stream_stride_bytes + 2 + sub2 * 16);
+    const float wd2 = dev_load_q8_0_d_pair<NonTemporal>(w_base + 2u * stream_stride_bytes, sub2, lane);
+    const uint4 w2  = dev_load_u4_nt<NonTemporal>(w_base + 2u * stream_stride_bytes + 2 + sub2 * 16);
+    const float wd3 = dev_load_q8_0_d_pair<NonTemporal>(w_base + 3u * stream_stride_bytes, sub2, lane);
+    const uint4 w3  = dev_load_u4_nt<NonTemporal>(w_base + 3u * stream_stride_bytes + 2 + sub2 * 16);
 
     auto dot_up = [&](uint4 wv, float wd) -> float {
         int32_t idot = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(x4.x), 0);
@@ -916,6 +948,7 @@ void hc_up_sigmoid_mix_q8_0_32d_kernel(const uint8_t* __restrict__ w_up_q8_0,
 
 // High-CU-count variant when mixed_q8_out == nullptr (or d_model not multiple of 32):
 // Grid: ((d_model + 7) / 8, tokens) = 256 CTAs x 128T = 1,024 waves across ALL 96 CUs!
+template <bool NonTemporal = false>
 __global__ __launch_bounds__(128)
 void hc_up_sigmoid_mix_q8_0_8d_kernel(const uint8_t* __restrict__ w_up_q8_0,
                                       const float* __restrict__ lo_silu,
@@ -953,14 +986,14 @@ void hc_up_sigmoid_mix_q8_0_8d_kernel(const uint8_t* __restrict__ w_up_q8_0,
         static_cast<size_t>(blk) * sizeof(g4::quant::BlockQ8_0);
     const float* xn_base = xn + static_cast<size_t>(t) * 4u * static_cast<size_t>(d_model) + d;
 
-    const float wd0 = dev_fp16_bits_to_f32(dev_load_u16(w_base + 0u * stream_stride_bytes));
-    const uint4 w0  = dev_load_u4(w_base + 0u * stream_stride_bytes + 2 + sub2 * 16);
-    const float wd1 = dev_fp16_bits_to_f32(dev_load_u16(w_base + 1u * stream_stride_bytes));
-    const uint4 w1  = dev_load_u4(w_base + 1u * stream_stride_bytes + 2 + sub2 * 16);
-    const float wd2 = dev_fp16_bits_to_f32(dev_load_u16(w_base + 2u * stream_stride_bytes));
-    const uint4 w2  = dev_load_u4(w_base + 2u * stream_stride_bytes + 2 + sub2 * 16);
-    const float wd3 = dev_fp16_bits_to_f32(dev_load_u16(w_base + 3u * stream_stride_bytes));
-    const uint4 w3  = dev_load_u4(w_base + 3u * stream_stride_bytes + 2 + sub2 * 16);
+    const float wd0 = dev_load_q8_0_d_pair<NonTemporal>(w_base + 0u * stream_stride_bytes, sub2, lane);
+    const uint4 w0  = dev_load_u4_nt<NonTemporal>(w_base + 0u * stream_stride_bytes + 2 + sub2 * 16);
+    const float wd1 = dev_load_q8_0_d_pair<NonTemporal>(w_base + 1u * stream_stride_bytes, sub2, lane);
+    const uint4 w1  = dev_load_u4_nt<NonTemporal>(w_base + 1u * stream_stride_bytes + 2 + sub2 * 16);
+    const float wd2 = dev_load_q8_0_d_pair<NonTemporal>(w_base + 2u * stream_stride_bytes, sub2, lane);
+    const uint4 w2  = dev_load_u4_nt<NonTemporal>(w_base + 2u * stream_stride_bytes + 2 + sub2 * 16);
+    const float wd3 = dev_load_q8_0_d_pair<NonTemporal>(w_base + 3u * stream_stride_bytes, sub2, lane);
+    const uint4 w3  = dev_load_u4_nt<NonTemporal>(w_base + 3u * stream_stride_bytes + 2 + sub2 * 16);
 
     auto dot_up = [&](uint4 wv, float wd) -> float {
         int32_t idot = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(x4.x), 0);
@@ -1852,7 +1885,8 @@ void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
                               hipStream_t stream,
                               g4::quant::QuantBlas* blas,
                               g4::quant::GemvActMode mode,
-                              g4::quant::BlockQ8_1* mixed_q8_out) {
+                              g4::quant::BlockQ8_1* mixed_q8_out,
+                              bool non_temporal) {
     if (tokens <= 0) return;
     const int hc_dim = hc * d_model;
     const int expected_down_rows = (inject_out != nullptr) ? (low_rank + hc) : low_rank;
@@ -1880,18 +1914,33 @@ void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
     // Down (+ inject) projection + 1/hc scale + SiLU(lo) + inject split.
     if (can_fuse_down_q8) {
         const int num_blocks = hc_dim / 32;
-        hipLaunchKernelGGL(hc_down_inject_silu_q8_0_1pass_kernel,
-                           dim3(static_cast<unsigned>(w_down_or_down_inject.rows),
-                                static_cast<unsigned>(tokens)),
-                           dim3(256), 0, stream,
-                           w_down_or_down_inject.expert_ptr(0),
-                           scratch.xn_q8,
-                           scratch.lo_silu,
-                           inject_out,
-                           w_down_or_down_inject.rows,
-                           num_blocks,
-                           low_rank,
-                           hc);
+        if (non_temporal) {
+            hipLaunchKernelGGL((hc_down_inject_silu_q8_0_1pass_kernel<true>),
+                               dim3(static_cast<unsigned>(w_down_or_down_inject.rows),
+                                    static_cast<unsigned>(tokens)),
+                               dim3(256), 0, stream,
+                               w_down_or_down_inject.expert_ptr(0),
+                               scratch.xn_q8,
+                               scratch.lo_silu,
+                               inject_out,
+                               w_down_or_down_inject.rows,
+                               num_blocks,
+                               low_rank,
+                               hc);
+        } else {
+            hipLaunchKernelGGL((hc_down_inject_silu_q8_0_1pass_kernel<false>),
+                               dim3(static_cast<unsigned>(w_down_or_down_inject.rows),
+                                    static_cast<unsigned>(tokens)),
+                               dim3(256), 0, stream,
+                               w_down_or_down_inject.expert_ptr(0),
+                               scratch.xn_q8,
+                               scratch.lo_silu,
+                               inject_out,
+                               w_down_or_down_inject.rows,
+                               num_blocks,
+                               low_rank,
+                               hc);
+        }
         hip_check(hipGetLastError(), "hc_down_inject_silu_q8_0_1pass");
     } else {
         if (blas != nullptr && tokens > 4) {
@@ -1907,26 +1956,49 @@ void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
     // Up projection + sigmoid + stream mean (+ optional BlockQ8_1 epilogue emit).
     if (can_fuse_up_q8) {
         if ((d_model % 32) == 0) {
-            hipLaunchKernelGGL(hc_up_sigmoid_mix_q8_0_32d_kernel,
-                               dim3(static_cast<unsigned>(d_model / 32), static_cast<unsigned>(tokens)),
-                               dim3(512), 0, stream,
-                               w_up.expert_ptr(0),
-                               scratch.lo_silu,
-                               scratch.xn,
-                               mixed_out,
-                               mixed_q8_out,
-                               d_model);
+            if (non_temporal) {
+                hipLaunchKernelGGL((hc_up_sigmoid_mix_q8_0_32d_kernel<true>),
+                                   dim3(static_cast<unsigned>(d_model / 32), static_cast<unsigned>(tokens)),
+                                   dim3(512), 0, stream,
+                                   w_up.expert_ptr(0),
+                                   scratch.lo_silu,
+                                   scratch.xn,
+                                   mixed_out,
+                                   mixed_q8_out,
+                                   d_model);
+            } else {
+                hipLaunchKernelGGL((hc_up_sigmoid_mix_q8_0_32d_kernel<false>),
+                                   dim3(static_cast<unsigned>(d_model / 32), static_cast<unsigned>(tokens)),
+                                   dim3(512), 0, stream,
+                                   w_up.expert_ptr(0),
+                                   scratch.lo_silu,
+                                   scratch.xn,
+                                   mixed_out,
+                                   mixed_q8_out,
+                                   d_model);
+            }
             hip_check(hipGetLastError(), "hc_up_sigmoid_mix_q8_0_32d");
         } else {
             const int blocks_x = (d_model + 7) / 8;
-            hipLaunchKernelGGL(hc_up_sigmoid_mix_q8_0_8d_kernel,
-                               dim3(static_cast<unsigned>(blocks_x), static_cast<unsigned>(tokens)),
-                               dim3(128), 0, stream,
-                               w_up.expert_ptr(0),
-                               scratch.lo_silu,
-                               scratch.xn,
-                               mixed_out,
-                               d_model);
+            if (non_temporal) {
+                hipLaunchKernelGGL((hc_up_sigmoid_mix_q8_0_8d_kernel<true>),
+                                   dim3(static_cast<unsigned>(blocks_x), static_cast<unsigned>(tokens)),
+                                   dim3(128), 0, stream,
+                                   w_up.expert_ptr(0),
+                                   scratch.lo_silu,
+                                   scratch.xn,
+                                   mixed_out,
+                                   d_model);
+            } else {
+                hipLaunchKernelGGL((hc_up_sigmoid_mix_q8_0_8d_kernel<false>),
+                                   dim3(static_cast<unsigned>(blocks_x), static_cast<unsigned>(tokens)),
+                                   dim3(128), 0, stream,
+                                   w_up.expert_ptr(0),
+                                   scratch.lo_silu,
+                                   scratch.xn,
+                                   mixed_out,
+                                   d_model);
+            }
             hip_check(hipGetLastError(), "hc_up_sigmoid_mix_q8_0_8d");
             if (mixed_q8_out != nullptr) {
                 g4::quant::quant_q8_1_vec(mixed_out, mixed_q8_out, tokens, d_model, stream);
@@ -1961,7 +2033,8 @@ void hc_mix_forward(const float* res_hc,
                     hipStream_t stream,
                     g4::quant::QuantBlas* blas,
                     g4::quant::GemvActMode mode,
-                    g4::quant::BlockQ8_1* mixed_q8_out) {
+                    g4::quant::BlockQ8_1* mixed_q8_out,
+                    bool non_temporal) {
     if (tokens <= 0) return;
     const int hc_dim = hc * d_model;
     const bool can_fuse_down_q8 =
@@ -1977,7 +2050,7 @@ void hc_mix_forward(const float* res_hc,
 
     hc_mix_from_norm_forward(w_down_or_down_inject, w_up, mixed_out, inject_out,
                              scratch, tokens, hc, d_model, low_rank,
-                             stream, blas, mode, mixed_q8_out);
+                             stream, blas, mode, mixed_q8_out, non_temporal);
 }
 
 void hc_combine_inplace(float* res_hc,
@@ -2074,7 +2147,8 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
                                      hipStream_t stream,
                                      g4::quant::QuantBlas* blas,
                                      g4::quant::GemvActMode mode,
-                                     g4::quant::BlockQ8_1* mixed_q8_out) {
+                                     g4::quant::BlockQ8_1* mixed_q8_out,
+                                     bool non_temporal) {
     if (tokens <= 0) return;
     const bool has_combine = (block_out_opt != nullptr);
     const bool has_bo2     = has_combine && (block_out2_opt != nullptr);
@@ -2103,14 +2177,17 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
         (!has_combine || inject_in_opt != nullptr);
 
     if (can_1launch) {
-        static const bool resident_ok = can_launch_hc_64x512_resident(
-            hc_combine_norm_mix_64x512_q8_0_kernel<true, true, true>);
-        if (resident_ok) {
-            auto launch_1l = [&](auto tag_comb, auto tag_bo2, auto tag_inj) {
+        static const bool resident_ok_nt0 = can_launch_hc_64x512_resident(
+            hc_combine_norm_mix_64x512_q8_0_kernel<true, true, true, false>);
+        static const bool resident_ok_nt1 = can_launch_hc_64x512_resident(
+            hc_combine_norm_mix_64x512_q8_0_kernel<true, true, true, true>);
+        if (non_temporal ? resident_ok_nt1 : resident_ok_nt0) {
+            auto launch_1l = [&](auto tag_comb, auto tag_bo2, auto tag_inj, auto tag_nt) {
                 constexpr bool kC = decltype(tag_comb)::value;
                 constexpr bool k2 = decltype(tag_bo2)::value;
                 constexpr bool kI = decltype(tag_inj)::value;
-                hipLaunchKernelGGL((hc_combine_norm_mix_64x512_q8_0_kernel<kC, k2, kI>),
+                constexpr bool kN = decltype(tag_nt)::value;
+                hipLaunchKernelGGL((hc_combine_norm_mix_64x512_q8_0_kernel<kC, k2, kI, kN>),
                                    dim3(64u), dim3(512u), 0, stream,
                                    res_hc_inplace, block_out_opt, block_out2_opt, inject_in_opt, w_norm,
                                    w_down_or_down_inject.expert_ptr(0), w_up.expert_ptr(0),
@@ -2118,18 +2195,22 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
                                    mixed_out, mixed_q8_out, grid_bar, eps);
                 hip_check(hipGetLastError(), "hc_combine_norm_mix_64x512_q8_0");
             };
-            if (has_combine) {
-                if (has_bo2) {
-                    if (has_inject) launch_1l(std::true_type{}, std::true_type{}, std::true_type{});
-                    else            launch_1l(std::true_type{}, std::true_type{}, std::false_type{});
+            auto dispatch_nt = [&](auto tag_nt) {
+                if (has_combine) {
+                    if (has_bo2) {
+                        if (has_inject) launch_1l(std::true_type{}, std::true_type{}, std::true_type{}, tag_nt);
+                        else            launch_1l(std::true_type{}, std::true_type{}, std::false_type{}, tag_nt);
+                    } else {
+                        if (has_inject) launch_1l(std::true_type{}, std::false_type{}, std::true_type{}, tag_nt);
+                        else            launch_1l(std::true_type{}, std::false_type{}, std::false_type{}, tag_nt);
+                    }
                 } else {
-                    if (has_inject) launch_1l(std::true_type{}, std::false_type{}, std::true_type{});
-                    else            launch_1l(std::true_type{}, std::false_type{}, std::false_type{});
+                    if (has_inject) launch_1l(std::false_type{}, std::false_type{}, std::true_type{}, tag_nt);
+                    else            launch_1l(std::false_type{}, std::false_type{}, std::false_type{}, tag_nt);
                 }
-            } else {
-                if (has_inject) launch_1l(std::false_type{}, std::false_type{}, std::true_type{});
-                else            launch_1l(std::false_type{}, std::false_type{}, std::false_type{});
-            }
+            };
+            if (non_temporal) dispatch_nt(std::true_type{});
+            else              dispatch_nt(std::false_type{});
             return;
         }
     }
@@ -2149,7 +2230,7 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
     }
     hc_mix_from_norm_forward(w_down_or_down_inject, w_up, mixed_out, inject_out,
                              scratch, tokens, hc, d_model, low_rank,
-                             stream, blas, mode, mixed_q8_out);
+                             stream, blas, mode, mixed_q8_out, non_temporal);
 }
 
 void hc_grouped_rmsnorm_f16_prefill(const float* res_hc,

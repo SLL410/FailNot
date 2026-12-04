@@ -64,10 +64,50 @@ __device__ __forceinline__ float4 dev_load_f4(const void* p) {
     return v;
 }
 
+using nt_u32x4    = uint32_t __attribute__((ext_vector_type(4)));
+using nt_f32x4    = float __attribute__((ext_vector_type(4)));
+using nt_u32x4_u1 = nt_u32x4 __attribute__((aligned(1)));
+using nt_u16_u1   = uint16_t __attribute__((aligned(1)));
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint4 dev_load_u4_nt(const void* p) {
+    if constexpr (NonTemporal) {
+        const nt_u32x4 v = __builtin_nontemporal_load(static_cast<const nt_u32x4_u1*>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    } else {
+        return dev_load_u4(p);
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint16_t dev_load_u16_nt(const void* p) {
+    if constexpr (NonTemporal) {
+        return __builtin_nontemporal_load(static_cast<const nt_u16_u1*>(p));
+    } else {
+        return dev_load_u16(p);
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ float4 dev_load_aligned_f4_nt(const float4* p) {
+    if constexpr (NonTemporal) {
+        const nt_f32x4 v = __builtin_nontemporal_load(reinterpret_cast<const nt_f32x4*>(p));
+        return make_float4(v[0], v[1], v[2], v[3]);
+    } else {
+        return *p;
+    }
+}
+
 __device__ __forceinline__ float dev_fp16_bits_to_f32(uint16_t bits) {
     __half_raw raw;
     raw.x = bits;
     return __half2float(static_cast<__half>(raw));
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ float dev_load_q8_0_d_pair(const void* p, int sub2, int lane) {
+    (void)sub2; (void)lane;
+    return dev_fp16_bits_to_f32(dev_load_u16_nt<NonTemporal>(p));
 }
 
 __device__ __forceinline__ void quant_sub8_f4_to_lds_q8_1(
@@ -403,6 +443,7 @@ __device__ __forceinline__ void wave32_softmax_top8_renorm(const float* __restri
 // Grid: (256 experts, tokens), Block: 128 (4 waves/expert -> 1,024 waves saturating all 96 CUs!).
 // 1 expert/CTA with 4x-unrolled float4 loads + wave0-only self-resetting last-CTA softmax+top-8+renorm
 // (waves 1..3 exit immediately with zero second __syncthreads()!).
+template <bool NonTemporal = false>
 __global__ __launch_bounds__(128)
 void moe_router_f32_fused_256_kernel(const float* __restrict__ w_router_f32,
                                      const float* __restrict__ x,
@@ -425,10 +466,10 @@ void moe_router_f32_fused_256_kernel(const float* __restrict__ w_router_f32,
     float acc = 0.0f;
     if (d_vec4 == 512) {
         // Fast 4x-unrolled path for d_model == 2048 (issues 4 float4s upfront for 4x MLP!).
-        const float4 xv0 = x4[tid];       const float4 vv0 = wr[tid];
-        const float4 xv1 = x4[tid + 128]; const float4 vv1 = wr[tid + 128];
-        const float4 xv2 = x4[tid + 256]; const float4 vv2 = wr[tid + 256];
-        const float4 xv3 = x4[tid + 384]; const float4 vv3 = wr[tid + 384];
+        const float4 xv0 = x4[tid];       const float4 vv0 = dev_load_aligned_f4_nt<NonTemporal>(wr + tid);
+        const float4 xv1 = x4[tid + 128]; const float4 vv1 = dev_load_aligned_f4_nt<NonTemporal>(wr + tid + 128);
+        const float4 xv2 = x4[tid + 256]; const float4 vv2 = dev_load_aligned_f4_nt<NonTemporal>(wr + tid + 256);
+        const float4 xv3 = x4[tid + 384]; const float4 vv3 = dev_load_aligned_f4_nt<NonTemporal>(wr + tid + 384);
         const float p0 = __builtin_fmaf(vv0.x, xv0.x, __builtin_fmaf(vv0.y, xv0.y, __builtin_fmaf(vv0.z, xv0.z, vv0.w * xv0.w)));
         const float p1 = __builtin_fmaf(vv1.x, xv1.x, __builtin_fmaf(vv1.y, xv1.y, __builtin_fmaf(vv1.z, xv1.z, vv1.w * xv1.w)));
         const float p2 = __builtin_fmaf(vv2.x, xv2.x, __builtin_fmaf(vv2.y, xv2.y, __builtin_fmaf(vv2.z, xv2.z, vv2.w * xv2.w)));
@@ -437,7 +478,7 @@ void moe_router_f32_fused_256_kernel(const float* __restrict__ w_router_f32,
     } else {
         for (int i = tid; i < d_vec4; i += 128) {
             const float4 xv = x4[i];
-            const float4 vv = wr[i];
+            const float4 vv = dev_load_aligned_f4_nt<NonTemporal>(wr + i);
             acc = __builtin_fmaf(vv.x, xv.x, __builtin_fmaf(vv.y, xv.y, __builtin_fmaf(vv.z, xv.z, __builtin_fmaf(vv.w, xv.w, acc))));
         }
     }
@@ -479,7 +520,7 @@ void moe_router_f32_fused_256_kernel(const float* __restrict__ w_router_f32,
 //   Kernel 2c: Fused down_shexp [2048, 512] * gate_scalar + residual add into moe_out!
 //              Grid: (d_model / 8, tokens) = 256 CTAs x 128T = 1,024 waves (2x s_hid reuse!).
 // ============================================================================
-template <bool HasPreQuantX>
+template <bool HasPreQuantX, bool NonTemporal = false>
 __global__ __launch_bounds__(128)
 void shexp_gate_up_silu_q8_0_kernel(const uint8_t* __restrict__ w_gate_q8_0,
                                     const uint8_t* __restrict__ w_up_q8_0,
@@ -566,8 +607,8 @@ void shexp_gate_up_silu_q8_0_kernel(const uint8_t* __restrict__ w_gate_q8_0,
         const size_t boff = static_cast<size_t>(b) * sizeof(g4::quant::BlockQ8_0);
         auto dot_row = [&](const uint8_t* w_row) -> float {
             const uint8_t* wb = w_row + boff;
-            const float wd = dev_fp16_bits_to_f32(dev_load_u16(wb));
-            const uint4 w4 = dev_load_u4(wb + 2 + sub2 * 16);
+            const float wd = dev_load_q8_0_d_pair<NonTemporal>(wb, sub2, lane);
+            const uint4 w4 = dev_load_u4_nt<NonTemporal>(wb + 2 + sub2 * 16);
             int32_t idot = dev_dp4a_s8(static_cast<int32_t>(w4.x), static_cast<int32_t>(x4.x), 0);
             idot = dev_dp4a_s8(static_cast<int32_t>(w4.y), static_cast<int32_t>(x4.y), idot);
             idot = dev_dp4a_s8(static_cast<int32_t>(w4.z), static_cast<int32_t>(x4.z), idot);
@@ -609,7 +650,7 @@ void shexp_gate_up_silu_q8_0_kernel(const uint8_t* __restrict__ w_gate_q8_0,
 
 // Kernel 2c: Fused Q8_0 down_shexp [2048, 512] * gate_scalar (+ optional residual add into out).
 // Grid: ((d_model + 7) / 8, tokens), Block: 128 (4 waves; each wave owns 2 rows with 2x MLP!).
-template <bool AddResidual>
+template <bool AddResidual, bool NonTemporal = false>
 __global__ __launch_bounds__(128)
 void shexp_down_add_q8_0_kernel(const uint8_t* __restrict__ w_down_q8_0,
                                 const float* __restrict__ hidden,
@@ -650,10 +691,10 @@ void shexp_down_add_q8_0_kernel(const uint8_t* __restrict__ w_down_q8_0,
     // Preload both rows r0 and r1 upfront (2x MLP!).
     const uint8_t* wb0 = w_down_q8_0 + static_cast<size_t>(r0) * row_bytes + boff;
     const uint8_t* wb1 = (r1 < d_model) ? (wb0 + row_bytes) : wb0;
-    const float wd0 = dev_fp16_bits_to_f32(dev_load_u16(wb0));
-    const uint4 w40 = dev_load_u4(wb0 + 2 + sub2 * 16);
-    const float wd1 = dev_fp16_bits_to_f32(dev_load_u16(wb1));
-    const uint4 w41 = dev_load_u4(wb1 + 2 + sub2 * 16);
+    const float wd0 = dev_load_q8_0_d_pair<NonTemporal>(wb0, sub2, lane);
+    const uint4 w40 = dev_load_u4_nt<NonTemporal>(wb0 + 2 + sub2 * 16);
+    const float wd1 = dev_load_q8_0_d_pair<NonTemporal>(wb1, sub2, lane);
+    const uint4 w41 = dev_load_u4_nt<NonTemporal>(wb1 + 2 + sub2 * 16);
 
     auto dot_w = [&](uint4 w4, float wd) -> float {
         int32_t idot = dev_dp4a_s8(static_cast<int32_t>(w4.x), static_cast<int32_t>(x4.x), 0);
@@ -690,6 +731,7 @@ void shexp_down_add_q8_0_kernel(const uint8_t* __restrict__ w_down_q8_0,
 //   Phase 1: Q8_0 SharedExp down * gate_scalar (16 rows/CTA -> shexp_out)
 //            + CTA 33 wave 0 (underloaded 2-CTA WGP) Router softmax+top-8+renorm overlapped!
 // Eliminates 2 full kernel launches per layer (80 launches/tok) and hides 100% of Router softmax tail.
+template <bool NonTemporal = false>
 __global__ __launch_bounds__(256)
 void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router_f32,
                                               const float* __restrict__ w_gate_inp_shexp,
@@ -722,8 +764,8 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
     const float4 x1  = xf[tid + 256];
     const float4* wp0 = reinterpret_cast<const float4*>(w_router_f32 + static_cast<size_t>(bid * 2) * 2048u);
     const float4* wp1 = wp0 + 512;
-    const float4 a0 = wp0[tid], a1 = wp0[tid + 256];
-    const float4 b0 = wp1[tid], b1 = wp1[tid + 256];
+    const float4 a0 = dev_load_aligned_f4_nt<NonTemporal>(wp0 + tid), a1 = dev_load_aligned_f4_nt<NonTemporal>(wp0 + tid + 256);
+    const float4 b0 = dev_load_aligned_f4_nt<NonTemporal>(wp1 + tid), b1 = dev_load_aligned_f4_nt<NonTemporal>(wp1 + tid + 256);
 
     float d0 = a0.x * x0.x + a0.y * x0.y + a0.z * x0.z + a0.w * x0.w
              + a1.x * x1.x + a1.y * x1.y + a1.z * x1.z + a1.w * x1.w;
@@ -762,10 +804,10 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
     const uint8_t* g1p = g0p + kRowBytes64;
     const uint8_t* u1p = u0p + kRowBytes64;
 
-    const float gd0 = dev_fp16_bits_to_f32(dev_load_u16(g0p)); const uint4 gw0 = dev_load_u4(g0p + 2 + sub2 * 16);
-    const float ud0 = dev_fp16_bits_to_f32(dev_load_u16(u0p)); const uint4 uw0 = dev_load_u4(u0p + 2 + sub2 * 16);
-    const float gd1 = dev_fp16_bits_to_f32(dev_load_u16(g1p)); const uint4 gw1 = dev_load_u4(g1p + 2 + sub2 * 16);
-    const float ud1 = dev_fp16_bits_to_f32(dev_load_u16(u1p)); const uint4 uw1 = dev_load_u4(u1p + 2 + sub2 * 16);
+    const float gd0 = dev_load_q8_0_d_pair<NonTemporal>(g0p, sub2, lane); const uint4 gw0 = dev_load_u4_nt<NonTemporal>(g0p + 2 + sub2 * 16);
+    const float ud0 = dev_load_q8_0_d_pair<NonTemporal>(u0p, sub2, lane); const uint4 uw0 = dev_load_u4_nt<NonTemporal>(u0p + 2 + sub2 * 16);
+    const float gd1 = dev_load_q8_0_d_pair<NonTemporal>(g1p, sub2, lane); const uint4 gw1 = dev_load_u4_nt<NonTemporal>(g1p + 2 + sub2 * 16);
+    const float ud1 = dev_load_q8_0_d_pair<NonTemporal>(u1p, sub2, lane); const uint4 uw1 = dev_load_u4_nt<NonTemporal>(u1p + 2 + sub2 * 16);
 
     auto dot_q8 = [&](uint4 wv, float wd) -> float {
         int32_t id = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(x4.x), 0);
@@ -803,7 +845,7 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
     // CTA 32 (underloaded 2-CTA WGP on 48-WGP gfx1100) computes SharedExp scalar sigmoid gate.
     if (bid == 32) {
         const float4* wg = reinterpret_cast<const float4*>(w_gate_inp_shexp);
-        const float4 g0 = wg[tid], g1 = wg[tid + 256];
+        const float4 g0 = dev_load_aligned_f4_nt<NonTemporal>(wg + tid), g1 = dev_load_aligned_f4_nt<NonTemporal>(wg + tid + 256);
         float sg = g0.x * x0.x + g0.y * x0.y + g0.z * x0.z + g0.w * x0.w
                  + g1.x * x1.x + g1.y * x1.y + g1.z * x1.z + g1.w * x1.w;
         sg = subwarp_reduce_sum<32>(sg);
@@ -851,8 +893,8 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
     const uint8_t* dp0 = w_down_q8_0 + static_cast<size_t>(dr0) * kRowBytes16 +
                          static_cast<size_t>(dblk) * sizeof(g4::quant::BlockQ8_0);
     const uint8_t* dp1 = dp0 + kRowBytes16;
-    const float dwd0 = dev_fp16_bits_to_f32(dev_load_u16(dp0)); const uint4 dw0 = dev_load_u4(dp0 + 2 + sub2 * 16);
-    const float dwd1 = dev_fp16_bits_to_f32(dev_load_u16(dp1)); const uint4 dw1 = dev_load_u4(dp1 + 2 + sub2 * 16);
+    const float dwd0 = dev_load_q8_0_d_pair<NonTemporal>(dp0, sub2, lane); const uint4 dw0 = dev_load_u4_nt<NonTemporal>(dp0 + 2 + sub2 * 16);
+    const float dwd1 = dev_load_q8_0_d_pair<NonTemporal>(dp1, sub2, lane); const uint4 dw1 = dev_load_u4_nt<NonTemporal>(dp1 + 2 + sub2 * 16);
 
     auto dot_down = [&](uint4 wv, float wd) -> float {
         int32_t id = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(dx4.x), 0);
@@ -876,6 +918,7 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
     }
 }
 
+template <bool NonTemporal>
 bool can_launch_rtr_shexp_128x256_resident() {
     static int cached_dev = -1;
     static bool cached_ok = false;
@@ -885,7 +928,8 @@ bool can_launch_rtr_shexp_128x256_resident() {
     int mps = 0;
     int max_blks = 0;
     if (hipDeviceGetAttribute(&mps, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blks, moe_router_and_shexp_128x256_q8_0_kernel, 256, 0) != hipSuccess) {
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &max_blks, moe_router_and_shexp_128x256_q8_0_kernel<NonTemporal>, 256, 0) != hipSuccess) {
         cached_dev = dev;
         cached_ok = false;
         return false;
@@ -1187,14 +1231,23 @@ void moe_router_f32_fused_decode(const float* w_router_f32,
                                  int d_model,
                                  int top_k,
                                  hipStream_t stream,
-                                 uint32_t* done_counter) {
+                                 uint32_t* done_counter,
+                                 bool non_temporal) {
     if (tokens <= 0) return;
     if (num_experts == 256 && top_k == 8 && (d_model & 3) == 0 && logits_scratch != nullptr) {
-        hipLaunchKernelGGL(moe_router_f32_fused_256_kernel,
-                           dim3(256u, static_cast<unsigned>(tokens)),
-                           dim3(128u), 0, stream,
-                           w_router_f32, x, logits_scratch, top_ids, top_weights,
-                           done_counter, d_model >> 2);
+        if (non_temporal) {
+            hipLaunchKernelGGL((moe_router_f32_fused_256_kernel<true>),
+                               dim3(256u, static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_router_f32, x, logits_scratch, top_ids, top_weights,
+                               done_counter, d_model >> 2);
+        } else {
+            hipLaunchKernelGGL((moe_router_f32_fused_256_kernel<false>),
+                               dim3(256u, static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_router_f32, x, logits_scratch, top_ids, top_weights,
+                               done_counter, d_model >> 2);
+        }
         hip_check(hipGetLastError(), "moe_router_f32_fused_256");
         if (done_counter == nullptr) {
             moe_router_softmax_topk(logits_scratch, top_ids, top_weights, tokens,
@@ -1220,7 +1273,8 @@ void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
                                      float* scratch_hidden,
                                      int tokens,
                                      hipStream_t stream,
-                                     bool add_residual) {
+                                     bool add_residual,
+                                     bool non_temporal) {
     if (tokens <= 0) return;
     const int d_model = w_gate_shexp.cols;
     const int d_ff    = w_gate_shexp.rows;
@@ -1232,36 +1286,70 @@ void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
     }
     const int blocks_k1 = (d_ff + 1) / 2;
     if (x_q8 != nullptr) {
-        hipLaunchKernelGGL(shexp_gate_up_silu_q8_0_kernel<true>,
-                           dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
-                           dim3(128u), 0, stream,
-                           w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
-                           w_gate_inp_shexp, x, x_q8,
-                           scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+        if (non_temporal) {
+            hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<true, true>),
+                               dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
+                               w_gate_inp_shexp, x, x_q8,
+                               scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+        } else {
+            hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<true, false>),
+                               dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
+                               w_gate_inp_shexp, x, x_q8,
+                               scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+        }
         hip_check(hipGetLastError(), "shexp_gate_up_silu_q8_0_preq");
     } else {
-        hipLaunchKernelGGL(shexp_gate_up_silu_q8_0_kernel<false>,
-                           dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
-                           dim3(128u), 0, stream,
-                           w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
-                           w_gate_inp_shexp, x, nullptr,
-                           scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+        if (non_temporal) {
+            hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<false, true>),
+                               dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
+                               w_gate_inp_shexp, x, nullptr,
+                               scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+        } else {
+            hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<false, false>),
+                               dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
+                               w_gate_inp_shexp, x, nullptr,
+                               scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+        }
         hip_check(hipGetLastError(), "shexp_gate_up_silu_q8_0_otf");
     }
 
     const int blocks_k2 = (d_model + 7) / 8;
     if (add_residual) {
-        hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<true>),
-                           dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
-                           dim3(128u), 0, stream,
-                           w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
-                           moe_out_inplace, d_model, d_ff / 32);
+        if (non_temporal) {
+            hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<true, true>),
+                               dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
+                               moe_out_inplace, d_model, d_ff / 32);
+        } else {
+            hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<true, false>),
+                               dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
+                               moe_out_inplace, d_model, d_ff / 32);
+        }
     } else {
-        hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<false>),
-                           dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
-                           dim3(128u), 0, stream,
-                           w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
-                           moe_out_inplace, d_model, d_ff / 32);
+        if (non_temporal) {
+            hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<false, true>),
+                               dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
+                               moe_out_inplace, d_model, d_ff / 32);
+        } else {
+            hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<false, false>),
+                               dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
+                               dim3(128u), 0, stream,
+                               w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
+                               moe_out_inplace, d_model, d_ff / 32);
+        }
     }
     hip_check(hipGetLastError(), "shexp_down_add_q8_0");
 }
@@ -1281,11 +1369,14 @@ void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
                                       float* shexp_out,
                                       uint32_t* grid_bar,
                                       uint32_t* fallback_router_done,
-                                      hipStream_t stream) {
+                                      hipStream_t stream,
+                                      bool non_temporal) {
     if (!w_router_f32 || !w_gate_inp_shexp || !x || !scratch_router_logits ||
         !top_ids || !top_weights || !scratch_gate_scalar || !scratch_hidden || !shexp_out) {
         throw std::invalid_argument("moe_router_and_shexp_decode_q8_0: null pointer");
     }
+    const bool resident_ok = non_temporal ? can_launch_rtr_shexp_128x256_resident<true>()
+                                          : can_launch_rtr_shexp_128x256_resident<false>();
     if (x_q8 != nullptr && grid_bar != nullptr &&
         w_gate_shexp.dtype == g4::quant::GgmlType::Q8_0 &&
         w_up_shexp.dtype == g4::quant::GgmlType::Q8_0 &&
@@ -1296,22 +1387,31 @@ void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
         (reinterpret_cast<uintptr_t>(w_router_f32) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(w_gate_inp_shexp) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
-        can_launch_rtr_shexp_128x256_resident()) {
-        hipLaunchKernelGGL(moe_router_and_shexp_128x256_q8_0_kernel,
-                           dim3(128u), dim3(256u), 0, stream,
-                           w_router_f32, w_gate_inp_shexp,
-                           w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0), w_down_shexp.expert_ptr(0),
-                           x, x_q8, scratch_router_logits, top_ids, top_weights,
-                           scratch_hidden, scratch_gate_scalar, shexp_out, grid_bar);
+        resident_ok) {
+        if (non_temporal) {
+            hipLaunchKernelGGL((moe_router_and_shexp_128x256_q8_0_kernel<true>),
+                               dim3(128u), dim3(256u), 0, stream,
+                               w_router_f32, w_gate_inp_shexp,
+                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0), w_down_shexp.expert_ptr(0),
+                               x, x_q8, scratch_router_logits, top_ids, top_weights,
+                               scratch_hidden, scratch_gate_scalar, shexp_out, grid_bar);
+        } else {
+            hipLaunchKernelGGL((moe_router_and_shexp_128x256_q8_0_kernel<false>),
+                               dim3(128u), dim3(256u), 0, stream,
+                               w_router_f32, w_gate_inp_shexp,
+                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0), w_down_shexp.expert_ptr(0),
+                               x, x_q8, scratch_router_logits, top_ids, top_weights,
+                               scratch_hidden, scratch_gate_scalar, shexp_out, grid_bar);
+        }
         hip_check(hipGetLastError(), "moe_router_and_shexp_128x256_q8_0");
         return;
     }
     // Safe fallback when co-residency or shape prerequisites are not met.
     moe_router_f32_fused_decode(w_router_f32, x, top_ids, top_weights, scratch_router_logits,
-                                1, kMoeNumExperts, kHidden, kMoeTopK, stream, fallback_router_done);
+                                1, kMoeNumExperts, kHidden, kMoeTopK, stream, fallback_router_done, non_temporal);
     shared_expert_decode_fused_q8_0(w_gate_shexp, w_up_shexp, w_down_shexp,
                                     w_gate_inp_shexp, x, x_q8, shexp_out,
-                                    scratch_gate_scalar, scratch_hidden, 1, stream, /*add_residual=*/false);
+                                    scratch_gate_scalar, scratch_hidden, 1, stream, /*add_residual=*/false, non_temporal);
 }
 
 void shared_expert_gate_scalar(const float* w_gate_inp_shexp,

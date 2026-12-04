@@ -1,8 +1,11 @@
 #pragma once
 
-// Lossless 16-byte-aligned Structure-of-Arrays (SoA) weight repacking for:
-//   - Q8_0 (34 B/block -> aligned qs + d)
-//   - Q6_K (210 B/super-block -> aligned ql + qh + scales + d)
+// Lossless aligned Structure-of-Arrays (SoA) weight repacking for:
+//   - Q8_0    (34 B/block       -> aligned qs + d)
+//   - Q6_K    (210 B/super-blk  -> aligned ql + qh + scales + d)
+//   - IQ3_XXS (98 B/super-blk   -> aligned qs + aux32 + d)
+//   - IQ3_S   (110 B/super-blk  -> aligned qs + signs + qh + scales + d)
+//   - IQ4_XS  (136 B/super-blk  -> 16B-aligned qs + 8B-aligned hdr)
 //
 // Zero extra quantization, 100% bit-exact weight preservation, 0 B extra VRAM
 // (exact same byte size as GGML packed storage per expert).
@@ -22,6 +25,11 @@
 //         [num_sb*192 .. num_sb*208-1] : int8_t   scales[num_sb*16]  (16B-aligned uint4)
 //         [num_sb*208 .. row_stride-1] : uint16_t d[num_sb]          (16B-aligned)
 //     Otherwise (cols % 2048 != 0): matrix-planar SoA.
+//   - IQ3_XXS / IQ3_S / IQ4_XS when cols % 512 == 0 (Qwen4 MoE K=2048 and K=512):
+//       Row-local SoA! Exact packed row stride (784/196 B for IQ3_XXS, 880/220 B for IQ3_S,
+//       1088/272 B for IQ4_XS — 16B-aligned at K=2048 and >=4B-aligned at K=512, eliminating
+//       every +2 misaligned load while remaining directly readable by WMMA prefill!).
+//     Otherwise (cols % 512 != 0): matrix-planar SoA per expert.
 
 #include "g4/quant/types.hpp"
 #include <hip/hip_runtime.h>
@@ -35,6 +43,15 @@ constexpr bool soa_q8_0_is_row_local(int cols) noexcept {
 }
 constexpr bool soa_q6_K_is_row_local(int cols) noexcept {
     return (cols > 0) && ((cols % 2048) == 0);
+}
+constexpr bool soa_iq3_xxs_is_row_local(int cols) noexcept {
+    return (cols > 0) && ((cols % 512) == 0);
+}
+constexpr bool soa_iq3_s_is_row_local(int cols) noexcept {
+    return (cols > 0) && ((cols % 512) == 0);
+}
+constexpr bool soa_iq4_xs_is_row_local(int cols) noexcept {
+    return (cols > 0) && ((cols % 512) == 0);
 }
 
 // Per-row offsets (when soa_q8_0_is_row_local(cols) is true) or per-expert offsets (planar fallback).
@@ -87,5 +104,24 @@ void repack_q8_0_to_soa(const TensorRef& src_packed,
 void repack_q6_K_to_soa(const TensorRef& src_packed,
                         void* dst_soa,
                         hipStream_t stream = nullptr);
+
+// GPU load-time lossless repacking: standard GGML packed IQ3_XXS/IQ3_S/IQ4_XS -> aligned SoA (0 B extra VRAM).
+// Supports multi-expert 3D MoE tensors [experts, rows, cols]; readable by both SoA decode & WMMA prefill.
+void repack_iq3_xxs_to_soa(const TensorRef& src_packed,
+                           void* dst_soa,
+                           hipStream_t stream = nullptr);
+
+void repack_iq3_s_to_soa(const TensorRef& src_packed,
+                         void* dst_soa,
+                         hipStream_t stream = nullptr);
+
+void repack_iq4_xs_to_soa(const TensorRef& src_packed,
+                          void* dst_soa,
+                          hipStream_t stream = nullptr);
+
+// Convenience dispatcher for any supported MoE SoA type (IQ3_XXS, IQ3_S, IQ4_XS, Q8_0, Q6_K).
+void repack_to_soa(const TensorRef& src_packed,
+                   void* dst_soa,
+                   hipStream_t stream = nullptr);
 
 } // namespace g4::quant

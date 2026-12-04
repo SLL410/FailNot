@@ -823,6 +823,44 @@ void test_hyper_connections() {
         }
         std::printf("  [Test B2] 1-launch dual-res HC (3x replay + output_hc): res=%.2e m_rel=%.2e i_max=%.2e mixed_q8=BIT_EXACT\n",
                     e_r2.max_abs, e_m2.rel_l2, e_i2.max_abs);
+
+        // Phase 5C: HC NT=1 bit-exact parity vs NT=0 (both 1-launch & multi-launch hc_mix_forward)
+        DevBuf<float> d_res_nt0(kHcHidden), d_res_nt1(kHcHidden);
+        DevBuf<float> d_m_nt0(kHidden), d_m_nt1(kHidden), d_i_nt0(kHcCount), d_i_nt1(kHcCount);
+        d_res_nt0.upload(h_res_hc.data(), kHcHidden);
+        d_res_nt1.upload(h_res_hc.data(), kHcHidden);
+        d_inject.upload(ref_inj_t0.data(), kHcCount);
+        hc_combine_norm_mix_decode_q8_0(
+            d_res_nt0.ptr, d_blk.ptr, d_bo2.ptr, d_inject.ptr,
+            d_wn.ptr, down_ref, up_ref, d_m_nt0.ptr, d_i_nt0.ptr,
+            sc, d_bar.ptr, 1, kHcCount, kHidden, kHcLowRank, kRmsEps,
+            nullptr, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8.ptr, false);
+        hc_combine_norm_mix_decode_q8_0(
+            d_res_nt1.ptr, d_blk.ptr, d_bo2.ptr, d_inject.ptr,
+            d_wn.ptr, down_ref, up_ref, d_m_nt1.ptr, d_i_nt1.ptr,
+            sc, d_bar.ptr, 1, kHcCount, kHidden, kHcLowRank, kRmsEps,
+            nullptr, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8_ref.ptr, true);
+        hip_check(hipDeviceSynchronize(), "hc nt sync");
+        std::vector<float> vm0(kHidden), vm1(kHidden), vi0(kHcCount), vi1(kHcCount);
+        d_m_nt0.download(vm0.data()); d_m_nt1.download(vm1.data());
+        d_i_nt0.download(vi0.data()); d_i_nt1.download(vi1.data());
+        const float hc_nt_m = compare_vecs(vm0, vm1).max_abs;
+        const float hc_nt_i = compare_vecs(vi0, vi1).max_abs;
+        if (hc_nt_m != 0.0f || hc_nt_i != 0.0f) {
+            throw std::runtime_error("HC 1-launch NT=1 vs NT=0 bit-exact mismatch");
+        }
+        hc_mix_forward(d_res_nt0.ptr, d_wn.ptr, down_ref, up_ref, d_m_nt0.ptr, d_i_nt0.ptr,
+                       sc, 1, kHcCount, kHidden, kHcLowRank, kRmsEps, nullptr, nullptr, GemvActMode::q8_1_dp4a, nullptr, false);
+        hc_mix_forward(d_res_nt0.ptr, d_wn.ptr, down_ref, up_ref, d_m_nt1.ptr, d_i_nt1.ptr,
+                       sc, 1, kHcCount, kHidden, kHcLowRank, kRmsEps, nullptr, nullptr, GemvActMode::q8_1_dp4a, nullptr, true);
+        hip_check(hipDeviceSynchronize(), "hc mix nt sync");
+        d_m_nt0.download(vm0.data()); d_m_nt1.download(vm1.data());
+        d_i_nt0.download(vi0.data()); d_i_nt1.download(vi1.data());
+        if (compare_vecs(vm0, vm1).max_abs != 0.0f || compare_vecs(vi0, vi1).max_abs != 0.0f) {
+            throw std::runtime_error("hc_mix_forward NT=1 vs NT=0 bit-exact mismatch");
+        }
+        std::printf("  [Test B2-NT] HC NT=1 vs NT=0 bit-exact: 1L=(m=%.1e,i=%.1e) mix=BIT_EXACT [PASS]\n",
+                    hc_nt_m, hc_nt_i);
     }
 
     std::printf("  PASS (fused_q8: m_rel=%.2e i_max=%.2e | 1pass_q8: m_rel=%.2e i_max=%.2e | fp32_ref: m_max=%.2e | output_hc: m_rel=%.2e | prefill_T8: m_rel=%.2e | combine+norm: r=%.2e xn=%.2e | mixed_q8=BIT_EXACT)\n",
@@ -1765,6 +1803,169 @@ void test_moe_router_shared_and_buckets() {
     if (err_bkt.max_abs > 1e-4f) {
         throw std::runtime_error("MoE bucketing gather/weighted-sum mismatch");
     }
+
+    // Phase 5C: Router+SharedExp NT=1 bit-exact parity vs NT=0
+    {
+        std::vector<float> h_wr_nt(kMoeNumExperts * kHidden);
+        for (auto& v : h_wr_nt) v = dist(rng) * 0.05f;
+        DevBuf<float> d_wr_nt(h_wr_nt.size()); d_wr_nt.upload(h_wr_nt.data());
+        DevBuf<uint32_t> d_bar(4), d_cnt(1);
+        d_bar.zero(); d_cnt.zero();
+        DevBuf<float> d_o0(kHidden), d_o1(kHidden), d_tw0(kMoeTopK), d_tw1(kMoeTopK), d_sg0(1), d_sg1(1);
+        DevBuf<float> d_sh_hid0(kSharedIntermediate), d_sh_hid1(kSharedIntermediate);
+        DevBuf<int32_t> d_ti0(kMoeTopK), d_ti1(kMoeTopK);
+        DevBuf<BlockQ8_1> d_xq8(kHidden / 32);
+        quant_q8_1_vec(d_x.ptr, d_xq8.ptr, 1, kHidden);
+        moe_router_and_shexp_decode_q8_0(
+            d_wr_nt.ptr, wg_ref, wu_ref, wd_ref, d_w_ginp.ptr,
+            d_x.ptr, d_xq8.ptr, d_logits.ptr, d_ti0.ptr, d_tw0.ptr,
+            d_sg0.ptr, d_sh_hid0.ptr, d_o0.ptr, d_bar.ptr, d_cnt.ptr, nullptr, false);
+        moe_router_and_shexp_decode_q8_0(
+            d_wr_nt.ptr, wg_ref, wu_ref, wd_ref, d_w_ginp.ptr,
+            d_x.ptr, d_xq8.ptr, d_logits.ptr, d_ti1.ptr, d_tw1.ptr,
+            d_sg1.ptr, d_sh_hid1.ptr, d_o1.ptr, d_bar.ptr, d_cnt.ptr, nullptr, true);
+        hip_check(hipDeviceSynchronize(), "rtr+shexp nt sync");
+        std::vector<float> vo0(kHidden), vo1(kHidden), vw0(kMoeTopK), vw1(kMoeTopK);
+        std::vector<int32_t> vi0(kMoeTopK), vi1(kMoeTopK);
+        d_o0.download(vo0.data()); d_o1.download(vo1.data());
+        d_tw0.download(vw0.data()); d_tw1.download(vw1.data());
+        d_ti0.download(vi0.data()); d_ti1.download(vi1.data());
+        const float eo = compare_vecs(vo0, vo1).max_abs;
+        const float ew = compare_vecs(vw0, vw1).max_abs;
+        const bool ids_eq = (vi0 == vi1);
+        if (eo != 0.0f || ew != 0.0f || !ids_eq) {
+            throw std::runtime_error("Router+SharedExp NT=1 vs NT=0 bit-exact mismatch");
+        }
+        std::printf("  [Test D-NT] Router+SharedExp 1L NT=1 vs NT=0: out=%.1e wt=%.1e ids=BIT_EXACT [PASS]\n", eo, ew);
+    }
+}
+
+// ============================================================================
+// Test (e): Phase 5C GDN BF16 Recurrent State Storage Parity & Drift (T=512 & T=2048)
+// Tests BOTH chunked WY prefill (3-WMMA & 1-WMMA) AND sequential T=1 1-launch decode!
+// ============================================================================
+static inline uint16_t host_f32_to_bf16_rne(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(uint32_t));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+static inline float host_bf16_to_f32(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+void test_gdn_bf16_state_drift() {
+    std::printf("[Test E] Phase 5C GDN BF16 Recurrent State Drift (T=512 & T=2048: Sequential 1L Decode + Chunked WY Prefill)...\n");
+    std::mt19937 rng(5050);
+    std::normal_distribution<float> dist(0.0f, 0.45f);
+
+    std::vector<float> h_cw(kGdnConvChannels * 4), h_sa(32), h_sb(32), h_sn(128);
+    for (auto& v : h_cw) v = dist(rng) * 0.35f;
+    for (int h = 0; h < 32; ++h) {
+        h_sa[h] = -std::exp(-2.2f + 0.08f * float(h));
+        h_sb[h] = -0.5f + 0.04f * float(h);
+    }
+    for (auto& v : h_sn) v = 0.85f + 0.25f * dist(rng);
+
+    DevBuf<float> d_cw(h_cw.size()), d_sa(32), d_sb(32), d_sn(128);
+    d_cw.upload(h_cw.data()); d_sa.upload(h_sa.data()); d_sb.upload(h_sb.data()); d_sn.upload(h_sn.data());
+
+    for (int T_test : {512, 2048}) {
+        std::vector<float> h_qkvz(size_t(T_test) * kGdnQkvzDim);
+        std::vector<float> h_ba(size_t(T_test) * 64);
+        for (auto& v : h_qkvz) v = dist(rng);
+        for (auto& v : h_ba)   v = dist(rng);
+        std::vector<float> h_cs0(3 * kGdnConvChannels);
+        std::vector<float> h_ss0(32 * 128 * 128);
+        std::vector<uint16_t> h_ss0_bf16(32 * 128 * 128);
+        for (auto& v : h_cs0) v = dist(rng) * 0.2f;
+        for (size_t i = 0; i < h_ss0.size(); ++i) {
+            h_ss0[i] = dist(rng) * 0.1f;
+            h_ss0_bf16[i] = host_f32_to_bf16_rne(h_ss0[i]);
+        }
+
+        DevBuf<float> d_qkvz(h_qkvz.size()), d_ba(h_ba.size());
+        d_qkvz.upload(h_qkvz.data()); d_ba.upload(h_ba.data());
+        DevBuf<float> d_q(size_t(T_test) * 16 * 128), d_k(size_t(T_test) * 16 * 128), d_v(size_t(T_test) * 32 * 128);
+        DevBuf<float> d_b(size_t(T_test) * 32), d_g(size_t(T_test) * 32), d_o(size_t(T_test) * 32 * 128);
+        DevBuf<float> d_out_fp32(size_t(T_test) * kGdnInnerSize), d_out_bf16(size_t(T_test) * kGdnInnerSize);
+        DevBuf<float> d_out_fast(size_t(T_test) * kGdnInnerSize);
+
+        // 1. Chunked WY Prefill (3-WMMA FP32 state vs 3-WMMA BF16 state vs 1-WMMA fast_f16 BF16 state)
+        DevBuf<float> d_cs_p0(h_cs0.size()), d_cs_p1(h_cs0.size()), d_cs_p2(h_cs0.size());
+        DevBuf<float> d_ss_p0(h_ss0.size());
+        DevBuf<uint16_t> d_ss_p1(h_ss0.size()), d_ss_p2(h_ss0.size());
+        d_cs_p0.upload(h_cs0.data()); d_cs_p1.upload(h_cs0.data()); d_cs_p2.upload(h_cs0.data());
+        d_ss_p0.upload(h_ss0.data()); d_ss_p1.upload(h_ss0_bf16.data()); d_ss_p2.upload(h_ss0_bf16.data());
+
+        GdnStepScratch sc_pf{d_q.ptr, d_k.ptr, d_v.ptr, d_b.ptr, d_g.ptr, d_o.ptr};
+        GdnStepScratch sc_pf_fast{d_q.ptr, d_k.ptr, d_v.ptr, d_b.ptr, d_g.ptr, nullptr,
+                                  nullptr, nullptr, nullptr, nullptr, /*fast_f16_wmma=*/true, nullptr, d_ss_p2.ptr};
+
+        gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                         d_cs_p0.ptr, d_ss_p0.ptr, d_out_fp32.ptr, sc_pf, 1, T_test, kRmsEps);
+        gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                         d_cs_p1.ptr, nullptr, d_out_bf16.ptr, sc_pf, 1, T_test, kRmsEps, nullptr, d_ss_p1.ptr);
+        gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                         d_cs_p2.ptr, nullptr, d_out_fast.ptr, sc_pf_fast, 1, T_test, kRmsEps);
+        hip_check(hipDeviceSynchronize(), "gdn bf16 pf sync");
+
+        std::vector<float> o_pf0(d_out_fp32.count), o_pf1(d_out_bf16.count), o_pf2(d_out_fast.count);
+        std::vector<float> s_pf0(h_ss0.size()), s_pf1_f(h_ss0.size());
+        std::vector<uint16_t> s_pf1(h_ss0.size());
+        d_out_fp32.download(o_pf0.data()); d_out_bf16.download(o_pf1.data()); d_out_fast.download(o_pf2.data());
+        d_ss_p0.download(s_pf0.data()); d_ss_p1.download(s_pf1.data());
+        for (size_t i = 0; i < s_pf1.size(); ++i) s_pf1_f[i] = host_bf16_to_f32(s_pf1[i]);
+        const auto ep_3w = compare_vecs(o_pf0, o_pf1);
+        const auto ep_1w = compare_vecs(o_pf0, o_pf2);
+        const auto ep_st = compare_vecs(s_pf0, s_pf1_f);
+
+        // 2. Sequential T=1 1-Launch Fused Decode across all T_test steps (loads+stores BF16 every single step!)
+        DevBuf<float> d_cs_d0(h_cs0.size()), d_cs_d1(h_cs0.size());
+        DevBuf<float> d_ss_d0(h_ss0.size());
+        DevBuf<uint16_t> d_ss_d1(h_ss0.size());
+        d_cs_d0.upload(h_cs0.data()); d_cs_d1.upload(h_cs0.data());
+        d_ss_d0.upload(h_ss0.data()); d_ss_d1.upload(h_ss0_bf16.data());
+        DevBuf<float> d_hsq(32); d_hsq.zero();
+        DevBuf<uint32_t> d_hdn(32), d_qkdn(16); d_hdn.zero(); d_qkdn.zero();
+        GdnStepScratch sc_d{d_q.ptr, d_k.ptr, d_v.ptr, d_b.ptr, d_g.ptr, d_o.ptr,
+                            d_hsq.ptr, d_hdn.ptr, nullptr, d_qkdn.ptr};
+        for (int t = 0; t < T_test; ++t) {
+            gdn_step_forward(d_qkvz.ptr + size_t(t) * kGdnQkvzDim, d_ba.ptr + size_t(t) * 64,
+                             d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                             d_cs_d0.ptr, d_ss_d0.ptr, d_out_fp32.ptr + size_t(t) * kGdnInnerSize,
+                             sc_d, 1, 1, kRmsEps);
+            gdn_step_forward(d_qkvz.ptr + size_t(t) * kGdnQkvzDim, d_ba.ptr + size_t(t) * 64,
+                             d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                             d_cs_d1.ptr, nullptr, d_out_bf16.ptr + size_t(t) * kGdnInnerSize,
+                             sc_d, 1, 1, kRmsEps, nullptr, d_ss_d1.ptr);
+        }
+        hip_check(hipDeviceSynchronize(), "gdn bf16 seq sync");
+        std::vector<float> o_d0(d_out_fp32.count), o_d1(d_out_bf16.count), s_d0(h_ss0.size()), s_d1_f(h_ss0.size());
+        std::vector<uint16_t> s_d1(h_ss0.size());
+        d_out_fp32.download(o_d0.data()); d_out_bf16.download(o_d1.data());
+        d_ss_d0.download(s_d0.data()); d_ss_d1.download(s_d1.data());
+        for (size_t i = 0; i < s_d1.size(); ++i) s_d1_f[i] = host_bf16_to_f32(s_d1[i]);
+        const auto ed_out = compare_vecs(o_d0, o_d1);
+        const auto ed_st  = compare_vecs(s_d0, s_d1_f);
+        // Also check final-token output drift specifically!
+        std::vector<float> last0(o_d0.end() - kGdnInnerSize, o_d0.end());
+        std::vector<float> last1(o_d1.end() - kGdnInnerSize, o_d1.end());
+        const auto ed_last = compare_vecs(last0, last1);
+
+        std::printf("  T=%-4d | Prefill 3WMMA(out_rel=%.2e, st_rel=%.2e) 1WMMA(out_rel=%.2e) | Seq-1L Decode(out_rel=%.2e, last_rel=%.2e, st_rel=%.2e)\n",
+                    T_test, ep_3w.rel_l2, ep_st.rel_l2, ep_1w.rel_l2, ed_out.rel_l2, ed_last.rel_l2, ed_st.rel_l2);
+        if (ep_3w.rel_l2 > 5e-3f || ep_st.rel_l2 > 5e-3f || ep_1w.rel_l2 > 5e-3f ||
+            ed_out.rel_l2 > 1.5e-2f || ed_last.rel_l2 > 1.5e-2f || ed_st.rel_l2 > 1.5e-2f) {
+            throw std::runtime_error("GDN BF16 state drift exceeded tolerance");
+        }
+    }
+    std::printf("  PASS\n");
 }
 
 // ============================================================================
@@ -1917,6 +2118,17 @@ void bench_b1_decode_micro() {
             kRmsEps, st, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8_bench.ptr);
     }, kColdLayers);
 
+    int hc1_nt_idx = 0;
+    const float us_hc_1l_cold_nt = time_graphed_5trials([&](hipStream_t st) {
+        const int l = (hc1_nt_idx++) % kColdLayers;
+        TensorRef dr{d_down_ring.ptr + size_t(l) * raw_down.size(), GgmlType::Q8_0, kHcDownInjectRows, kHcHidden, 1};
+        TensorRef ur{d_up_ring.ptr + size_t(l) * raw_up.size(), GgmlType::Q8_0, kHcHidden, kHcLowRank, 1};
+        hc_combine_norm_mix_decode_q8_0(
+            d_res.ptr, d_blk_out.ptr, nullptr, d_inj.ptr, d_wn.ptr, dr, ur,
+            d_mixed.ptr, d_inj.ptr, hc_sc, d_hc_bar_bench.ptr, 1, kHcCount, kHidden, kHcLowRank,
+            kRmsEps, st, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8_bench.ptr, true);
+    }, kColdLayers);
+
     const float us_router_old = time_graphed_5trials([&](hipStream_t st) {
         quant_gemv_decode(router_ref, d_x.ptr, d_logits.ptr, 1, st, false, GemvActMode::q8_1_dp4a);
         moe_router_softmax_topk(d_logits.ptr, d_ti.ptr, d_tw.ptr, 1, 256, 8, st);
@@ -1976,6 +2188,19 @@ void bench_b1_decode_micro() {
             d_logits.ptr, d_ti.ptr, d_tw.ptr, d_sg_sc.ptr, d_sh_hid.ptr,
             d_moe_out.ptr, d_rsh_bar.ptr, d_router_cnt.ptr, st);
     }, kShexpCold);
+    int rs_nt_idx = 0;
+    const float us_rtr_shexp_1l_cold_nt = time_graphed_5trials([&](hipStream_t st) {
+        const int lr = (rs_nt_idx) % kRouterCold;
+        const int ls = (rs_nt_idx++) % kShexpCold;
+        TensorRef gr{d_wsg_ring.ptr + size_t(ls) * raw_sg.size(), GgmlType::Q8_0, kSharedIntermediate, kHidden, 1};
+        TensorRef ur{d_wsu_ring.ptr + size_t(ls) * raw_su.size(), GgmlType::Q8_0, kSharedIntermediate, kHidden, 1};
+        TensorRef dr{d_wsd_ring.ptr + size_t(ls) * raw_sd.size(), GgmlType::Q8_0, kHidden, kSharedIntermediate, 1};
+        moe_router_and_shexp_decode_q8_0(
+            d_wr_ring.ptr + size_t(lr) * 256 * kHidden,
+            gr, ur, dr, d_w_ginp.ptr, d_x.ptr, d_mixed_q8_bench.ptr,
+            d_logits.ptr, d_ti.ptr, d_tw.ptr, d_sg_sc.ptr, d_sh_hid.ptr,
+            d_moe_out.ptr, d_rsh_bar.ptr, d_router_cnt.ptr, st, true);
+    }, kShexpCold);
     DevBuf<float> d_gdn_hsq(32); d_gdn_hsq.zero();
     DevBuf<uint32_t> d_gdn_hdn(32); d_gdn_hdn.zero();
     DevBuf<uint32_t> d_gdn_qkdn(16); d_gdn_qkdn.zero();
@@ -1994,10 +2219,14 @@ void bench_b1_decode_micro() {
         gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
                          d_cs.ptr, d_ss.ptr, d_gdn_out.ptr, gdn_sc_fused, 1, 1, kRmsEps, st);
     });
-    // Cold-HBM GDN decode (30 distinct layers = 60 MiB state; 60 layers = 120 MiB > 96 MiB Infinity Cache!)
+    // Cold-HBM GDN decode (30 distinct layers = 60 MiB FP32 / 30 MiB BF16; 60/120 layers = 120 MiB > 96 MiB MALL!)
+    constexpr int kGdn30 = 30;
     constexpr int kGdnCold = 60;
+    constexpr int kGdnColdBf16 = 120;
     DevBuf<float> d_ss_ring(size_t(kGdnCold) * 32 * 128 * 128);
+    DevBuf<uint16_t> d_ss_bf16_ring(size_t(kGdnColdBf16) * 32 * 128 * 128);
     d_ss_ring.zero();
+    d_ss_bf16_ring.zero();
     int g_idx = 0;
     const float us_gdn_fused_cold = time_graphed_5trials([&](hipStream_t st) {
         const int l = (g_idx++) % kGdnCold;
@@ -2005,6 +2234,76 @@ void bench_b1_decode_micro() {
                          d_cs.ptr, d_ss_ring.ptr + size_t(l) * 32 * 128 * 128,
                          d_gdn_out.ptr, gdn_sc_fused, 1, 1, kRmsEps, st);
     }, kGdnCold);
+    int g30_idx = 0;
+    const float us_gdn_30l_fp32_mall = time_graphed_5trials([&](hipStream_t st) {
+        const int l = (g30_idx++) % kGdn30;
+        gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                         d_cs.ptr, d_ss_ring.ptr + size_t(l) * 32 * 128 * 128,
+                         d_gdn_out.ptr, gdn_sc_fused, 1, 1, kRmsEps, st);
+    }, kGdn30);
+    int gb_warm = 0;
+    const float us_gdn_30l_bf16_mall = time_graphed_5trials([&](hipStream_t st) {
+        const int l = (gb_warm++) % kGdn30;
+        gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                         d_cs.ptr, nullptr,
+                         d_gdn_out.ptr, gdn_sc_fused, 1, 1, kRmsEps, st,
+                         d_ss_bf16_ring.ptr + size_t(l) * 32 * 128 * 128);
+    }, kGdn30);
+    int gb_cold = 0;
+    const float us_gdn_bf16_cold = time_graphed_5trials([&](hipStream_t st) {
+        const int l = (gb_cold++) % kGdnColdBf16;
+        gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                         d_cs.ptr, nullptr,
+                         d_gdn_out.ptr, gdn_sc_fused, 1, 1, kRmsEps, st,
+                         d_ss_bf16_ring.ptr + size_t(l) * 32 * 128 * 128);
+    }, kGdnColdBf16);
+
+    // Real-kernel 30L GDN (60 MiB FP32 or 30 MiB BF16) + 81x HC (349 MiB) + 40x Router+SharedExp (208 MiB) MALL-Retention A/B!
+    auto bench_hc_rtr_gdn_mall = [&](bool use_bf16_state, bool nt) -> float {
+        return time_graphed_5trials([&](hipStream_t st) {
+            for (int l = 0; l < 40; ++l) {
+                const int hc_slot = l % kColdLayers;
+                TensorRef dr{d_down_ring.ptr + size_t(hc_slot) * raw_down.size(), GgmlType::Q8_0, kHcDownInjectRows, kHcHidden, 1};
+                TensorRef ur{d_up_ring.ptr + size_t(hc_slot) * raw_up.size(), GgmlType::Q8_0, kHcHidden, kHcLowRank, 1};
+                hc_combine_norm_mix_decode_q8_0(
+                    d_res.ptr, d_blk_out.ptr, nullptr, d_inj.ptr, d_wn.ptr, dr, ur,
+                    d_mixed.ptr, d_inj.ptr, hc_sc, d_hc_bar_bench.ptr, 1, kHcCount, kHidden, kHcLowRank,
+                    kRmsEps, st, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8_bench.ptr, nt);
+                if ((l % 4) != 3) {
+                    const int gl = (l - l / 4) % kGdn30;
+                    if (use_bf16_state) {
+                        gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                         d_cs.ptr, nullptr, d_gdn_out.ptr, gdn_sc_fused, 1, 1, kRmsEps, st,
+                                         d_ss_bf16_ring.ptr + size_t(gl) * 32 * 128 * 128);
+                    } else {
+                        gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                         d_cs.ptr, d_ss_ring.ptr + size_t(gl) * 32 * 128 * 128,
+                                         d_gdn_out.ptr, gdn_sc_fused, 1, 1, kRmsEps, st);
+                    }
+                }
+                const int hc2_slot = (l + 16) % kColdLayers;
+                TensorRef dr2{d_down_ring.ptr + size_t(hc2_slot) * raw_down.size(), GgmlType::Q8_0, kHcDownInjectRows, kHcHidden, 1};
+                TensorRef ur2{d_up_ring.ptr + size_t(hc2_slot) * raw_up.size(), GgmlType::Q8_0, kHcHidden, kHcLowRank, 1};
+                hc_combine_norm_mix_decode_q8_0(
+                    d_res.ptr, d_blk_out.ptr, nullptr, d_inj.ptr, d_wn.ptr, dr2, ur2,
+                    d_mixed.ptr, d_inj.ptr, hc_sc, d_hc_bar_bench.ptr, 1, kHcCount, kHidden, kHcLowRank,
+                    kRmsEps, st, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8_bench.ptr, nt);
+                const int ls = l % kShexpCold;
+                TensorRef gr{d_wsg_ring.ptr + size_t(ls) * raw_sg.size(), GgmlType::Q8_0, kSharedIntermediate, kHidden, 1};
+                TensorRef sur{d_wsu_ring.ptr + size_t(ls) * raw_su.size(), GgmlType::Q8_0, kSharedIntermediate, kHidden, 1};
+                TensorRef sdr{d_wsd_ring.ptr + size_t(ls) * raw_sd.size(), GgmlType::Q8_0, kHidden, kSharedIntermediate, 1};
+                moe_router_and_shexp_decode_q8_0(
+                    d_wr_ring.ptr + size_t(l) * 256 * kHidden,
+                    gr, sur, sdr, d_w_ginp.ptr, d_x.ptr, d_mixed_q8_bench.ptr,
+                    d_logits.ptr, d_ti.ptr, d_tw.ptr, d_sg_sc.ptr, d_sh_hid.ptr,
+                    d_moe_out.ptr, d_rsh_bar.ptr, d_router_cnt.ptr, st, nt);
+            }
+        }, 3);
+    };
+    const float us_40l_fp32_nt0 = bench_hc_rtr_gdn_mall(false, false);
+    const float us_40l_fp32_nt1 = bench_hc_rtr_gdn_mall(false, true);
+    const float us_40l_bf16_nt0 = bench_hc_rtr_gdn_mall(true,  false);
+    const float us_40l_bf16_nt1 = bench_hc_rtr_gdn_mall(true,  true);
 
     // GDN Prefill T=512 and T=2048: 3-WMMA baseline vs Phase 5B 1-WMMA fused epilogue!
     struct GdnPfResult {
@@ -2133,6 +2432,17 @@ void bench_b1_decode_micro() {
                 us_rtr_shexp_1l_cold, us_rtr_shexp_1l_cold * 40.0f);
     std::printf("    gdn_rec=%.2f us | gdn_step_3k=%.2f us -> gdn_decode_1L+q8: warm=%.2f us, cold=%.2f us (30L=%.0f us)\n",
                 us_gdn_rec, us_gdn_full, us_gdn_fused, us_gdn_fused_cold, us_gdn_fused_cold * 30.0f);
+    std::printf("    [Phase 5C] hc_1L_cold: NT0=%.2f -> NT1=%.2f us (81x: %.0f -> %.0f us) | rtr+shexp_1L_cold: NT0=%.2f -> NT1=%.2f us (40x: %.0f -> %.0f us)\n",
+                us_hc_1l_cold, us_hc_1l_cold_nt, us_hc_1l_cold * 81.0f, us_hc_1l_cold_nt * 81.0f,
+                us_rtr_shexp_1l_cold, us_rtr_shexp_1l_cold_nt, us_rtr_shexp_1l_cold * 40.0f, us_rtr_shexp_1l_cold_nt * 40.0f);
+    std::printf("    [Phase 5C] gdn_30L_decode: FP32_MALL=%.2f us (30L=%.0f us), FP32_cold=%.2f us (30L=%.0f us) | BF16_MALL=%.2f us (30L=%.0f us), BF16_cold=%.2f us (30L=%.0f us)\n",
+                us_gdn_30l_fp32_mall, us_gdn_30l_fp32_mall * 30.0f,
+                us_gdn_fused_cold, us_gdn_fused_cold * 30.0f,
+                us_gdn_30l_bf16_mall, us_gdn_30l_bf16_mall * 30.0f,
+                us_gdn_bf16_cold, us_gdn_bf16_cold * 30.0f);
+    std::printf("    [Phase 5C] 40L Interleaved (80x HC + 40x Rtr+ShExp + 30x GDN) MALL Retention: FP32(NT0=%.0f -> NT1=%.0f us, %+.0f us) | BF16(NT0=%.0f -> NT1=%.0f us, %+.0f us)\n",
+                us_40l_fp32_nt0, us_40l_fp32_nt1, us_40l_fp32_nt1 - us_40l_fp32_nt0,
+                us_40l_bf16_nt0, us_40l_bf16_nt1, us_40l_bf16_nt1 - us_40l_bf16_nt0);
     std::printf("    gdn_prefill T=512 (30L):  3WMMA rec+norm=%.1f us (%.2f ms), full=%.1f us (%.2f ms) -> 1WMMA fused=%.1f us (%.2f ms), full=%.1f us (%.2f ms)\n",
                 gdn_pf_512.rec_3wmma_us, gdn_pf_512.rec_3wmma_us * 30.0f / 1000.0f,
                 gdn_pf_512.full_3wmma_us, gdn_pf_512.full_3wmma_us * 30.0f / 1000.0f,
@@ -2161,6 +2471,7 @@ int main() {
         test_hyper_connections();
         test_gated_deltanet();
         test_moe_router_shared_and_buckets();
+        test_gdn_bf16_state_drift();
         bench_b1_decode_micro();
 
         std::printf("=== ALL TESTS PASSED (100%%) ===\n");

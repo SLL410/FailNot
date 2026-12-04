@@ -165,7 +165,8 @@ void hc_mix_forward(const float* res_hc,
                     hipStream_t stream = nullptr,
                     g4::quant::QuantBlas* blas = nullptr,
                     g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
-                    g4::quant::BlockQ8_1* mixed_q8_out = nullptr);
+                    g4::quant::BlockQ8_1* mixed_q8_out = nullptr,
+                    bool non_temporal = false);
 
 // Hyper-Connection mix starting from pre-computed normalized streams (scratch.xn and scratch.xn_q8),
 // intended to follow hc_combine_and_norm_q8_1 without redundant RMSNorm or res_hc memory traffic.
@@ -181,7 +182,8 @@ void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
                               hipStream_t stream = nullptr,
                               g4::quant::QuantBlas* blas = nullptr,
                               g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
-                              g4::quant::BlockQ8_1* mixed_q8_out = nullptr);
+                              g4::quant::BlockQ8_1* mixed_q8_out = nullptr,
+                              bool non_temporal = false);
 
 // In-place Hyper-Connection residual scatter-add:
 //   res_hc[t, c, d] += (block_out[t, d] + block_out2_opt[t, d]) * (2.0f * sigmoid(inject[t, c]))
@@ -243,7 +245,8 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
                                      hipStream_t stream = nullptr,
                                      g4::quant::QuantBlas* blas = nullptr,
                                      g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
-                                     g4::quant::BlockQ8_1* mixed_q8_out = nullptr);
+                                     g4::quant::BlockQ8_1* mixed_q8_out = nullptr,
+                                     bool non_temporal = false);
 
 // Phase 5B Ultra-Prefill FP16-X Hyper-Connections pipeline (halves xn/lo_silu activation traffic
 // and feeds FP16 inputs directly into QuantBlas::gemm_f16_in and FP16 WMMA MoE_pf):
@@ -569,7 +572,8 @@ void gdn_recurrence(const float* q,
                     float* o_out,
                     int n_seqs,
                     int tokens,
-                    hipStream_t stream = nullptr);
+                    hipStream_t stream = nullptr,
+                    uint16_t* ssm_state_bf16 = nullptr);
 
 // Gated RMSNorm for GDN output (uses sigmoid(z), NOT silu(z)!):
 //   out[seq, t, h, j] = rms_norm_j(o[seq, t, h, :], eps) * ssm_norm[j] * sigmoid(z[seq, t, h, j])
@@ -604,7 +608,8 @@ void gdn_recurrence_chunked_wmma_fast_f16(const float* q,
                                          int n_seqs,
                                          int tokens,
                                          float eps = kRmsEps,
-                                         hipStream_t stream = nullptr);
+                                         hipStream_t stream = nullptr,
+                                         uint16_t* ssm_state_bf16 = nullptr);
 
 // Scratch pointers for gdn_step_forward (all device pointers).
 // Required capacities for total = n_seqs * tokens:
@@ -622,6 +627,9 @@ void gdn_recurrence_chunked_wmma_fast_f16(const float* q,
 // Optional Phase 5B Ultra-Prefill fields (default false/nullptr keeps exact 3-WMMA hi+lo default!):
 //   fast_f16_wmma: if true and tokens >= 32 on WMMA arch, runs 1-WMMA FP16 WY + fused Gated RMSNorm
 //   out_f16_opt:   optional [n_seqs, tokens, 4096] __half output emitted in the same epilogue pass
+// Optional Phase 5C BF16 recurrent state storage (default nullptr keeps FP32 ssm_state_inplace):
+//   ssm_state_bf16: [n_seqs, 32, 128, 128] raw BF16 (uint16_t) storage with full FP32 register math!
+//                   Halves state R+W bandwidth (120 -> 60 MiB) and footprint (60 -> 30 MiB across 30L).
 struct GdnStepScratch {
     float* q    = nullptr;
     float* k    = nullptr;
@@ -635,11 +643,12 @@ struct GdnStepScratch {
     uint32_t* qk_done = nullptr;
     bool fast_f16_wmma = false;
     __half* out_f16_opt = nullptr;
+    uint16_t* ssm_state_bf16 = nullptr;
 };
 
 // Complete post-projection GDN step: prep (conv1d+SiLU+L2norm+beta/gate) -> recurrence -> gated RMSNorm.
 // Consumes fused attn_qkv_gate output qkvz [n_seqs, tokens, 12288] and ssm_beta_alpha output ba [n_seqs, tokens, 64],
-// updates conv_state and ssm_state in-place, and writes out [n_seqs, tokens, 4096] ready for ssm_out projection.
+// updates conv_state and ssm_state (FP32 or optional BF16) in-place, and writes out [n_seqs, tokens, 4096].
 void gdn_step_forward(const float* qkvz,
                       const float* ba_raw,
                       const float* ssm_conv1d,
@@ -653,7 +662,8 @@ void gdn_step_forward(const float* qkvz,
                       int n_seqs,
                       int tokens,
                       float eps = kRmsEps,
-                      hipStream_t stream = nullptr);
+                      hipStream_t stream = nullptr,
+                      uint16_t* ssm_state_bf16 = nullptr);
 
 // ============================================================================
 // 4. MoE Router, Shared Expert & Prefill Bucketing (src/models/qwen4_35b/qwen4_35b_moe.hip)
@@ -688,7 +698,8 @@ void moe_router_f32_fused_decode(const float* w_router_f32,
                                  int d_model = kHidden,
                                  int top_k = kMoeTopK,
                                  hipStream_t stream = nullptr,
-                                 uint32_t* done_counter = nullptr);
+                                 uint32_t* done_counter = nullptr,
+                                 bool non_temporal = false);
 
 // High-BW 2-launch fused Q8_0 Shared Expert decode + optional gated residual add into out:
 //   if add_residual == true:  out += sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate(x)) * up(x))
@@ -708,7 +719,8 @@ void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
                                      float* scratch_hidden,
                                      int tokens,
                                      hipStream_t stream = nullptr,
-                                     bool add_residual = true);
+                                     bool add_residual = true,
+                                     bool non_temporal = false);
 
 // Phase 4C 1-Launch Super-Fused B=1 Decode Router + Shared Expert (128 CTAs x 256T):
 //   Phase 0: F32 Router GEMV [256, 2048] + Q8_0 SharedExp gate/up+SiLU [512, 2048] + gate_scalar
@@ -733,7 +745,8 @@ void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
                                       float* shexp_out,
                                       uint32_t* grid_bar,
                                       uint32_t* fallback_router_done,
-                                      hipStream_t stream = nullptr);
+                                      hipStream_t stream = nullptr,
+                                      bool non_temporal = false);
 
 // Computes per-token shared expert sigmoid scalar gate:
 //   shared_gate_out[t] = sigmoid(dot(w_gate_inp_shexp, x[t]))

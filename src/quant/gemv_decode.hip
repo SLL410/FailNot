@@ -109,12 +109,35 @@ using nt_u32x4_u1 = nt_u32x4 __attribute__((aligned(1)));
 using nt_u32x2_u1 = nt_u32x2 __attribute__((aligned(1)));
 using nt_u32_u1   = uint32_t __attribute__((aligned(1)));
 using nt_u16_u1   = uint16_t __attribute__((aligned(1)));
+using nt_u32x4_a4 = nt_u32x4 __attribute__((aligned(4)));
+using nt_u32x2_a4 = nt_u32x2 __attribute__((aligned(4)));
+using nt_u32_a4   = uint32_t __attribute__((aligned(4)));
+using nt_u16_a2   = uint16_t __attribute__((aligned(2)));
 
 template <bool NonTemporal>
 __device__ __forceinline__ uint4 load_aligned_u4(const uint4* p) {
     if constexpr (NonTemporal) {
         const nt_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const nt_u32x4*>(p));
         return make_uint4(v[0], v[1], v[2], v[3]);
+    } else {
+        return *p;
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint2 load_aligned_u2(const uint2* p) {
+    if constexpr (NonTemporal) {
+        const nt_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const nt_u32x2*>(p));
+        return make_uint2(v[0], v[1]);
+    } else {
+        return *p;
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint32_t load_aligned_u32(const uint32_t* p) {
+    if constexpr (NonTemporal) {
+        return __builtin_nontemporal_load(p);
     } else {
         return *p;
     }
@@ -135,6 +158,46 @@ __device__ __forceinline__ int8_t load_aligned_i8(const int8_t* p) {
         return __builtin_nontemporal_load(p);
     } else {
         return *p;
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint4 load_a4_u4(const void* p) {
+    if constexpr (NonTemporal) {
+        const nt_u32x4 v = __builtin_nontemporal_load(static_cast<const nt_u32x4_a4*>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    } else {
+        const nt_u32x4 v = *static_cast<const nt_u32x4_a4*>(p);
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint2 load_a4_u2(const void* p) {
+    if constexpr (NonTemporal) {
+        const nt_u32x2 v = __builtin_nontemporal_load(static_cast<const nt_u32x2_a4*>(p));
+        return make_uint2(v[0], v[1]);
+    } else {
+        const nt_u32x2 v = *static_cast<const nt_u32x2_a4*>(p);
+        return make_uint2(v[0], v[1]);
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint32_t load_a4_u32(const void* p) {
+    if constexpr (NonTemporal) {
+        return __builtin_nontemporal_load(static_cast<const nt_u32_a4*>(p));
+    } else {
+        return *static_cast<const nt_u32_a4*>(p);
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint16_t load_a2_u16(const void* p) {
+    if constexpr (NonTemporal) {
+        return __builtin_nontemporal_load(static_cast<const nt_u16_a2*>(p));
+    } else {
+        return *static_cast<const nt_u16_a2*>(p);
     }
 }
 
@@ -446,6 +509,48 @@ __device__ __forceinline__ void quantize_half_blk32_reg(const float* __restrict_
     u3 = pack4(v3);
 }
 
+__device__ __forceinline__ void quantize_half_blk32_reg_with_s(const float* __restrict__ x_blk,
+                                                               int sub2,
+                                                               uint4& u_out,
+                                                               float& d_out,
+                                                               float& s_out) {
+    float4 v0, v1, v2, v3;
+    const float* p = x_blk + sub2 * 16;
+    __builtin_memcpy(&v0, p +  0, sizeof(float4));
+    __builtin_memcpy(&v1, p +  4, sizeof(float4));
+    __builtin_memcpy(&v2, p +  8, sizeof(float4));
+    __builtin_memcpy(&v3, p + 12, sizeof(float4));
+
+    float amax0 = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+    float amax1 = fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w)));
+    float amax2 = fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w)));
+    float amax3 = fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w)));
+    float amax = fmaxf(fmaxf(amax0, amax1), fmaxf(amax2, amax3));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+
+    d_out = amax * (1.0f / 127.0f);
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    int sum_q = 0;
+    auto pack4 = [id, &sum_q](float4 v) -> uint32_t {
+        const int q0 = __float2int_rn(v.x * id);
+        const int q1 = __float2int_rn(v.y * id);
+        const int q2 = __float2int_rn(v.z * id);
+        const int q3 = __float2int_rn(v.w * id);
+        sum_q += (q0 + q1) + (q2 + q3);
+        return (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))      ) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) <<  8) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    };
+    u_out.x = pack4(v0);
+    u_out.y = pack4(v1);
+    u_out.z = pack4(v2);
+    u_out.w = pack4(v3);
+    sum_q += __shfl_xor(sum_q, 1, 32);
+    s_out = (sub2 == 0) ? (d_out * static_cast<float>(sum_q)) : 0.0f;
+}
+
 __device__ __forceinline__ void load_half_blk32_q8_1(const BlockQ8_1* __restrict__ xb,
                                                      int sub2,
                                                      int32_t& u0, int32_t& u1,
@@ -459,13 +564,14 @@ __device__ __forceinline__ void load_half_blk32_q8_1(const BlockQ8_1* __restrict
     u3 = static_cast<int32_t>(q.w);
 }
 
+template <bool NonTemporal = false>
 __device__ __forceinline__ float dot_q8_0_2lanes_reg(const uint8_t* __restrict__ bp,
                                                      int sub2,
                                                      int32_t u0, int32_t u1,
                                                      int32_t u2, int32_t u3,
                                                      float dx) {
-    const float dw = fp16_bits_to_f32(load_u16(bp));
-    const uint4 w4 = load_u4(bp + 2 + sub2 * 16);
+    const float dw = fp16_bits_to_f32(load_a2_u16<NonTemporal>(bp));
+    const uint4 w4 = load_u4_nt<NonTemporal>(bp + 2 + sub2 * 16);
     int32_t sumi = arch_dp4a(static_cast<int32_t>(w4.x), u0, 0);
     sumi = arch_dp4a(static_cast<int32_t>(w4.y), u1, sumi);
     sumi = arch_dp4a(static_cast<int32_t>(w4.z), u2, sumi);
@@ -474,6 +580,7 @@ __device__ __forceinline__ float dot_q8_0_2lanes_reg(const uint8_t* __restrict__
 }
 
 // --- Q6_K: direct from global BlockQ8_1 (zero LDS, L0-cache resident for K <= 4096) ---
+template <bool NonTemporal = false>
 __device__ __forceinline__ float dot_q6_K_16lanes_q8_1(const uint8_t* __restrict__ bp,
                                                        const BlockQ8_1* __restrict__ x8,
                                                        int sub16) {
@@ -482,13 +589,13 @@ __device__ __forceinline__ float dot_q6_K_16lanes_q8_1(const uint8_t* __restrict
     const int is_sc   = l4 >> 2;
     const int base16  = static_cast<int>(threadIdx.x & 16);
 
-    const uint32_t ql0     = load_u32(bp +       sub16 * 4);
-    const uint32_t ql1     = load_u32(bp + 64  + sub16 * 4);
-    const uint32_t qh_mine = load_u32(bp + 128 + sub16 * 4);
+    const uint32_t ql0     = load_u32_nt<NonTemporal>(bp +       sub16 * 4);
+    const uint32_t ql1     = load_u32_nt<NonTemporal>(bp + 64  + sub16 * 4);
+    const uint32_t qh_mine = load_u32_nt<NonTemporal>(bp + 128 + sub16 * 4);
     const uint32_t qh_peer = __shfl_xor(qh_mine, 8, 32);
 
-    const int sc_mine = static_cast<int>(static_cast<int8_t>(bp[192 + sub16]));
-    const float d = fp16_bits_to_f32(load_u16(bp + 208));
+    const int sc_mine = static_cast<int>(static_cast<int8_t>(load_u8_nt<NonTemporal>(bp + 192 + sub16)));
+    const float d = fp16_bits_to_f32(load_a2_u16<NonTemporal>(bp + 208));
 
     const uint32_t qh_h0 = (is_hi32 == 0) ? qh_mine : (qh_peer >> 2);
     const uint32_t qh_h1 = (is_hi32 == 0) ? qh_peer : (qh_mine >> 2);
@@ -627,6 +734,7 @@ __device__ __forceinline__ void quantize_blk32_8lanes_reg(const float* __restric
         (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24));
 }
 
+template <bool NonTemporal = false>
 __device__ __forceinline__ float dot_q6_K_16lanes_reg(const uint8_t* __restrict__ bp,
                                                       int sub16,
                                                       int32_t u0, int32_t u1, int32_t u2, int32_t u3,
@@ -636,13 +744,13 @@ __device__ __forceinline__ float dot_q6_K_16lanes_reg(const uint8_t* __restrict_
     const int is_sc   = l4 >> 2;
     const int base16  = static_cast<int>(threadIdx.x & 16);
 
-    const uint32_t ql0     = load_u32(bp +       sub16 * 4);
-    const uint32_t ql1     = load_u32(bp + 64  + sub16 * 4);
-    const uint32_t qh_mine = load_u32(bp + 128 + sub16 * 4);
+    const uint32_t ql0     = load_u32_nt<NonTemporal>(bp +       sub16 * 4);
+    const uint32_t ql1     = load_u32_nt<NonTemporal>(bp + 64  + sub16 * 4);
+    const uint32_t qh_mine = load_u32_nt<NonTemporal>(bp + 128 + sub16 * 4);
     const uint32_t qh_peer = __shfl_xor(qh_mine, 8, 32);
 
-    const int sc_mine = static_cast<int>(static_cast<int8_t>(bp[192 + sub16]));
-    const float d = fp16_bits_to_f32(load_u16(bp + 208));
+    const int sc_mine = static_cast<int>(static_cast<int8_t>(load_u8_nt<NonTemporal>(bp + 192 + sub16)));
+    const float d = fp16_bits_to_f32(load_a2_u16<NonTemporal>(bp + 208));
 
     const uint32_t qh_h0 = (is_hi32 == 0) ? qh_mine : (qh_peer >> 2);
     const uint32_t qh_h1 = (is_hi32 == 0) ? qh_peer : (qh_mine >> 2);
@@ -1156,6 +1264,36 @@ __device__ __forceinline__ RegQ8_1 load_reg_q8_1(const BlockQ8_1& src) {
     return r;
 }
 
+// Zero-LDS single-lane FP32 -> RegQ8_1 quantizer for 32 contiguous floats (exact FP32 d, zero FP16 rounding).
+__device__ __forceinline__ RegQ8_1 quantize_blk32_1lane_reg(const float* __restrict__ x_blk32) {
+    float4 v[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        __builtin_memcpy(&v[i], x_blk32 + i * 4, sizeof(float4));
+        const float a = fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w)));
+        amax = fmaxf(amax, a);
+    }
+    const float d = amax * (1.0f / 127.0f);
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    auto pack4 = [id](float4 vf) -> uint32_t {
+        const int q0 = __float2int_rn(vf.x * id);
+        const int q1 = __float2int_rn(vf.y * id);
+        const int q2 = __float2int_rn(vf.z * id);
+        const int q3 = __float2int_rn(vf.w * id);
+        return (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))      ) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) <<  8) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    };
+    RegQ8_1 r;
+    r.q0 = make_uint4(pack4(v[0]), pack4(v[1]), pack4(v[2]), pack4(v[3]));
+    r.q1 = make_uint4(pack4(v[4]), pack4(v[5]), pack4(v[6]), pack4(v[7]));
+    r.d = d;
+    r.s = 0.0f;
+    return r;
+}
+
 __device__ __forceinline__ int32_t dp4a_u4_reg(int32_t w0, int32_t w1, int32_t w2, int32_t w3,
                                                uint4 u, int32_t acc) {
     acc = arch_dp4a(w0, static_cast<int32_t>(u.x), acc);
@@ -1171,13 +1309,13 @@ __device__ __forceinline__ float dot_sb256_iq_reg(const uint8_t* __restrict__ bp
                                                   const void* __restrict__ lut_lds,
                                                   int sub8) {
     if constexpr (Type == GgmlType::IQ4_XS) {
-        const uint2 hdr = load_u2_nt<NonTemporal>(bp);
+        const uint2 hdr = load_a4_u2<NonTemporal>(bp);
         const float d = fp16_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
         const uint32_t scales_h = hdr.x >> 16;
         const uint32_t scales_l = hdr.y;
         const int ls = static_cast<int>(((scales_l >> (4 * sub8)) & 0x0Fu) |
                                         (((scales_h >> (2 * sub8)) & 3u) << 4));
-        const uint4 qv = load_u4_nt<NonTemporal>(bp + 8 + 16 * sub8);
+        const uint4 qv = load_a4_u4<NonTemporal>(bp + 8 + 16 * sub8);
         const int2 v0 = lut16_perm_pair(qv.x, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
         const int2 v1 = lut16_perm_pair(qv.y, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
         const int2 v2 = lut16_perm_pair(qv.z, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
@@ -1187,7 +1325,7 @@ __device__ __forceinline__ float dot_sb256_iq_reg(const uint8_t* __restrict__ bp
         return (d * xb.d) * static_cast<float>((ls - 32) * sumi);
     } else if constexpr (Type == GgmlType::IQ3_XXS) {
         const auto* grid_lds = static_cast<const uint32_t*>(lut_lds);
-        const float d = fp16_bits_to_f32(load_u16_nt<NonTemporal>(bp));
+        const float d = fp16_bits_to_f32(load_a2_u16<NonTemporal>(bp));
         const uint2 q0123 = load_u2_nt<NonTemporal>(bp + 2 + 8 * sub8);
         const uint32_t aux32 = load_u32_nt<NonTemporal>(bp + 66 + 4 * sub8);
         const uint32_t xs[8] = {xb.q0.x, xb.q0.y, xb.q0.z, xb.q0.w, xb.q1.x, xb.q1.y, xb.q1.z, xb.q1.w};
@@ -1203,7 +1341,7 @@ __device__ __forceinline__ float dot_sb256_iq_reg(const uint8_t* __restrict__ bp
         return (db * xb.d) * static_cast<float>(sumi);
     } else if constexpr (Type == GgmlType::IQ3_S) {
         const auto* grid_lds = static_cast<const uint32_t*>(lut_lds);
-        const float d = fp16_bits_to_f32(load_u16_nt<NonTemporal>(bp));
+        const float d = fp16_bits_to_f32(load_a2_u16<NonTemporal>(bp));
         const uint2 q0123 = load_u2_nt<NonTemporal>(bp + 2 + 8 * sub8);
         const uint32_t qh = load_u8_nt<NonTemporal>(bp + 66 + sub8);
         const uint32_t s4 = load_u32_nt<NonTemporal>(bp + 74 + 4 * sub8);
@@ -1292,6 +1430,111 @@ __device__ __forceinline__ float dot_sb256_iq_reg(const uint8_t* __restrict__ bp
     return 0.0f;
 }
 
+template <GgmlType Type, bool NonTemporal = false, bool RowLocal = true>
+__device__ __forceinline__ float dot_sb256_iq_soa_reg(const uint8_t* __restrict__ w_exp,
+                                                      int row, int num_sb, int sb, int rows_total,
+                                                      const RegQ8_1& xb,
+                                                      const void* __restrict__ lut_lds,
+                                                      int sub8) {
+    if constexpr (Type == GgmlType::IQ4_XS) {
+        uint4 qv;
+        uint2 hdr;
+        if constexpr (RowLocal) {
+            const size_t row_stride = static_cast<size_t>(num_sb) * sizeof(BlockIQ4_XS);
+            const uint8_t* rp = w_exp + static_cast<size_t>(row) * row_stride;
+            qv = load_aligned_u4<NonTemporal>(
+                reinterpret_cast<const uint4*>(rp + static_cast<size_t>(sb) * 128u + static_cast<size_t>(sub8) * 16u));
+            hdr = load_aligned_u2<NonTemporal>(
+                reinterpret_cast<const uint2*>(rp + static_cast<size_t>(num_sb) * 128u + static_cast<size_t>(sb) * 8u));
+        } else {
+            const size_t total_sb = static_cast<size_t>(rows_total) * static_cast<size_t>(num_sb);
+            const size_t sb_abs = static_cast<size_t>(row) * static_cast<size_t>(num_sb) + static_cast<size_t>(sb);
+            qv = load_aligned_u4<NonTemporal>(
+                reinterpret_cast<const uint4*>(w_exp + sb_abs * 128u + static_cast<size_t>(sub8) * 16u));
+            hdr = load_aligned_u2<NonTemporal>(
+                reinterpret_cast<const uint2*>(w_exp + total_sb * 128u + sb_abs * 8u));
+        }
+        const float d = fp16_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+        const uint32_t scales_h = hdr.x >> 16;
+        const uint32_t scales_l = hdr.y;
+        const int ls = static_cast<int>(((scales_l >> (4 * sub8)) & 0x0Fu) |
+                                        (((scales_h >> (2 * sub8)) & 3u) << 4));
+        const int2 v0 = lut16_perm_pair(qv.x, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+        const int2 v1 = lut16_perm_pair(qv.y, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+        const int2 v2 = lut16_perm_pair(qv.z, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+        const int2 v3 = lut16_perm_pair(qv.w, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+        int32_t sumi = dp4a_u4_reg(v0.x, v1.x, v2.x, v3.x, xb.q0, 0);
+        sumi = dp4a_u4_reg(v0.y, v1.y, v2.y, v3.y, xb.q1, sumi);
+        return (d * xb.d) * static_cast<float>((ls - 32) * sumi);
+    } else if constexpr (Type == GgmlType::IQ3_XXS) {
+        const auto* grid_lds = static_cast<const uint32_t*>(lut_lds);
+        uint2 q0123;
+        uint32_t aux32;
+        float d;
+        if constexpr (RowLocal) {
+            const size_t row_stride = static_cast<size_t>(num_sb) * sizeof(BlockIQ3_XXS);
+            const uint8_t* rp = w_exp + static_cast<size_t>(row) * row_stride;
+            q0123 = load_a4_u2<NonTemporal>(rp + static_cast<size_t>(sb) * 64u + static_cast<size_t>(sub8) * 8u);
+            aux32 = load_a4_u32<NonTemporal>(rp + static_cast<size_t>(num_sb) * 64u + static_cast<size_t>(sb) * 32u + static_cast<size_t>(sub8) * 4u);
+            d = fp16_bits_to_f32(load_a2_u16<NonTemporal>(rp + static_cast<size_t>(num_sb) * 96u + static_cast<size_t>(sb) * 2u));
+        } else {
+            const size_t total_sb = static_cast<size_t>(rows_total) * static_cast<size_t>(num_sb);
+            const size_t sb_abs = static_cast<size_t>(row) * static_cast<size_t>(num_sb) + static_cast<size_t>(sb);
+            q0123 = load_a4_u2<NonTemporal>(w_exp + sb_abs * 64u + static_cast<size_t>(sub8) * 8u);
+            aux32 = load_a4_u32<NonTemporal>(w_exp + total_sb * 64u + sb_abs * 32u + static_cast<size_t>(sub8) * 4u);
+            d = fp16_bits_to_f32(load_a2_u16<NonTemporal>(w_exp + total_sb * 96u + sb_abs * 2u));
+        }
+        const uint32_t xs[8] = {xb.q0.x, xb.q0.y, xb.q0.z, xb.q0.w, xb.q1.x, xb.q1.y, xb.q1.z, xb.q1.w};
+        int32_t sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
+            const uint32_t s8 = unpack_ksigns_7bit(aux32 >> (7 * l));
+            sumi = arch_dp4a(apply_signs_4bytes(grid_lds[qw & 0xFFu], s8), static_cast<int32_t>(xs[2 * l + 0]), sumi);
+            sumi = arch_dp4a(apply_signs_4bytes(grid_lds[(qw >> 8) & 0xFFu], s8 >> 4), static_cast<int32_t>(xs[2 * l + 1]), sumi);
+        }
+        const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+        return (db * xb.d) * static_cast<float>(sumi);
+    } else if constexpr (Type == GgmlType::IQ3_S) {
+        const auto* grid_lds = static_cast<const uint32_t*>(lut_lds);
+        uint2 q0123;
+        uint32_t s4, qh;
+        uint8_t sc;
+        float d;
+        if constexpr (RowLocal) {
+            const size_t row_stride = static_cast<size_t>(num_sb) * sizeof(BlockIQ3_S);
+            const uint8_t* rp = w_exp + static_cast<size_t>(row) * row_stride;
+            q0123 = load_a4_u2<NonTemporal>(rp + static_cast<size_t>(sb) * 64u + static_cast<size_t>(sub8) * 8u);
+            s4 = load_a4_u32<NonTemporal>(rp + static_cast<size_t>(num_sb) * 64u + static_cast<size_t>(sb) * 32u + static_cast<size_t>(sub8) * 4u);
+            qh = load_u8_nt<NonTemporal>(rp + static_cast<size_t>(num_sb) * 96u + static_cast<size_t>(sb) * 8u + static_cast<size_t>(sub8));
+            sc = load_u8_nt<NonTemporal>(rp + static_cast<size_t>(num_sb) * 104u + static_cast<size_t>(sb) * 4u + static_cast<size_t>(sub8 >> 1));
+            d = fp16_bits_to_f32(load_a2_u16<NonTemporal>(rp + static_cast<size_t>(num_sb) * 108u + static_cast<size_t>(sb) * 2u));
+        } else {
+            const size_t total_sb = static_cast<size_t>(rows_total) * static_cast<size_t>(num_sb);
+            const size_t sb_abs = static_cast<size_t>(row) * static_cast<size_t>(num_sb) + static_cast<size_t>(sb);
+            q0123 = load_a4_u2<NonTemporal>(w_exp + sb_abs * 64u + static_cast<size_t>(sub8) * 8u);
+            s4 = load_a4_u32<NonTemporal>(w_exp + total_sb * 64u + sb_abs * 32u + static_cast<size_t>(sub8) * 4u);
+            qh = load_u8_nt<NonTemporal>(w_exp + total_sb * 96u + sb_abs * 8u + static_cast<size_t>(sub8));
+            sc = load_u8_nt<NonTemporal>(w_exp + total_sb * 104u + sb_abs * 4u + static_cast<size_t>(sub8 >> 1));
+            d = fp16_bits_to_f32(load_a2_u16<NonTemporal>(w_exp + total_sb * 108u + sb_abs * 2u));
+        }
+        const uint32_t ls = (sub8 & 1) ? (sc >> 4) : (sc & 0x0Fu);
+        const uint32_t xs[8] = {xb.q0.x, xb.q0.y, xb.q0.z, xb.q0.w, xb.q1.x, xb.q1.y, xb.q1.z, xb.q1.w};
+        int32_t sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
+            const uint32_t idx1 = (qw & 0xFFu)        | ((qh << (8 - 2 * l)) & 0x100u);
+            const uint32_t idx2 = ((qw >> 8) & 0xFFu) | ((qh << (7 - 2 * l)) & 0x100u);
+            const uint32_t s8 = (s4 >> (8 * l)) & 0xFFu;
+            sumi = arch_dp4a(apply_signs_4bytes(grid_lds[idx1], s8), static_cast<int32_t>(xs[2 * l + 0]), sumi);
+            sumi = arch_dp4a(apply_signs_4bytes(grid_lds[idx2], s8 >> 4), static_cast<int32_t>(xs[2 * l + 1]), sumi);
+        }
+        return (d * xb.d) * static_cast<float>(static_cast<int>(1u + 2u * ls) * sumi);
+    }
+    return 0.0f;
+}
+
 template <GgmlType Type, bool NonTemporal = false>
 __device__ __forceinline__ float dot_q45k_reg(const uint8_t* __restrict__ bp,
                                               uint4 u0, uint4 u1,
@@ -1299,13 +1542,15 @@ __device__ __forceinline__ float dot_q45k_reg(const uint8_t* __restrict__ bp,
                                               int sub8) {
     const int g = sub8 >> 1;
     const int half = sub8 & 1;
+    const uint4 hdr = load_aligned_u4<NonTemporal>(reinterpret_cast<const uint4*>(bp));
     float d, dmin;
     uint32_t sc0, m0, sc1, m1;
-    unpack_q4k_hdr_scales(load_u4_nt<NonTemporal>(bp), g, d, dmin, sc0, m0, sc1, m1);
+    unpack_q4k_hdr_scales(hdr, g, d, dmin, sc0, m0, sc1, m1);
 
     int32_t sumi0, sumi1;
     if constexpr (Type == GgmlType::Q4_K) {
-        const uint4 qv = load_u4_nt<NonTemporal>(bp + 16 + 32 * g + 16 * half);
+        const uint4 qv = load_aligned_u4<NonTemporal>(
+            reinterpret_cast<const uint4*>(bp + 16 + 32 * g + 16 * half));
         sumi0 = dp4a_u4_reg(static_cast<int32_t>(qv.x & 0x0F0F0F0Fu),
                             static_cast<int32_t>(qv.y & 0x0F0F0F0Fu),
                             static_cast<int32_t>(qv.z & 0x0F0F0F0Fu),
@@ -1343,7 +1588,7 @@ constexpr bool kIsIqSb256Type =
 // Specialized High-Bandwidth Q6_K Decode GEMV (Target: >= 780-830 GB/s)
 // ============================================================================
 
-template <int SubwarpSize, int RowsPerSub, int ChunkBlk32, bool FromPreQuant, int Threads = 128>
+template <int SubwarpSize, int RowsPerSub, int ChunkBlk32, bool FromPreQuant, int Threads = 128, bool NonTemporal = false>
 __global__ __launch_bounds__(Threads)
 void k_gemv_q6_K(const uint8_t* __restrict__ w,
                  const float* __restrict__ x_f32,
@@ -1384,7 +1629,7 @@ void k_gemv_q6_K(const uint8_t* __restrict__ w,
                 const int row = base_row + r;
                 if (row < rows) {
                     const uint8_t* bp = w + static_cast<size_t>(row) * row_stride + blk_off;
-                    acc[r] += dot_q6_K_16lanes_q8_1(bp, x8, sub16);
+                    acc[r] += dot_q6_K_16lanes_q8_1<NonTemporal>(bp, x8, sub16);
                 }
             }
         }
@@ -1442,7 +1687,7 @@ void k_gemv_q6_K(const uint8_t* __restrict__ w,
 // Zero-LDS, zero-barrier Q6_K decode GEMV.
 // Each 8-lane subgroup (l4 = sub16 & 7) quantizes/loads its own 4 BlockQ8_1 blocks in registers
 // via 3 __shfl_xor(..., 4/2/1) and reuses them across RowsPerWave rows!
-template <int RowsPerWave, int WavesPerCta, bool FromPreQuant>
+template <int RowsPerWave, int WavesPerCta, bool FromPreQuant, bool NonTemporal = false>
 __global__ __launch_bounds__(WavesPerCta * 32)
 void k_gemv_q6_K_reg(const uint8_t* __restrict__ w,
                      const float* __restrict__ x_f32,
@@ -1497,8 +1742,8 @@ void k_gemv_q6_K_reg(const uint8_t* __restrict__ w,
         for (int r = 0; r < RowsPerWave; ++r) {
             const int row = base_row + r;
             if (row < rows) {
-                acc[r] += dot_q6_K_16lanes_reg(w + static_cast<size_t>(row) * row_stride + blk_off,
-                                               sub16, u0, u1, u2, u3, d0, d1, d2, d3);
+                acc[r] += dot_q6_K_16lanes_reg<NonTemporal>(w + static_cast<size_t>(row) * row_stride + blk_off,
+                                                            sub16, u0, u1, u2, u3, d0, d1, d2, d3);
             }
         }
     }
@@ -1521,7 +1766,7 @@ void k_gemv_q6_K_reg(const uint8_t* __restrict__ w,
 // Zero-LDS, zero-barrier Q8_0 decode GEMV.
 // Each Subwarp (16 or 32 lanes) quantizes/loads its own Q8_1 slice in registers
 // using 1 __shfl_xor(..., 1), with optional Split-K across blockIdx.y.
-template <int SubwarpSize, int RowsPerSub, int Threads, bool FromPreQuant, bool UseSplitK>
+template <int SubwarpSize, int RowsPerSub, int Threads, bool FromPreQuant, bool UseSplitK, bool NonTemporal = false>
 __global__ __launch_bounds__(Threads)
 void k_gemv_q8_0_reg(const uint8_t* __restrict__ w,
                      const float* __restrict__ x_f32,
@@ -1571,8 +1816,8 @@ void k_gemv_q8_0_reg(const uint8_t* __restrict__ w,
         for (int r = 0; r < RowsPerSub; ++r) {
             const int row = base_row + r;
             if (row < rows) {
-                acc[r] += dot_q8_0_2lanes_reg(w + static_cast<size_t>(row) * row_stride + blk_off,
-                                              sub2, u0, u1, u2, u3, dx);
+                acc[r] += dot_q8_0_2lanes_reg<NonTemporal>(w + static_cast<size_t>(row) * row_stride + blk_off,
+                                                           sub2, u0, u1, u2, u3, dx);
             }
         }
     }
@@ -1596,7 +1841,7 @@ void k_gemv_q8_0_reg(const uint8_t* __restrict__ w,
 // WavesPerRow waves cooperate on RowsPerCta rows across K, quantizing/loading x in registers
 // with zero x_lds and only WavesPerRow*RowsPerCta floats of LDS for the final reduction.
 // Eliminates hipMemsetAsync and atomicAdd while saturating all 96 CUs on medium/small-M shapes!
-template <int WavesPerRow, int RowsPerCta, bool FromPreQuant>
+template <int WavesPerRow, int RowsPerCta, bool FromPreQuant, bool NonTemporal = false>
 __global__ __launch_bounds__(WavesPerRow * 32)
 void k_gemv_q8_0_multiwave_reg(const uint8_t* __restrict__ w,
                                const float* __restrict__ x_f32,
@@ -1637,8 +1882,8 @@ void k_gemv_q8_0_multiwave_reg(const uint8_t* __restrict__ w,
         for (int r = 0; r < RowsPerCta; ++r) {
             const int row = base_row + r;
             if (row < rows) {
-                acc[r] += dot_q8_0_2lanes_reg(w + static_cast<size_t>(row) * row_stride + blk_off,
-                                              sub2, u0, u1, u2, u3, dx);
+                acc[r] += dot_q8_0_2lanes_reg<NonTemporal>(w + static_cast<size_t>(row) * row_stride + blk_off,
+                                                           sub2, u0, u1, u2, u3, dx);
             }
         }
     }
@@ -1665,7 +1910,7 @@ void k_gemv_q8_0_multiwave_reg(const uint8_t* __restrict__ w,
 }
 
 // Fused 3-matrix Q8_0 QKV decode GEMV (zero-LDS, zero-barrier, 1 kernel launch).
-template <int RowsPerWave, int WavesPerCta, bool FromPreQuant>
+template <int RowsPerWave, int WavesPerCta, bool FromPreQuant, bool NonTemporal = false>
 __global__ __launch_bounds__(WavesPerCta * 32)
 void k_gemv_q8_0_qkv(const uint8_t* __restrict__ w_q,
                      const uint8_t* __restrict__ w_k,
@@ -1723,8 +1968,8 @@ void k_gemv_q8_0_qkv(const uint8_t* __restrict__ w_q,
         for (int r = 0; r < RowsPerWave; ++r) {
             const int row = base_row + r;
             if (row < rows_cur) {
-                acc[r] += dot_q8_0_2lanes_reg(w_cur + static_cast<size_t>(row) * row_stride + blk_off,
-                                              sub2, u0, u1, u2, u3, dx);
+                acc[r] += dot_q8_0_2lanes_reg<NonTemporal>(w_cur + static_cast<size_t>(row) * row_stride + blk_off,
+                                                           sub2, u0, u1, u2, u3, dx);
             }
         }
     }
@@ -1741,7 +1986,7 @@ void k_gemv_q8_0_qkv(const uint8_t* __restrict__ w_q,
 
 // Fused Q6_K + Q8_0 dual-projection decode GEMV in 1 kernel launch (zero x_lds!)
 // (e.g. Qwen4 GDN attn_qkv_gate [12288, 2048] Q6_K + ssm_beta_alpha [64, 2048] Q8_0).
-template <bool FromPreQuant>
+template <bool FromPreQuant, bool NonTemporal = false>
 __global__ __launch_bounds__(128)
 void k_gemv_q6_K_q8_0_pair(const uint8_t* __restrict__ w_q6k,
                            const uint8_t* __restrict__ w_q8_0,
@@ -1798,8 +2043,8 @@ void k_gemv_q6_K_q8_0_pair(const uint8_t* __restrict__ w_q6k,
             for (int r = 0; r < kRowsPerSub; ++r) {
                 const int row = base_row + r;
                 if (row < rows_q6k) {
-                    acc[r] += dot_q6_K_16lanes_reg(w_q6k + static_cast<size_t>(row) * row_stride + blk_off,
-                                                   sub16, u0, u1, u2, u3, d0, d1, d2, d3);
+                    acc[r] += dot_q6_K_16lanes_reg<NonTemporal>(w_q6k + static_cast<size_t>(row) * row_stride + blk_off,
+                                                                sub16, u0, u1, u2, u3, d0, d1, d2, d3);
                 }
             }
         }
@@ -1828,9 +2073,9 @@ void k_gemv_q6_K_q8_0_pair(const uint8_t* __restrict__ w_q6k,
             } else {
                 quantize_half_blk32_reg(x_f32_b + static_cast<size_t>(bi) * 32, sub2, u0, u1, u2, u3, dx);
             }
-            acc += dot_q8_0_2lanes_reg(w_q8_0 + static_cast<size_t>(row) * row_stride +
-                                       static_cast<size_t>(bi) * sizeof(BlockQ8_0),
-                                       sub2, u0, u1, u2, u3, dx);
+            acc += dot_q8_0_2lanes_reg<NonTemporal>(w_q8_0 + static_cast<size_t>(row) * row_stride +
+                                                    static_cast<size_t>(bi) * sizeof(BlockQ8_0),
+                                                    sub2, u0, u1, u2, u3, dx);
         }
         __shared__ float wave_part[4];
         const float v = subwarp_reduce_sum<32>(acc);
@@ -2426,7 +2671,7 @@ void k_gemv_fp32_ref(const uint8_t* __restrict__ w,
 // When FromPreQuant==false: fuses LUT preload + x quantization under 1 barrier!
 // ============================================================================
 
-template <GgmlType Type, int SubwarpSize, int RowsPerSub, int ChunkBlk32, bool FromPreQuant, bool NonTemporal = false>
+template <GgmlType Type, int SubwarpSize, int RowsPerSub, int ChunkBlk32, bool FromPreQuant, bool NonTemporal = false, bool SoaWeights = false, bool RowLocal = true>
 __global__ __launch_bounds__(128)
 void k_moe_gate_up_silu_q8(const uint8_t* __restrict__ w_gate,
                            const uint8_t* __restrict__ w_up,
@@ -2545,8 +2790,13 @@ void k_moe_gate_up_silu_q8(const uint8_t* __restrict__ w_gate,
                     for (int r = 0; r < RowsPerSub; ++r) {
                         const int row = base_row + r;
                         if (row < d_ff) {
-                            acc_g[r] += dot_sb256_iq_reg<Type, NonTemporal>(wg_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
-                            acc_u[r] += dot_sb256_iq_reg<Type, NonTemporal>(wu_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                            if constexpr (SoaWeights && (Type == GgmlType::IQ3_XXS || Type == GgmlType::IQ3_S || Type == GgmlType::IQ4_XS)) {
+                                acc_g[r] += dot_sb256_iq_soa_reg<Type, NonTemporal, RowLocal>(wg_exp, row, num_sb, sb, d_ff, xr, lut_lds, sub8);
+                                acc_u[r] += dot_sb256_iq_soa_reg<Type, NonTemporal, RowLocal>(wu_exp, row, num_sb, sb, d_ff, xr, lut_lds, sub8);
+                            } else {
+                                acc_g[r] += dot_sb256_iq_reg<Type, NonTemporal>(wg_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                                acc_u[r] += dot_sb256_iq_reg<Type, NonTemporal>(wu_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                            }
                         }
                     }
                 } else if constexpr (Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
@@ -2680,7 +2930,7 @@ void k_moe_gate_up_silu_q8(const uint8_t* __restrict__ w_gate,
 // Grid: (d_ff / 32, top_k, batch), Block: 256 (8 waves x 32 lanes x 4 rows/wave = 32 rows/CTA).
 // Full 32-lane waves stream 4 superblocks in parallel (only 2 K-iters for K=2048!) and reuse
 // register-cached x_q8 across 8 dots (4 rows x gate+up), emitting bit-exact BlockQ8_1 in epilogue!
-template <GgmlType Type, bool NonTemporal = false>
+template <GgmlType Type, bool NonTemporal = false, bool SoaWeights = false, bool RowLocal = true>
 __global__ __launch_bounds__(256)
 void k_moe_gate_up_silu_q8_blk32(const uint8_t* __restrict__ w_gate,
                                  const uint8_t* __restrict__ w_up,
@@ -2803,8 +3053,13 @@ void k_moe_gate_up_silu_q8_blk32(const uint8_t* __restrict__ w_gate,
                 for (int r = 0; r < kRowsPerSub; ++r) {
                     const int row = base_row + r;
                     if (row < d_ff) {
-                        acc_g[r] += dot_sb256_iq_reg<Type, NonTemporal>(wg_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
-                        acc_u[r] += dot_sb256_iq_reg<Type, NonTemporal>(wu_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                        if constexpr (SoaWeights && (Type == GgmlType::IQ3_XXS || Type == GgmlType::IQ3_S || Type == GgmlType::IQ4_XS)) {
+                            acc_g[r] += dot_sb256_iq_soa_reg<Type, NonTemporal, RowLocal>(wg_exp, row, num_sb, sb, d_ff, xr, lut_lds, sub8);
+                            acc_u[r] += dot_sb256_iq_soa_reg<Type, NonTemporal, RowLocal>(wu_exp, row, num_sb, sb, d_ff, xr, lut_lds, sub8);
+                        } else {
+                            acc_g[r] += dot_sb256_iq_reg<Type, NonTemporal>(wg_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                            acc_u[r] += dot_sb256_iq_reg<Type, NonTemporal>(wu_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                        }
                     }
                 }
             } else if constexpr (Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
@@ -2938,7 +3193,8 @@ void k_moe_gate_up_silu_fp32(const uint8_t* __restrict__ w_gate,
 // 128 threads = 8 subwarps of 16 lanes; subwarp k_slot (0..7) owns expert k_slot across
 // RowsPerCta rows in parallel! For d_model=2048, RowsPerCta=2 -> 1024 CTAs = 4096 waves (zero atomics!).
 // When FromPreQuant==true: zero h_lds, reads L0-cached hidden_q8 directly!
-template <GgmlType Type, int RowsPerCta, bool FromPreQuant, bool NonTemporal = false>
+template <GgmlType Type, int RowsPerCta, bool FromPreQuant, bool NonTemporal = false,
+          bool SoaWeights = false, bool RowLocal = true, bool RegQuant512 = false>
 __global__ __launch_bounds__(128)
 void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
                           const float* __restrict__ hidden_f32,
@@ -2992,7 +3248,11 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
                     for (int r = 0; r < RowsPerCta; ++r) {
                         const int row = base_row + r;
                         if (row < d_model) {
-                            acc[r] += dot_sb256_iq_reg<Type, NonTemporal>(w_exp + static_cast<size_t>(row) * row_stride + sb_byte_off, xr, lut_lds, sub8);
+                            if constexpr (SoaWeights && (Type == GgmlType::IQ3_XXS || Type == GgmlType::IQ3_S || Type == GgmlType::IQ4_XS)) {
+                                acc[r] += dot_sb256_iq_soa_reg<Type, NonTemporal, RowLocal>(w_exp, row, 2, sb_off, d_model, xr, lut_lds, sub8);
+                            } else {
+                                acc[r] += dot_sb256_iq_reg<Type, NonTemporal>(w_exp + static_cast<size_t>(row) * row_stride + sb_byte_off, xr, lut_lds, sub8);
+                            }
                         }
                     }
                 } else {
@@ -3003,7 +3263,11 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
                         for (int r = 0; r < RowsPerCta; ++r) {
                             const int row = base_row + r;
                             if (row < d_model) {
-                                acc[r] += dot_sb256_iq_reg<Type, NonTemporal>(w_exp + static_cast<size_t>(row) * row_stride + sb_byte_off, xr, lut_lds, sub8);
+                                if constexpr (SoaWeights && (Type == GgmlType::IQ3_XXS || Type == GgmlType::IQ3_S || Type == GgmlType::IQ4_XS)) {
+                                    acc[r] += dot_sb256_iq_soa_reg<Type, NonTemporal, RowLocal>(w_exp, row, nsb, sb, d_model, xr, lut_lds, sub8);
+                                } else {
+                                    acc[r] += dot_sb256_iq_reg<Type, NonTemporal>(w_exp + static_cast<size_t>(row) * row_stride + sb_byte_off, xr, lut_lds, sub8);
+                                }
                             }
                         }
                     }
@@ -3043,8 +3307,8 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
                         if constexpr (Type == GgmlType::Q6_K) {
                             const int nsb = blk32_per_exp >> 3;
                             for (int sb = 0; sb < nsb; ++sb) {
-                                acc[r] += dot_q6_K_16lanes_q8_1(w_row + static_cast<size_t>(sb) * sizeof(BlockQ6_K),
-                                                                x8_base + sb * 8, sub16);
+                                acc[r] += dot_q6_K_16lanes_q8_1<NonTemporal>(w_row + static_cast<size_t>(sb) * sizeof(BlockQ6_K),
+                                                                             x8_base + sb * 8, sub16);
                             }
                         } else if constexpr (Type == GgmlType::Q8_0) {
                             const int sub2 = sub16 & 1;
@@ -3071,6 +3335,56 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
                                                                    x8_base + sb * 8, lut_lds, sub8);
                             }
                         }
+                    }
+                }
+            }
+        }
+    } else if constexpr (RegQuant512 && (kIsIqSb256Type<Type> || Type == GgmlType::Q4_K || Type == GgmlType::Q5_K)) {
+        // Zero-LDS FP32-scale in-register quantization fast path for PREQ=0 (top_k=8, d_ff=512)!
+        // 128 threads map 1-to-1 onto all 128 32-elem blocks of hidden_f32[b, 8, 512]:
+        // preserves exact FP32 block scale (no FP16 rounding), ZERO h_lds, ZERO quant barrier!
+        if constexpr (kLutCount > 0) {
+            load_lut_to_lds<LutElem, kLutCount>(lut_lds, static_cast<const LutElem*>(lut_global));
+        }
+        const int sub8 = sub16 & 7;
+        const int sb_off = sub16 >> 3;
+        const float* h_sb = hidden_f32 + (static_cast<size_t>(b) * 8u + static_cast<size_t>(k_slot)) * 512u
+                          + static_cast<size_t>(sb_off) * 256u;
+        if constexpr (kIsIqSb256Type<Type>) {
+            constexpr int kBlkBytes = ggml_block_bytes(Type);
+            const RegQ8_1 xr = quantize_blk32_1lane_reg(h_sb + static_cast<size_t>(sub8) * 32u);
+            if (e >= 0 && e < experts) {
+                const uint8_t* w_exp = w_down + static_cast<size_t>(e) * exp_stride;
+                const size_t sb_byte_off = static_cast<size_t>(sb_off) * kBlkBytes;
+#pragma unroll
+                for (int r = 0; r < RowsPerCta; ++r) {
+                    const int row = base_row + r;
+                    if (row < d_model) {
+                        if constexpr (SoaWeights && (Type == GgmlType::IQ3_XXS || Type == GgmlType::IQ3_S || Type == GgmlType::IQ4_XS)) {
+                            acc[r] += dot_sb256_iq_soa_reg<Type, NonTemporal, RowLocal>(w_exp, row, 2, sb_off, d_model, xr, lut_lds, sub8);
+                        } else {
+                            acc[r] += dot_sb256_iq_reg<Type, NonTemporal>(w_exp + static_cast<size_t>(row) * row_stride + sb_byte_off, xr, lut_lds, sub8);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Q4_K / Q5_K: adjacent lanes (half=0,1) quantize blocks 2*g and 2*g+1 with exact FP32 d & s!
+            constexpr int kBlkBytes = ggml_block_bytes(Type);
+            const int g = sub8 >> 1;
+            const int half = sub8 & 1;
+            uint4 u0, u1;
+            float d0, s0, d1, s1;
+            quantize_half_blk32_reg_with_s(h_sb + static_cast<size_t>(2 * g + 0) * 32u, half, u0, d0, s0);
+            quantize_half_blk32_reg_with_s(h_sb + static_cast<size_t>(2 * g + 1) * 32u, half, u1, d1, s1);
+            if (e >= 0 && e < experts) {
+                const uint8_t* w_exp = w_down + static_cast<size_t>(e) * exp_stride;
+                const size_t sb_byte_off = static_cast<size_t>(sb_off) * kBlkBytes;
+#pragma unroll
+                for (int r = 0; r < RowsPerCta; ++r) {
+                    const int row = base_row + r;
+                    if (row < d_model) {
+                        acc[r] += dot_q45k_reg<Type, NonTemporal>(w_exp + static_cast<size_t>(row) * row_stride + sb_byte_off, u0, u1, d0, s0, d1, s1, sub8);
                     }
                 }
             }
@@ -3425,80 +3739,80 @@ const void* lut_ptr_for_type(GgmlType t) {
     }
 }
 
-template <bool FromPreQuant>
+template <bool FromPreQuant, bool NonTemporal = false>
 void launch_gemv_q6_K(const uint8_t* w, const float* x_f32, const BlockQ8_1* x_q8,
                       float* y, int rows, int cols, int batch, int add_res, hipStream_t stream) {
     if (rows < 1024 && cols >= 2048) {
         if (cols <= 2048) {
-            hipLaunchKernelGGL((k_gemv_q6_K<128, 1, 64, FromPreQuant>), dim3(rows, batch), dim3(128), 0, stream,
+            hipLaunchKernelGGL((k_gemv_q6_K<128, 1, 64, FromPreQuant, 128, NonTemporal>), dim3(rows, batch), dim3(128), 0, stream,
                                w, x_f32, x_q8, y, rows, cols, add_res);
         } else {
-            hipLaunchKernelGGL((k_gemv_q6_K<128, 1, 128, FromPreQuant>), dim3(rows, batch), dim3(128), 0, stream,
+            hipLaunchKernelGGL((k_gemv_q6_K<128, 1, 128, FromPreQuant, 128, NonTemporal>), dim3(rows, batch), dim3(128), 0, stream,
                                w, x_f32, x_q8, y, rows, cols, add_res);
         }
     } else if (rows >= 65536 && cols <= 2048) {
         // Huge Q6_K shapes ([2048->248320] lm_head): 16 rows/CTA with shared x_lds -> 845+ GB/s sustained!
         const dim3 grid((rows + 15) / 16, batch);
-        hipLaunchKernelGGL((k_gemv_q6_K<32, 4, 64, FromPreQuant>), grid, dim3(128), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q6_K<32, 4, 64, FromPreQuant, 128, NonTemporal>), grid, dim3(128), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res);
     } else if (rows >= 4096 && cols <= 2048) {
         // Medium-large Q6_K shapes ([2048->12288] qkv_gate): zero-LDS, zero-barrier in-register!
         // 8 rows/CTA (1536 CTAs = 6144 waves) with register-cached x_q8 reuse across 2 rows/wave.
         const dim3 grid((rows + 7) / 8, batch);
-        hipLaunchKernelGGL((k_gemv_q6_K_reg<2, 4, FromPreQuant>), grid, dim3(128), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q6_K_reg<2, 4, FromPreQuant, NonTemporal>), grid, dim3(128), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res);
     } else {
         // General Q6_K shapes: zero-LDS in-register 8 rows/CTA.
         const dim3 grid((rows + 7) / 8, batch);
-        hipLaunchKernelGGL((k_gemv_q6_K_reg<2, 4, FromPreQuant>), grid, dim3(128), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q6_K_reg<2, 4, FromPreQuant, NonTemporal>), grid, dim3(128), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res);
     }
 }
 
-template <bool FromPreQuant>
+template <bool FromPreQuant, bool NonTemporal = false>
 void launch_gemv_q8_0(const uint8_t* w, const float* x_f32, const BlockQ8_1* x_q8,
                       float* y, int rows, int cols, int batch, int add_res, hipStream_t stream) {
     if (rows <= 512 && cols >= 4096) {
         // Tall-skinny shapes like [8192 -> 260]: 8 waves/row (256 threads/CTA) zero-x_lds in-register!
-        hipLaunchKernelGGL((k_gemv_q8_0_multiwave_reg<8, 1, FromPreQuant>),
+        hipLaunchKernelGGL((k_gemv_q8_0_multiwave_reg<8, 1, FromPreQuant, NonTemporal>),
                            dim3(rows, batch), dim3(256), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res);
     } else if (rows <= 512 && cols >= 1024) {
         // Small-M shapes like [2048 -> 512] and [2048 -> 64]: 1-launch 4 waves/row zero-x_lds!
         // Single launch eliminates hipMemsetAsync overhead (~2.5 us saved on [2048 -> 64]).
-        hipLaunchKernelGGL((k_gemv_q8_0_multiwave_reg<4, 1, FromPreQuant>),
+        hipLaunchKernelGGL((k_gemv_q8_0_multiwave_reg<4, 1, FromPreQuant, NonTemporal>),
                            dim3(rows, batch), dim3(128), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res);
     } else if (cols >= 4096 && rows <= 4096) {
         // Medium-M large-K shapes like [4096 -> 2048] (ssm_out / attn_o):
         // 8 waves cooperating on 2 rows (1 iter/wave for K=4096!) -> 1024 CTAs = 8192 waves, 0 x_lds, 1 launch!
         const dim3 grid((rows + 1) / 2, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_multiwave_reg<8, 2, FromPreQuant>), grid, dim3(256), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_multiwave_reg<8, 2, FromPreQuant, NonTemporal>), grid, dim3(256), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res);
     } else if (rows >= 32768 && cols >= 1024 && cols <= 2048) {
         // Roofline huge-M shapes ([2048 -> 184320]): 16 rows/CTA (4 rows/wave), 0 LDS, 0 barriers!
         const dim3 grid((rows + 15) / 16, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_reg<32, 4, 128, FromPreQuant, false>), grid, dim3(128), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_reg<32, 4, 128, FromPreQuant, false, NonTemporal>), grid, dim3(128), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res, 0);
     } else if (rows >= 4096 && cols >= 1024) {
         // Medium-large M ([2048 -> 8192] attn_q): 8 rows/CTA (1024 CTAs = 4096 waves), 0 LDS, 0 barriers!
         const dim3 grid((rows + 7) / 8, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_reg<32, 2, 128, FromPreQuant, false>), grid, dim3(128), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_reg<32, 2, 128, FromPreQuant, false, NonTemporal>), grid, dim3(128), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res, 0);
     } else if (cols <= 256) {
         // Compact-K shapes like [256 -> 8192] (hc_up): 16 lanes/subwarp, 2 rows/subwarp, 64 threads, 0 LDS!
         const dim3 grid((rows + 7) / 8, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_reg<16, 2, 64, FromPreQuant, false>), grid, dim3(64), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_reg<16, 2, 64, FromPreQuant, false, NonTemporal>), grid, dim3(64), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res, 0);
     } else if (cols <= 512) {
         // Compact-K shapes like [512 -> 2048] (shexp_dn): 32 lanes/row (1 iter/wave!), 2 waves/CTA -> 1024 CTAs, 0 LDS!
         const dim3 grid((rows + 1) / 2, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_reg<32, 1, 64, FromPreQuant, false>), grid, dim3(64), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_reg<32, 1, 64, FromPreQuant, false, NonTemporal>), grid, dim3(64), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res, 0);
     } else {
         // General medium shapes: 2 waves/row, 2 rows/CTA, 0 x_lds.
         const dim3 grid((rows + 1) / 2, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_multiwave_reg<2, 2, FromPreQuant>), grid, dim3(64), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_multiwave_reg<2, 2, FromPreQuant, NonTemporal>), grid, dim3(64), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res);
     }
 }
@@ -3565,8 +3879,7 @@ void launch_moe_gate_up_typed(const uint8_t* wg, const uint8_t* wu,
                                wg, wu, x_q8, ids, lut, out, out_q8_opt, experts, d_ff, d_model, top_k);
             return;
         }
-        // Compact LUT-heavy dtypes (IQ2_*, IQ3_XXS) prefer 2 rows/wave (512 CTAs) to amortize
-        // LUT preload; heavier 3.5-4.5bpw dtypes prefer 1 row/wave (1024 CTAs) for max latency hiding.
+        // 2 rows/wave wins for compact IQ3_XXS / IQ2_*; 1 row/wave wins for IQ3_S / IQ4_XS / Q4_K (5-trial A/B).
         constexpr int kRowsPerSub =
             (Type == GgmlType::IQ3_XXS || Type == GgmlType::IQ2_XXS ||
              Type == GgmlType::IQ2_XS  || Type == GgmlType::IQ2_S) ? 2 : 1;
@@ -3587,7 +3900,7 @@ void launch_moe_gate_up_typed(const uint8_t* wg, const uint8_t* wu,
     }
 }
 
-template <GgmlType Type, bool FromPreQuant>
+template <GgmlType Type, bool FromPreQuant, bool NonTemporal = false>
 void launch_moe_down_typed(const uint8_t* wd,
                            const float* hidden_f32, const BlockQ8_1* hidden_q8,
                            const int32_t* ids, const float* weights, float* out,
@@ -3603,17 +3916,27 @@ void launch_moe_down_typed(const uint8_t* wd,
             return;
         }
     }
-    if (top_k == 8 && FromPreQuant) {
-        // Pre-quantized hidden_q8: register-cached x8 + wave32 pair-reduce, 4 rows/CTA -> 512 CTAs = 2048 waves!
-        const dim3 grid((d_model + 3) / 4, batch);
-        hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, true>), grid, dim3(128), 0, stream,
-                           wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
-    } else {
-        // FP32 hidden or general top_k: 8 rows/CTA amortizes h_lds quantization with 1 fused barrier.
-        const dim3 grid((d_model + 7) / 8, batch);
-        hipLaunchKernelGGL((k_moe_down_wsum_q8<Type, 16, 128, FromPreQuant>), grid, dim3(128), 0, stream,
-                           wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, top_k, add_res);
+    if constexpr (FromPreQuant) {
+        if (top_k == 8) {
+            // Pre-quantized hidden_q8: register-cached x8 + wave32 pair-reduce, 4 rows/CTA -> 512 CTAs = 2048 waves!
+            const dim3 grid((d_model + 3) / 4, batch);
+            hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, true, NonTemporal>), grid, dim3(128), 0, stream,
+                               wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+            return;
+        }
+    } else if constexpr (kIsIqSb256Type<Type> || Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
+        if (top_k == 8 && d_ff == 512) {
+            // PREQ=0 zero-LDS FP32-scale in-register parallel-8 fast path (512 CTAs = 2048 waves)!
+            const dim3 grid((d_model + 3) / 4, batch);
+            hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, false, NonTemporal, false, true, true>), grid, dim3(128), 0, stream,
+                               wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+            return;
+        }
     }
+    // General top_k / d_ff: 8 rows/CTA amortizes h_lds quantization with 1 fused barrier.
+    const dim3 grid((d_model + 7) / 8, batch);
+    hipLaunchKernelGGL((k_moe_down_wsum_q8<Type, 16, 128, FromPreQuant>), grid, dim3(128), 0, stream,
+                       wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, top_k, add_res);
 }
 
 // Elementwise helper for heterogeneous w_gate.dtype != w_up.dtype fallback.
@@ -4464,7 +4787,7 @@ __device__ __forceinline__ ActiveWmma::Frag load_frag_swiz(const uint4* row_u4,
 // Computes per-row dynamic FP16 scale w_scale_out when |w| could exceed safe FP16 range (16384.0f),
 // preventing FP16 overflow to Inf/NaN on large finite F32/BF16/quantized weights with ~0 overhead
 // on normal-magnitude inputs (w_scale_out == 1.0f, any_scaled untouched).
-template <GgmlType Type, bool HoistPayload = true>
+template <GgmlType Type, bool HoistPayload = true, bool SoaWeights = false>
 __device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restrict__ w_row,
                                                         int k_base,
                                                         int num_blk32,
@@ -4671,6 +4994,7 @@ __device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restric
         const int sb = k_base >> 8;
         const int g = (k_base >> 6) & 3;
         const int ib32 = (g << 1) + half; // 0..7 inside the 256-elem super-block
+        const int num_sb = num_blk32 >> 3;
         const uint8_t* bp = valid ? (w_row + static_cast<size_t>(sb) * kBlkBytes) : nullptr;
 
         if constexpr (Type == GgmlType::IQ3_XXS) {
@@ -4679,9 +5003,16 @@ __device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restric
             uint32_t aux32 = 0u;
             uint2 q0123 = make_uint2(0u, 0u);
             if (valid) {
-                const float d = fp16_bits_to_f32(load_u16(bp));
-                aux32 = load_u32(bp + 66 + 4 * ib32);
-                q0123 = load_u2(bp + 2 + 8 * ib32);
+                float d;
+                if constexpr (SoaWeights) {
+                    d = fp16_bits_to_f32(load_a2_u16<false>(w_row + static_cast<size_t>(num_sb) * 96u + static_cast<size_t>(sb) * 2u));
+                    aux32 = load_a4_u32<false>(w_row + static_cast<size_t>(num_sb) * 64u + static_cast<size_t>(sb) * 32u + static_cast<size_t>(ib32) * 4u);
+                    q0123 = load_a4_u2<false>(w_row + static_cast<size_t>(sb) * 64u + static_cast<size_t>(ib32) * 8u);
+                } else {
+                    d = fp16_bits_to_f32(load_u16(bp));
+                    aux32 = load_u32(bp + 66 + 4 * ib32);
+                    q0123 = load_u2(bp + 2 + 8 * ib32);
+                }
                 db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
             }
             float inv_ws = 1.0f;
@@ -4704,11 +5035,21 @@ __device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restric
             uint2 q0123 = make_uint2(0u, 0u);
             uint32_t qh = 0u, s4 = 0u;
             if (valid) {
-                const float d = fp16_bits_to_f32(load_u16(bp));
-                const uint8_t sc = bp[106 + (ib32 >> 1)];
-                q0123 = load_u2(bp + 2 + 8 * ib32);
-                qh = bp[66 + ib32];
-                s4 = load_u32(bp + 74 + 4 * ib32);
+                float d;
+                uint8_t sc;
+                if constexpr (SoaWeights) {
+                    d = fp16_bits_to_f32(load_a2_u16<false>(w_row + static_cast<size_t>(num_sb) * 108u + static_cast<size_t>(sb) * 2u));
+                    sc = w_row[static_cast<size_t>(num_sb) * 104u + static_cast<size_t>(sb) * 4u + static_cast<size_t>(ib32 >> 1)];
+                    q0123 = load_a4_u2<false>(w_row + static_cast<size_t>(sb) * 64u + static_cast<size_t>(ib32) * 8u);
+                    qh = w_row[static_cast<size_t>(num_sb) * 96u + static_cast<size_t>(sb) * 8u + static_cast<size_t>(ib32)];
+                    s4 = load_a4_u32<false>(w_row + static_cast<size_t>(num_sb) * 64u + static_cast<size_t>(sb) * 32u + static_cast<size_t>(ib32) * 4u);
+                } else {
+                    d = fp16_bits_to_f32(load_u16(bp));
+                    sc = bp[106 + (ib32 >> 1)];
+                    q0123 = load_u2(bp + 2 + 8 * ib32);
+                    qh = bp[66 + ib32];
+                    s4 = load_u32(bp + 74 + 4 * ib32);
+                }
                 const uint32_t ls = (ib32 & 1) ? (sc >> 4) : (sc & 0x0Fu);
                 db = d * static_cast<float>(1u + 2u * ls);
             }
@@ -4732,9 +5073,17 @@ __device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restric
             float dl = 0.0f;
             uint4 qv = make_uint4(0u, 0u, 0u, 0u);
             if (valid) {
-                const uint2 hdr = load_u2(bp);
-                if constexpr (HoistPayload) {
-                    qv = load_u4(bp + 8 + 16 * ib32);
+                uint2 hdr;
+                if constexpr (SoaWeights) {
+                    hdr = load_aligned_u2<false>(reinterpret_cast<const uint2*>(w_row + static_cast<size_t>(num_sb) * 128u + static_cast<size_t>(sb) * 8u));
+                    if constexpr (HoistPayload) {
+                        qv = load_aligned_u4<false>(reinterpret_cast<const uint4*>(w_row + static_cast<size_t>(sb) * 128u + static_cast<size_t>(ib32) * 16u));
+                    }
+                } else {
+                    hdr = load_u2(bp);
+                    if constexpr (HoistPayload) {
+                        qv = load_u4(bp + 8 + 16 * ib32);
+                    }
                 }
                 const float d = fp16_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
                 const uint32_t scales_h = hdr.x >> 16;
@@ -4748,7 +5097,11 @@ __device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restric
             if (valid) {
                 dl *= inv_ws;
                 if constexpr (!HoistPayload) {
-                    qv = load_u4(bp + 8 + 16 * ib32);
+                    if constexpr (SoaWeights) {
+                        qv = load_aligned_u4<false>(reinterpret_cast<const uint4*>(w_row + static_cast<size_t>(sb) * 128u + static_cast<size_t>(ib32) * 16u));
+                    } else {
+                        qv = load_u4(bp + 8 + 16 * ib32);
+                    }
                 }
                 const int2 v0 = lut16_perm_pair(qv.x, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
                 const int2 v1 = lut16_perm_pair(qv.y, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
@@ -5257,8 +5610,8 @@ void k_moe_prefill_gate_up_silu_wmma(const uint8_t* __restrict__ w_gate,
 
             // 2. Cooperative quantized weight dequant into XOR-swizzled smem.tile.w[128][8]
             float w_scale = 1.0f;
-            dequant_k64_half_to_f16<Type>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
-                                          smem.tile.w[w_row_idx], w_scale, any_scaled);
+            dequant_k64_half_to_f16<Type, true, false>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
+                                                       smem.tile.w[w_row_idx], w_scale, any_scaled);
             if (w_scale != 1.0f && w_half == 0) {
                 w_scale_lds[w_row_idx] = w_scale;
             }
@@ -5530,8 +5883,8 @@ void k_moe_prefill_down_wmma(const uint8_t* __restrict__ w_down,
             }
 
             float w_scale = 1.0f;
-            dequant_k64_half_to_f16<Type, false>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
-                                                 w_lds[w_row_idx], w_scale, any_scaled);
+            dequant_k64_half_to_f16<Type, false, false>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
+                                                        w_lds[w_row_idx], w_scale, any_scaled);
             if (w_scale != 1.0f && w_half == 0) {
                 w_scale_lds[w_row_idx] = w_scale;
             }
@@ -5722,7 +6075,7 @@ __device__ __forceinline__ void wmma_scale_acc_2n_wonly(const float (&w_scale_ld
 
 // Single-launch FP16-X Grouped WMMA MoE Gate+Up+SiLU -> FP16 bucket_inter_f16 + power-of-two inter_scales.
 // __launch_bounds__(256, 2) keeps VGPRs <= 192 -> 8 waves/SIMD = 2 CTAs/CU on gfx1100 & gfx1201!
-template <GgmlType Type, int MT>
+template <GgmlType Type, int MT, bool SoaWeights = false>
 __global__ __launch_bounds__(256, 2)
 void k_moe_prefill_gate_up_silu_f16_wmma(const uint8_t* __restrict__ w_gate,
                                          const uint8_t* __restrict__ w_up,
@@ -5852,8 +6205,8 @@ void k_moe_prefill_gate_up_silu_f16_wmma(const uint8_t* __restrict__ w_gate,
 
             // 2. Cooperative quantized weight dequant into XOR-swizzled smem.tile.w[128][8]
             float w_scale = 1.0f;
-            dequant_k64_half_to_f16<Type>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
-                                          smem.tile.w[w_row_idx], w_scale, any_scaled);
+            dequant_k64_half_to_f16<Type, true, SoaWeights>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
+                                                            smem.tile.w[w_row_idx], w_scale, any_scaled);
             if (w_scale != 1.0f && w_half == 0) {
                 w_scale_lds[w_row_idx] = w_scale;
             }
@@ -5960,7 +6313,7 @@ void k_moe_prefill_gate_up_silu_f16_wmma(const uint8_t* __restrict__ w_gate,
 
 // Single-launch FP16 Grouped WMMA MoE Down Projection consuming bucket_inter_f16 + inter_scales directly!
 // Compile-time ScatterMode eliminates tok_ids_lds/wt_lds overhead when writing contiguous bucket_out!
-template <GgmlType Type, int MT, bool ScatterMode>
+template <GgmlType Type, int MT, bool ScatterMode, bool SoaWeights = false>
 __global__ __launch_bounds__(256, 2)
 void k_moe_prefill_down_f16_wmma(const uint8_t* __restrict__ w_down,
                                  const __half* __restrict__ bucket_inter_f16,
@@ -6089,8 +6442,8 @@ void k_moe_prefill_down_f16_wmma(const uint8_t* __restrict__ w_down,
             }
 
             float w_scale = 1.0f;
-            dequant_k64_half_to_f16<Type, false>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
-                                                 w_lds[w_row_idx], w_scale, any_scaled);
+            dequant_k64_half_to_f16<Type, false, SoaWeights>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
+                                                             w_lds[w_row_idx], w_scale, any_scaled);
             if (w_scale != 1.0f && w_half == 0) {
                 w_scale_lds[w_row_idx] = w_scale;
             }
@@ -6171,7 +6524,7 @@ void k_moe_prefill_down_f16_wmma(const uint8_t* __restrict__ w_down,
     }
 }
 
-template <GgmlType Type>
+template <GgmlType Type, bool SoaWeights = false>
 void launch_moe_prefill_gate_up_f16_typed(const uint8_t* wg, const uint8_t* wu,
                                           const __half* x_f16,
                                           const int32_t* expert_offsets,
@@ -6187,17 +6540,17 @@ void launch_moe_prefill_gate_up_f16_typed(const uint8_t* wg, const uint8_t* wu,
     const void* lut = lut_ptr_for_type(Type);
     const dim3 grid((d_ff + 63) / 64, experts);
     if (total_assignments >= experts * 28) {
-        hipLaunchKernelGGL((k_moe_prefill_gate_up_silu_f16_wmma<Type, 96>), grid, dim3(256), 0, stream,
+        hipLaunchKernelGGL((k_moe_prefill_gate_up_silu_f16_wmma<Type, 96, SoaWeights>), grid, dim3(256), 0, stream,
                            wg, wu, x_f16, expert_offsets, bucket_token_ids, lut,
                            bucket_inter_f16, inter_scales, d_ff, d_model);
     } else {
-        hipLaunchKernelGGL((k_moe_prefill_gate_up_silu_f16_wmma<Type, 32>), grid, dim3(256), 0, stream,
+        hipLaunchKernelGGL((k_moe_prefill_gate_up_silu_f16_wmma<Type, 32, SoaWeights>), grid, dim3(256), 0, stream,
                            wg, wu, x_f16, expert_offsets, bucket_token_ids, lut,
                            bucket_inter_f16, inter_scales, d_ff, d_model);
     }
 }
 
-template <GgmlType Type>
+template <GgmlType Type, bool SoaWeights = false>
 void launch_moe_prefill_down_f16_typed(const uint8_t* wd,
                                        const __half* bucket_inter_f16,
                                        const float* inter_scales,
@@ -6216,21 +6569,21 @@ void launch_moe_prefill_down_f16_typed(const uint8_t* wd,
     const bool scatter = (bucket_token_ids != nullptr && bucket_weights != nullptr);
     if (total_assignments >= experts * 28) {
         if (scatter) {
-            hipLaunchKernelGGL((k_moe_prefill_down_f16_wmma<Type, 96, true>), grid, dim3(256), 0, stream,
+            hipLaunchKernelGGL((k_moe_prefill_down_f16_wmma<Type, 96, true, SoaWeights>), grid, dim3(256), 0, stream,
                                wd, bucket_inter_f16, inter_scales, expert_offsets, bucket_token_ids,
                                bucket_weights, lut, bucket_out, d_model, d_ff);
         } else {
-            hipLaunchKernelGGL((k_moe_prefill_down_f16_wmma<Type, 96, false>), grid, dim3(256), 0, stream,
+            hipLaunchKernelGGL((k_moe_prefill_down_f16_wmma<Type, 96, false, SoaWeights>), grid, dim3(256), 0, stream,
                                wd, bucket_inter_f16, inter_scales, expert_offsets, bucket_token_ids,
                                bucket_weights, lut, bucket_out, d_model, d_ff);
         }
     } else {
         if (scatter) {
-            hipLaunchKernelGGL((k_moe_prefill_down_f16_wmma<Type, 32, true>), grid, dim3(256), 0, stream,
+            hipLaunchKernelGGL((k_moe_prefill_down_f16_wmma<Type, 32, true, SoaWeights>), grid, dim3(256), 0, stream,
                                wd, bucket_inter_f16, inter_scales, expert_offsets, bucket_token_ids,
                                bucket_weights, lut, bucket_out, d_model, d_ff);
         } else {
-            hipLaunchKernelGGL((k_moe_prefill_down_f16_wmma<Type, 32, false>), grid, dim3(256), 0, stream,
+            hipLaunchKernelGGL((k_moe_prefill_down_f16_wmma<Type, 32, false, SoaWeights>), grid, dim3(256), 0, stream,
                                wd, bucket_inter_f16, inter_scales, expert_offsets, bucket_token_ids,
                                bucket_weights, lut, bucket_out, d_model, d_ff);
         }
@@ -6327,15 +6680,141 @@ void k_repack_q6_K_to_soa(const uint8_t* __restrict__ src_packed,
     }
 }
 
+template <bool RowLocal>
+__global__ __launch_bounds__(256)
+void k_repack_iq3_xxs_to_soa(const uint8_t* __restrict__ src_packed,
+                             uint8_t* __restrict__ dst_soa,
+                             int rows,
+                             int num_sb,
+                             size_t exp_stride_bytes) {
+    const int e = static_cast<int>(blockIdx.y);
+    const uint8_t* src_exp = src_packed + static_cast<size_t>(e) * exp_stride_bytes;
+    uint8_t* dst_exp = dst_soa + static_cast<size_t>(e) * exp_stride_bytes;
+    const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(num_sb);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t sb_idx = static_cast<size_t>(blockIdx.x) * 32u + static_cast<size_t>(tid >> 3);
+    const int sub8 = tid & 7;
+    if (sb_idx >= total_sb) return;
+
+    const uint8_t* bp = src_exp + sb_idx * sizeof(BlockIQ3_XXS);
+    const uint2 qv = load_u2(bp + 2 + sub8 * 8);
+    const uint32_t aux = load_u32(bp + 66 + sub8 * 4);
+    if constexpr (RowLocal) {
+        const size_t row = sb_idx / static_cast<size_t>(num_sb);
+        const size_t sb  = sb_idx - row * static_cast<size_t>(num_sb);
+        const size_t row_stride = static_cast<size_t>(num_sb) * sizeof(BlockIQ3_XXS);
+        uint8_t* dst_row = dst_exp + row * row_stride;
+        __builtin_memcpy(dst_row + sb * 64u + static_cast<size_t>(sub8) * 8u, &qv, sizeof(uint2));
+        __builtin_memcpy(dst_row + static_cast<size_t>(num_sb) * 64u + sb * 32u + static_cast<size_t>(sub8) * 4u, &aux, sizeof(uint32_t));
+        if (sub8 == 0) {
+            const uint16_t d = load_u16(bp);
+            __builtin_memcpy(dst_row + static_cast<size_t>(num_sb) * 96u + sb * 2u, &d, sizeof(uint16_t));
+        }
+    } else {
+        __builtin_memcpy(dst_exp + sb_idx * 64u + static_cast<size_t>(sub8) * 8u, &qv, sizeof(uint2));
+        __builtin_memcpy(dst_exp + total_sb * 64u + sb_idx * 32u + static_cast<size_t>(sub8) * 4u, &aux, sizeof(uint32_t));
+        if (sub8 == 0) {
+            const uint16_t d = load_u16(bp);
+            __builtin_memcpy(dst_exp + total_sb * 96u + sb_idx * 2u, &d, sizeof(uint16_t));
+        }
+    }
+}
+
+template <bool RowLocal>
+__global__ __launch_bounds__(256)
+void k_repack_iq3_s_to_soa(const uint8_t* __restrict__ src_packed,
+                           uint8_t* __restrict__ dst_soa,
+                           int rows,
+                           int num_sb,
+                           size_t exp_stride_bytes) {
+    const int e = static_cast<int>(blockIdx.y);
+    const uint8_t* src_exp = src_packed + static_cast<size_t>(e) * exp_stride_bytes;
+    uint8_t* dst_exp = dst_soa + static_cast<size_t>(e) * exp_stride_bytes;
+    const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(num_sb);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t sb_idx = static_cast<size_t>(blockIdx.x) * 32u + static_cast<size_t>(tid >> 3);
+    const int sub8 = tid & 7;
+    if (sb_idx >= total_sb) return;
+
+    const uint8_t* bp = src_exp + sb_idx * sizeof(BlockIQ3_S);
+    const uint2 qv = load_u2(bp + 2 + sub8 * 8);
+    const uint32_t s4 = load_u32(bp + 74 + sub8 * 4);
+    const uint8_t qh = bp[66 + sub8];
+    if constexpr (RowLocal) {
+        const size_t row = sb_idx / static_cast<size_t>(num_sb);
+        const size_t sb  = sb_idx - row * static_cast<size_t>(num_sb);
+        const size_t row_stride = static_cast<size_t>(num_sb) * sizeof(BlockIQ3_S);
+        uint8_t* dst_row = dst_exp + row * row_stride;
+        __builtin_memcpy(dst_row + sb * 64u + static_cast<size_t>(sub8) * 8u, &qv, sizeof(uint2));
+        __builtin_memcpy(dst_row + static_cast<size_t>(num_sb) * 64u + sb * 32u + static_cast<size_t>(sub8) * 4u, &s4, sizeof(uint32_t));
+        dst_row[static_cast<size_t>(num_sb) * 96u + sb * 8u + static_cast<size_t>(sub8)] = qh;
+        if (sub8 == 0) {
+            const uint32_t sc32 = load_u32(bp + 106);
+            const uint16_t d = load_u16(bp);
+            __builtin_memcpy(dst_row + static_cast<size_t>(num_sb) * 104u + sb * 4u, &sc32, sizeof(uint32_t));
+            __builtin_memcpy(dst_row + static_cast<size_t>(num_sb) * 108u + sb * 2u, &d, sizeof(uint16_t));
+        }
+    } else {
+        __builtin_memcpy(dst_exp + sb_idx * 64u + static_cast<size_t>(sub8) * 8u, &qv, sizeof(uint2));
+        __builtin_memcpy(dst_exp + total_sb * 64u + sb_idx * 32u + static_cast<size_t>(sub8) * 4u, &s4, sizeof(uint32_t));
+        dst_exp[total_sb * 96u + sb_idx * 8u + static_cast<size_t>(sub8)] = qh;
+        if (sub8 == 0) {
+            const uint32_t sc32 = load_u32(bp + 106);
+            const uint16_t d = load_u16(bp);
+            __builtin_memcpy(dst_exp + total_sb * 104u + sb_idx * 4u, &sc32, sizeof(uint32_t));
+            __builtin_memcpy(dst_exp + total_sb * 108u + sb_idx * 2u, &d, sizeof(uint16_t));
+        }
+    }
+}
+
+template <bool RowLocal>
+__global__ __launch_bounds__(256)
+void k_repack_iq4_xs_to_soa(const uint8_t* __restrict__ src_packed,
+                            uint8_t* __restrict__ dst_soa,
+                            int rows,
+                            int num_sb,
+                            size_t exp_stride_bytes) {
+    const int e = static_cast<int>(blockIdx.y);
+    const uint8_t* src_exp = src_packed + static_cast<size_t>(e) * exp_stride_bytes;
+    uint8_t* dst_exp = dst_soa + static_cast<size_t>(e) * exp_stride_bytes;
+    const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(num_sb);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t sb_idx = static_cast<size_t>(blockIdx.x) * 32u + static_cast<size_t>(tid >> 3);
+    const int sub8 = tid & 7;
+    if (sb_idx >= total_sb) return;
+
+    const uint8_t* bp = src_exp + sb_idx * sizeof(BlockIQ4_XS);
+    const uint4 qv = load_u4(bp + 8 + sub8 * 16);
+    if constexpr (RowLocal) {
+        const size_t row = sb_idx / static_cast<size_t>(num_sb);
+        const size_t sb  = sb_idx - row * static_cast<size_t>(num_sb);
+        const size_t row_stride = static_cast<size_t>(num_sb) * sizeof(BlockIQ4_XS);
+        uint8_t* dst_row = dst_exp + row * row_stride;
+        reinterpret_cast<uint4*>(dst_row)[sb * 8u + static_cast<size_t>(sub8)] = qv;
+        if (sub8 == 0) {
+            reinterpret_cast<uint2*>(dst_row + static_cast<size_t>(num_sb) * 128u)[sb] = load_u2(bp);
+        }
+    } else {
+        reinterpret_cast<uint4*>(dst_exp)[sb_idx * 8u + static_cast<size_t>(sub8)] = qv;
+        if (sub8 == 0) {
+            reinterpret_cast<uint2*>(dst_exp + total_sb * 128u)[sb_idx] = load_u2(bp);
+        }
+    }
+}
+
 // Pure 16B-aligned uint4 Q8_0 SoA dot (2 lanes per 32-elem block, ZERO unaligned byte-stitching!).
+template <bool NonTemporal = false>
 __device__ __forceinline__ float dot_q8_0_soa_2lanes_reg(const uint4* __restrict__ qs_row_u4,
                                                          const uint16_t* __restrict__ d_row,
                                                          int bi, int sub2,
                                                          int32_t u0, int32_t u1,
                                                          int32_t u2, int32_t u3,
                                                          float dx) {
-    const uint4 w4 = qs_row_u4[static_cast<size_t>(bi) * 2u + static_cast<size_t>(sub2)];
-    const float dw = fp16_bits_to_f32(d_row[bi]);
+    const uint4 w4 = load_aligned_u4<NonTemporal>(qs_row_u4 + static_cast<size_t>(bi) * 2u + static_cast<size_t>(sub2));
+    const float dw = fp16_bits_to_f32(load_aligned_u16<NonTemporal>(d_row + bi));
     int32_t sumi = arch_dp4a(static_cast<int32_t>(w4.x), u0, 0);
     sumi = arch_dp4a(static_cast<int32_t>(w4.y), u1, sumi);
     sumi = arch_dp4a(static_cast<int32_t>(w4.z), u2, sumi);
@@ -6343,7 +6822,7 @@ __device__ __forceinline__ float dot_q8_0_soa_2lanes_reg(const uint4* __restrict
     return (dw * dx) * static_cast<float>(sumi);
 }
 
-template <int SubwarpSize, int RowsPerSub, int Threads, bool RowLocal>
+template <int SubwarpSize, int RowsPerSub, int Threads, bool RowLocal, bool NonTemporal = false>
 __global__ __launch_bounds__(Threads)
 void k_gemv_q8_0_soa_reg(const uint8_t* __restrict__ w_soa,
                          const BlockQ8_1* __restrict__ x_q8_global,
@@ -6385,12 +6864,12 @@ void k_gemv_q8_0_soa_reg(const uint8_t* __restrict__ w_soa,
             if (row < rows) {
                 if constexpr (RowLocal) {
                     const uint8_t* rp = w_soa + static_cast<size_t>(row) * row_stride;
-                    acc[r] += dot_q8_0_soa_2lanes_reg(
+                    acc[r] += dot_q8_0_soa_2lanes_reg<NonTemporal>(
                         reinterpret_cast<const uint4*>(rp),
                         reinterpret_cast<const uint16_t*>(rp + cols),
                         bi, sub2, u0, u1, u2, u3, dx);
                 } else {
-                    acc[r] += dot_q8_0_soa_2lanes_reg(
+                    acc[r] += dot_q8_0_soa_2lanes_reg<NonTemporal>(
                         qs_base + static_cast<size_t>(row) * row_u4_stride,
                         d_base + static_cast<size_t>(row) * num_blk32,
                         bi, sub2, u0, u1, u2, u3, dx);
@@ -6410,7 +6889,7 @@ void k_gemv_q8_0_soa_reg(const uint8_t* __restrict__ w_soa,
     }
 }
 
-template <int WavesPerRow, int RowsPerCta, bool RowLocal>
+template <int WavesPerRow, int RowsPerCta, bool RowLocal, bool NonTemporal = false>
 __global__ __launch_bounds__(WavesPerRow * 32)
 void k_gemv_q8_0_soa_multiwave(const uint8_t* __restrict__ w_soa,
                                const BlockQ8_1* __restrict__ x_q8_global,
@@ -6449,12 +6928,12 @@ void k_gemv_q8_0_soa_multiwave(const uint8_t* __restrict__ w_soa,
             if (row < rows) {
                 if constexpr (RowLocal) {
                     const uint8_t* rp = w_soa + static_cast<size_t>(row) * row_stride;
-                    acc[r] += dot_q8_0_soa_2lanes_reg(
+                    acc[r] += dot_q8_0_soa_2lanes_reg<NonTemporal>(
                         reinterpret_cast<const uint4*>(rp),
                         reinterpret_cast<const uint16_t*>(rp + cols),
                         bi, sub2, u0, u1, u2, u3, dx);
                 } else {
-                    acc[r] += dot_q8_0_soa_2lanes_reg(
+                    acc[r] += dot_q8_0_soa_2lanes_reg<NonTemporal>(
                         qs_base + static_cast<size_t>(row) * row_u4_stride,
                         d_base + static_cast<size_t>(row) * num_blk32,
                         bi, sub2, u0, u1, u2, u3, dx);
@@ -6484,7 +6963,7 @@ void k_gemv_q8_0_soa_multiwave(const uint8_t* __restrict__ w_soa,
     }
 }
 
-template <int RowsPerWave, int WavesPerCta, bool RowLocal>
+template <int RowsPerWave, int WavesPerCta, bool RowLocal, bool NonTemporal = false>
 __global__ __launch_bounds__(WavesPerCta * 32)
 void k_gemv_q8_0_soa_qkv(const uint8_t* __restrict__ w_q_soa,
                          const uint8_t* __restrict__ w_k_soa,
@@ -6540,12 +7019,12 @@ void k_gemv_q8_0_soa_qkv(const uint8_t* __restrict__ w_q_soa,
             if (row < rows_cur) {
                 if constexpr (RowLocal) {
                     const uint8_t* rp = w_cur + static_cast<size_t>(row) * row_stride;
-                    acc[r] += dot_q8_0_soa_2lanes_reg(
+                    acc[r] += dot_q8_0_soa_2lanes_reg<NonTemporal>(
                         reinterpret_cast<const uint4*>(rp),
                         reinterpret_cast<const uint16_t*>(rp + cols),
                         bi, sub2, u0, u1, u2, u3, dx);
                 } else {
-                    acc[r] += dot_q8_0_soa_2lanes_reg(
+                    acc[r] += dot_q8_0_soa_2lanes_reg<NonTemporal>(
                         qs_base + static_cast<size_t>(row) * row_u4_stride,
                         d_base + static_cast<size_t>(row) * num_blk32,
                         bi, sub2, u0, u1, u2, u3, dx);
@@ -6577,10 +7056,10 @@ __device__ __forceinline__ float dot_q6_K_soa_8lanes_reg(const uint4* __restrict
                                                          int sc_lo_idx,
                                                          uint4 u_lo, uint4 u_hi,
                                                          float d_lo, float d_hi) {
-    // 16B-aligned uint4 Q6_K SoA fetch:
-    //   - NT=0 (isolated max BW): ql & qh via uint4, scales & d cached in L0/L1 -> 862+ GB/s on lm_head!
-    //   - NT=1 (MALL resident-state preservation): ql, qh, AND scales[16] (99.0% of bytes) via
-    //     16B-aligned NonTemporal uint4 so 400 MiB lm_head never evicts 60 MiB GDN state from MALL!
+    // 16B-aligned uint4 Q6_K SoA fetch (zero branch divergence, zero shuffles!):
+    //   - NT=0 (isolated max BW): ql & qh via uint4, scales & d cached in L0/L1 -> 850+ GB/s on lm_head!
+    //   - NT=1 (MALL resident-state preservation): ql, qh, scales[16], AND d via branchless NT loads
+    //     so 400 MiB lm_head never evicts 60 MiB GDN state from MALL with zero vmcnt stalls!
     const uint4 ql_v = load_aligned_u4<NonTemporal>(ql_u4 + sb_idx * 8u + static_cast<size_t>(sub8));
     const uint4 qh_v = load_aligned_u4<NonTemporal>(qh_u4 + sb_idx * 4u + static_cast<size_t>(qh_idx));
     float s_lo, s_hi;
@@ -6596,7 +7075,7 @@ __device__ __forceinline__ float dot_q6_K_soa_8lanes_reg(const uint4* __restrict
         s_lo = static_cast<float>(sc_p[sc_lo_idx]);
         s_hi = static_cast<float>(sc_p[sc_lo_idx + 4]);
     }
-    const float d = fp16_bits_to_f32(d_base[sb_idx]);
+    const float d = fp16_bits_to_f32(load_aligned_u16<NonTemporal>(d_base + sb_idx));
 
     const uint32_t ql_arr[4] = {ql_v.x, ql_v.y, ql_v.z, ql_v.w};
     const uint32_t qh_arr[4] = {qh_v.x, qh_v.y, qh_v.z, qh_v.w};
@@ -6858,7 +7337,7 @@ void k_gemv_q6_K_q8_0_pair_soa(const uint8_t* __restrict__ w_q6k_soa,
             int32_t u0, u1, u2, u3;
             float dx;
             load_half_blk32_q8_1(x_q8_b + bi, sub2, u0, u1, u2, u3, dx);
-            acc += dot_q8_0_soa_2lanes_reg(qs_row, d_row, bi, sub2, u0, u1, u2, u3, dx);
+            acc += dot_q8_0_soa_2lanes_reg<NonTemporalQ6K>(qs_row, d_row, bi, sub2, u0, u1, u2, u3, dx);
         }
         __shared__ float wave_part[4];
         const float v = subwarp_reduce_sum<32>(acc);
@@ -6871,38 +7350,38 @@ void k_gemv_q6_K_q8_0_pair_soa(const uint8_t* __restrict__ w_q6k_soa,
     }
 }
 
-template <bool RowLocal>
+template <bool RowLocal, bool NonTemporal = false>
 void launch_gemv_q8_0_soa_impl(const uint8_t* wp, const BlockQ8_1* x_q8,
                                float* y, int rows, int cols, int batch, int add_res, hipStream_t stream) {
     if (rows <= 512 && cols >= 4096) {
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_multiwave<8, 1, RowLocal>), dim3(rows, batch), dim3(256), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_soa_multiwave<8, 1, RowLocal, NonTemporal>), dim3(rows, batch), dim3(256), 0, stream,
                            wp, x_q8, y, rows, cols, add_res);
     } else if (rows <= 512 && cols >= 1024) {
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_multiwave<4, 1, RowLocal>), dim3(rows, batch), dim3(128), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_soa_multiwave<4, 1, RowLocal, NonTemporal>), dim3(rows, batch), dim3(128), 0, stream,
                            wp, x_q8, y, rows, cols, add_res);
     } else if (cols >= 4096 && rows <= 4096) {
         const dim3 grid((rows + 1) / 2, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_multiwave<8, 2, RowLocal>), grid, dim3(256), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_soa_multiwave<8, 2, RowLocal, NonTemporal>), grid, dim3(256), 0, stream,
                            wp, x_q8, y, rows, cols, add_res);
     } else if (rows >= 32768 && cols >= 1024 && cols <= 2048) {
         const dim3 grid((rows + 15) / 16, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_reg<32, 4, 128, RowLocal>), grid, dim3(128), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_soa_reg<32, 4, 128, RowLocal, NonTemporal>), grid, dim3(128), 0, stream,
                            wp, x_q8, y, rows, cols, add_res);
     } else if (rows >= 4096 && cols >= 1024) {
         const dim3 grid((rows + 7) / 8, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_reg<32, 2, 128, RowLocal>), grid, dim3(128), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_soa_reg<32, 2, 128, RowLocal, NonTemporal>), grid, dim3(128), 0, stream,
                            wp, x_q8, y, rows, cols, add_res);
     } else if (cols <= 256) {
         const dim3 grid((rows + 7) / 8, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_reg<16, 2, 64, RowLocal>), grid, dim3(64), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_soa_reg<16, 2, 64, RowLocal, NonTemporal>), grid, dim3(64), 0, stream,
                            wp, x_q8, y, rows, cols, add_res);
     } else if (cols <= 512) {
         const dim3 grid((rows + 1) / 2, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_reg<32, 1, 64, RowLocal>), grid, dim3(64), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_soa_reg<32, 1, 64, RowLocal, NonTemporal>), grid, dim3(64), 0, stream,
                            wp, x_q8, y, rows, cols, add_res);
     } else {
         const dim3 grid((rows + 1) / 2, batch);
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_multiwave<2, 2, RowLocal>), grid, dim3(64), 0, stream,
+        hipLaunchKernelGGL((k_gemv_q8_0_soa_multiwave<2, 2, RowLocal, NonTemporal>), grid, dim3(64), 0, stream,
                            wp, x_q8, y, rows, cols, add_res);
     }
 }
@@ -6956,6 +7435,49 @@ void launch_moe_down_nt_typed(const uint8_t* wd, const BlockQ8_1* hidden_q8,
     const dim3 grid((d_model + 3) / 4, batch);
     hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, true, NonTemporal>), grid, dim3(128), 0, stream,
                        wd, nullptr, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+}
+
+template <GgmlType Type, bool NonTemporal, bool RowLocal>
+void launch_moe_gate_up_soa_typed(const uint8_t* wg, const uint8_t* wu,
+                                  const BlockQ8_1* x_q8, const int32_t* ids,
+                                  float* out, BlockQ8_1* out_q8_opt,
+                                  int experts, int d_ff, int d_model, int batch, int top_k,
+                                  hipStream_t stream) {
+    const void* lut = lut_ptr_for_type(Type);
+    if (out_q8_opt != nullptr) {
+        const dim3 grid((d_ff + 31) / 32, top_k, batch);
+        hipLaunchKernelGGL((k_moe_gate_up_silu_q8_blk32<Type, NonTemporal, true, RowLocal>), grid, dim3(256), 0, stream,
+                           wg, wu, x_q8, ids, lut, out, out_q8_opt, experts, d_ff, d_model, top_k);
+        return;
+    }
+    constexpr int kRowsPerSub = (Type == GgmlType::IQ3_XXS) ? 2 : 1;
+    constexpr int kRowsPerCta = 4 * kRowsPerSub;
+    const dim3 grid((d_ff + kRowsPerCta - 1) / kRowsPerCta, top_k, batch);
+    hipLaunchKernelGGL((k_moe_gate_up_silu_q8<Type, 32, kRowsPerSub, 64, true, NonTemporal, true, RowLocal>), grid, dim3(128), 0, stream,
+                       wg, wu, nullptr, x_q8, ids, lut, out, experts, d_ff, d_model, top_k);
+}
+
+template <GgmlType Type, bool FromPreQuant, bool NonTemporal, bool RowLocal>
+void launch_moe_down_soa_typed(const uint8_t* wd,
+                               const float* hidden_f32, const BlockQ8_1* hidden_q8,
+                               const int32_t* ids, const float* weights, float* out,
+                               int experts, int d_model, int d_ff, int batch, int top_k,
+                               int add_res, hipStream_t stream) {
+    const void* lut = lut_ptr_for_type(Type);
+    if (top_k != 8) {
+        throw std::invalid_argument("quant_moe_down_weighted_sum_soa: requires top_k == 8");
+    }
+    const dim3 grid((d_model + 3) / 4, batch);
+    if constexpr (FromPreQuant) {
+        hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, true, NonTemporal, true, RowLocal, false>), grid, dim3(128), 0, stream,
+                           wd, nullptr, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+    } else {
+        if (d_ff != 512) {
+            throw std::invalid_argument("quant_moe_down_weighted_sum_soa: FP32 hidden path requires d_ff == 512");
+        }
+        hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, false, NonTemporal, true, RowLocal, true>), grid, dim3(128), 0, stream,
+                           wd, hidden_f32, nullptr, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+    }
 }
 
 } // namespace
@@ -7069,7 +7591,8 @@ void quant_gemv_decode_q8_1(const TensorRef& w,
                             int batch,
                             hipStream_t stream,
                             bool add_residual,
-                            int expert_idx) {
+                            int expert_idx,
+                            bool non_temporal) {
     validate_tensor_ref(w, "quant_gemv_decode_q8_1");
     if (!x_q8 || !y) throw std::invalid_argument("quant_gemv_decode_q8_1: null pointer");
     if (batch <= 0) throw std::invalid_argument("quant_gemv_decode_q8_1: batch must be > 0");
@@ -7081,8 +7604,14 @@ void quant_gemv_decode_q8_1(const TensorRef& w,
     const int add_res = add_residual ? 1 : 0;
 
     switch (w.dtype) {
-        case GgmlType::Q6_K:    launch_gemv_q6_K<true>(wp, nullptr, x_q8, y, w.rows, w.cols, batch, add_res, stream); break;
-        case GgmlType::Q8_0:    launch_gemv_q8_0<true>(wp, nullptr, x_q8, y, w.rows, w.cols, batch, add_res, stream); break;
+        case GgmlType::Q6_K:
+            if (non_temporal) launch_gemv_q6_K<true, true>(wp, nullptr, x_q8, y, w.rows, w.cols, batch, add_res, stream);
+            else              launch_gemv_q6_K<true, false>(wp, nullptr, x_q8, y, w.rows, w.cols, batch, add_res, stream);
+            break;
+        case GgmlType::Q8_0:
+            if (non_temporal) launch_gemv_q8_0<true, true>(wp, nullptr, x_q8, y, w.rows, w.cols, batch, add_res, stream);
+            else              launch_gemv_q8_0<true, false>(wp, nullptr, x_q8, y, w.rows, w.cols, batch, add_res, stream);
+            break;
         case GgmlType::Q4_0:    launch_gemv_blk32<GgmlType::Q4_0, true>(wp, nullptr, x_q8, y, w.rows, w.cols, batch, add_res, stream); break;
         case GgmlType::Q4_1:    launch_gemv_blk32<GgmlType::Q4_1, true>(wp, nullptr, x_q8, y, w.rows, w.cols, batch, add_res, stream); break;
         case GgmlType::Q5_0:    launch_gemv_blk32<GgmlType::Q5_0, true>(wp, nullptr, x_q8, y, w.rows, w.cols, batch, add_res, stream); break;
@@ -7113,7 +7642,8 @@ void quant_gemv_decode_q8_0_qkv(const TensorRef& w_q,
                                 float* y_k,
                                 float* y_v,
                                 int batch,
-                                hipStream_t stream) {
+                                hipStream_t stream,
+                                bool non_temporal) {
     validate_tensor_ref(w_q, "quant_gemv_decode_q8_0_qkv(q)");
     validate_tensor_ref(w_k, "quant_gemv_decode_q8_0_qkv(k)");
     validate_tensor_ref(w_v, "quant_gemv_decode_q8_0_qkv(v)");
@@ -7130,11 +7660,19 @@ void quant_gemv_decode_q8_0_qkv(const TensorRef& w_q,
     const int cta_k = (w_k.rows + kRowsPerCta - 1) / kRowsPerCta;
     const int cta_v = (w_v.rows + kRowsPerCta - 1) / kRowsPerCta;
     const dim3 grid(cta_q + cta_k + cta_v, batch);
-    hipLaunchKernelGGL((k_gemv_q8_0_qkv<2, 4, true>), grid, dim3(128), 0, stream,
-                       w_q.expert_ptr(0), w_k.expert_ptr(0), w_v.expert_ptr(0),
-                       nullptr, x_q8, y_q, y_k, y_v,
-                       w_q.rows, w_k.rows, w_v.rows,
-                       cta_q, cta_q + cta_k, w_q.cols);
+    if (non_temporal) {
+        hipLaunchKernelGGL((k_gemv_q8_0_qkv<2, 4, true, true>), grid, dim3(128), 0, stream,
+                           w_q.expert_ptr(0), w_k.expert_ptr(0), w_v.expert_ptr(0),
+                           nullptr, x_q8, y_q, y_k, y_v,
+                           w_q.rows, w_k.rows, w_v.rows,
+                           cta_q, cta_q + cta_k, w_q.cols);
+    } else {
+        hipLaunchKernelGGL((k_gemv_q8_0_qkv<2, 4, true, false>), grid, dim3(128), 0, stream,
+                           w_q.expert_ptr(0), w_k.expert_ptr(0), w_v.expert_ptr(0),
+                           nullptr, x_q8, y_q, y_k, y_v,
+                           w_q.rows, w_k.rows, w_v.rows,
+                           cta_q, cta_q + cta_k, w_q.cols);
+    }
     hip_check(hipGetLastError(), "quant_gemv_decode_q8_0_qkv(q8_1)");
 }
 
@@ -7216,7 +7754,8 @@ void quant_gemv_decode_q6_K_q8_0_pair_q8_1(const TensorRef& w_q6k,
                                            float* y_q6k,
                                            float* y_q8_0,
                                            int batch,
-                                           hipStream_t stream) {
+                                           hipStream_t stream,
+                                           bool non_temporal) {
     validate_tensor_ref(w_q6k, "quant_gemv_decode_q6_K_q8_0_pair_q8_1(q6k)");
     validate_tensor_ref(w_q8_0, "quant_gemv_decode_q6_K_q8_0_pair_q8_1(q8_0)");
     if (!x_q8 || !y_q6k || !y_q8_0) throw std::invalid_argument("quant_gemv_decode_q6_K_q8_0_pair_q8_1: null pointer");
@@ -7229,10 +7768,17 @@ void quant_gemv_decode_q6_K_q8_0_pair_q8_1(const TensorRef& w_q6k,
     }
     const int cta_q6k = (w_q6k.rows + 7) / 8;
     const dim3 grid(cta_q6k + w_q8_0.rows, batch);
-    hipLaunchKernelGGL((k_gemv_q6_K_q8_0_pair<true>), grid, dim3(128), 0, stream,
-                       w_q6k.expert_ptr(0), w_q8_0.expert_ptr(0),
-                       nullptr, x_q8, y_q6k, y_q8_0,
-                       w_q6k.rows, w_q8_0.rows, cta_q6k, w_q6k.cols);
+    if (non_temporal) {
+        hipLaunchKernelGGL((k_gemv_q6_K_q8_0_pair<true, true>), grid, dim3(128), 0, stream,
+                           w_q6k.expert_ptr(0), w_q8_0.expert_ptr(0),
+                           nullptr, x_q8, y_q6k, y_q8_0,
+                           w_q6k.rows, w_q8_0.rows, cta_q6k, w_q6k.cols);
+    } else {
+        hipLaunchKernelGGL((k_gemv_q6_K_q8_0_pair<true, false>), grid, dim3(128), 0, stream,
+                           w_q6k.expert_ptr(0), w_q8_0.expert_ptr(0),
+                           nullptr, x_q8, y_q6k, y_q8_0,
+                           w_q6k.rows, w_q8_0.rows, cta_q6k, w_q6k.cols);
+    }
     hip_check(hipGetLastError(), "quant_gemv_decode_q6_K_q8_0_pair_q8_1");
 }
 
@@ -7322,7 +7868,12 @@ void quant_moe_gate_up_silu_q8_1(const TensorRef& w_gate,
                                  int batch,
                                  int top_k,
                                  hipStream_t stream,
-                                 BlockQ8_1* out_q8_opt) {
+                                 BlockQ8_1* out_q8_opt,
+                                 bool non_temporal) {
+    if (non_temporal) {
+        quant_moe_gate_up_silu_q8_1_nt(w_gate, w_up, x_q8, expert_ids, out, batch, top_k, true, stream, out_q8_opt);
+        return;
+    }
     validate_tensor_ref(w_gate, "quant_moe_gate_up_silu_q8_1(gate)");
     validate_tensor_ref(w_up, "quant_moe_gate_up_silu_q8_1(up)");
     if (!x_q8 || !expert_ids || (!out && !out_q8_opt)) {
@@ -7375,7 +7926,8 @@ void quant_moe_down_weighted_sum(const TensorRef& w_down,
                                  int top_k,
                                  hipStream_t stream,
                                  bool add_residual,
-                                 GemvActMode mode) {
+                                 GemvActMode mode,
+                                 bool non_temporal) {
     validate_tensor_ref(w_down, "quant_moe_down_weighted_sum");
     if (!hidden || !expert_ids || !expert_weights || !out) {
         throw std::invalid_argument("quant_moe_down_weighted_sum: null pointer");
@@ -7387,6 +7939,16 @@ void quant_moe_down_weighted_sum(const TensorRef& w_down,
     const auto* wd = static_cast<const uint8_t*>(w_down.ptr);
     const int E = w_down.experts, d_model = w_down.rows, d_ff = w_down.cols;
     const int add_res = add_residual ? 1 : 0;
+
+    if (non_temporal && mode == GemvActMode::q8_1_dp4a && top_k == 8 && d_ff == 512) {
+        switch (w_down.dtype) {
+            case GgmlType::IQ3_XXS: launch_moe_down_typed<GgmlType::IQ3_XXS, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
+            case GgmlType::IQ3_S:   launch_moe_down_typed<GgmlType::IQ3_S, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
+            case GgmlType::IQ4_XS:  launch_moe_down_typed<GgmlType::IQ4_XS, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
+            case GgmlType::Q4_K:    launch_moe_down_typed<GgmlType::Q4_K, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
+            default: break;
+        }
+    }
 
     switch (w_down.dtype) {
         case GgmlType::F32:     launch_moe_down_typed<GgmlType::F32, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
@@ -7603,7 +8165,8 @@ void quant_moe_prefill_gate_up_silu_f16(const TensorRef& w_gate,
                                         float* inter_scales,
                                         int tokens,
                                         int total_assignments,
-                                        hipStream_t stream) {
+                                        hipStream_t stream,
+                                        bool weights_soa) {
     validate_tensor_ref(w_gate, "quant_moe_prefill_gate_up_silu_f16(gate)");
     validate_tensor_ref(w_up, "quant_moe_prefill_gate_up_silu_f16(up)");
     if (!x_f16 || !expert_offsets || !bucket_token_ids || !bucket_inter_f16) {
@@ -7624,6 +8187,18 @@ void quant_moe_prefill_gate_up_silu_f16(const TensorRef& w_gate,
     const auto* wg = static_cast<const uint8_t*>(w_gate.ptr);
     const auto* wu = static_cast<const uint8_t*>(w_up.ptr);
     const int E = w_gate.experts, d_ff = w_gate.rows, d_model = w_gate.cols;
+
+    if (weights_soa) {
+        if ((d_model % 512) != 0) {
+            throw std::invalid_argument("quant_moe_prefill_gate_up_silu_f16: weights_soa requires d_model % 512 == 0 (row-local SoA)");
+        }
+        switch (w_gate.dtype) {
+            case GgmlType::IQ3_XXS: launch_moe_prefill_gate_up_f16_typed<GgmlType::IQ3_XXS, true>(wg, wu, x_f16, expert_offsets, bucket_token_ids, bucket_inter_f16, inter_scales, E, d_ff, d_model, total_assignments, stream); hip_check(hipGetLastError(), "quant_moe_prefill_gate_up_silu_f16(soa)"); return;
+            case GgmlType::IQ3_S:   launch_moe_prefill_gate_up_f16_typed<GgmlType::IQ3_S, true>(wg, wu, x_f16, expert_offsets, bucket_token_ids, bucket_inter_f16, inter_scales, E, d_ff, d_model, total_assignments, stream); hip_check(hipGetLastError(), "quant_moe_prefill_gate_up_silu_f16(soa)"); return;
+            case GgmlType::IQ4_XS:  launch_moe_prefill_gate_up_f16_typed<GgmlType::IQ4_XS, true>(wg, wu, x_f16, expert_offsets, bucket_token_ids, bucket_inter_f16, inter_scales, E, d_ff, d_model, total_assignments, stream); hip_check(hipGetLastError(), "quant_moe_prefill_gate_up_silu_f16(soa)"); return;
+            default: throw std::invalid_argument("quant_moe_prefill_gate_up_silu_f16: weights_soa only supports IQ3_XXS, IQ3_S, IQ4_XS");
+        }
+    }
 
     switch (w_gate.dtype) {
         case GgmlType::F32:     launch_moe_prefill_gate_up_f16_typed<GgmlType::F32>(wg, wu, x_f16, expert_offsets, bucket_token_ids, bucket_inter_f16, inter_scales, E, d_ff, d_model, total_assignments, stream); break;
@@ -7662,7 +8237,8 @@ void quant_moe_prefill_down_f16(const TensorRef& w_down,
                                 const int32_t* bucket_token_ids,
                                 const float* bucket_weights,
                                 int scatter_tokens,
-                                bool zero_scatter_out) {
+                                bool zero_scatter_out,
+                                bool weights_soa) {
     validate_tensor_ref(w_down, "quant_moe_prefill_down_f16");
     if (!bucket_inter_f16 || !expert_offsets || !bucket_out) {
         throw std::invalid_argument("quant_moe_prefill_down_f16: null pointer");
@@ -7686,6 +8262,18 @@ void quant_moe_prefill_down_f16(const TensorRef& w_down,
 
     const auto* wd = static_cast<const uint8_t*>(w_down.ptr);
     const int E = w_down.experts, d_model = w_down.rows, d_ff = w_down.cols;
+
+    if (weights_soa) {
+        if ((d_ff % 512) != 0) {
+            throw std::invalid_argument("quant_moe_prefill_down_f16: weights_soa requires d_ff % 512 == 0 (row-local SoA)");
+        }
+        switch (w_down.dtype) {
+            case GgmlType::IQ3_XXS: launch_moe_prefill_down_f16_typed<GgmlType::IQ3_XXS, true>(wd, bucket_inter_f16, inter_scales, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); hip_check(hipGetLastError(), "quant_moe_prefill_down_f16(soa)"); return;
+            case GgmlType::IQ3_S:   launch_moe_prefill_down_f16_typed<GgmlType::IQ3_S, true>(wd, bucket_inter_f16, inter_scales, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); hip_check(hipGetLastError(), "quant_moe_prefill_down_f16(soa)"); return;
+            case GgmlType::IQ4_XS:  launch_moe_prefill_down_f16_typed<GgmlType::IQ4_XS, true>(wd, bucket_inter_f16, inter_scales, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); hip_check(hipGetLastError(), "quant_moe_prefill_down_f16(soa)"); return;
+            default: throw std::invalid_argument("quant_moe_prefill_down_f16: weights_soa only supports IQ3_XXS, IQ3_S, IQ4_XS");
+        }
+    }
 
     switch (w_down.dtype) {
         case GgmlType::F32:     launch_moe_prefill_down_f16_typed<GgmlType::F32>(wd, bucket_inter_f16, inter_scales, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
@@ -7778,13 +8366,121 @@ void repack_q6_K_to_soa(const TensorRef& src_packed, void* dst_soa, hipStream_t 
     hip_check(hipGetLastError(), "repack_q6_K_to_soa");
 }
 
+void repack_iq3_xxs_to_soa(const TensorRef& src_packed, void* dst_soa, hipStream_t stream) {
+    validate_tensor_ref(src_packed, "repack_iq3_xxs_to_soa");
+    if (src_packed.dtype != GgmlType::IQ3_XXS) {
+        throw std::invalid_argument("repack_iq3_xxs_to_soa: requires IQ3_XXS dtype");
+    }
+    if (!dst_soa || dst_soa == src_packed.ptr) {
+        throw std::invalid_argument("repack_iq3_xxs_to_soa: dst_soa must be non-null and distinct from src_packed.ptr");
+    }
+    if ((reinterpret_cast<uintptr_t>(dst_soa) & 15u) != 0u) {
+        throw std::invalid_argument("repack_iq3_xxs_to_soa: dst_soa must be 16-byte aligned");
+    }
+    const size_t exp_stride = src_packed.expert_stride_bytes();
+    if (src_packed.experts > 1 && (exp_stride & 3u) != 0u) {
+        throw std::invalid_argument("repack_iq3_xxs_to_soa: expert_stride_bytes must be 4-byte aligned");
+    }
+    const int num_sb = src_packed.cols >> 8;
+    const size_t total_sb = static_cast<size_t>(src_packed.rows) * static_cast<size_t>(num_sb);
+    const dim3 grid(static_cast<unsigned>((total_sb + 31u) / 32u), static_cast<unsigned>(src_packed.experts));
+    if (soa_iq3_xxs_is_row_local(src_packed.cols)) {
+        hipLaunchKernelGGL((k_repack_iq3_xxs_to_soa<true>), grid, dim3(256), 0, stream,
+                           static_cast<const uint8_t*>(src_packed.ptr),
+                           static_cast<uint8_t*>(dst_soa),
+                           src_packed.rows, num_sb, exp_stride);
+    } else {
+        hipLaunchKernelGGL((k_repack_iq3_xxs_to_soa<false>), grid, dim3(256), 0, stream,
+                           static_cast<const uint8_t*>(src_packed.ptr),
+                           static_cast<uint8_t*>(dst_soa),
+                           src_packed.rows, num_sb, exp_stride);
+    }
+    hip_check(hipGetLastError(), "repack_iq3_xxs_to_soa");
+}
+
+void repack_iq3_s_to_soa(const TensorRef& src_packed, void* dst_soa, hipStream_t stream) {
+    validate_tensor_ref(src_packed, "repack_iq3_s_to_soa");
+    if (src_packed.dtype != GgmlType::IQ3_S) {
+        throw std::invalid_argument("repack_iq3_s_to_soa: requires IQ3_S dtype");
+    }
+    if (!dst_soa || dst_soa == src_packed.ptr) {
+        throw std::invalid_argument("repack_iq3_s_to_soa: dst_soa must be non-null and distinct from src_packed.ptr");
+    }
+    if ((reinterpret_cast<uintptr_t>(dst_soa) & 15u) != 0u) {
+        throw std::invalid_argument("repack_iq3_s_to_soa: dst_soa must be 16-byte aligned");
+    }
+    const size_t exp_stride = src_packed.expert_stride_bytes();
+    if (src_packed.experts > 1 && (exp_stride & 3u) != 0u) {
+        throw std::invalid_argument("repack_iq3_s_to_soa: expert_stride_bytes must be 4-byte aligned");
+    }
+    const int num_sb = src_packed.cols >> 8;
+    const size_t total_sb = static_cast<size_t>(src_packed.rows) * static_cast<size_t>(num_sb);
+    const dim3 grid(static_cast<unsigned>((total_sb + 31u) / 32u), static_cast<unsigned>(src_packed.experts));
+    if (soa_iq3_s_is_row_local(src_packed.cols)) {
+        hipLaunchKernelGGL((k_repack_iq3_s_to_soa<true>), grid, dim3(256), 0, stream,
+                           static_cast<const uint8_t*>(src_packed.ptr),
+                           static_cast<uint8_t*>(dst_soa),
+                           src_packed.rows, num_sb, exp_stride);
+    } else {
+        hipLaunchKernelGGL((k_repack_iq3_s_to_soa<false>), grid, dim3(256), 0, stream,
+                           static_cast<const uint8_t*>(src_packed.ptr),
+                           static_cast<uint8_t*>(dst_soa),
+                           src_packed.rows, num_sb, exp_stride);
+    }
+    hip_check(hipGetLastError(), "repack_iq3_s_to_soa");
+}
+
+void repack_iq4_xs_to_soa(const TensorRef& src_packed, void* dst_soa, hipStream_t stream) {
+    validate_tensor_ref(src_packed, "repack_iq4_xs_to_soa");
+    if (src_packed.dtype != GgmlType::IQ4_XS) {
+        throw std::invalid_argument("repack_iq4_xs_to_soa: requires IQ4_XS dtype");
+    }
+    if (!dst_soa || dst_soa == src_packed.ptr) {
+        throw std::invalid_argument("repack_iq4_xs_to_soa: dst_soa must be non-null and distinct from src_packed.ptr");
+    }
+    if ((reinterpret_cast<uintptr_t>(dst_soa) & 15u) != 0u) {
+        throw std::invalid_argument("repack_iq4_xs_to_soa: dst_soa must be 16-byte aligned");
+    }
+    const size_t exp_stride = src_packed.expert_stride_bytes();
+    if (src_packed.experts > 1 && (exp_stride & 15u) != 0u) {
+        throw std::invalid_argument("repack_iq4_xs_to_soa: expert_stride_bytes must be 16-byte aligned");
+    }
+    const int num_sb = src_packed.cols >> 8;
+    const size_t total_sb = static_cast<size_t>(src_packed.rows) * static_cast<size_t>(num_sb);
+    const dim3 grid(static_cast<unsigned>((total_sb + 31u) / 32u), static_cast<unsigned>(src_packed.experts));
+    if (soa_iq4_xs_is_row_local(src_packed.cols)) {
+        hipLaunchKernelGGL((k_repack_iq4_xs_to_soa<true>), grid, dim3(256), 0, stream,
+                           static_cast<const uint8_t*>(src_packed.ptr),
+                           static_cast<uint8_t*>(dst_soa),
+                           src_packed.rows, num_sb, exp_stride);
+    } else {
+        hipLaunchKernelGGL((k_repack_iq4_xs_to_soa<false>), grid, dim3(256), 0, stream,
+                           static_cast<const uint8_t*>(src_packed.ptr),
+                           static_cast<uint8_t*>(dst_soa),
+                           src_packed.rows, num_sb, exp_stride);
+    }
+    hip_check(hipGetLastError(), "repack_iq4_xs_to_soa");
+}
+
+void repack_to_soa(const TensorRef& src_packed, void* dst_soa, hipStream_t stream) {
+    switch (src_packed.dtype) {
+        case GgmlType::Q8_0:    repack_q8_0_to_soa(src_packed, dst_soa, stream); break;
+        case GgmlType::Q6_K:    repack_q6_K_to_soa(src_packed, dst_soa, stream); break;
+        case GgmlType::IQ3_XXS: repack_iq3_xxs_to_soa(src_packed, dst_soa, stream); break;
+        case GgmlType::IQ3_S:   repack_iq3_s_to_soa(src_packed, dst_soa, stream); break;
+        case GgmlType::IQ4_XS:  repack_iq4_xs_to_soa(src_packed, dst_soa, stream); break;
+        default: throw std::invalid_argument("repack_to_soa: unsupported dtype");
+    }
+}
+
 void quant_gemv_decode_q8_0_soa_q8_1(const TensorRef& w_soa,
                                      const BlockQ8_1* x_q8,
                                      float* y,
                                      int batch,
                                      hipStream_t stream,
                                      bool add_residual,
-                                     int expert_idx) {
+                                     int expert_idx,
+                                     bool non_temporal) {
     validate_tensor_ref(w_soa, "quant_gemv_decode_q8_0_soa_q8_1");
     if (w_soa.dtype != GgmlType::Q8_0) {
         throw std::invalid_argument("quant_gemv_decode_q8_0_soa_q8_1: requires Q8_0");
@@ -7799,10 +8495,13 @@ void quant_gemv_decode_q8_0_soa_q8_1(const TensorRef& w_soa,
         throw std::invalid_argument("quant_gemv_decode_q8_0_soa_q8_1: SoA weight pointer must be 16-byte aligned");
     }
     const int add_res = add_residual ? 1 : 0;
-    if (soa_q8_0_is_row_local(w_soa.cols)) {
-        launch_gemv_q8_0_soa_impl<true>(wp, x_q8, y, w_soa.rows, w_soa.cols, batch, add_res, stream);
+    const bool rl = soa_q8_0_is_row_local(w_soa.cols);
+    if (non_temporal) {
+        if (rl) launch_gemv_q8_0_soa_impl<true, true>(wp, x_q8, y, w_soa.rows, w_soa.cols, batch, add_res, stream);
+        else    launch_gemv_q8_0_soa_impl<false, true>(wp, x_q8, y, w_soa.rows, w_soa.cols, batch, add_res, stream);
     } else {
-        launch_gemv_q8_0_soa_impl<false>(wp, x_q8, y, w_soa.rows, w_soa.cols, batch, add_res, stream);
+        if (rl) launch_gemv_q8_0_soa_impl<true, false>(wp, x_q8, y, w_soa.rows, w_soa.cols, batch, add_res, stream);
+        else    launch_gemv_q8_0_soa_impl<false, false>(wp, x_q8, y, w_soa.rows, w_soa.cols, batch, add_res, stream);
     }
     hip_check(hipGetLastError(), "quant_gemv_decode_q8_0_soa_q8_1");
 }
@@ -7892,7 +8591,8 @@ void quant_gemv_decode_q8_0_soa_qkv(const TensorRef& w_q_soa,
                                     float* y_k,
                                     float* y_v,
                                     int batch,
-                                    hipStream_t stream) {
+                                    hipStream_t stream,
+                                    bool non_temporal) {
     validate_tensor_ref(w_q_soa, "quant_gemv_decode_q8_0_soa_qkv(q)");
     validate_tensor_ref(w_k_soa, "quant_gemv_decode_q8_0_soa_qkv(k)");
     validate_tensor_ref(w_v_soa, "quant_gemv_decode_q8_0_soa_qkv(v)");
@@ -7911,20 +8611,142 @@ void quant_gemv_decode_q8_0_soa_qkv(const TensorRef& w_q_soa,
     const int cta_k = (w_k_soa.rows + kRowsPerCta - 1) / kRowsPerCta;
     const int cta_v = (w_v_soa.rows + kRowsPerCta - 1) / kRowsPerCta;
     const dim3 grid(cta_q + cta_k + cta_v, batch);
-    if (soa_q8_0_is_row_local(w_q_soa.cols)) {
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_qkv<2, 4, true>), grid, dim3(128), 0, stream,
+    const bool rl = soa_q8_0_is_row_local(w_q_soa.cols);
+    auto launch = [&]<bool RL, bool NT>() {
+        hipLaunchKernelGGL((k_gemv_q8_0_soa_qkv<2, 4, RL, NT>), grid, dim3(128), 0, stream,
                            w_q_soa.expert_ptr(0), w_k_soa.expert_ptr(0), w_v_soa.expert_ptr(0),
                            x_q8, y_q, y_k, y_v,
                            w_q_soa.rows, w_k_soa.rows, w_v_soa.rows,
                            cta_q, cta_q + cta_k, w_q_soa.cols);
+    };
+    if (non_temporal) {
+        if (rl) launch.template operator()<true, true>();
+        else    launch.template operator()<false, true>();
     } else {
-        hipLaunchKernelGGL((k_gemv_q8_0_soa_qkv<2, 4, false>), grid, dim3(128), 0, stream,
-                           w_q_soa.expert_ptr(0), w_k_soa.expert_ptr(0), w_v_soa.expert_ptr(0),
-                           x_q8, y_q, y_k, y_v,
-                           w_q_soa.rows, w_k_soa.rows, w_v_soa.rows,
-                           cta_q, cta_q + cta_k, w_q_soa.cols);
+        if (rl) launch.template operator()<true, false>();
+        else    launch.template operator()<false, false>();
     }
     hip_check(hipGetLastError(), "quant_gemv_decode_q8_0_soa_qkv");
+}
+
+void quant_moe_gate_up_silu_soa_q8_1(const TensorRef& w_gate_soa,
+                                     const TensorRef& w_up_soa,
+                                     const BlockQ8_1* x_q8,
+                                     const int32_t* expert_ids,
+                                     float* out,
+                                     int batch,
+                                     int top_k,
+                                     hipStream_t stream,
+                                     BlockQ8_1* out_q8_opt,
+                                     bool non_temporal) {
+    validate_tensor_ref(w_gate_soa, "quant_moe_gate_up_silu_soa_q8_1(gate)");
+    validate_tensor_ref(w_up_soa, "quant_moe_gate_up_silu_soa_q8_1(up)");
+    if (!x_q8 || !expert_ids || (!out && !out_q8_opt)) {
+        throw std::invalid_argument("quant_moe_gate_up_silu_soa_q8_1: null pointer");
+    }
+    if (batch <= 0 || top_k <= 0) throw std::invalid_argument("quant_moe_gate_up_silu_soa_q8_1: invalid batch/top_k");
+    if (w_gate_soa.rows != w_up_soa.rows || w_gate_soa.cols != w_up_soa.cols ||
+        w_gate_soa.experts != w_up_soa.experts || w_gate_soa.dtype != w_up_soa.dtype) {
+        throw std::invalid_argument("quant_moe_gate_up_silu_soa_q8_1: shape/dtype mismatch");
+    }
+    const auto* wg = static_cast<const uint8_t*>(w_gate_soa.ptr);
+    const auto* wu = static_cast<const uint8_t*>(w_up_soa.ptr);
+    const int E = w_gate_soa.experts, d_ff = w_gate_soa.rows, d_model = w_gate_soa.cols;
+    const bool rl = (d_model % 512) == 0;
+    auto dispatch = [&]<GgmlType T>() {
+        if (non_temporal) {
+            if (rl) launch_moe_gate_up_soa_typed<T, true, true>(wg, wu, x_q8, expert_ids, out, out_q8_opt, E, d_ff, d_model, batch, top_k, stream);
+            else    launch_moe_gate_up_soa_typed<T, true, false>(wg, wu, x_q8, expert_ids, out, out_q8_opt, E, d_ff, d_model, batch, top_k, stream);
+        } else {
+            if (rl) launch_moe_gate_up_soa_typed<T, false, true>(wg, wu, x_q8, expert_ids, out, out_q8_opt, E, d_ff, d_model, batch, top_k, stream);
+            else    launch_moe_gate_up_soa_typed<T, false, false>(wg, wu, x_q8, expert_ids, out, out_q8_opt, E, d_ff, d_model, batch, top_k, stream);
+        }
+    };
+    switch (w_gate_soa.dtype) {
+        case GgmlType::IQ3_XXS: dispatch.template operator()<GgmlType::IQ3_XXS>(); break;
+        case GgmlType::IQ3_S:   dispatch.template operator()<GgmlType::IQ3_S>(); break;
+        case GgmlType::IQ4_XS:  dispatch.template operator()<GgmlType::IQ4_XS>(); break;
+        default: throw std::invalid_argument("quant_moe_gate_up_silu_soa_q8_1: only supports IQ3_XXS, IQ3_S, IQ4_XS");
+    }
+    hip_check(hipGetLastError(), "quant_moe_gate_up_silu_soa_q8_1");
+}
+
+void quant_moe_down_weighted_sum_soa(const TensorRef& w_down_soa,
+                                     const float* hidden,
+                                     const int32_t* expert_ids,
+                                     const float* expert_weights,
+                                     float* out,
+                                     int batch,
+                                     int top_k,
+                                     hipStream_t stream,
+                                     bool add_residual,
+                                     bool non_temporal) {
+    validate_tensor_ref(w_down_soa, "quant_moe_down_weighted_sum_soa");
+    if (!hidden || !expert_ids || !expert_weights || !out) {
+        throw std::invalid_argument("quant_moe_down_weighted_sum_soa: null pointer");
+    }
+    if (batch <= 0 || top_k != 8) {
+        throw std::invalid_argument("quant_moe_down_weighted_sum_soa: requires batch > 0 and top_k == 8");
+    }
+    const auto* wd = static_cast<const uint8_t*>(w_down_soa.ptr);
+    const int E = w_down_soa.experts, d_model = w_down_soa.rows, d_ff = w_down_soa.cols;
+    const int add_res = add_residual ? 1 : 0;
+    const bool rl = (d_ff % 512) == 0;
+    auto dispatch = [&]<GgmlType T>() {
+        if (non_temporal) {
+            if (rl) launch_moe_down_soa_typed<T, false, true, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream);
+            else    launch_moe_down_soa_typed<T, false, true, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream);
+        } else {
+            if (rl) launch_moe_down_soa_typed<T, false, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream);
+            else    launch_moe_down_soa_typed<T, false, false, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream);
+        }
+    };
+    switch (w_down_soa.dtype) {
+        case GgmlType::IQ3_XXS: dispatch.template operator()<GgmlType::IQ3_XXS>(); break;
+        case GgmlType::IQ3_S:   dispatch.template operator()<GgmlType::IQ3_S>(); break;
+        case GgmlType::IQ4_XS:  dispatch.template operator()<GgmlType::IQ4_XS>(); break;
+        default: throw std::invalid_argument("quant_moe_down_weighted_sum_soa: only supports IQ3_XXS, IQ3_S, IQ4_XS");
+    }
+    hip_check(hipGetLastError(), "quant_moe_down_weighted_sum_soa");
+}
+
+void quant_moe_down_weighted_sum_soa_q8_1(const TensorRef& w_down_soa,
+                                          const BlockQ8_1* hidden_q8,
+                                          const int32_t* expert_ids,
+                                          const float* expert_weights,
+                                          float* out,
+                                          int batch,
+                                          int top_k,
+                                          hipStream_t stream,
+                                          bool add_residual,
+                                          bool non_temporal) {
+    validate_tensor_ref(w_down_soa, "quant_moe_down_weighted_sum_soa_q8_1");
+    if (!hidden_q8 || !expert_ids || !expert_weights || !out) {
+        throw std::invalid_argument("quant_moe_down_weighted_sum_soa_q8_1: null pointer");
+    }
+    if (batch <= 0 || top_k != 8) {
+        throw std::invalid_argument("quant_moe_down_weighted_sum_soa_q8_1: requires batch > 0 and top_k == 8");
+    }
+    const auto* wd = static_cast<const uint8_t*>(w_down_soa.ptr);
+    const int E = w_down_soa.experts, d_model = w_down_soa.rows, d_ff = w_down_soa.cols;
+    const int add_res = add_residual ? 1 : 0;
+    const bool rl = (d_ff % 512) == 0;
+    auto dispatch = [&]<GgmlType T>() {
+        if (non_temporal) {
+            if (rl) launch_moe_down_soa_typed<T, true, true, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream);
+            else    launch_moe_down_soa_typed<T, true, true, false>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream);
+        } else {
+            if (rl) launch_moe_down_soa_typed<T, true, false, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream);
+            else    launch_moe_down_soa_typed<T, true, false, false>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream);
+        }
+    };
+    switch (w_down_soa.dtype) {
+        case GgmlType::IQ3_XXS: dispatch.template operator()<GgmlType::IQ3_XXS>(); break;
+        case GgmlType::IQ3_S:   dispatch.template operator()<GgmlType::IQ3_S>(); break;
+        case GgmlType::IQ4_XS:  dispatch.template operator()<GgmlType::IQ4_XS>(); break;
+        default: throw std::invalid_argument("quant_moe_down_weighted_sum_soa_q8_1: only supports IQ3_XXS, IQ3_S, IQ4_XS");
+    }
+    hip_check(hipGetLastError(), "quant_moe_down_weighted_sum_soa_q8_1");
 }
 
 void quant_moe_gate_up_silu_q8_1_nt(const TensorRef& w_gate,

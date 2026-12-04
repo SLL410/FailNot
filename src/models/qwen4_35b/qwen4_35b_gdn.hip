@@ -83,6 +83,88 @@ __device__ __forceinline__ uint16_t dev_f32_to_fp16_bits(float v) {
     return bits;
 }
 
+__device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+__device__ __forceinline__ uint16_t dev_f32_to_bf16_rne(float f) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, sizeof(uint32_t));
+    const uint32_t rounded = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+    const uint32_t qnan    = (u >> 16) | 0x0040u;
+    return static_cast<uint16_t>(((u & 0x7FFFFFFFu) > 0x7F800000u) ? qnan : rounded);
+}
+
+__device__ __forceinline__ float4 dev_unpack_bf16x4(uint2 v) {
+    return make_float4(
+        dev_bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu)),
+        dev_bf16_to_f32(static_cast<uint16_t>(v.x >> 16)),
+        dev_bf16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu)),
+        dev_bf16_to_f32(static_cast<uint16_t>(v.y >> 16)));
+}
+
+__device__ __forceinline__ uint2 dev_pack_f4_to_bf16x4(float4 f) {
+    const uint32_t lo = static_cast<uint32_t>(dev_f32_to_bf16_rne(f.x)) |
+                       (static_cast<uint32_t>(dev_f32_to_bf16_rne(f.y)) << 16);
+    const uint32_t hi = static_cast<uint32_t>(dev_f32_to_bf16_rne(f.z)) |
+                       (static_cast<uint32_t>(dev_f32_to_bf16_rne(f.w)) << 16);
+    return make_uint2(lo, hi);
+}
+
+template <bool StateBf16>
+struct GdnStateStorage {
+    using Elem = float;
+};
+template <>
+struct GdnStateStorage<true> {
+    using Elem = uint16_t;
+};
+
+template <bool StateBf16>
+__device__ __forceinline__ float4 dev_load_state4(const typename GdnStateStorage<StateBf16>::Elem* __restrict__ row,
+                                                  int vec_idx) {
+    if constexpr (StateBf16) {
+        return dev_unpack_bf16x4(reinterpret_cast<const uint2*>(row)[vec_idx]);
+    } else {
+        return reinterpret_cast<const float4*>(row)[vec_idx];
+    }
+}
+
+template <bool StateBf16>
+__device__ __forceinline__ void dev_store_state4(typename GdnStateStorage<StateBf16>::Elem* __restrict__ row,
+                                                 int vec_idx,
+                                                 float4 v) {
+    if constexpr (StateBf16) {
+        reinterpret_cast<uint2*>(row)[vec_idx] = dev_pack_f4_to_bf16x4(v);
+    } else {
+        reinterpret_cast<float4*>(row)[vec_idx] = v;
+    }
+}
+
+template <bool StateBf16>
+__device__ __forceinline__ float dev_load_state1(const typename GdnStateStorage<StateBf16>::Elem* __restrict__ ptr,
+                                                 size_t idx) {
+    if constexpr (StateBf16) {
+        return dev_bf16_to_f32(ptr[idx]);
+    } else {
+        return ptr[idx];
+    }
+}
+
+template <bool StateBf16>
+__device__ __forceinline__ void dev_store_state1(typename GdnStateStorage<StateBf16>::Elem* __restrict__ ptr,
+                                                 size_t idx,
+                                                 float v) {
+    if constexpr (StateBf16) {
+        ptr[idx] = dev_f32_to_bf16_rne(v);
+    } else {
+        ptr[idx] = v;
+    }
+}
+
 template <int Width>
 __device__ __forceinline__ float subwarp_reduce_sum(float v) {
     if constexpr (Width >= 32) v += __shfl_xor(v, 16, 32);
@@ -321,13 +403,14 @@ void gdn_conv_state_update_prefill_kernel(const float* __restrict__ qkv_mixed,
 // ============================================================================
 // Kernel 2a: Single-Pass Register-Resident Gated DeltaNet Recurrence (T >= 1 fallback / T < 32)
 // ============================================================================
+template <bool StateBf16 = false>
 __global__ __launch_bounds__(128, 2)
 void gdn_recurrence_128_kernel(const float* __restrict__ q,
                                const float* __restrict__ k,
                                const float* __restrict__ v,
                                const float* __restrict__ beta,
                                const float* __restrict__ gate,
-                               float* __restrict__ ssm_state,
+                               typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state,
                                float* __restrict__ o_out,
                                int tokens) {
     constexpr int kColsPerWarp  = 4;
@@ -351,13 +434,12 @@ void gdn_recurrence_128_kernel(const float* __restrict__ q,
     const size_t state_head_off =
         (static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v)) *
         (kGdnHeadDim * kGdnHeadDim);
-    float4* s_row4 = reinterpret_cast<float4*>(
-        ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim);
+    auto* s_row = ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim;
 
-    float4 s0 = s_row4[lane_in_col + 0];
-    float4 s1 = s_row4[lane_in_col + 8];
-    float4 s2 = s_row4[lane_in_col + 16];
-    float4 s3 = s_row4[lane_in_col + 24];
+    float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
+    float4 s1 = dev_load_state4<StateBf16>(s_row, lane_in_col + 8);
+    float4 s2 = dev_load_state4<StateBf16>(s_row, lane_in_col + 16);
+    float4 s3 = dev_load_state4<StateBf16>(s_row, lane_in_col + 24);
 
     __shared__ alignas(16) float s_k[kGdnHeadDim];
     __shared__ alignas(16) float s_q[kGdnHeadDim];
@@ -432,23 +514,24 @@ void gdn_recurrence_128_kernel(const float* __restrict__ q,
         }
     }
 
-    s_row4[lane_in_col + 0]  = s0;
-    s_row4[lane_in_col + 8]  = s1;
-    s_row4[lane_in_col + 16] = s2;
-    s_row4[lane_in_col + 24] = s3;
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 0,  s0);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 8,  s1);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 16, s2);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 24, s3);
 }
 
 // ============================================================================
 // Kernel 2b-1L: Phase 4C Single-Launch Fused GDN Decode (T == 1)
 // Fuses conv1d(k=4)+SiLU+L2-norm(q/k)+beta/gate directly into the recurrence prologue,
 // eliminating 30 kernel launches/token + all global q/k/v/beta/gate R+W!
-// Overlap: issues S[32,128,128] float4 loads before conv1d prologue.
+// Overlap: issues S[32,128,128] loads before conv1d prologue.
 // WAR-race-free conv_state update:
 //   - Last V-tile (head_done == 7) runs gated RMSNorm + optional out_q8 + shifts V conv_state
 //   - Last QK-tile (qk_done == 15 across h_qk and h_qk+16) shifts Q and K conv_state
 // All counters (head_sq, head_done, qk_done) self-reset to 0 for hipGraph replay!
 // Grid: (32 V-heads, n_seqs, 8 col_tiles) = 256 CTAs x 128T (1,024 waves, 1 KiB LDS, 0 spills).
 // ============================================================================
+template <bool StateBf16 = false>
 __global__ __launch_bounds__(128, 2)
 void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
                                           int qkv_row_stride,
@@ -458,7 +541,7 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
                                           const float* __restrict__ ssm_dt_bias,
                                           const float* __restrict__ ssm_norm,
                                           float* __restrict__ conv_state,
-                                          float* __restrict__ ssm_state,
+                                          typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state,
                                           float* __restrict__ o_scratch,
                                           float* __restrict__ head_sq,
                                           uint32_t* __restrict__ head_done,
@@ -483,16 +566,15 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
     const int lane_in_col = lane & 7;                      // 0..7
     const int j           = tile * kColsPerCta + warp * kColsPerWarp + col_in_warp;
 
-    // Issue S state float4 loads early so HBM latency overlaps with conv1d prologue!
+    // Issue S state loads early so HBM/MALL latency overlaps with conv1d prologue!
     const size_t state_head_off =
         (static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v)) *
         (kGdnHeadDim * kGdnHeadDim);
-    float4* s_row4 = reinterpret_cast<float4*>(
-        ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim);
-    float4 s0 = s_row4[lane_in_col + 0];
-    float4 s1 = s_row4[lane_in_col + 8];
-    float4 s2 = s_row4[lane_in_col + 16];
-    float4 s3 = s_row4[lane_in_col + 24];
+    auto* s_row = ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim;
+    float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
+    float4 s1 = dev_load_state4<StateBf16>(s_row, lane_in_col + 8);
+    float4 s2 = dev_load_state4<StateBf16>(s_row, lane_in_col + 16);
+    float4 s3 = dev_load_state4<StateBf16>(s_row, lane_in_col + 24);
 
     // Prologue: compute conv1d+SiLU+L2norm for q[h_qk, 0..127] and k[h_qk, 0..127] into 1 KiB LDS.
     const float* cs   = conv_state + static_cast<size_t>(seq) * (3u * kGdnConvChannels);
@@ -585,10 +667,10 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
         attn_part += dot4(s3, q3);
     }
 
-    s_row4[lane_in_col + 0]  = s0;
-    s_row4[lane_in_col + 8]  = s1;
-    s_row4[lane_in_col + 16] = s2;
-    s_row4[lane_in_col + 24] = s3;
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 0,  s0);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 8,  s1);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 16, s2);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 24, s3);
 
     const size_t bg_off = static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v);
     const size_t v_off  = bg_off * kGdnHeadDim;
@@ -663,6 +745,7 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
 // Eliminates gdn_gated_rmsnorm launch AND optional quant_q8_1_vec launch for ssm_out!
 // Grid: (32 V-heads, n_seqs, 8 col_tiles) = 256 CTAs x 128T (1,024 waves).
 // ============================================================================
+template <bool StateBf16 = false>
 __global__ __launch_bounds__(128, 2)
 void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
                                              const float* __restrict__ k,
@@ -672,7 +755,7 @@ void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
                                              const float* __restrict__ ssm_norm,
                                              const float* __restrict__ z,
                                              int z_row_stride,
-                                             float* __restrict__ ssm_state,
+                                             typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state,
                                              float* __restrict__ o_scratch,
                                              float* __restrict__ head_sq,
                                              uint32_t* __restrict__ head_done,
@@ -699,13 +782,12 @@ void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
     const size_t state_head_off =
         (static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v)) *
         (kGdnHeadDim * kGdnHeadDim);
-    float4* s_row4 = reinterpret_cast<float4*>(
-        ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim);
+    auto* s_row = ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim;
 
-    float4 s0 = s_row4[lane_in_col + 0];
-    float4 s1 = s_row4[lane_in_col + 8];
-    float4 s2 = s_row4[lane_in_col + 16];
-    float4 s3 = s_row4[lane_in_col + 24];
+    float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
+    float4 s1 = dev_load_state4<StateBf16>(s_row, lane_in_col + 8);
+    float4 s2 = dev_load_state4<StateBf16>(s_row, lane_in_col + 16);
+    float4 s3 = dev_load_state4<StateBf16>(s_row, lane_in_col + 24);
 
     const size_t qk_off = (static_cast<size_t>(seq) * kGdnNumKHeads + static_cast<size_t>(h_qk)) * kGdnHeadDim;
     const size_t v_off  = (static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v)) * kGdnHeadDim;
@@ -758,10 +840,10 @@ void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
     }
 
     // Store updated state immediately (overlap with epilogue).
-    s_row4[lane_in_col + 0]  = s0;
-    s_row4[lane_in_col + 8]  = s1;
-    s_row4[lane_in_col + 16] = s2;
-    s_row4[lane_in_col + 24] = s3;
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 0,  s0);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 8,  s1);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 16, s2);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 24, s3);
 
     const float attn_col = subwarp_reduce_sum<kLanesPerCol>(attn_part) * kAttnScale;
     float col_sq = 0.0f;
@@ -1028,13 +1110,14 @@ static_assert(sizeof(GdnChunkSmemFastC32) == 56320, "GdnChunkSmemFastC32 size ch
 #endif // G4_DEVICE_WMMA_GFX11 || G4_DEVICE_WMMA_GFX12
 
 // Grid: (32 V-heads * 2 V-slices = 64, n_seqs), Block: (32 lanes, 8 warps) = 256 threads.
+template <bool StateBf16 = false>
 __global__ __launch_bounds__(256, 1)
 void gdn_recurrence_chunked_wmma_kernel(const float* __restrict__ q,
                                         const float* __restrict__ k,
                                         const float* __restrict__ v,
                                         const float* __restrict__ beta,
                                         const float* __restrict__ gate,
-                                        float* __restrict__ ssm_state,
+                                        typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state,
                                         float* __restrict__ o_out,
                                         int tokens) {
 #if G4_DEVICE_WMMA_GFX11 || G4_DEVICE_WMMA_GFX12
@@ -1069,7 +1152,7 @@ void gdn_recurrence_chunked_wmma_kernel(const float* __restrict__ q,
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int v_row = v0 + vt * 16 + wmma_acc_row(i, half_w);
-            state_reg[vt][i] = ssm_state[state_head_off + static_cast<size_t>(v_row) * D + d_col];
+            state_reg[vt][i] = dev_load_state1<StateBf16>(ssm_state, state_head_off + static_cast<size_t>(v_row) * D + d_col);
         }
     }
 
@@ -1333,7 +1416,7 @@ void gdn_recurrence_chunked_wmma_kernel(const float* __restrict__ q,
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int v_row = v0 + vt * 16 + wmma_acc_row(i, half_w);
-            ssm_state[state_head_off + static_cast<size_t>(v_row) * D + d_col] = state_reg[vt][i];
+            dev_store_state1<StateBf16>(ssm_state, state_head_off + static_cast<size_t>(v_row) * D + d_col, state_reg[vt][i]);
         }
     }
 #else
@@ -1346,6 +1429,7 @@ void gdn_recurrence_chunked_wmma_kernel(const float* __restrict__ q,
 // Kernel 2d: Phase 5B Ultra-Prefill 1-WMMA FP16 Chunked WY GDN + Fused Gated RMSNorm (C=32, V=128)
 // Grid: (32 V-heads, n_seqs), Block: (32 lanes, 16 warps) = 512 threads.
 // ============================================================================
+template <bool StateBf16 = false>
 __global__ __launch_bounds__(512, 1)
 void gdn_recurrence_chunked_wmma_fast_c32_kernel(const float* __restrict__ q,
                                                  const float* __restrict__ k,
@@ -1355,7 +1439,7 @@ void gdn_recurrence_chunked_wmma_fast_c32_kernel(const float* __restrict__ q,
                                                  const float* __restrict__ ssm_norm,
                                                  const float* __restrict__ z,
                                                  int z_row_stride,
-                                                 float* __restrict__ ssm_state,
+                                                 typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state,
                                                  float* __restrict__ out,
                                                  __half* __restrict__ out_f16_opt,
                                                  int tokens,
@@ -1391,12 +1475,15 @@ void gdn_recurrence_chunked_wmma_fast_c32_kernel(const float* __restrict__ q,
     const int d_col      = d_warp * 16 + l16;
 
     Float8 state_reg[4];
+    {
+        const auto* s_col = ssm_state + state_head_off + d_col;
 #pragma unroll
-    for (int vt = 0; vt < 4; ++vt) {
+        for (int vt = 0; vt < 4; ++vt) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int v_row = v_base_reg + vt * 16 + wmma_acc_row(i, half_w);
-            state_reg[vt][i] = ssm_state[state_head_off + static_cast<size_t>(v_row) * D + d_col];
+            for (int i = 0; i < 8; ++i) {
+                const int v_row = v_base_reg + vt * 16 + wmma_acc_row(i, half_w);
+                state_reg[vt][i] = dev_load_state1<StateBf16>(s_col, static_cast<size_t>(v_row) * D);
+            }
         }
     }
 
@@ -1639,12 +1726,15 @@ void gdn_recurrence_chunked_wmma_fast_c32_kernel(const float* __restrict__ q,
     }
 
     // Store final state_reg[0..3] back to global ssm_state [seq, h_v, 0..127, 0..127].
+    {
+        auto* s_col = ssm_state + state_head_off + d_col;
 #pragma unroll
-    for (int vt = 0; vt < 4; ++vt) {
+        for (int vt = 0; vt < 4; ++vt) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int v_row = v_base_reg + vt * 16 + wmma_acc_row(i, half_w);
-            ssm_state[state_head_off + static_cast<size_t>(v_row) * D + d_col] = state_reg[vt][i];
+            for (int i = 0; i < 8; ++i) {
+                const int v_row = v_base_reg + vt * 16 + wmma_acc_row(i, half_w);
+                dev_store_state1<StateBf16>(s_col, static_cast<size_t>(v_row) * D, state_reg[vt][i]);
+            }
         }
     }
 #else
@@ -1754,23 +1844,41 @@ void gdn_recurrence(const float* q,
                     float* o_out,
                     int n_seqs,
                     int tokens,
-                    hipStream_t stream) {
+                    hipStream_t stream,
+                    uint16_t* ssm_state_bf16) {
     if (n_seqs <= 0 || tokens <= 0) return;
     if (tokens >= 32 && g4::gpu_arch::is_supported_wmma_arch()) {
-        hipLaunchKernelGGL(gdn_recurrence_chunked_wmma_kernel,
-                           dim3(static_cast<unsigned>(kGdnNumVHeads * 2),
-                                static_cast<unsigned>(n_seqs)),
-                           dim3(32u, 8u), 0, stream,
-                           q, k, v, beta, gate, ssm_state_inplace, o_out, tokens);
+        if (ssm_state_bf16 != nullptr) {
+            hipLaunchKernelGGL((gdn_recurrence_chunked_wmma_kernel<true>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads * 2),
+                                    static_cast<unsigned>(n_seqs)),
+                               dim3(32u, 8u), 0, stream,
+                               q, k, v, beta, gate, ssm_state_bf16, o_out, tokens);
+        } else {
+            hipLaunchKernelGGL((gdn_recurrence_chunked_wmma_kernel<false>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads * 2),
+                                    static_cast<unsigned>(n_seqs)),
+                               dim3(32u, 8u), 0, stream,
+                               q, k, v, beta, gate, ssm_state_inplace, o_out, tokens);
+        }
         hip_check(hipGetLastError(), "gdn_recurrence_chunked_wmma");
         return;
     }
-    hipLaunchKernelGGL(gdn_recurrence_128_kernel,
-                       dim3(static_cast<unsigned>(kGdnNumVHeads),
-                            static_cast<unsigned>(n_seqs),
-                            8u),
-                       dim3(32u, 4u, 1u), 0, stream,
-                       q, k, v, beta, gate, ssm_state_inplace, o_out, tokens);
+    if (ssm_state_bf16 != nullptr) {
+        hipLaunchKernelGGL((gdn_recurrence_128_kernel<true>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                static_cast<unsigned>(n_seqs),
+                                8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           q, k, v, beta, gate, ssm_state_bf16, o_out, tokens);
+    } else {
+        hipLaunchKernelGGL((gdn_recurrence_128_kernel<false>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                static_cast<unsigned>(n_seqs),
+                                8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           q, k, v, beta, gate, ssm_state_inplace, o_out, tokens);
+    }
     hip_check(hipGetLastError(), "gdn_recurrence");
 }
 
@@ -1810,7 +1918,8 @@ void gdn_recurrence_chunked_wmma_fast_f16(const float* q,
                                          int n_seqs,
                                          int tokens,
                                          float eps,
-                                         hipStream_t stream) {
+                                         hipStream_t stream,
+                                         uint16_t* ssm_state_bf16) {
     if (n_seqs <= 0 || tokens <= 0) return;
     if (z_row_stride < kGdnInnerSize) {
         throw std::invalid_argument("gdn_recurrence_chunked_wmma_fast_f16: z_row_stride < 4096");
@@ -1818,11 +1927,19 @@ void gdn_recurrence_chunked_wmma_fast_f16(const float* q,
     if (!g4::gpu_arch::is_supported_wmma_arch()) {
         throw std::runtime_error("gdn_recurrence_chunked_wmma_fast_f16: requires gfx1100 or gfx1201 WMMA arch");
     }
-    hipLaunchKernelGGL(gdn_recurrence_chunked_wmma_fast_c32_kernel,
-                       dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs)),
-                       dim3(32u, 16u), 0, stream,
-                       q, k, v, beta, gate, ssm_norm, z, z_row_stride,
-                       ssm_state_inplace, out, out_f16_opt, tokens, eps);
+    if (ssm_state_bf16 != nullptr) {
+        hipLaunchKernelGGL((gdn_recurrence_chunked_wmma_fast_c32_kernel<true>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs)),
+                           dim3(32u, 16u), 0, stream,
+                           q, k, v, beta, gate, ssm_norm, z, z_row_stride,
+                           ssm_state_bf16, out, out_f16_opt, tokens, eps);
+    } else {
+        hipLaunchKernelGGL((gdn_recurrence_chunked_wmma_fast_c32_kernel<false>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs)),
+                           dim3(32u, 16u), 0, stream,
+                           q, k, v, beta, gate, ssm_norm, z, z_row_stride,
+                           ssm_state_inplace, out, out_f16_opt, tokens, eps);
+    }
     hip_check(hipGetLastError(), "gdn_recurrence_chunked_wmma_fast_c32");
 }
 
@@ -1839,24 +1956,39 @@ void gdn_step_forward(const float* qkvz,
                       int n_seqs,
                       int tokens,
                       float eps,
-                      hipStream_t stream) {
+                      hipStream_t stream,
+                      uint16_t* ssm_state_bf16) {
     if (n_seqs <= 0 || tokens <= 0) return;
+    uint16_t* state_bf16 = (ssm_state_bf16 != nullptr) ? ssm_state_bf16 : scratch.ssm_state_bf16;
 
     // Phase 4C 1-launch fused decode fast path (T == 1 with head_sq + head_done + qk_done scratch):
     //   Single kernel launch performs conv1d+SiLU+L2norm+beta/gate + single-pass S[32,128,128]
     //   recurrence + sigmoid(z) gated RMSNorm + optional BlockQ8_1 + WAR-free conv_state shift!
     if (tokens == 1 && scratch.head_sq != nullptr && scratch.head_done != nullptr &&
         scratch.qk_done != nullptr) {
-        hipLaunchKernelGGL(gdn_step_fused_1launch_decode_kernel,
-                           dim3(static_cast<unsigned>(kGdnNumVHeads),
-                                static_cast<unsigned>(n_seqs),
-                                8u),
-                           dim3(32u, 4u, 1u), 0, stream,
-                           qkvz, kGdnQkvzDim, ba_raw,
-                           ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
-                           conv_state_inplace, ssm_state_inplace,
-                           scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
-                           out, scratch.out_q8, eps);
+        if (state_bf16 != nullptr) {
+            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<true>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                    static_cast<unsigned>(n_seqs),
+                                    8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               qkvz, kGdnQkvzDim, ba_raw,
+                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
+                               conv_state_inplace, state_bf16,
+                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
+                               out, scratch.out_q8, eps);
+        } else {
+            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<false>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                    static_cast<unsigned>(n_seqs),
+                                    8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               qkvz, kGdnQkvzDim, ba_raw,
+                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
+                               conv_state_inplace, ssm_state_inplace,
+                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
+                               out, scratch.out_q8, eps);
+        }
         hip_check(hipGetLastError(), "gdn_step_fused_1launch_decode");
         return;
     }
@@ -1874,17 +2006,31 @@ void gdn_step_forward(const float* qkvz,
                            scratch.head_sq, scratch.head_done, eps);
         hip_check(hipGetLastError(), "gdn_conv1d_silu_l2norm_prep_decode_fused");
 
-        hipLaunchKernelGGL(gdn_recurrence_fused_norm_decode_kernel,
-                           dim3(static_cast<unsigned>(kGdnNumVHeads),
-                                static_cast<unsigned>(n_seqs),
-                                8u),
-                           dim3(32u, 4u, 1u), 0, stream,
-                           scratch.q, scratch.k, scratch.v,
-                           scratch.beta, scratch.gate,
-                           ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                           ssm_state_inplace, scratch.o,
-                           scratch.head_sq, scratch.head_done,
-                           out, scratch.out_q8, eps);
+        if (state_bf16 != nullptr) {
+            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<true>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                    static_cast<unsigned>(n_seqs),
+                                    8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               scratch.q, scratch.k, scratch.v,
+                               scratch.beta, scratch.gate,
+                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                               state_bf16, scratch.o,
+                               scratch.head_sq, scratch.head_done,
+                               out, scratch.out_q8, eps);
+        } else {
+            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<false>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                    static_cast<unsigned>(n_seqs),
+                                    8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               scratch.q, scratch.k, scratch.v,
+                               scratch.beta, scratch.gate,
+                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                               ssm_state_inplace, scratch.o,
+                               scratch.head_sq, scratch.head_done,
+                               out, scratch.out_q8, eps);
+        }
         hip_check(hipGetLastError(), "gdn_recurrence_fused_norm_decode");
         return;
     }
@@ -1903,7 +2049,7 @@ void gdn_step_forward(const float* qkvz,
                                              scratch.beta, scratch.gate,
                                              ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
                                              ssm_state_inplace, out, scratch.out_f16_opt,
-                                             n_seqs, tokens, eps, stream);
+                                             n_seqs, tokens, eps, stream, state_bf16);
         if (scratch.out_q8 != nullptr && out != nullptr) {
             g4::quant::quant_q8_1_vec(out, scratch.out_q8, n_seqs * tokens, kGdnInnerSize, stream);
         }
@@ -1914,7 +2060,7 @@ void gdn_step_forward(const float* qkvz,
     gdn_recurrence(scratch.q, scratch.k, scratch.v,
                    scratch.beta, scratch.gate,
                    ssm_state_inplace, scratch.o,
-                   n_seqs, tokens, stream);
+                   n_seqs, tokens, stream, state_bf16);
 
     // 3. Zero-LDS float4 Gated RMSNorm with sigmoid(z), reading z directly at qkvz + 8192 (stride 12288).
     gdn_gated_rmsnorm(scratch.o, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
