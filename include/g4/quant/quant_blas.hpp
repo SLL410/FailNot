@@ -41,6 +41,12 @@ public:
     void set_fast_mode(bool skip_lo) noexcept;
     bool skip_lo() const noexcept;
 
+    // deterministic = true: skip live hipEventElapsedTime candidate races and always pick
+    // the first valid hipBLASLt heuristic algorithm for 100% cross-process bit-exactness.
+    // Defaults to env G4_QWEN4_BLAS_DETERMINISTIC (default false).
+    void set_deterministic(bool deterministic) noexcept;
+    bool deterministic() const noexcept;
+
     // Computes y[batch_tokens, M] = x[batch_tokens, K] @ w[M, K]^T (+ beta * y if beta != 0).
     // Supports all 21 GGML types via K/M-tiled dequant_tile_to_fp16 into the 48 MiB tile arena.
     void enqueue(const TensorRef& w,

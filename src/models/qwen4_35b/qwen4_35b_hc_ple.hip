@@ -627,8 +627,9 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
         if (lane == 0) s_wsq[wave] = sq;
         __syncthreads();
 
-        float tot = (lane < 16) ? s_wsq[lane] : 0.0f;
-        tot = __shfl(subwarp_reduce_sum<16>(tot), 0, 32);
+        // Match B>1 hc_combine_and_norm_2048_kernel 8-wave reduction tree: pair (2*lane, 2*lane+1) then reduce 8.
+        float tot = (lane < 8) ? (s_wsq[lane * 2] + s_wsq[lane * 2 + 1]) : 0.0f;
+        tot = __shfl(subwarp_reduce_sum<8>(tot), 0, 32);
         const float inv_rms = rsqrtf(tot * (1.0f / 2048.0f) + eps);
 
         const float4 wv = dev_load_f4(w_ptr + o);
@@ -716,6 +717,18 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
             }
         }
     }
+    // Hoist Phase-2 w_up_q8_0 streams 0 & 1 loads before grid_bar[1] to overlap HBM fetch with L2 barrier (bit-exact).
+    const int row_in_wave = lane >> 4;
+    const int ub          = (lane >> 1) & 7;
+    const int d = bid * 32 + wave * 2 + row_in_wave;
+    constexpr size_t kUpRowBytes = 8u * sizeof(g4::quant::BlockQ8_0); // 272 B
+    constexpr size_t kUpStrBytes = 2048u * kUpRowBytes;
+    const uint8_t* uwr = w_up_q8_0 + static_cast<size_t>(d) * kUpRowBytes;
+
+    float uwd0, uwd1, uwd2, uwd3;
+    uint4 uw0, uw1, uw2, uw3;
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(uwr + 0u * kUpStrBytes, 256, ub, sub2, uwd0, uw0);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(uwr + 1u * kUpStrBytes, 256, ub, sub2, uwd1, uw1);
     __syncthreads();
     if (tid == 0) {
         __threadfence();
@@ -744,20 +757,9 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
     }
     __syncthreads();
 
-    const int row_in_wave = lane >> 4;
-    const int ub          = (lane >> 1) & 7;
     const float uxd       = s_lo[ub].d;
     const uint4 ux4       = dev_load_u4(s_lo[ub].qs + sub2 * 16);
 
-    const int d = bid * 32 + wave * 2 + row_in_wave;
-    constexpr size_t kUpRowBytes = 8u * sizeof(g4::quant::BlockQ8_0); // 272 B
-    constexpr size_t kUpStrBytes = 2048u * kUpRowBytes;
-    const uint8_t* uwr = w_up_q8_0 + static_cast<size_t>(d) * kUpRowBytes;
-
-    float uwd0, uwd1, uwd2, uwd3;
-    uint4 uw0, uw1, uw2, uw3;
-    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(uwr + 0u * kUpStrBytes, 256, ub, sub2, uwd0, uw0);
-    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(uwr + 1u * kUpStrBytes, 256, ub, sub2, uwd1, uw1);
     dev_load_q8_0_half_row<NonTemporal, SoaWeights>(uwr + 2u * kUpStrBytes, 256, ub, sub2, uwd2, uw2);
     dev_load_q8_0_half_row<NonTemporal, SoaWeights>(uwr + 3u * kUpStrBytes, 256, ub, sub2, uwd3, uw3);
 
@@ -1728,11 +1730,11 @@ void hc_sigmoid_mix_f16_scalar_kernel(const __half* __restrict__ xn_f16,
 // 2. Layer-1 PLE GPU Kernels
 // ============================================================================
 
-// Phase 5A: 1-CTA (256T) coherent host-mapped spin-wait + coalesced FP16->FP32 load.
+// Phase 5A: 1-CTA (256T) coherent host-mapped spin-wait + coalesced FP32 load.
 // Polls mailbox->ready_seq (wrap-safe) or mailbox->abort_flag with system-scope acquire,
-// then loads 2048 FP16 (1024 uint32_t pairs, 4 per thread) with system-scope loads into d_ple_emb_out.
+// then loads 2048 FP32 (8192 B, 2 float4s per thread) with system-scope loads into d_ple_emb_out.
 __global__ __launch_bounds__(256)
-void ple_wait_and_load_f16_kernel(PleCoherentMailbox* __restrict__ mailbox,
+void ple_wait_and_load_f32_kernel(PleCoherentMailbox* __restrict__ mailbox,
                                   float* __restrict__ d_ple_emb_out) {
     const int tid = static_cast<int>(threadIdx.x);
     __shared__ uint32_t s_aborted;
@@ -1776,17 +1778,10 @@ void ple_wait_and_load_f16_kernel(PleCoherentMailbox* __restrict__ mailbox,
     float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (!aborted) {
-        // Coalesced 128-bit load: 256 threads x 16 B = 4096 B (2048 FP16) in 1 transaction/thread.
+        // Coalesced 128-bit loads: 256 threads x 32 B = 8192 B (2048 FP32) in 2 transactions/thread.
         // mailbox is allocated with hipHostMallocMapped | hipHostMallocCoherent (uncached system memory).
-        const uint4 packed = dev_load_u4(mailbox->emb_f16 + tid * 8);
-        o0 = make_float4(dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.x & 0xFFFFu)),
-                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.x >> 16)),
-                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.y & 0xFFFFu)),
-                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.y >> 16)));
-        o1 = make_float4(dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.z & 0xFFFFu)),
-                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.z >> 16)),
-                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.w & 0xFFFFu)),
-                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.w >> 16)));
+        o0 = dev_load_f4(mailbox->emb_f32 + tid * 8);
+        o1 = dev_load_f4(mailbox->emb_f32 + tid * 8 + 4);
     }
     dev_store_f4(d_ple_emb_out + tid * 8, o0);
     dev_store_f4(d_ple_emb_out + tid * 8 + 4, o1);
@@ -3492,15 +3487,15 @@ size_t gather_ple_embeddings_f16(const int32_t* row_ids,
 // Public Layer-1 PLE GPU Launchers
 // ============================================================================
 
-void ple_wait_and_load_f16(PleCoherentMailbox* dev_mailbox,
+void ple_wait_and_load_f32(PleCoherentMailbox* dev_mailbox,
                            float* d_ple_emb_out,
                            hipStream_t stream) {
     if (dev_mailbox == nullptr || d_ple_emb_out == nullptr) {
-        throw std::invalid_argument("ple_wait_and_load_f16: null pointer");
+        throw std::invalid_argument("ple_wait_and_load_f32: null pointer");
     }
-    hipLaunchKernelGGL(ple_wait_and_load_f16_kernel, dim3(1u), dim3(256u), 0, stream,
+    hipLaunchKernelGGL(ple_wait_and_load_f32_kernel, dim3(1u), dim3(256u), 0, stream,
                        dev_mailbox, d_ple_emb_out);
-    hip_check(hipGetLastError(), "ple_wait_and_load_f16");
+    hip_check(hipGetLastError(), "ple_wait_and_load_f32");
 }
 
 void ple_gate_and_conv_norm(const float* key_proj,

@@ -491,12 +491,12 @@ inline PleRowReadFn make_gguf_ple_reader(const g4::GgufReader& reader,
 }
 
 // Host-GPU coherent pinned mailbox for Phase 5A Single-Stage Unified hipGraph B=1 decode.
-// Allocated with hipHostMallocMapped | hipHostMallocCoherent; host PLE workers write 16x128 FP16
-// rows into emb_f16 and release-store ready_seq = expected_seq (or abort_flag = 1 on error/teardown).
+// Allocated with hipHostMallocMapped | hipHostMallocCoherent; host PLE workers write 16x128 FP32
+// rows into emb_f32 and release-store ready_seq = expected_seq (or abort_flag = 1 on error/teardown).
 // GPU spins on ready_seq >= expected_seq || abort_flag != 0 inside the unified graph right before
-// Layer-1 PLE, eliminating Graph A/B split and ple_h2d_stream_ overhead.
+// Layer-1 PLE, eliminating Graph A/B split and ple_h2d_stream_ overhead while matching B>1 FP32 PLE.
 struct alignas(64) PleCoherentMailbox {
-    uint16_t emb_f16[kPleEmbDim];        // 4096 B: 16 heads x 128 FP16
+    float emb_f32[kPleEmbDim];           // 8192 B: 16 heads x 128 FP32
     alignas(64) uint32_t ready_seq;      // Host release-stored monotonic step counter
     uint32_t abort_flag;                 // Host release-stored safety escape hatch (non-zero => abort spin)
     alignas(64) uint32_t expected_seq;   // Host-written target step counter for current graph launch
@@ -506,9 +506,9 @@ struct alignas(64) PleCoherentMailbox {
     uint32_t pad0;
 };
 
-// 1-CTA GPU spin-wait + coalesced FP16->FP32 load from coherent host-mapped mailbox into d_ple_emb_out [2048].
+// 1-CTA GPU spin-wait + coalesced FP32 load from coherent host-mapped mailbox into d_ple_emb_out [2048].
 // Capture-safe for hipGraph (reads expected_seq and record_stall from mailbox at execution time).
-void ple_wait_and_load_f16(PleCoherentMailbox* dev_mailbox,
+void ple_wait_and_load_f32(PleCoherentMailbox* dev_mailbox,
                            float* d_ple_emb_out,
                            hipStream_t stream = nullptr);
 
@@ -688,8 +688,8 @@ void gdn_recurrence_chunked_wmma_fast_f16(const float* q,
 //   gate:      total * 32 floats
 //   o:         total * 32 * 128 floats (not read/written when fast_f16_wmma == true && tokens >= 32)
 // Optional Phase 4A/4C fused decode fields (default nullptr keeps full compatibility):
-//   head_sq:   n_seqs * 32 floats   (zero-initialized once; self-resets in 1-launch decode!)
-//   head_done: n_seqs * 32 uint32_t (zero-initialized once; self-resets in 1-launch decode!)
+//   head_sq:   n_seqs * 32 * 8 floats (per-CTA tile_sq slots for deterministic balanced-tree reduction)
+//   head_done: n_seqs * 32 uint32_t (zero-initialized once; self-resets in fused decode!)
 //   out_q8:    total * 128 BlockQ8_1 (optional pre-quantized output for ssm_out GEMV!)
 //   qk_done:   n_seqs * 16 uint32_t (zero-initialized once; enables 1-launch fused GDN decode!)
 // Optional Phase 5B Ultra-Prefill fields (default false/nullptr keeps exact 3-WMMA hi+lo default!):

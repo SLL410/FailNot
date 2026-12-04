@@ -1213,7 +1213,7 @@ void test_gated_deltanet() {
                     use_1launch ? "1L" : "2K", use_1launch ? "1-launch" : "2-kernel");
         DevBuf<float> d_cs_f(h_conv_state_init.size()); d_cs_f.upload(h_conv_state_init.data());
         DevBuf<float> d_ss_f(h_ssm_state_init.size());  d_ss_f.upload(h_ssm_state_init.data());
-        DevBuf<float> d_head_sq(static_cast<size_t>(n_seqs) * kGdnNumVHeads); d_head_sq.zero();
+        DevBuf<float> d_head_sq(static_cast<size_t>(n_seqs) * kGdnNumVHeads * 8u); d_head_sq.zero();
         DevBuf<uint32_t> d_head_done(static_cast<size_t>(n_seqs) * kGdnNumVHeads); d_head_done.zero();
         DevBuf<uint32_t> d_qk_done(static_cast<size_t>(n_seqs) * kGdnNumKHeads); d_qk_done.zero();
         DevBuf<BlockQ8_1> d_out_q8(static_cast<size_t>(n_seqs) * (kGdnInnerSize / 32));

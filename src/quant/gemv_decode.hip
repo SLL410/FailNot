@@ -303,9 +303,10 @@ __device__ __forceinline__ int32_t apply_signs_4bytes(uint32_t grid32, uint32_t 
 }
 
 // Converts packed 6-bit unsigned values [0..63] to signed two's-complement int8 [-32..31].
+// Bit-identical across all 64^4 inputs: +0x60 maps [0..63] to [0x60..0x9F] (zero inter-byte carry),
+// and ^0x80 maps [0x60..0x7F]->[0xE0..0xFF] (-32..-1) and [0x80..0x9F]->[0x00..0x1F] (0..31).
 __device__ __forceinline__ int32_t q6_to_signed4(uint32_t q6_u4) {
-    const uint32_t neg = (~q6_u4) & 0x20202020u;
-    return static_cast<int32_t>((q6_u4 & 0x1F1F1F1Fu) | neg | (neg << 1) | (neg << 2));
+    return static_cast<int32_t>((q6_u4 + 0x60606060u) ^ 0x80808080u);
 }
 
 __device__ __forceinline__ void get_scale_min_k4_dev(int j, const uint8_t* q,

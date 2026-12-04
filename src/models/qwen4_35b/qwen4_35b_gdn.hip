@@ -275,8 +275,8 @@ void gdn_conv1d_silu_l2norm_prep_decode_kernel(const float* __restrict__ qkv_mix
             const size_t bg_idx = static_cast<size_t>(seq) * kGdnNumVHeads + lane;
             beta_out[bg_idx] = dev_sigmoid(ba_row[lane]);
             gate_out[bg_idx] = dev_softplus(ba_row[kGdnNumVHeads + lane] + ssm_dt_bias[lane]) * ssm_a[lane];
-            if (head_sq_zero != nullptr && head_done_zero != nullptr) {
-                head_sq_zero[bg_idx]   = 0.0f;
+            (void)head_sq_zero;
+            if (head_done_zero != nullptr) {
                 head_done_zero[bg_idx] = 0u;
             }
         }
@@ -690,7 +690,7 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
     __shared__ float s_total_sq;
     if (tid == 0) {
         const float cta_sq = (s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3]);
-        atomicAdd(&head_sq[bg_off], cta_sq);
+        head_sq[bg_off * 8u + static_cast<size_t>(tile)] = cta_sq;
         __threadfence();
         const uint32_t prev_v = atomicAdd(&head_done[bg_off], 1u);
         const size_t qk_idx   = static_cast<size_t>(seq) * kGdnNumKHeads + static_cast<size_t>(h_qk);
@@ -698,8 +698,9 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
         int fl = 0;
         if (prev_v == 7u) {
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            s_total_sq        = head_sq[bg_off];
-            head_sq[bg_off]   = 0.0f;
+            const float* hsq = head_sq + bg_off * 8u;
+            s_total_sq        = ((hsq[0] + hsq[1]) + (hsq[2] + hsq[3]))
+                              + ((hsq[4] + hsq[5]) + (hsq[6] + hsq[7]));
             head_done[bg_off] = 0u;
             fl |= 1;
         }
@@ -713,6 +714,7 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
 
     float* cs_mut = conv_state + static_cast<size_t>(seq) * (3u * kGdnConvChannels);
     if ((s_flags & 1) != 0) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const float inv_rms = rsqrtf(s_total_sq * (1.0f / 128.0f) + eps);
         const float o_val   = o_scratch[v_off + tid];
         const float z_val   = xqkv[kGdnConvChannels + h_v * kGdnHeadDim + tid];
@@ -859,20 +861,30 @@ void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
     if (lane == 0) s_tile_sq[warp] = col_sq;
     __syncthreads();
 
-    __shared__ int s_is_last;
+    __shared__ int   s_is_last;
+    __shared__ float s_total_sq;
     if (tid == 0) {
         const float cta_sq = (s_tile_sq[0] + s_tile_sq[1]) + (s_tile_sq[2] + s_tile_sq[3]);
-        atomicAdd(&head_sq[bg_off], cta_sq);
+        head_sq[bg_off * 8u + static_cast<size_t>(tile)] = cta_sq;
         __threadfence();
         const uint32_t prev = atomicAdd(&head_done[bg_off], 1u);
-        s_is_last = (prev == 7u) ? 1 : 0;
+        if (prev == 7u) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const float* hsq = head_sq + bg_off * 8u;
+            s_total_sq        = ((hsq[0] + hsq[1]) + (hsq[2] + hsq[3]))
+                              + ((hsq[4] + hsq[5]) + (hsq[6] + hsq[7]));
+            head_done[bg_off] = 0u;
+            s_is_last = 1;
+        } else {
+            s_is_last = 0;
+        }
     }
     __syncthreads();
 
     if (s_is_last != 0) {
         // Last tile finishes the entire 128-dim head's gated RMSNorm + optional BlockQ8_1 emit!
-        const float total_sq = head_sq[bg_off];
-        const float inv_rms  = rsqrtf(total_sq * (1.0f / 128.0f) + eps);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const float inv_rms  = rsqrtf(s_total_sq * (1.0f / 128.0f) + eps);
         const float o_val    = o_scratch[v_off + tid];
         const float z_val    = z[static_cast<size_t>(seq) * static_cast<size_t>(z_row_stride) +
                                  static_cast<size_t>(h_v) * kGdnHeadDim + static_cast<size_t>(tid)];

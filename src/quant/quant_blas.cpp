@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -41,6 +43,14 @@ void lt_check(hipblasStatus_t s, const char* ctx) {
 
 void require(bool ok, const char* msg) {
     if (!ok) throw std::invalid_argument(msg);
+}
+
+bool env_flag_blas(const char* name, bool def) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+             std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "off") == 0 ||
+             std::strcmp(v, "OFF") == 0);
 }
 
 bool stream_is_capturing(hipStream_t stream) noexcept {
@@ -206,7 +216,7 @@ std::unique_ptr<LtPlan> build_gemm_plan(hipblasLtHandle_t handle,
             if (run_one() != HIPBLAS_STATUS_SUCCESS) continue;
             hip_check(hipEventRecord(ev0.e, bench_stream), ctx);
             bool ok = true;
-            for (int t = 0; t < 2; ++t) {
+            for (int t = 0; t < 3; ++t) {
                 if (run_one() != HIPBLAS_STATUS_SUCCESS) { ok = false; break; }
             }
             if (!ok) {
@@ -260,6 +270,7 @@ struct QuantBlas::Impl {
     void* scratch = nullptr;
     bool owns_scratch = false;
     bool skip_lo = false;
+    bool deterministic = env_flag_blas("G4_QWEN4_BLAS_DETERMINISTIC", false);
     bool fast_algo_probed[3] = {false, false, false};
     bool has_fast_algo[3] = {false, false, false};
     hipblasLtMatmulAlgo_t fast_algo[3]{};
@@ -303,6 +314,10 @@ struct QuantBlas::Impl {
         if (fast_algo_probed[idx]) return;
         if (stream_is_capturing(stream)) return;
         fast_algo_probed[idx] = true;
+        if (deterministic) {
+            has_fast_algo[idx] = false;
+            return;
+        }
         // One-shot fallback candidate timing on a representative TN FP16->FP32/FP16 shape inside the 64 MiB arena.
         constexpr int probe_m = 4096;
         constexpr int probe_n = 512;
@@ -340,7 +355,8 @@ struct QuantBlas::Impl {
         if (it != plans.end()) return *it->second;
 
         const int idx = out_f16 ? 2 : (fast_1pass ? 1 : 0);
-        const bool can_bench = (bench_a != nullptr && bench_b != nullptr && bench_c != nullptr &&
+        const bool can_bench = (!deterministic &&
+                                bench_a != nullptr && bench_b != nullptr && bench_c != nullptr &&
                                 n >= 64 && !stream_is_capturing(bench_stream));
         auto plan = build_gemm_plan(handle, m, n, k, k, ldb, ldc,
                                     QuantBlas::blas_bytes, !fast_1pass && !out_f16, out_f16,
@@ -411,6 +427,21 @@ void QuantBlas::set_fast_mode(bool skip_lo) noexcept {
 
 bool QuantBlas::skip_lo() const noexcept {
     return impl_->skip_lo;
+}
+
+void QuantBlas::set_deterministic(bool deterministic) noexcept {
+    if (impl_->deterministic != deterministic) {
+        impl_->deterministic = deterministic;
+        impl_->plans.clear();
+        for (int i = 0; i < 3; ++i) {
+            impl_->fast_algo_probed[i] = false;
+            impl_->has_fast_algo[i] = false;
+        }
+    }
+}
+
+bool QuantBlas::deterministic() const noexcept {
+    return impl_->deterministic;
 }
 
 void QuantBlas::enqueue(const TensorRef& w,

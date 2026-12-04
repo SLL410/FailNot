@@ -40,9 +40,11 @@ constexpr size_t kVocab = 248320;
 struct ProbeArgs {
     std::string model_path = "qwen4/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf";
     std::string ref_dir = "/home/user/.gemini/antigravity/brain/3d641f7c-153d-40c6-be94-27b6e5f71528/scratch/qwen4_gate0";
-    std::string mode = "parity"; // parity | bench | all
+    std::string mode = "parity"; // parity | bench | audit | determinism | teacher-forced | all
     std::string prefill_backend = "wmma"; // wmma | sequential | rocblas
     uint32_t prefill_chunk = 1024;
+    int prefill_passes = 1;
+    bool decode_graph = true;
     std::string kv_format = "f16";
     std::string kv_k_format;
     std::string kv_v_format;
@@ -51,6 +53,8 @@ struct ProbeArgs {
     bool paged_kv = true;
     uint32_t context = 8192;
     std::set<int> cases = {1, 2, 3, 4};
+    std::string tf_tokens_path;
+    std::string tf_ref_logits_path;
     int bench_trials = 5;
     int bench_decode_steps = 64;
     int bench_decode_warmup = 8;
@@ -110,6 +114,8 @@ ProbeArgs parse_args(int argc, char** argv) {
         else if (k == "--mode") a.mode = need();
         else if (k == "--prefill-backend") a.prefill_backend = need();
         else if (k == "--prefill-chunk") a.prefill_chunk = static_cast<uint32_t>(std::stoul(need()));
+        else if (k == "--prefill-passes") a.prefill_passes = std::stoi(need());
+        else if (k == "--decode-graph") a.decode_graph = (std::stoi(need()) != 0);
         else if (k == "--kv-format") a.kv_format = need();
         else if (k == "--kv-k-format") a.kv_k_format = need();
         else if (k == "--kv-v-format") a.kv_v_format = need();
@@ -119,8 +125,19 @@ ProbeArgs parse_args(int argc, char** argv) {
         else if (k == "--context") a.context = static_cast<uint32_t>(std::stoul(need()));
         else if (k == "--cases") {
             a.cases.clear();
-            for (int c : parse_csv_ints(need())) a.cases.insert(c);
-        } else if (k == "--bench-trials") a.bench_trials = std::stoi(need());
+            const auto parsed = parse_csv_ints(need());
+            if (parsed.empty()) {
+                throw std::invalid_argument("--cases must specify at least one valid case ID (1..4)");
+            }
+            for (int c : parsed) {
+                if (c < 1 || c > 4) {
+                    throw std::invalid_argument("invalid parity case ID: " + std::to_string(c) + " (expected 1..4)");
+                }
+                a.cases.insert(c);
+            }
+        } else if (k == "--tf-tokens") a.tf_tokens_path = need();
+        else if (k == "--tf-ref-logits") a.tf_ref_logits_path = need();
+        else if (k == "--bench-trials") a.bench_trials = std::stoi(need());
         else if (k == "--bench-decode-steps") a.bench_decode_steps = std::stoi(need());
         else if (k == "--bench-decode-warmup") a.bench_decode_warmup = std::stoi(need());
         else if (k == "--bench-skip-decode") a.bench_skip_decode = true;
@@ -132,9 +149,11 @@ ProbeArgs parse_args(int argc, char** argv) {
                 << "usage: precision_qwen4_probe [options]\n"
                 << "  --model <path>              Qwen4-35B shard-1 GGUF path\n"
                 << "  --ref-dir <dir>             Gate 0 reference oracle directory\n"
-                << "  --mode parity|bench|all     Execution mode (default: parity)\n"
+                << "  --mode parity|bench|audit|determinism|teacher-forced|all (default: parity)\n"
                 << "  --prefill-backend wmma|sequential|rocblas (default: wmma)\n"
                 << "  --prefill-chunk <N>         Prefill chunk size (default: 1024, max 2048)\n"
+                << "  --prefill-passes <1..3>     Prefill GEMM passes (1=fast FP16, 2..3=hi+lo, default: 1)\n"
+                << "  --decode-graph 0|1          Enable HIP decode graph (default: 1)\n"
                 << "  --kv-format f16|q8_0|q4_0   KV format (default: f16)\n"
                 << "  --kv-k-format f16|q8_0|q4_0 Independent Key KV format (overrides --kv-format)\n"
                 << "  --kv-v-format f16|q8_0|q4_0 Independent Value KV format (overrides --kv-format)\n"
@@ -142,7 +161,9 @@ ProbeArgs parse_args(int argc, char** argv) {
                 << "  --ple-cache-mib <N>         PLE hot-row cache MiB (default: 0 = pure NVMe)\n"
                 << "  --paged-kv 0|1              Enable paged KV (default: 1)\n"
                 << "  --context <N>               Context size (default: 8192)\n"
-                << "  --cases 1,2,3,4             Parity cases to run (default: 1,2,3,4)\n"
+                << "  --cases 1,2,3,4             Parity cases to run (default: 1,2,3,4; must be subset of 1..4)\n"
+                << "  --tf-tokens <path>          Optional int32 token file for --mode teacher-forced\n"
+                << "  --tf-ref-logits <path>      Optional FP32 [T,vocab] reference logits for --mode teacher-forced\n"
                 << "  --bench-trials <N>          Speed benchmark trials (default: 5)\n"
                 << "  --bench-decode-steps <N>    Decode steps per trial (default: 64)\n"
                 << "  --bench-skip-decode         Skip short-ctx decode benchmark\n"
@@ -153,6 +174,16 @@ ProbeArgs parse_args(int argc, char** argv) {
         } else {
             throw std::invalid_argument("unknown argument: " + std::string(k));
         }
+    }
+    if (a.mode != "parity" && a.mode != "bench" && a.mode != "audit" &&
+        a.mode != "determinism" && a.mode != "teacher-forced" && a.mode != "all") {
+        throw std::invalid_argument("unsupported --mode: " + a.mode);
+    }
+    if (a.prefill_passes < 1 || a.prefill_passes > 3) {
+        throw std::invalid_argument("--prefill-passes must be in 1..3");
+    }
+    if (a.cases.empty()) {
+        throw std::invalid_argument("--cases must not be empty");
     }
     if (!std::filesystem::exists(a.model_path)) {
         const std::string fallback =
@@ -313,16 +344,9 @@ std::string decode_u32(const g4::Tokenizer& tok, const std::vector<uint32_t>& id
     return tok.decode(tmp, false);
 }
 
-bool is_fp32_ref_mode() {
-    const char* act_env = std::getenv("G4_QWEN4_ACT_MODE");
-    if (!act_env || !*act_env) return false;
-    return std::strcmp(act_env, "fp32") == 0 || std::strcmp(act_env, "fp32_ref") == 0;
-}
-
 bool check_logit_thresholds(const char* label,
                             const LogitMetrics& m,
                             bool require_top1,
-                            bool allow_fp32_ref_case1_tie,
                             std::vector<std::string>& failures) {
     constexpr double kMinCosine = 0.97;
     constexpr double kMaxKld = 0.10;
@@ -343,14 +367,10 @@ bool check_logit_thresholds(const char* label,
         ok = false;
     }
     if (require_top1 && !m.top1_match) {
-        if (allow_fp32_ref_case1_tie && m.test_top1_id == 332u && m.top5_overlap == 5) {
-            std::printf("[%s] NOTE: fp32_ref matches FP64 ground truth token 332 (top5=5/5)\n", label);
-        } else {
-            failures.push_back(std::string(label) + ": top1 MISMATCH (ref=" +
-                               std::to_string(m.ref_top1_id) + " test=" +
-                               std::to_string(m.test_top1_id) + ")");
-            ok = false;
-        }
+        failures.push_back(std::string(label) + ": top1 MISMATCH (ref=" +
+                           std::to_string(m.ref_top1_id) + " test=" +
+                           std::to_string(m.test_top1_id) + ")");
+        ok = false;
     }
     return ok;
 }
@@ -358,10 +378,11 @@ bool check_logit_thresholds(const char* label,
 bool run_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) {
     const std::filesystem::path ref_dir(a.ref_dir);
     std::vector<float> logits(kVocab);
-    const bool fp32_ref = is_fp32_ref_mode();
     std::vector<std::string> failures;
+    int cases_executed = 0;
 
     if (a.cases.count(1)) {
+        ++cases_executed;
         const auto tokens = read_tokens_bin(ref_dir / "case1_tokens.bin");
         const auto ref_logits = read_bin<float>(ref_dir / "case1_logits.bin");
         const auto ref_greedy16 = read_greedy_json_ids(ref_dir / "case1_greedy16.json");
@@ -370,8 +391,7 @@ bool run_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) 
         const uint32_t tok0 = model.prefill(0, tokens, logits);
         const auto m = compare_logits(ref_logits, logits);
         print_metrics("Case1_short_enko", m);
-        check_logit_thresholds("Case1_short_enko", m, /*require_top1=*/true,
-                               /*allow_fp32_ref_case1_tie=*/fp32_ref, failures);
+        check_logit_thresholds("Case1_short_enko", m, /*require_top1=*/true, failures);
 
         std::vector<uint32_t> got;
         got.reserve(ref_greedy16.size());
@@ -393,14 +413,13 @@ bool run_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) 
             std::printf("\n  got_ids: ");
             for (uint32_t id : got) std::printf("%u ", id);
             std::printf("\n");
-            if (!fp32_ref) {
-                failures.push_back("Case1_greedy16: match=" + std::to_string(exact) + "/" +
-                                   std::to_string(ref_greedy16.size()));
-            }
+            failures.push_back("Case1_greedy16: match=" + std::to_string(exact) + "/" +
+                               std::to_string(ref_greedy16.size()));
         }
     }
 
     if (a.cases.count(2)) {
+        ++cases_executed;
         const auto tokens = read_tokens_bin(ref_dir / "case2_tokens.bin");
         const auto ref_ple_rows = read_bin<int32_t>(ref_dir / "case2_ple_rows.bin");
         const auto ref_logits = read_bin<float>(ref_dir / "case2_logits.bin");
@@ -426,10 +445,11 @@ bool run_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) 
         (void)model.prefill(0, tokens, logits);
         const auto m = compare_logits(ref_logits, logits);
         print_metrics("Case2_ple_eos_boundary", m);
-        check_logit_thresholds("Case2_ple_eos_boundary", m, /*require_top1=*/true, false, failures);
+        check_logit_thresholds("Case2_ple_eos_boundary", m, /*require_top1=*/true, failures);
     }
 
     if (a.cases.count(3)) {
+        ++cases_executed;
         const auto tokens = read_tokens_bin(ref_dir / "case3_tokens.bin");
         const auto ref_logits = read_bin<float>(ref_dir / "case3_2052_logits.bin");
         const auto ref_greedy4 = read_greedy_json_ids(ref_dir / "case3_greedy4.json");
@@ -438,7 +458,7 @@ bool run_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) 
         const uint32_t tok0 = model.prefill(0, tokens, logits);
         const auto m = compare_logits(ref_logits, logits);
         print_metrics("Case3_qsa_2052_evict", m);
-        check_logit_thresholds("Case3_qsa_2052_evict", m, /*require_top1=*/true, false, failures);
+        check_logit_thresholds("Case3_qsa_2052_evict", m, /*require_top1=*/true, failures);
 
         std::vector<uint32_t> got;
         got.reserve(ref_greedy4.size());
@@ -466,6 +486,7 @@ bool run_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) 
     }
 
     if (a.cases.count(4)) {
+        ++cases_executed;
         const auto tokens = read_tokens_bin(ref_dir / "case4_tokens.bin");
         const auto ref_logits = read_bin<float>(ref_dir / "case4_2055_logits.bin");
 
@@ -473,11 +494,15 @@ bool run_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) 
         (void)model.prefill(0, tokens, logits);
         const auto m = compare_logits(ref_logits, logits);
         print_metrics("Case4_qsa_2055_tail", m);
-        check_logit_thresholds("Case4_qsa_2055_tail", m, /*require_top1=*/true, false, failures);
+        check_logit_thresholds("Case4_qsa_2055_tail", m, /*require_top1=*/true, failures);
+    }
+
+    if (cases_executed == 0) {
+        failures.push_back("no parity cases executed");
     }
 
     if (failures.empty()) {
-        std::printf("[Gate3-Parity] PASS\n");
+        std::printf("[Gate3-Parity] PASS (cases_executed=%d)\n", cases_executed);
         return true;
     }
     std::fprintf(stderr, "[Gate3-Parity] FAIL (%zu check(s)):\n", failures.size());
@@ -485,6 +510,250 @@ bool run_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) 
         std::fprintf(stderr, "  - %s\n", f.c_str());
     }
     return false;
+}
+
+double quantile_linear(std::vector<double> v, double q) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    if (v.size() == 1u) return v[0];
+    const double pos = q * static_cast<double>(v.size() - 1u);
+    const size_t lo = static_cast<size_t>(std::floor(pos));
+    const size_t hi = static_cast<size_t>(std::ceil(pos));
+    const double frac = pos - static_cast<double>(lo);
+    return v[lo] * (1.0 - frac) + v[hi] * frac;
+}
+
+double token_nll_fp64(std::span<const float> logits, uint32_t target) {
+    double mx = -std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < logits.size(); ++i) {
+        const double v = static_cast<double>(logits[i]);
+        if (v > mx) mx = v;
+    }
+    double z = 0.0;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        z += std::exp(static_cast<double>(logits[i]) - mx);
+    }
+    return (mx + std::log(z)) - static_cast<double>(logits[target]);
+}
+
+bool run_determinism(g4::Model& model, const ProbeArgs& a) {
+    const std::filesystem::path ref_dir(a.ref_dir);
+    const auto case1_tokens = read_tokens_bin(ref_dir / "case1_tokens.bin");
+    const auto case3_tokens = read_tokens_bin(ref_dir / "case3_tokens.bin");
+    bool all_ok = true;
+
+    // 1. 12/12 bit-identical repeatability on Case 1 (prefill + 16 greedy decode steps).
+    constexpr int kRepeats = 12;
+    constexpr int kDecodeSteps = 16;
+    std::vector<float> ref_pf_logits(kVocab);
+    std::vector<float> ref_last_logits(kVocab);
+    std::vector<uint32_t> ref_ids(kDecodeSteps, 0u);
+    std::vector<float> cur_pf_logits(kVocab);
+    std::vector<float> cur_last_logits(kVocab);
+    int exact_pf = 0;
+    int exact_dec = 0;
+    double worst_pf_abs = 0.0;
+    double worst_dec_abs = 0.0;
+
+    for (int rep = 0; rep < kRepeats; ++rep) {
+        model.reset(0);
+        uint32_t cur = model.prefill(0, case1_tokens, cur_pf_logits);
+        std::vector<uint32_t> got_ids;
+        got_ids.reserve(kDecodeSteps);
+        got_ids.push_back(cur);
+        for (int s = 1; s < kDecodeSteps; ++s) {
+            cur = model.step(0, cur);
+            got_ids.push_back(cur);
+        }
+        cur_last_logits = model.logits();
+        if (rep == 0) {
+            ref_pf_logits = cur_pf_logits;
+            ref_last_logits = cur_last_logits;
+            ref_ids = got_ids;
+            ++exact_pf;
+            ++exact_dec;
+        } else {
+            const bool pf_bit = (std::memcmp(ref_pf_logits.data(), cur_pf_logits.data(),
+                                             kVocab * sizeof(float)) == 0);
+            const bool dec_bit = (got_ids == ref_ids) &&
+                                 (std::memcmp(ref_last_logits.data(), cur_last_logits.data(),
+                                              kVocab * sizeof(float)) == 0);
+            if (pf_bit) {
+                ++exact_pf;
+            } else {
+                const auto m = compare_logits(ref_pf_logits, cur_pf_logits);
+                worst_pf_abs = std::max(worst_pf_abs, m.max_abs);
+            }
+            if (dec_bit) {
+                ++exact_dec;
+            } else {
+                const auto m = compare_logits(ref_last_logits, cur_last_logits);
+                worst_dec_abs = std::max(worst_dec_abs, m.max_abs);
+            }
+        }
+    }
+    const bool rep_ok = (exact_pf == kRepeats && exact_dec == kRepeats);
+    std::printf("[Determinism-12x] prefill_bitexact=%d/%d (worst_max_abs=%.6g) decode16_bitexact=%d/%d (worst_max_abs=%.6g) %s\n",
+                exact_pf, kRepeats, worst_pf_abs, exact_dec, kRepeats, worst_dec_abs,
+                rep_ok ? "PASS" : "FAIL");
+    if (!rep_ok) all_ok = false;
+
+    // 2. prefill() == prefill_with_logits() bit-exactness (max_abs == 0.0, KLD == 0.0) on 64-tok & 256-tok prompts.
+    for (size_t plen : {size_t(64), size_t(256)}) {
+        if (case3_tokens.size() < plen) continue;
+        std::vector<uint32_t> prompt(case3_tokens.begin(), case3_tokens.begin() + static_cast<std::ptrdiff_t>(plen));
+        std::vector<float> pf_logits(kVocab);
+        std::vector<float> sink_last(kVocab);
+        size_t sink_rows = 0;
+
+        model.reset(0);
+        const uint32_t tok_pf = model.prefill(0, prompt, pf_logits);
+
+        model.reset(0);
+        const uint32_t tok_pwl = model.prefill_with_logits(
+            0, prompt,
+            [&](std::span<const float> row) {
+                ++sink_rows;
+                if (sink_rows == plen) {
+                    std::memcpy(sink_last.data(), row.data(), kVocab * sizeof(float));
+                }
+            });
+        const std::vector<float> sink_raw = model.logits();
+
+        const auto m_sink = compare_logits(pf_logits, sink_last);
+        const auto m_raw = compare_logits(pf_logits, sink_raw);
+        const bool bit_sink = (std::memcmp(pf_logits.data(), sink_last.data(), kVocab * sizeof(float)) == 0);
+        const bool bit_raw = (std::memcmp(pf_logits.data(), sink_raw.data(), kVocab * sizeof(float)) == 0);
+        const bool ok = (sink_rows == plen && tok_pf == tok_pwl && bit_sink && bit_raw &&
+                         m_sink.max_abs == 0.0 && m_sink.kld_ref_to_test == 0.0);
+        std::printf("[API-Parity P=%zu] rows=%zu/%zu tok=%u/%u bit_exact=%d max_abs=%.6g KLD=%.6g %s\n",
+                    plen, sink_rows, plen, tok_pf, tok_pwl, (bit_sink && bit_raw) ? 1 : 0,
+                    std::max(m_sink.max_abs, m_raw.max_abs),
+                    std::max(m_sink.kld_ref_to_test, m_raw.kld_ref_to_test),
+                    ok ? "PASS" : "FAIL");
+        if (!ok) all_ok = false;
+    }
+
+    std::printf("[Determinism-Gate] %s\n", all_ok ? "PASS" : "FAIL");
+    return all_ok;
+}
+
+bool run_teacher_forced(const g4::GgufReader& reader, const g4::ModelOptions& base_opt, const ProbeArgs& a) {
+    const std::filesystem::path ref_dir(a.ref_dir);
+    std::vector<uint32_t> tokens;
+    std::vector<float> ext_ref_logits;
+    if (!a.tf_tokens_path.empty()) {
+        tokens = read_tokens_bin(a.tf_tokens_path);
+        if (!a.tf_ref_logits_path.empty()) {
+            ext_ref_logits = read_bin<float>(a.tf_ref_logits_path);
+            if (ext_ref_logits.size() != tokens.size() * kVocab) {
+                throw std::runtime_error("tf-ref-logits size does not match tokens * vocab");
+            }
+        }
+    } else {
+        const auto c3 = read_tokens_bin(ref_dir / "case3_tokens.bin");
+        const size_t n = std::min<size_t>(c3.size(), 256u);
+        tokens.assign(c3.begin(), c3.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+
+    const size_t T = tokens.size();
+    std::vector<float> test_rows(T * kVocab);
+    {
+        g4::Model model(reader, base_opt);
+        size_t got_rows = 0;
+        model.reset(0);
+        (void)model.prefill_with_logits(
+            0, tokens,
+            [&](std::span<const float> row) {
+                if (got_rows < T) {
+                    std::memcpy(test_rows.data() + got_rows * kVocab, row.data(), kVocab * sizeof(float));
+                }
+                ++got_rows;
+            });
+        if (got_rows != T) {
+            std::fprintf(stderr, "[Teacher-Forced] FAIL: expected %zu rows, got %zu\n", T, got_rows);
+            return false;
+        }
+    }
+
+    // Reference rows: external binary if supplied, otherwise native sequential prefill_with_logits().
+    std::vector<float> ref_rows;
+    const char* ref_label = "external_ref";
+    if (!ext_ref_logits.empty()) {
+        ref_rows = std::move(ext_ref_logits);
+    } else {
+        ref_label = "native_sequential";
+        ref_rows.resize(T * kVocab);
+        g4::ModelOptions seq_opt = base_opt;
+        seq_opt.diagnostic_name = "qwen4_tf_seq_ref";
+        seq_opt.prefill_backend = g4::PrefillBackend::sequential;
+        seq_opt.prefill_chunk = 128;
+
+        g4::Model seq_model(reader, seq_opt);
+        size_t ref_got = 0;
+        seq_model.reset(0);
+        (void)seq_model.prefill_with_logits(
+            0, tokens,
+            [&](std::span<const float> row) {
+                if (ref_got < T) {
+                    std::memcpy(ref_rows.data() + ref_got * kVocab, row.data(), kVocab * sizeof(float));
+                }
+                ++ref_got;
+            });
+        if (ref_got != T) {
+            std::fprintf(stderr, "[Teacher-Forced] FAIL: ref expected %zu rows, got %zu\n", T, ref_got);
+            return false;
+        }
+    }
+
+    std::vector<double> klds;
+    klds.reserve(T);
+    double sum_kld = 0.0, max_kld = 0.0, sum_cos = 0.0, max_abs = 0.0;
+    double sum_top5 = 0.0, sum_nll_ref = 0.0, sum_nll_test = 0.0;
+    size_t top1_ok = 0, non_finite = 0, nll_count = 0;
+
+    for (size_t t = 0; t < T; ++t) {
+        const std::span<const float> r(ref_rows.data() + t * kVocab, kVocab);
+        const std::span<const float> c(test_rows.data() + t * kVocab, kVocab);
+        const auto m = compare_logits(r, c);
+        non_finite += static_cast<size_t>(m.non_finite);
+        const double kld = std::max(0.0, m.kld_ref_to_test);
+        klds.push_back(kld);
+        sum_kld += kld;
+        if (kld > max_kld) max_kld = kld;
+        sum_cos += m.cosine;
+        if (m.max_abs > max_abs) max_abs = m.max_abs;
+        if (m.top1_match) ++top1_ok;
+        sum_top5 += static_cast<double>(m.top5_overlap) / 5.0;
+        if (t + 1u < T) {
+            sum_nll_ref += token_nll_fp64(r, tokens[t + 1u]);
+            sum_nll_test += token_nll_fp64(c, tokens[t + 1u]);
+            ++nll_count;
+        }
+    }
+
+    const double kld_mean = sum_kld / static_cast<double>(T);
+    const double kld_p99 = quantile_linear(klds, 0.99);
+    const double top1_pct = 100.0 * static_cast<double>(top1_ok) / static_cast<double>(T);
+    const double top5_pct = 100.0 * sum_top5 / static_cast<double>(T);
+    const double cos_mean = sum_cos / static_cast<double>(T);
+    const double mean_nll_ref = (nll_count > 0) ? (sum_nll_ref / static_cast<double>(nll_count)) : 0.0;
+    const double mean_nll_test = (nll_count > 0) ? (sum_nll_test / static_cast<double>(nll_count)) : 0.0;
+    const double ppl_ref = (nll_count > 0) ? std::exp(mean_nll_ref) : 0.0;
+    const double ppl_test = (nll_count > 0) ? std::exp(mean_nll_test) : 0.0;
+    const double delta_ppl_pct = (nll_count > 0) ? (100.0 * std::expm1(mean_nll_test - mean_nll_ref)) : 0.0;
+
+    std::printf(
+        "[Teacher-Forced vs %s] T=%zu non_finite=%zu kld_mean=%.6f kld_p99=%.6f kld_max=%.6f "
+        "top1_pct=%.2f%% top5_pct=%.2f%% cosine_mean=%.6f max_abs=%.4f "
+        "ppl_ref=%.4f ppl_test=%.4f delta_ppl_pct=%+.3f%%\n",
+        ref_label, T, non_finite, kld_mean, kld_p99, max_kld,
+        top1_pct, top5_pct, cos_mean, max_abs,
+        ppl_ref, ppl_test, delta_ppl_pct);
+
+    const bool ok = (non_finite == 0u && std::isfinite(ppl_test) && std::isfinite(kld_mean) && cos_mean >= 0.97);
+    std::printf("[Teacher-Forced] %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 bool run_audit_suite(const g4::GgufReader& reader, const ProbeArgs& a) {
@@ -518,16 +787,15 @@ bool run_audit_suite(const g4::GgufReader& reader, const ProbeArgs& a) {
             bool coherent_ok = true;
             constexpr int kIters = 1000;
             for (int iter = 1; iter <= kIters; ++iter) {
-                const uint16_t val_bits = (iter & 1) ? 0x3C00u : 0x4000u; // 1.0f or 2.0f in FP16
-                const float expected_f = (iter & 1) ? 1.0f : 2.0f;
+                const float expected_f = (iter & 1) ? 1.000123f : -2.345678f; // Non-FP16-exact FP32 values
                 h_mb->abort_flag = 0u;
                 h_mb->aborted_observed = 0u;
                 h_mb->record_stall = 1u;
                 h_mb->expected_seq = static_cast<uint32_t>(iter);
-                g4::qwen4::ple_wait_and_load_f16(d_mb, d_out, st);
+                g4::qwen4::ple_wait_and_load_f32(d_mb, d_out, st);
                 // Publish from another thread concurrently with GPU spin!
                 std::thread pub([&]() {
-                    for (int j = 0; j < g4::qwen4::kPleEmbDim; ++j) h_mb->emb_f16[j] = val_bits;
+                    for (int j = 0; j < g4::qwen4::kPleEmbDim; ++j) h_mb->emb_f32[j] = expected_f;
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     __atomic_store_n(&h_mb->ready_seq, static_cast<uint32_t>(iter), __ATOMIC_RELEASE);
                 });
@@ -541,13 +809,13 @@ bool run_audit_suite(const g4::GgufReader& reader, const ProbeArgs& a) {
                     if (!coherent_ok) break;
                 }
             }
-            check(coherent_ok, "Audit1_coherent_mailbox_1000iters");
+            check(coherent_ok, "Audit1_coherent_mailbox_f32_1000iters");
 
             // Abort escape hatch test: ready_seq never reaches expected_seq, abort_flag=1 unblocks GPU!
             h_mb->abort_flag = 0u;
             h_mb->aborted_observed = 0u;
             h_mb->expected_seq = static_cast<uint32_t>(kIters + 100);
-            g4::qwen4::ple_wait_and_load_f16(d_mb, d_out, st);
+            g4::qwen4::ple_wait_and_load_f32(d_mb, d_out, st);
             std::thread aborter([&]() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -624,6 +892,8 @@ bool run_audit_suite(const g4::GgufReader& reader, const ProbeArgs& a) {
         opt.kv_format = g4::KvFormat::f16;
         opt.prefill_backend = g4::PrefillBackend::wmma;
         opt.prefill_chunk = 64;
+        opt.prefill_passes = a.prefill_passes;
+        opt.decode_graph = true;
         opt.ple_cache_mib = a.ple_cache_mib;
         opt.sampling.greedy = true;
 
@@ -677,14 +947,81 @@ bool run_audit_suite(const g4::GgufReader& reader, const ProbeArgs& a) {
         model.reset(0);
         std::vector<uint32_t> p1 = {1000u, 1001u, 1002u};
         uint32_t t = model.prefill(0, p1);
-        for (int w = 0; w < 8; ++w) t = model.step(0, t); // capture graph & warmup
+        for (int w = 0; w < 16; ++w) t = model.step(0, t); // capture graph & warm ROCm runtime pool
+        (void)hipDeviceSynchronize();
         const size_t heap_before = mallinfo2().uordblks;
-        for (int s = 0; s < 48; ++s) t = model.step(0, t);
+        for (int s = 0; s < 40; ++s) t = model.step(0, t);
+        (void)hipDeviceSynchronize();
         const size_t heap_after = mallinfo2().uordblks;
         const int64_t heap_delta = static_cast<int64_t>(heap_after) - static_cast<int64_t>(heap_before);
         check(heap_delta <= 0, "Audit6_profile_off_steady_heap",
-              "uordblks_delta=" + std::to_string(heap_delta) + " bytes over 48 steps");
+              "uordblks_delta=" + std::to_string(heap_delta) + " bytes over 40 steps");
 #endif
+
+        // Audit #7: repeat_last_n=0 applies full-window penalty (Gemma 4 parity, src/model.cpp:4028).
+        {
+            const std::vector<uint32_t> rep_prompt = {
+                1000u, 1001u, 1002u, 1000u, 1001u, 1002u,
+                1000u, 1001u, 1002u, 1000u, 1001u
+            };
+            g4::SamplingOptions no_pen{};
+            no_pen.greedy = true;
+            no_pen.repeat_penalty = 1.0f;
+            no_pen.repeat_last_n = 0u;
+            model.set_session_sampling(0, no_pen);
+            model.reset(0);
+            const uint32_t t_base = model.prefill(0, rep_prompt);
+
+            // Put t_base at position 0 of history (outside any tiny window, tested via repeat_last_n=0 full window).
+            std::vector<uint32_t> pen_prompt = rep_prompt;
+            pen_prompt.front() = t_base;
+            model.set_session_sampling(0, no_pen);
+            model.reset(0);
+            const uint32_t t_nopen = model.prefill(0, pen_prompt);
+
+            g4::SamplingOptions full_pen{};
+            full_pen.greedy = true;
+            full_pen.repeat_penalty = 100.0f;
+            full_pen.presence_penalty = 2.0f;
+            full_pen.frequency_penalty = 2.0f;
+            full_pen.repeat_last_n = 0u;
+            model.set_session_sampling(0, full_pen);
+            model.reset(0);
+            const uint32_t t_pen = model.prefill(0, pen_prompt);
+            // Restore greedy default.
+            model.set_session_sampling(0, no_pen);
+            const bool pen_applied = (t_nopen != t_pen);
+            check(pen_applied, "Audit7_repeat_last_n_zero_full_window",
+                  "no_pen_tok=" + std::to_string(t_nopen) + " full_window_pen_tok=" + std::to_string(t_pen));
+        }
+
+        // Audit #8: B=2 vs B=4 batch decode bit-exactness (no cross-session corruption).
+        {
+            const std::vector<uint32_t> p_a = {1000u, 1001u, 1002u, 1003u, 1004u};
+            const std::vector<uint32_t> p_b = {2000u, 2001u, 2002u, 2003u, 2004u};
+            for (uint32_t s = 0; s < 4; ++s) model.reset(s);
+            uint32_t a0 = model.prefill(0, p_a);
+            uint32_t b0 = model.prefill(1, p_b);
+            std::array<g4::DecodeInput, 2> b2 = {{{0u, a0}, {1u, b0}}};
+            auto out2 = model.step_batch(b2);
+            const std::vector<float> l2 = model.batch_logits();
+
+            for (uint32_t s = 0; s < 4; ++s) model.reset(s);
+            a0 = model.prefill(0, p_a);
+            b0 = model.prefill(1, p_b);
+            uint32_t c0 = model.prefill(2, p_a);
+            uint32_t d0 = model.prefill(3, p_b);
+            std::array<g4::DecodeInput, 4> b4 = {{{0u, a0}, {1u, b0}, {2u, c0}, {3u, d0}}};
+            auto out4 = model.step_batch(b4);
+            const std::vector<float> l4 = model.batch_logits();
+
+            const bool bit0 = (out2[0] == out4[0]) &&
+                              (std::memcmp(l2.data(), l4.data(), kVocab * sizeof(float)) == 0);
+            const bool bit1 = (out2[1] == out4[1]) &&
+                              (std::memcmp(l2.data() + kVocab, l4.data() + kVocab, kVocab * sizeof(float)) == 0);
+            check(bit0 && bit1, "Audit8_batch_B2_vs_B4_bitexact",
+                  "s0=" + std::to_string(bit0 ? 1 : 0) + " s1=" + std::to_string(bit1 ? 1 : 0));
+        }
     }
 
     std::printf("[Audit-Suite] %s\n", all_ok ? "ALL PASS" : "FAILED");
@@ -821,14 +1158,14 @@ int main(int argc, char** argv) {
             ? std::string(g4::kv_format_name(eff_k))
             : (std::string(g4::kv_format_name(eff_k)) + "/" + g4::kv_format_name(eff_v));
         std::printf("Device: %s (%s)\n", gpu.name, gpu.gcnArchName);
-        std::printf("Config: mode=%s prefill=%s chunk=%u kv=%s kv_transform=%s paged=%d ple_cache_mib=%llu act=%s graph=%s unified=%s blas_fast=%s gdn_fast=%s moe_f16=%s moe_scatter=%s moe_preq=%s qsa_fused=%s out_soa=%s dense_soa=%s mall_nt=%s ctx=%u\n",
-                    a.mode.c_str(), a.prefill_backend.c_str(), a.prefill_chunk, kv_label.c_str(),
+        std::printf("Config: mode=%s prefill=%s chunk=%u passes=%d kv=%s kv_transform=%s paged=%d ple_cache_mib=%llu act=%s graph=%s unified=%s blas_fast=%s gdn_fast=%s moe_f16=%s moe_scatter=%s moe_preq=%s qsa_fused=%s out_soa=%s dense_soa=%s mall_nt=%s ctx=%u\n",
+                    a.mode.c_str(), a.prefill_backend.c_str(), a.prefill_chunk, a.prefill_passes, kv_label.c_str(),
                     g4::kv_transform_name(eff_xform),
                     a.paged_kv ? 1 : 0, static_cast<unsigned long long>(a.ple_cache_mib),
                     (act_env && *act_env) ? act_env : "q8_1(default)",
-                    (graph_env && *graph_env) ? graph_env : "1(default)",
+                    (graph_env && *graph_env) ? graph_env : (a.decode_graph ? "1(opt)" : "0(opt)"),
                     (unified_env && *unified_env) ? unified_env : "1(default)",
-                    (fast_env && *fast_env) ? fast_env : "1(default)",
+                    (fast_env && *fast_env) ? fast_env : (a.prefill_passes == 1 ? "1(opt)" : "0(opt)"),
                     (gdn_fast_env && *gdn_fast_env) ? gdn_fast_env : "1(default)",
                     (moe_f16_env && *moe_f16_env) ? moe_f16_env : "1(default)",
                     (scat_env && *scat_env) ? scat_env : "0(default)",
@@ -861,9 +1198,15 @@ int main(int argc, char** argv) {
         opt.paged_kv = a.paged_kv;
         opt.prefill_backend = parse_prefill_backend(a.prefill_backend);
         opt.prefill_chunk = a.prefill_chunk;
+        opt.prefill_passes = a.prefill_passes;
+        opt.decode_graph = a.decode_graph;
         opt.ple_cache_mib = a.ple_cache_mib;
         opt.auto_offload = false;
         opt.sampling.greedy = true;
+
+        if (a.mode == "teacher-forced") {
+            return run_teacher_forced(reader, opt, a) ? 0 : 1;
+        }
 
         g4::Model model(reader, opt);
         size_t free_after = 0;
@@ -879,14 +1222,17 @@ int main(int argc, char** argv) {
                     static_cast<double>(model.inspection().total_bytes()) / (1024.0 * 1024.0 * 1024.0),
                     static_cast<double>(vram_delta) / (1024.0 * 1024.0 * 1024.0));
 
-        bool parity_ok = true;
+        bool all_ok = true;
         if (a.mode == "parity" || a.mode == "all") {
-            parity_ok = run_parity(model, tok, a);
+            all_ok = run_parity(model, tok, a) && all_ok;
+        }
+        if (a.mode == "determinism" || a.mode == "all") {
+            all_ok = run_determinism(model, a) && all_ok;
         }
         if (a.mode == "bench" || a.mode == "all") {
             run_bench(model, a);
         }
-        return parity_ok ? 0 : 1;
+        return all_ok ? 0 : 1;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "precision_qwen4_probe ERROR: %s\n", e.what());
         return 1;

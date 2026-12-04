@@ -896,6 +896,16 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
         }
     }
 
+    // Hoist Phase-1 w_down_q8_0 row-0 weight load before the 128-CTA L2 grid barrier (bit-exact).
+    const int dr0  = bid * 16 + wave * 2;
+    const int dblk = lane >> 1; // 0..15
+    constexpr size_t kRowBytes16 = 16u * sizeof(g4::quant::BlockQ8_0);
+    const uint8_t* dr0p = w_down_q8_0 + static_cast<size_t>(dr0) * kRowBytes16;
+    const uint8_t* dr1p = dr0p + kRowBytes16;
+    float dwd0, dwd1;
+    uint4 dw0, dw1;
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(dr0p, 512, dblk, sub2, dwd0, dw0);
+
     // Resident 128-CTA L2 grid barrier (guarantees rtr_logits, shexp_hidden, shexp_gate_scalar visible).
     __syncthreads();
     if (tid == 0) {
@@ -922,16 +932,8 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
     }
     __syncthreads();
 
-    const int dr0  = bid * 16 + wave * 2;
-    const int dblk = lane >> 1; // 0..15
     const float dxd = s_h[dblk].d;
     const uint4 dx4 = dev_load_u4(s_h[dblk].qs + sub2 * 16);
-    constexpr size_t kRowBytes16 = 16u * sizeof(g4::quant::BlockQ8_0);
-    const uint8_t* dr0p = w_down_q8_0 + static_cast<size_t>(dr0) * kRowBytes16;
-    const uint8_t* dr1p = dr0p + kRowBytes16;
-    float dwd0, dwd1;
-    uint4 dw0, dw1;
-    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(dr0p, 512, dblk, sub2, dwd0, dw0);
     dev_load_q8_0_half_row<NonTemporal, SoaWeights>(dr1p, 512, dblk, sub2, dwd1, dw1);
 
     auto dot_down = [&](uint4 wv, float wd) -> float {

@@ -384,7 +384,7 @@ DecodeArenaLayout compute_decode_arena_layout(const ModelOptions& o) {
     L.o_gdn_gate = f32_b(32u);
     L.o_gdn_o = f32_b(4096u);
     L.o_gdn_out = f32_b(4096u);
-    L.o_gdn_head_sq = f32_b(32u);
+    L.o_gdn_head_sq = f32_b(32u * 8u);
     L.o_gdn_head_done = take(B * 32u * sizeof(uint32_t));
     L.o_gdn_qk_done = take(B * 16u * sizeof(uint32_t));
     L.o_gdn_out_q8 = take(B * (kSsmInnerSize / 32u) * sizeof(quant::BlockQ8_1));
@@ -960,8 +960,8 @@ public:
         uint8_t* raw_out = nullptr;
         float* f32_out = nullptr;
         uint16_t* f16_out = nullptr;
-        uint16_t* coherent_f16_dst = nullptr;
-        size_t coherent_f16_count = 0;
+        float* coherent_f32_dst = nullptr;
+        size_t coherent_f32_count = 0;
         uint32_t* ready_seq_ptr = nullptr;
         uint32_t* abort_flag_ptr = nullptr;
         uint32_t target_seq = 0;
@@ -1102,10 +1102,10 @@ private:
                                 __atomic_store_n(local.abort_flag_ptr, 1u, __ATOMIC_RELEASE);
                             }
                         } else {
-                            if (local.coherent_f16_dst != nullptr && local.f16_out != nullptr &&
-                                local.coherent_f16_count > 0) {
-                                std::memcpy(local.coherent_f16_dst, local.f16_out,
-                                            local.coherent_f16_count * sizeof(uint16_t));
+                            if (local.coherent_f32_dst != nullptr && local.f32_out != nullptr &&
+                                local.coherent_f32_count > 0) {
+                                std::memcpy(local.coherent_f32_dst, local.f32_out,
+                                            local.coherent_f32_count * sizeof(float));
                             }
                             std::atomic_thread_fence(std::memory_order_seq_cst);
                             __atomic_store_n(local.ready_seq_ptr, local.target_seq, __ATOMIC_RELEASE);
@@ -1335,7 +1335,7 @@ public:
         : options_(std::move(o)),
           inspection_(inspect_qwen4_35b(r, options_)),
           act_mode_(resolve_act_mode_qwen4()),
-          use_graph_(env_flag_qwen4("G4_QWEN4_GRAPH", true)),
+          use_graph_(env_flag_qwen4("G4_QWEN4_GRAPH", options_.decode_graph)),
           use_unified_graph_(env_flag_qwen4("G4_QWEN4_UNIFIED_GRAPH", true)),
           use_concurrent_(env_flag_qwen4("G4_QWEN4_CONCURRENT", true)),
           use_qsa_concurrent_(env_flag_qwen4("G4_QWEN4_QSA_CONCURRENT", false)),
@@ -2437,9 +2437,8 @@ private:
             pf_cap_ = P.pf_cap;
             pf_qsa_ws_bytes_ = P.pf_qsa_ws_bytes;
             quant_blas_ = std::make_unique<quant::QuantBlas>();
-            if (env_flag_qwen4("G4_QWEN4_BLAS_FAST", true)) {
-                quant_blas_->set_fast_mode(true);
-            }
+            const bool default_fast_1pass = (options_.prefill_passes == 1);
+            quant_blas_->set_fast_mode(env_flag_qwen4("G4_QWEN4_BLAS_FAST", default_fast_1pass));
 
             prefill_arena_ = DevBuffer(P.total_bytes);
             auto* pbase = static_cast<uint8_t*>(prefill_arena_.p);
@@ -2720,7 +2719,7 @@ private:
     }
 
     // Phase 5A coherent host-mapped PLE fetch for B=1 Unified Single-Stage hipGraph.
-    // Writes 16x128 FP16 rows into h_ple_mailbox_->emb_f16 and publishes ready_seq = step_seq
+    // Writes 16x128 FP32 rows into h_ple_mailbox_->emb_f32 and publishes ready_seq = step_seq
     // (or abort_flag = 1 on I/O error) with system-visible release semantics.
     uint64_t start_ple_fetch_decode_coherent(const int32_t* row_ids, uint32_t step_seq) {
         const bool prof = profile_.any_enabled();
@@ -2738,9 +2737,9 @@ private:
             uint8_t raw[qwen4::kPleMaxReadBytes];
             for (int i = 0; i < int(kPleNumHeads); ++i) {
                 if (ple_cache_.lookup(ple_cache_key(row_ids[i]), raw)) {
-                    qwen4::dequant_ple_row_f16(
+                    qwen4::dequant_ple_row_f32(
                         ple_dtype_, raw, row_ids[i],
-                        h_ple_f16_staging_.data() + size_t(i) * qwen4::kPleHeadDim);
+                        h_ple_f32_staging_.data() + size_t(i) * qwen4::kPleHeadDim);
                 } else {
                     ple_miss_jobs_.push_back(AsyncPlePool::MissJob{row_ids[i], i});
                 }
@@ -2752,8 +2751,8 @@ private:
         }
 
         if (ple_miss_jobs_.empty()) {
-            std::memcpy(h_ple_mailbox_->emb_f16, h_ple_f16_staging_.data(),
-                        h_ple_f16_staging_.size() * sizeof(uint16_t));
+            std::memcpy(h_ple_mailbox_->emb_f32, h_ple_f32_staging_.data(),
+                        h_ple_f32_staging_.size() * sizeof(float));
             std::atomic_thread_fence(std::memory_order_seq_cst);
             __atomic_store_n(&h_ple_mailbox_->ready_seq, step_seq, __ATOMIC_RELEASE);
             if (prof) {
@@ -2769,9 +2768,9 @@ private:
         desc.jobs = ple_miss_jobs_.data();
         desc.n_jobs = ple_miss_jobs_.size();
         desc.raw_out = ple_miss_raw_.data();
-        desc.f16_out = h_ple_f16_staging_.data();
-        desc.coherent_f16_dst = h_ple_mailbox_->emb_f16;
-        desc.coherent_f16_count = h_ple_f16_staging_.size();
+        desc.f32_out = h_ple_f32_staging_.data();
+        desc.coherent_f32_dst = h_ple_mailbox_->emb_f32;
+        desc.coherent_f32_count = h_ple_f32_staging_.size();
         desc.ready_seq_ptr = &h_ple_mailbox_->ready_seq;
         desc.abort_flag_ptr = &h_ple_mailbox_->abort_flag;
         desc.target_seq = step_seq;
@@ -2969,9 +2968,11 @@ private:
             pres_pen[b] = opt.presence_penalty;
             freq_pen[b] = opt.frequency_penalty;
 
-            if (opt.has_penalties() && opt.repeat_last_n > 0u && !recent_tokens_[s].empty()) {
+            if (opt.has_penalties() && !recent_tokens_[s].empty()) {
                 const auto& hist = recent_tokens_[s];
-                const size_t win = std::min<size_t>(hist.size(), opt.repeat_last_n);
+                const size_t win = (opt.repeat_last_n > 0u)
+                    ? std::min<size_t>(hist.size(), opt.repeat_last_n)
+                    : hist.size();
                 std::unordered_map<uint32_t, uint32_t> counts;
                 counts.reserve(win);
                 for (size_t i = hist.size() - win; i < hist.size(); ++i) {
@@ -3560,7 +3561,7 @@ private:
     void emit_decode_unified(uint32_t session, bool want_logits, bool want_sample,
                              bool any_pen, bool greedy) {
         emit_decode_part_a(session);
-        qwen4::ple_wait_and_load_f16(d_ple_mailbox_, d_ple_emb_, stream_.s);
+        qwen4::ple_wait_and_load_f32(d_ple_mailbox_, d_ple_emb_, stream_.s);
         emit_decode_part_b(session, want_logits, want_sample, any_pen, greedy);
     }
 
@@ -3656,7 +3657,7 @@ private:
             if (want_logits && want_sample) {
                 record_recent_token(session, token);
                 const auto& sopt = session_sampling_[session];
-                if (!greedy || (sopt.has_penalties() && sopt.repeat_last_n > 0u)) {
+                if (!greedy || sopt.has_penalties()) {
                     any_pen = prepare_sampling_rows(std::span<const uint32_t>(&session, 1));
                 }
             } else {
@@ -4657,42 +4658,30 @@ private:
                     run_prefill_layer(l, session, chunk_pos, T, attn_norm_ready, next_norm);
                 }
 
-                // Output HC + LM Head
+                // Output HC + LM Head (unified single-row path guarantees prefill() == prefill_with_logits() bit-exactness)
+                auto run_output_hc_and_lm_head_row = [&](const float* res_hc_row) {
+                    const bool use_q8 = (act_mode_ == quant::GemvActMode::q8_1_dp4a);
+                    qwen4::hc_mix_forward(res_hc_row, w_output_hc_norm_, w_output_hc_down_, w_output_hc_up_,
+                                          d_mixed_, nullptr, decode_hc_scratch(), 1, kHcCount, kH, kHcLowRank,
+                                          kRmsEpsF, stream_.s, nullptr, act_mode_,
+                                          use_q8 ? d_mixed_q8_ : nullptr);
+                    decode_lm_head(d_mixed_, use_q8 ? d_mixed_q8_ : nullptr, d_logits_, 1);
+                };
                 if (sink != nullptr) {
-                    const bool use_hc_f16 = (T >= 64 && quant_blas_ != nullptr && quant_blas_->skip_lo() && use_hc_f16_);
-                    timed_op(profile_.pf.lm_head_us, [&]() {
-                        if (use_hc_f16) {
-                            run_hc_mix_prefill_f16(/*norm_ready=*/false, w_output_hc_norm_,
-                                                   w_output_hc_down_, w_output_hc_up_,
-                                                   pf_mixed_, nullptr, nullptr, T);
-                        } else {
-                            qwen4::hc_mix_forward(pf_res_hc_, w_output_hc_norm_, w_output_hc_down_, w_output_hc_up_,
-                                                  pf_mixed_, nullptr, prefill_hc_scratch(), T, kHcCount, kH, kHcLowRank,
-                                                  kRmsEpsF, stream_.s, quant_blas_.get(), act_mode_);
-                        }
-                    });
                     for (int t = 0; t < T; ++t) {
-                        decode_lm_head(pf_mixed_ + static_cast<size_t>(t) * kH, nullptr, d_logits_, 1);
+                        timed_op(profile_.pf.lm_head_us, [&]() {
+                            run_output_hc_and_lm_head_row(pf_res_hc_ + static_cast<size_t>(t) * kHcDim);
+                        });
                         hip_check(hipMemcpyAsync(sink_row.data(), d_logits_, size_t(kVocab) * sizeof(float),
                                                  hipMemcpyDeviceToHost, stream_.s), "prefill sink D2H");
                         hip_check(hipStreamSynchronize(stream_.s), "prefill sink sync");
                         (*sink)(sink_row);
                     }
-                    if (is_final_chunk) {
-                        hip_check(hipMemcpyAsync(d_mixed_, pf_mixed_ + static_cast<size_t>(T - 1) * kH,
-                                                 size_t(kH) * sizeof(float),
-                                                 hipMemcpyDeviceToDevice, stream_.s), "copy last hidden");
-                    }
                 } else if (is_final_chunk) {
                     // Only compute output_hc_mix + LM head for the final token row!
-                    const bool use_q8 = (act_mode_ == quant::GemvActMode::q8_1_dp4a);
                     const float* last_res_hc = pf_res_hc_ + static_cast<size_t>(T - 1) * kHcDim;
                     timed_op(profile_.pf.lm_head_us, [&]() {
-                        qwen4::hc_mix_forward(last_res_hc, w_output_hc_norm_, w_output_hc_down_, w_output_hc_up_,
-                                              d_mixed_, nullptr, decode_hc_scratch(), 1, kHcCount, kH, kHcLowRank,
-                                              kRmsEpsF, stream_.s, nullptr, act_mode_,
-                                              use_q8 ? d_mixed_q8_ : nullptr);
-                        decode_lm_head(d_mixed_, use_q8 ? d_mixed_q8_ : nullptr, d_logits_, 1);
+                        run_output_hc_and_lm_head_row(last_res_hc);
                     });
                 }
 
@@ -4708,7 +4697,7 @@ private:
             const uint32_t new_pos = start + static_cast<uint32_t>(tokens.size());
             const bool greedy = session_sampling_[session].is_greedy();
             const auto& sopt = session_sampling_[session];
-            const bool any_pen = (!greedy || (sopt.has_penalties() && sopt.repeat_last_n > 0u))
+            const bool any_pen = (!greedy || sopt.has_penalties())
                                      ? prepare_sampling_rows(std::span<const uint32_t>(&session, 1))
                                      : false;
             launch_sampling(1, any_pen, greedy, nullptr, new_pos - 1u);
@@ -5061,7 +5050,7 @@ private:
     CoherentMappedBuffer ple_mailbox_buf_;
     qwen4::PleCoherentMailbox* h_ple_mailbox_ = nullptr;
     qwen4::PleCoherentMailbox* d_ple_mailbox_ = nullptr;
-    std::array<uint16_t, kH> h_ple_f16_staging_{};
+    std::array<float, kH> h_ple_f32_staging_{};
 
     // Prefill workspace
     uint32_t pf_cap_ = 0;
