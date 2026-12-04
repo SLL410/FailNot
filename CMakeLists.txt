@@ -268,6 +268,7 @@ if(G4_ENABLE_HIP)
       src/models/qwen4_35b/qwen4_35b_gdn.hip
       src/models/qwen4_35b/qwen4_35b_moe.hip
       src/models/qwen4_35b/qwen4_35b_attn.hip
+      src/models/qwen4_35b/qwen4_35b_kv_transform.hip
       src/models/qwen4_35b/qwen4_35b_model.cpp
       src/models/qwen4_35b/qwen4_dflash2.hip
       src/models/qwen4_35b/qwen4_dflash2.cpp)
@@ -500,6 +501,12 @@ if(G4_ENABLE_HIP)
       target_link_libraries(qwen4_dflash2_unit_test PRIVATE g4_model)
       target_compile_options(qwen4_dflash2_unit_test PRIVATE ${G4_CXX_WARN_FLAGS})
       add_test(NAME qwen4_dflash2_unit_cpu COMMAND qwen4_dflash2_unit_test --cpu-only)
+
+      add_executable(qwen4_kv_transform_test tests/qwen4_kv_transform_test.cpp)
+      target_include_directories(qwen4_kv_transform_test PRIVATE src/models/qwen4_35b)
+      target_link_libraries(qwen4_kv_transform_test PRIVATE g4_model)
+      target_compile_options(qwen4_kv_transform_test PRIVATE ${G4_CXX_WARN_FLAGS})
+      add_test(NAME qwen4_kv_transform_cpu COMMAND qwen4_kv_transform_test --cpu-only)
     endif()
   endif()
 endif()
