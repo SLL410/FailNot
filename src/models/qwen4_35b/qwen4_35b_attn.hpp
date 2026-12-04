@@ -1,0 +1,344 @@
+#pragma once
+
+// Native QSA Sparse Lightning Indexer + Gated GQA Full Attention +
+// Compact Indexer Cache + Paged KV Cache for Qwen4-35B-A3B (`qwen4exp`).
+//
+// Reference semantics verified against vendor/llama.cpp at commit
+// 054a1babf3f57074b0f63f415fc34bdf13435a64 (MIT License):
+//   - src/models/qwen4exp.cpp:808-1081 (QSA k-pool indexer + Gated GQA)
+//   - src/llama-memory-hybrid-idx.cpp:431-973 (4-token block grouping & tail)
+//   - src/llama-model.cpp:3866 (LLAMA_ROPE_TYPE_IMROPE)
+//   - ggml/src/ggml-cuda/rope.cu:200-301 & ggml-cpu/ops.cpp:6384 (IMRoPE half-split)
+//   - ggml/src/ggml-cuda/lightning-indexer.cu:189-329 (ReLU head-sum scoring)
+
+#include "g4/kv_format.hpp"
+#include <hip/hip_runtime.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace g4::qwen4 {
+
+// Fixed architecture constants for Qwen4-35B-A3B full-attention QSA layers
+// (trunk layers L3, 7, 11, 15, 19, 23, 27, 31, 35, 39).
+constexpr int   kQsaNumLayers          = 10;
+constexpr int   kQsaNumHeads           = 16;
+constexpr int   kQsaNumKvHeads         = 2;
+constexpr int   kQsaGqaRatio           = kQsaNumHeads / kQsaNumKvHeads; // 8
+constexpr int   kQsaHeadDim            = 256;
+constexpr int   kQsaRopeDims           = 64;     // partial IMRoPE: first 64 dims rotated, 64..dim-1 untouched
+constexpr float kQsaRopeFreqBase       = 10000000.0f;
+constexpr int   kQsaRopeSections[4]    = {11, 11, 10, 0};
+constexpr float kQsaRmsEps             = 1.0e-6f;
+constexpr float kQsaAttnScale          = 1.0f / 16.0f; // 1.0f / sqrtf(256.0f)
+
+constexpr int   kQsaCompressRatio      = 4;      // 4 tokens per pooled indexer block
+constexpr int   kQsaIdxNumHeads        = 4;
+constexpr int   kQsaIdxHeadDim         = 128;
+constexpr int   kQsaTopKTokens         = 2048;
+constexpr int   kQsaTopKBlocks         = kQsaTopKTokens / kQsaCompressRatio; // 512
+constexpr int   kQsaTailMaxTokens      = kQsaCompressRatio - 1;              // 3
+constexpr float kQsaInvSqrtIdxDim      = 0.088388347648318446f;              // 1.0f / sqrtf(128.0f)
+
+// Paged geometry alignment: 64-token KV page == 16 completed 4-token QSA blocks.
+// Block b covers positions [4*b .. 4*b+3], which never crosses a 64-token page boundary.
+constexpr uint32_t kQsaBlocksPerKvPage     = kKvPageTokens / uint32_t(kQsaCompressRatio); // 16
+constexpr uint32_t kQsaBlocksPerPageShift  = 4;
+constexpr uint32_t kQsaBlocksPerPageMask   = kQsaBlocksPerKvPage - 1;
+static_assert(kKvPageTokens == 64 && kQsaBlocksPerKvPage == 16,
+              "QSA block-to-page alignment requires 64-token KV pages and compress_ratio=4");
+
+constexpr int kQsaMaxDecodeSplits = 32;
+
+constexpr uint32_t qsa_completed_blocks(uint32_t seq_len) noexcept {
+    return seq_len >> 2;
+}
+
+constexpr uint32_t qsa_tail_tokens(uint32_t seq_len) noexcept {
+    return seq_len & 3u;
+}
+
+// Bytes per 64-token physical KV page for one QSA full-attention layer (K or V individually).
+constexpr size_t qsa_kv_page_bytes(KvFormat fmt) noexcept {
+    return size_t(kKvPageTokens) * kv_token_bytes(fmt, uint32_t(kQsaNumKvHeads), uint32_t(kQsaHeadDim));
+}
+
+// Bytes per 64-token physical page for compact pooled indexer keys (16 blocks x 128 FP16 = 4096 B).
+// Amortized cost across 10 full-attention layers: 64 B/tok/layer = 640 B/tok (0.625 KiB/tok).
+constexpr size_t qsa_idx_pooled_page_bytes() noexcept {
+    return size_t(kQsaBlocksPerKvPage) * size_t(kQsaIdxHeadDim) * sizeof(uint16_t);
+}
+
+// Per-session rolling raw tail buffer bytes for one QSA layer (3 x 128 FP32 = 1536 B).
+constexpr size_t qsa_idx_tail_bytes() noexcept {
+    return size_t(kQsaTailMaxTokens) * size_t(kQsaIdxHeadDim) * sizeof(float);
+}
+
+// Workspace sizing helpers (16-byte aligned sub-allocations).
+constexpr size_t qsa_align_up(size_t n, size_t align = 256) noexcept {
+    return (n + align - 1) & ~(align - 1);
+}
+
+// Workspace required by qsa_decode_attn (split-K partials: 16 heads * splits * (256 + 2) floats).
+constexpr size_t qsa_decode_attn_workspace_bytes(int max_splits) noexcept {
+    const int s = (max_splits < 1) ? 1 : (max_splits > kQsaMaxDecodeSplits ? kQsaMaxDecodeSplits : max_splits);
+    return (s <= 1) ? 0 : qsa_align_up(size_t(kQsaNumHeads) * size_t(s) * size_t(kQsaHeadDim + 2) * sizeof(float));
+}
+
+// Multi-CTA radix scratch bytes for fast long-context T=1 top-512 selection.
+constexpr size_t qsa_radix_scratch_bytes() noexcept {
+    return qsa_align_up(2048 * sizeof(uint32_t) + 128 * sizeof(uint32_t) + 64 * sizeof(uint32_t)); // 9216 B
+}
+
+// Workspace required by qsa_decode_select_and_attn:
+//   scores [max_blocks] FP32 + selected_blocks [512] I32 + selected_count [1] U32 +
+//   radix_scratch [9 KiB] + attn partials.
+constexpr size_t qsa_decode_workspace_bytes(uint32_t max_blocks, int max_splits) noexcept {
+    const size_t scores_bytes   = qsa_align_up(size_t(max_blocks) * sizeof(float));
+    const size_t selected_bytes = qsa_align_up(size_t(kQsaTopKBlocks) * sizeof(int32_t));
+    const size_t count_bytes    = qsa_align_up(sizeof(uint32_t));
+    const size_t radix_bytes    = qsa_radix_scratch_bytes();
+    const size_t attn_bytes     = qsa_decode_attn_workspace_bytes(max_splits);
+    return scores_bytes + selected_bytes + count_bytes + radix_bytes + attn_bytes;
+}
+
+// Workspace required by qsa_prefill_attn when (start_pos + tokens) / 4 > 512:
+//   scores [tokens * max_blocks] FP32 + selected_blocks [tokens * 512] I32 + selected_counts [tokens] U32.
+constexpr size_t qsa_prefill_workspace_bytes(int max_tokens, uint32_t max_blocks) noexcept {
+    if (max_tokens <= 0) return 0;
+    const size_t scores_bytes   = qsa_align_up(size_t(max_tokens) * size_t(max_blocks) * sizeof(float));
+    const size_t selected_bytes = qsa_align_up(size_t(max_tokens) * size_t(kQsaTopKBlocks) * sizeof(int32_t));
+    const size_t counts_bytes   = qsa_align_up(size_t(max_tokens) * sizeof(uint32_t));
+    return scores_bytes + selected_bytes + counts_bytes;
+}
+
+// View of one QSA layer's KV cache (either paged via 64-token page_table or linear contiguous).
+// Row byte layout matches g4::kv_head_row_bytes(fmt, 256) and src/kv_quant.hip verbatim:
+//   slot(pos) = page_table ? ((page_table[session_id * page_table_stride + (pos >> 6)] << 6) | (pos & 63)) : pos
+//   row_ptr   = base + (slot * 2 + kv_head) * kv_head_row_bytes(fmt, 256)
+struct QsaKvCacheView {
+    void*          cache_k           = nullptr;
+    void*          cache_v           = nullptr;
+    KvFormat       k_fmt             = KvFormat::f16;
+    KvFormat       v_fmt             = KvFormat::f16;
+    const int32_t* page_table        = nullptr; // nullptr => linear contiguous slots [0 .. capacity_tokens)
+    uint32_t       page_table_stride = 0;       // logical pages per session in page_table
+    uint32_t       session_id        = 0;
+    uint32_t       capacity_tokens   = 0;       // linear token capacity (when page_table == nullptr)
+};
+
+// View of one QSA layer's compact Lightning Indexer cache.
+// Stores k_pooled ([128] FP16) ONLY ONCE per completed 4-token block, indexed by the SAME
+// 64-token page_table (16 blocks per page) or linearly when page_table == nullptr:
+//   blk_slot(b) = page_table ? ((page_table[session_id * page_table_stride + (b >> 4)] << 4) | (b & 15)) : b
+// Incomplete tail tokens (0..3) live in per-session `tail_k_raw` ([3, 128] FP32).
+// `k_raw_optional` may be provided ([slots, 128] FP16) if mid-block prefix truncation is needed;
+// leave nullptr for the 0.625 KiB/tok compact layout.
+struct QsaIndexerCacheView {
+    uint16_t*      k_pooled          = nullptr; // FP16 [physical_blocks, 128]
+    float*         tail_k_raw        = nullptr; // FP32 [3, 128] per-session rolling tail
+    uint16_t*      k_raw_optional    = nullptr; // optional FP16 [physical_tokens, 128] raw history
+    const int32_t* page_table        = nullptr; // nullptr => linear contiguous blocks
+    uint32_t       page_table_stride = 0;
+    uint32_t       session_id        = 0;
+    uint32_t       capacity_blocks   = 0;       // linear block capacity (when page_table == nullptr)
+};
+
+// ============================================================================
+// 1. Fused Q/gate Split + QK RMSNorm + Partial IMRoPE(64) + KV Store +
+//    Indexer Q Prep + Compact 4-Token Block Pooling
+// ============================================================================
+
+// Prefill / multi-token entry point (tokens >= 1 at consecutive positions [start_pos .. start_pos + tokens - 1]).
+// - q_gate_raw : [tokens, 16 * 512] FP32, interleaved [Q(256) | gate(256)] per head 0..15
+// - k_in       : [tokens, 2 * 256]  FP32
+// - v_in       : [tokens, 2 * 256]  FP32
+// - q_norm_w   : [256] FP32 (weights already have (1+w) folded)
+// - k_norm_w   : [256] FP32
+// - q_out      : [tokens, 16 * 256] FP32 (RMSNorm + IMRoPE(64) Q)
+// - gate_out   : [tokens, 16 * 256] FP32 (extracted gate; may be nullptr if unused)
+// - idx_q_raw  : [tokens, 4 * 128]  FP32 (optional; if nullptr, indexer prep is skipped)
+// - idx_k_raw  : [tokens, 128]      FP32 (optional; if nullptr, indexer pooling is skipped)
+// - idx_q_norm_w / idx_k_norm_w : [128] FP32
+// - idx_q_out  : [tokens, 4 * 128]  FP32 (RMSNorm + IMRoPE(64) indexer Q)
+void qsa_qkv_prep_and_store_prefill(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* gate_out,
+    const QsaKvCacheView& kv_cache,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
+    float* idx_q_out,
+    const QsaIndexerCacheView* idx_cache,
+    uint32_t start_pos,
+    int tokens,
+    hipStream_t stream = nullptr);
+
+// HIP-Graph capture-safe single-token decode entry point (reads position from device_pos[0]).
+// Executes Q/gate split + QK RMSNorm + IMRoPE(64) + paged KV append + idx_q prep +
+// rolling tail / 4-token block pooling in ONE single kernel launch.
+void qsa_qkv_prep_and_store_decode(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* gate_out,
+    const QsaKvCacheView& kv_cache,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
+    float* idx_q_out,
+    const QsaIndexerCacheView* idx_cache,
+    const uint32_t* device_pos,
+    hipStream_t stream = nullptr);
+
+// Rebuild rolling tail_k_raw[0 .. (new_seq_len & 3) - 1] from idx_cache.k_raw_optional
+// after a mid-block prefix truncation. No-op when (new_seq_len & 3) == 0.
+void qsa_indexer_rebuild_tail(
+    const QsaIndexerCacheView& idx_cache,
+    uint32_t new_seq_len,
+    hipStream_t stream = nullptr);
+
+// ============================================================================
+// 2. Lightning Indexer Scoring + Exact Top-512 Block Selection
+// ============================================================================
+
+// Compute Lightning Indexer scores for tokens [0 .. tokens) at positions [start_pos .. start_pos + tokens - 1]:
+//   score[t, b] = sum_{h=0..3} ReLU(dot(idx_q[t, h], k_pooled[b])) / sqrt(128.0f)
+// for every causally completed block b < (start_pos + t + 1) / 4.
+// Only tokens with n_vis_blocks > 512 need scoring unless score_all_tokens == true (for diagnostics/tests).
+void qsa_indexer_score_prefill(
+    const float* idx_q,
+    const QsaIndexerCacheView& idx_cache,
+    uint32_t start_pos,
+    int tokens,
+    float* scores_out,
+    uint32_t scores_stride,
+    bool score_all_tokens = false,
+    hipStream_t stream = nullptr);
+
+// HIP-Graph capture-safe T=1 decode indexer scorer.
+// Reads pos = device_pos[0], n_vis = (pos + 1) / 4.
+// If !force_score and n_vis <= 512, returns immediately (zero-cost bypass).
+void qsa_indexer_score_decode(
+    const float* idx_q,
+    const QsaIndexerCacheView& idx_cache,
+    const uint32_t* device_pos,
+    float* scores_out,
+    bool force_score = false,
+    hipStream_t stream = nullptr);
+
+// Exact per-token Top-512 selection with deterministic smaller-index tie-breaking:
+//   (score[a] > score[b]) || (score[a] == score[b] && a < b).
+// For each token t with n_vis = (start_pos + t + 1) / 4:
+//   - n_vis <= 512: writes 0..n_vis-1 into selected_blocks_out[t, :] and selected_counts_out[t] = n_vis
+//   - n_vis >  512: writes exact top-512 block IDs into selected_blocks_out[t, 0..511] and count = 512.
+void qsa_top512_select_prefill(
+    const float* scores,
+    uint32_t scores_stride,
+    uint32_t start_pos,
+    int tokens,
+    int32_t* selected_blocks_out,
+    uint32_t* selected_counts_out,
+    hipStream_t stream = nullptr);
+
+// HIP-Graph capture-safe T=1 decode Top-512 selector.
+// If n_vis <= 512: sets *selected_count_out = n_vis and returns without sorting.
+// If n_vis >  512: writes exact top-512 block IDs into selected_blocks_out[0..511] and *selected_count_out = 512.
+// When `radix_scratch` (>= qsa_radix_scratch_bytes()) is provided, uses the fast 64-CTA parallel
+// radix selector (~20 us even at 50,000 blocks / 200k context); otherwise falls back to 1-CTA radix select.
+void qsa_top512_select_decode(
+    const float* scores,
+    const uint32_t* device_pos,
+    int32_t* selected_blocks_out,
+    uint32_t* selected_count_out,
+    hipStream_t stream = nullptr,
+    void* radix_scratch = nullptr,
+    size_t radix_scratch_bytes = 0);
+
+// ============================================================================
+// 3. Sparse / Dense Gated GQA Decode & Prefill Attention
+// ============================================================================
+
+// Fast wave32 GQA decode attention (16 Q heads, 2 KV heads, head_dim = 256) with
+// fused output gating: out[h, d] = attn_out[h, d] * sigmoid(gate[h, d]) (when gate != nullptr).
+// - When selected_blocks == nullptr OR ((device_pos[0] + 1) / 4) <= 512:
+//     dense bypass path attending all positions [0 .. device_pos[0]].
+// - Otherwise:
+//     attends all selected_count[0] (<= 512) blocks (4 contiguous tokens each) +
+//     the (device_pos[0] + 1) % 4 incomplete tail tokens.
+// - Supports f16, q8_0, q4_0, f32 KV formats and paged or linear caches.
+// - HIP-Graph capture-safe (reads pos and selected_count from device memory).
+void qsa_decode_attn(
+    const float* q,
+    const float* gate,
+    const QsaKvCacheView& kv_cache,
+    const uint32_t* device_pos,
+    const int32_t* selected_blocks,
+    const uint32_t* selected_count,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    int max_splits = 16,
+    hipStream_t stream = nullptr);
+
+// End-to-end T=1 decode helper: runs indexer score + top-512 selection (auto-bypassed
+// when n_vis_blocks <= 512) + qsa_decode_attn using a single workspace buffer sized via
+// qsa_decode_workspace_bytes(max_blocks, max_splits).
+void qsa_decode_select_and_attn(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const QsaKvCacheView& kv_cache,
+    const QsaIndexerCacheView& idx_cache,
+    const uint32_t* device_pos,
+    uint32_t max_blocks,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    int max_splits = 16,
+    hipStream_t stream = nullptr);
+
+// Prefill Gated GQA attention given pre-selected blocks (or dense when selected_blocks == nullptr).
+// For each token t at pos_t = start_pos + t:
+//   - If selected_blocks == nullptr or (pos_t + 1)/4 <= 512: dense causal over [0 .. pos_t].
+//   - Else: sparse over selected_blocks[t * 512 + 0..511] (4 tokens each) + tail tokens.
+// Fuses `* sigmoid(gate)` when gate != nullptr.
+void qsa_prefill_attn_with_selection(
+    const float* q,
+    const float* gate,
+    const QsaKvCacheView& kv_cache,
+    uint32_t start_pos,
+    int tokens,
+    const int32_t* selected_blocks,
+    const uint32_t* selected_counts,
+    float* out,
+    hipStream_t stream = nullptr);
+
+// End-to-end chunked causal prefill attention (tokens >= 1):
+// - If (start_pos + tokens) / 4 <= 512: pure dense causal Gated GQA (zero indexer overhead).
+// - If (start_pos + tokens) / 4 >  512: runs indexer score + exact top-512 select for every
+//   token crossing the 512-block boundary + sparse Gated GQA using `workspace` sized via
+//   qsa_prefill_workspace_bytes(tokens, (start_pos + tokens) / 4).
+void qsa_prefill_attn(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const QsaKvCacheView& kv_cache,
+    const QsaIndexerCacheView& idx_cache,
+    uint32_t start_pos,
+    int tokens,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    hipStream_t stream = nullptr);
+
+} // namespace g4::qwen4
