@@ -5,10 +5,12 @@
 #include "g4/quant/gemv_decode.hpp"
 #include "g4/quant/lut_tables.hpp"
 #include "g4/quant/quant_blas.hpp"
+#include "g4/quant/soa_repack.hpp"
 #include "g4/quant/types.hpp"
 #include "qwen4_35b_attn.hpp"
 #include "qwen4_35b_kernels.hpp"
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -416,6 +418,7 @@ struct PrefillArenaLayout {
     uint64_t po_hc_gate = 0;
     uint64_t po_hc_inject = 0;
     uint64_t po_mixed = 0;
+    uint64_t po_mixed_f16 = 0;
     uint64_t po_mixed_q8 = 0;
     uint64_t po_block_out = 0;
     uint64_t po_ple_emb = 0;
@@ -428,6 +431,7 @@ struct PrefillArenaLayout {
     uint64_t po_gdn_gate = 0;
     uint64_t po_gdn_o = 0;
     uint64_t po_gdn_out = 0;
+    uint64_t po_gdn_out_f16 = 0;
     uint64_t po_router_logits = 0;
     uint64_t po_top_ids = 0;
     uint64_t po_top_weights = 0;
@@ -436,11 +440,14 @@ struct PrefillArenaLayout {
     uint64_t po_sorted_weights = 0;
     uint64_t po_slot_to_sorted = 0;
     uint64_t po_moe_inter_q8 = 0;
+    uint64_t po_moe_inter_f16 = 0;
+    uint64_t po_moe_inter_scales = 0;
     uint64_t po_moe_x_or_down = 0;
     uint64_t po_moe_gate = 0;
     uint64_t po_moe_up = 0;
     uint64_t po_shexp_gate_scalar = 0;
     uint64_t po_shexp_hidden = 0;
+    uint64_t po_shexp_hidden_f16 = 0;
     uint64_t po_shexp_gate_proj = 0;
     uint64_t po_shexp_up_proj = 0;
     uint64_t po_shexp_down_out = 0;
@@ -461,6 +468,7 @@ PrefillArenaLayout compute_prefill_arena_layout(const ModelOptions& o) {
         return p;
     };
     auto pf32 = [&](uint64_t cols) { return ptake(times64(times64(uint64_t(P.pf_cap), cols), sizeof(float))); };
+    auto pf16 = [&](uint64_t cols) { return ptake(times64(times64(uint64_t(P.pf_cap), cols), sizeof(__half))); };
 
     P.po_tok = ptake(uint64_t(P.pf_cap) * sizeof(uint32_t));
     P.po_embed = pf32(kH);
@@ -471,6 +479,7 @@ PrefillArenaLayout compute_prefill_arena_layout(const ModelOptions& o) {
     P.po_hc_gate = pf32(kHcDim);
     P.po_hc_inject = pf32(kHcCount);
     P.po_mixed = pf32(kH);
+    P.po_mixed_f16 = pf16(kH);
     P.po_mixed_q8 = ptake(uint64_t(P.pf_cap) * (kH / 32u) * sizeof(quant::BlockQ8_1));
     P.po_block_out = pf32(kH);
     P.po_ple_emb = pf32(kH);
@@ -483,6 +492,7 @@ PrefillArenaLayout compute_prefill_arena_layout(const ModelOptions& o) {
     P.po_gdn_gate = pf32(32u);
     P.po_gdn_o = pf32(4096u);
     P.po_gdn_out = pf32(4096u);
+    P.po_gdn_out_f16 = pf16(kSsmInnerSize);
     P.po_router_logits = pf32(kExperts);
     P.po_top_ids = ptake(uint64_t(P.pf_cap) * kExpertsUsed * sizeof(int32_t));
     P.po_top_weights = pf32(kExpertsUsed);
@@ -491,11 +501,16 @@ PrefillArenaLayout compute_prefill_arena_layout(const ModelOptions& o) {
     P.po_sorted_weights = pf32(kExpertsUsed);
     P.po_slot_to_sorted = ptake(uint64_t(P.pf_cap) * kExpertsUsed * sizeof(int32_t));
     P.po_moe_inter_q8 = ptake(uint64_t(P.pf_cap) * kExpertsUsed * (kExpertFfn / 32u) * sizeof(quant::BlockQ8_1));
+    P.po_moe_inter_f16 = pf16(uint64_t(kExpertsUsed) * kExpertFfn);
+    const size_t pf_moe_scales = quant::quant_moe_prefill_f16_scale_count(
+        static_cast<int>(P.pf_cap * kExpertsUsed), static_cast<int>(kExpertFfn));
+    P.po_moe_inter_scales = ptake(times64(static_cast<uint64_t>(pf_moe_scales), sizeof(float)));
     P.po_moe_x_or_down = pf32(uint64_t(kExpertsUsed) * kH);
     P.po_moe_gate = pf32(uint64_t(kExpertsUsed) * kExpertFfn);
     P.po_moe_up = pf32(uint64_t(kExpertsUsed) * kExpertFfn);
     P.po_shexp_gate_scalar = pf32(1u);
     P.po_shexp_hidden = pf32(kSharedExpertFfn);
+    P.po_shexp_hidden_f16 = pf16(kSharedExpertFfn);
     P.po_shexp_gate_proj = pf32(kSharedExpertFfn);
     P.po_shexp_up_proj = pf32(kSharedExpertFfn);
     P.po_shexp_down_out = pf32(kH);
@@ -1279,6 +1294,14 @@ public:
           moe_down_prequant_(env_flag_qwen4("G4_QWEN4_MOE_DOWN_PREQUANT", false)),
           moe_prefill_scatter_(env_flag_qwen4("G4_QWEN4_MOE_SCATTER", false)),
           moe_gpu_bucket_(env_flag_qwen4("G4_QWEN4_GPU_BUCKET", true)),
+          gdn_fast_wmma_(env_flag_qwen4("G4_QWEN4_GDN_FAST_WMMA", true)),
+          use_moe_pf_f16_(env_flag_qwen4("G4_QWEN4_MOE_PF_F16", true)),
+          use_hc_f16_(env_flag_qwen4("G4_QWEN4_HC_F16", true)),
+          use_hc_gate_f16_(env_flag_qwen4("G4_QWEN4_HC_GATE_F16", true)),
+          use_blas_f16_in_(env_flag_qwen4("G4_QWEN4_BLAS_F16_IN", true)),
+          use_pf_concurrent_shexp_(env_flag_qwen4("G4_QWEN4_PF_CONCURRENT_SHEXP", true)),
+          use_output_soa_(env_flag_qwen4("G4_QWEN4_OUTPUT_SOA", true)),
+          use_mall_nt_(env_flag_qwen4("G4_QWEN4_MALL_NT", false)),
           ple_cache_(static_cast<size_t>(options_.ple_cache_mib)) {
         if (options_.offload_experts_per_layer > 0) {
             throw std::runtime_error(
@@ -1555,7 +1578,7 @@ public:
             qwen4::hc_mix_from_norm_forward(w_output_hc_down_, w_output_hc_up_,
                                             d_mixed_, nullptr, decode_hc_scratch(), B, kHcCount, kH, kHcLowRank,
                                             stream_.s, nullptr, act_mode_, use_q8 ? d_mixed_q8_ : nullptr);
-            decode_linear_maybe_q8(w_output_, d_mixed_, use_q8 ? d_mixed_q8_ : nullptr, d_logits_, B);
+            decode_lm_head(d_mixed_, use_q8 ? d_mixed_q8_ : nullptr, d_logits_, B);
 
             // Record input tokens for penalties before sampling
             for (int b = 0; b < B; ++b) {
@@ -1936,16 +1959,53 @@ private:
         for (const auto& up : uploads) {
             const TensorInfo& t = *up.info;
             uint8_t* dst = base + up.arena_offset;
-            uint64_t off = 0;
-            while (off < t.byte_size) {
-                const size_t chunk = static_cast<size_t>(
-                    std::min<uint64_t>(kUploadStagingBytes, t.byte_size - off));
-                r.read_tensor_at(t, off, staging.p, chunk);
-                hip_check(hipMemcpyAsync(dst + off, staging.p, chunk, hipMemcpyHostToDevice, stream_.s),
-                          "weight H2D");
-                hip_check(hipStreamSynchronize(stream_.s), "weight chunk sync");
-                r.drop_tensor_cache(t, off, chunk);
-                off += chunk;
+            const bool repack_output_soa =
+                (t.name == "output.weight") &&
+                use_output_soa_ &&
+                (act_mode_ == quant::GemvActMode::q8_1_dp4a) &&
+                (t.dtype == static_cast<uint32_t>(quant::GgmlType::Q6_K)) &&
+                (t.dimensions.size() == 2u) &&
+                quant::soa_q6_K_is_row_local(static_cast<int>(t.dimensions[0]));
+            if (repack_output_soa) {
+                // Stream output.weight (397.9 MiB Q6_K, decode-only T=1..4) into lossless 16B-aligned
+                // Row-Local SoA directly in weight_arena_ using a <=64 MiB transient staging buffer
+                // (0 B extra persistent VRAM, 100% bit-exact!).
+                const int cols = static_cast<int>(t.dimensions[0]);
+                const int total_rows = static_cast<int>(t.dimensions[1]);
+                const uint64_t row_bytes = quant::soa_q6_K_row_stride_bytes(cols);
+                const int max_chunk_rows = std::max(1, static_cast<int>(kUploadStagingBytes / row_bytes));
+                const int alloc_rows = std::min(total_rows, max_chunk_rows);
+                DevBuffer tmp_packed(times64(static_cast<uint64_t>(alloc_rows), row_bytes));
+                for (int row0 = 0; row0 < total_rows; row0 += max_chunk_rows) {
+                    const int chunk_rows = std::min(max_chunk_rows, total_rows - row0);
+                    const uint64_t byte_off = times64(static_cast<uint64_t>(row0), row_bytes);
+                    const size_t chunk_bytes = static_cast<size_t>(times64(static_cast<uint64_t>(chunk_rows), row_bytes));
+                    r.read_tensor_at(t, byte_off, staging.p, chunk_bytes);
+                    hip_check(hipMemcpyAsync(tmp_packed.p, staging.p, chunk_bytes,
+                                             hipMemcpyHostToDevice, stream_.s), "output.weight packed H2D");
+                    quant::TensorRef sub_src{};
+                    sub_src.ptr = tmp_packed.p;
+                    sub_src.dtype = quant::GgmlType::Q6_K;
+                    sub_src.rows = chunk_rows;
+                    sub_src.cols = cols;
+                    sub_src.experts = 1;
+                    quant::repack_q6_K_to_soa(sub_src, dst + byte_off, stream_.s);
+                    hip_check(hipStreamSynchronize(stream_.s), "output.weight soa repack sync");
+                    r.drop_tensor_cache(t, byte_off, chunk_bytes);
+                }
+                w_output_is_soa_ = true;
+            } else {
+                uint64_t off = 0;
+                while (off < t.byte_size) {
+                    const size_t chunk = static_cast<size_t>(
+                        std::min<uint64_t>(kUploadStagingBytes, t.byte_size - off));
+                    r.read_tensor_at(t, off, staging.p, chunk);
+                    hip_check(hipMemcpyAsync(dst + off, staging.p, chunk, hipMemcpyHostToDevice, stream_.s),
+                              "weight H2D");
+                    hip_check(hipStreamSynchronize(stream_.s), "weight chunk sync");
+                    r.drop_tensor_cache(t, off, chunk);
+                    off += chunk;
+                }
             }
             bind_weight_tensor(t, dst);
         }
@@ -2235,11 +2295,15 @@ private:
             pf_embed_ = static_cast<float*>(pptr(P.po_embed));
             pf_res_hc_ = static_cast<float*>(pptr(P.po_res_hc));
             pf_hc_xn_ = static_cast<float*>(pptr(P.po_hc_xn));
+            pf_hc_xn_f16_ = reinterpret_cast<__half*>(pf_hc_xn_);
             pf_hc_lo_inject_ = static_cast<float*>(pptr(P.po_hc_lo_inject));
             pf_hc_lo_silu_ = static_cast<float*>(pptr(P.po_hc_lo_silu));
+            pf_hc_lo_f16_ = reinterpret_cast<__half*>(pf_hc_lo_silu_);
             pf_hc_gate_ = static_cast<float*>(pptr(P.po_hc_gate));
+            pf_hc_gate_f16_ = reinterpret_cast<__half*>(pf_hc_gate_);
             pf_hc_inject_ = static_cast<float*>(pptr(P.po_hc_inject));
             pf_mixed_ = static_cast<float*>(pptr(P.po_mixed));
+            pf_mixed_f16_ = static_cast<__half*>(pptr(P.po_mixed_f16));
             pf_mixed_q8_ = static_cast<quant::BlockQ8_1*>(pptr(P.po_mixed_q8));
             pf_block_out_ = static_cast<float*>(pptr(P.po_block_out));
             pf_ple_emb_ = static_cast<float*>(pptr(P.po_ple_emb));
@@ -2252,6 +2316,7 @@ private:
             pf_gdn_gate_ = static_cast<float*>(pptr(P.po_gdn_gate));
             pf_gdn_o_ = static_cast<float*>(pptr(P.po_gdn_o));
             pf_gdn_out_ = static_cast<float*>(pptr(P.po_gdn_out));
+            pf_gdn_out_f16_ = static_cast<__half*>(pptr(P.po_gdn_out_f16));
             pf_router_logits_ = static_cast<float*>(pptr(P.po_router_logits));
             pf_top_ids_ = static_cast<int32_t*>(pptr(P.po_top_ids));
             pf_top_weights_ = static_cast<float*>(pptr(P.po_top_weights));
@@ -2260,11 +2325,14 @@ private:
             pf_sorted_weights_ = static_cast<float*>(pptr(P.po_sorted_weights));
             pf_slot_to_sorted_ = static_cast<int32_t*>(pptr(P.po_slot_to_sorted));
             pf_moe_inter_q8_ = static_cast<quant::BlockQ8_1*>(pptr(P.po_moe_inter_q8));
+            pf_moe_inter_f16_ = static_cast<__half*>(pptr(P.po_moe_inter_f16));
+            pf_moe_inter_scales_ = static_cast<float*>(pptr(P.po_moe_inter_scales));
             pf_moe_x_or_down_ = static_cast<float*>(pptr(P.po_moe_x_or_down));
             pf_moe_gate_ = static_cast<float*>(pptr(P.po_moe_gate));
             pf_moe_up_ = static_cast<float*>(pptr(P.po_moe_up));
             pf_shexp_gate_scalar_ = static_cast<float*>(pptr(P.po_shexp_gate_scalar));
             pf_shexp_hidden_ = static_cast<float*>(pptr(P.po_shexp_hidden));
+            pf_shexp_hidden_f16_ = static_cast<__half*>(pptr(P.po_shexp_hidden_f16));
             pf_shexp_gate_proj_ = static_cast<float*>(pptr(P.po_shexp_gate_proj));
             pf_shexp_up_proj_ = static_cast<float*>(pptr(P.po_shexp_up_proj));
             pf_shexp_down_out_ = static_cast<float*>(pptr(P.po_shexp_down_out));
@@ -2828,6 +2896,23 @@ private:
         }
     }
 
+    void decode_lm_head(const float* x_f32,
+                        const quant::BlockQ8_1* x_q8,
+                        float* logits_out,
+                        int B) const {
+        if (w_output_is_soa_) {
+            const quant::BlockQ8_1* q8_ptr = x_q8;
+            if (q8_ptr == nullptr) {
+                quant::quant_q8_1_vec(x_f32, d_mixed_q8_, B, int(kH), stream_.s);
+                q8_ptr = d_mixed_q8_;
+            }
+            quant::quant_gemv_decode_q6_K_soa_q8_1(
+                w_output_, q8_ptr, logits_out, B, stream_.s, false, 0, use_mall_nt_);
+        } else {
+            decode_linear_maybe_q8(w_output_, x_f32, x_q8, logits_out, B);
+        }
+    }
+
     const float* emit_decode_layer_single(uint32_t l, uint32_t session,
                                           bool prev_combine_pending,
                                           const float* prev_bo2_opt,
@@ -3029,22 +3114,22 @@ private:
             const bool can_down_q8 = use_q8 && is_quantized_dtype(lw.ffn_down_exps.dtype);
             const bool fused_moe_q8 = moe_down_prequant_ && can_gate_up_q8 && can_down_q8 && ((kExpertFfn % 32u) == 0u);
             if (fused_moe_q8) {
-                quant::quant_moe_gate_up_silu_q8_1(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
-                                                   nullptr, 1, kExpertsUsed, stream_.s, d_moe_hidden_q8_);
-                quant::quant_moe_down_weighted_sum_q8_1(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
-                                                        d_block_out_, 1, kExpertsUsed, stream_.s, false);
+                quant::quant_moe_gate_up_silu_q8_1_nt(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
+                                                      nullptr, 1, kExpertsUsed, use_mall_nt_, stream_.s, d_moe_hidden_q8_);
+                quant::quant_moe_down_weighted_sum_q8_1_nt(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
+                                                           d_block_out_, 1, kExpertsUsed, use_mall_nt_, stream_.s, false);
             } else {
                 if (can_gate_up_q8) {
-                    quant::quant_moe_gate_up_silu_q8_1(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
-                                                       d_moe_hidden_, 1, kExpertsUsed, stream_.s);
+                    quant::quant_moe_gate_up_silu_q8_1_nt(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
+                                                          d_moe_hidden_, 1, kExpertsUsed, use_mall_nt_, stream_.s);
                 } else {
                     quant::quant_moe_gate_up_silu(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_, d_top_ids_,
                                                   d_moe_hidden_, 1, kExpertsUsed, stream_.s, act_mode_);
                 }
                 if (moe_down_prequant_ && can_down_q8) {
                     quant::quant_q8_1_vec(d_moe_hidden_, d_moe_hidden_q8_, int(kExpertsUsed), int(kExpertFfn), stream_.s);
-                    quant::quant_moe_down_weighted_sum_q8_1(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
-                                                            d_block_out_, 1, kExpertsUsed, stream_.s, false);
+                    quant::quant_moe_down_weighted_sum_q8_1_nt(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
+                                                               d_block_out_, 1, kExpertsUsed, use_mall_nt_, stream_.s, false);
                 } else {
                     quant::quant_moe_down_weighted_sum(lw.ffn_down_exps, d_moe_hidden_, d_top_ids_, d_top_weights_,
                                                        d_block_out_, 1, kExpertsUsed, stream_.s, false, act_mode_);
@@ -3124,7 +3209,7 @@ private:
                     kRmsEpsF, stream_.s, nullptr, act_mode_, use_q8 ? d_mixed_q8_ : nullptr);
             });
             timed_op(profile_.sum_lm_head_us, [&]() {
-                decode_linear_maybe_q8(w_output_, d_mixed_, use_q8 ? d_mixed_q8_ : nullptr, d_logits_, 1);
+                decode_lm_head(d_mixed_, use_q8 ? d_mixed_q8_ : nullptr, d_logits_, 1);
             });
             if (want_sample) {
                 timed_op(profile_.sum_sample_us, [&]() {
@@ -3602,22 +3687,22 @@ private:
             const bool can_down_q8 = use_q8 && is_quantized_dtype(lw.ffn_down_exps.dtype);
             const bool fused_moe_q8 = moe_down_prequant_ && can_gate_up_q8 && can_down_q8 && ((kExpertFfn % 32u) == 0u);
             if (fused_moe_q8) {
-                quant::quant_moe_gate_up_silu_q8_1(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
-                                                   nullptr, B, kExpertsUsed, stream_.s, d_moe_hidden_q8_);
-                quant::quant_moe_down_weighted_sum_q8_1(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
-                                                        d_block_out_, B, kExpertsUsed, stream_.s, false);
+                quant::quant_moe_gate_up_silu_q8_1_nt(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
+                                                      nullptr, B, kExpertsUsed, use_mall_nt_, stream_.s, d_moe_hidden_q8_);
+                quant::quant_moe_down_weighted_sum_q8_1_nt(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
+                                                           d_block_out_, B, kExpertsUsed, use_mall_nt_, stream_.s, false);
             } else {
                 if (can_gate_up_q8) {
-                    quant::quant_moe_gate_up_silu_q8_1(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
-                                                       d_moe_hidden_, B, kExpertsUsed, stream_.s);
+                    quant::quant_moe_gate_up_silu_q8_1_nt(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
+                                                          d_moe_hidden_, B, kExpertsUsed, use_mall_nt_, stream_.s);
                 } else {
                     quant::quant_moe_gate_up_silu(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_, d_top_ids_,
                                                   d_moe_hidden_, B, kExpertsUsed, stream_.s, act_mode_);
                 }
                 if (moe_down_prequant_ && can_down_q8) {
                     quant::quant_q8_1_vec(d_moe_hidden_, d_moe_hidden_q8_, B * int(kExpertsUsed), int(kExpertFfn), stream_.s);
-                    quant::quant_moe_down_weighted_sum_q8_1(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
-                                                            d_block_out_, B, kExpertsUsed, stream_.s, false);
+                    quant::quant_moe_down_weighted_sum_q8_1_nt(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
+                                                               d_block_out_, B, kExpertsUsed, use_mall_nt_, stream_.s, false);
                 } else {
                     quant::quant_moe_down_weighted_sum(lw.ffn_down_exps, d_moe_hidden_, d_top_ids_, d_top_weights_,
                                                        d_block_out_, B, kExpertsUsed, stream_.s, false, act_mode_);
@@ -3659,39 +3744,111 @@ private:
         }
     }
 
+    // Phase 5B Ultra-Prefill FP16-X Hyper-Connection mix:
+    //   [optional hc_grouped_rmsnorm_f16_prefill] -> gemm_f16_in(w_down) ->
+    //   hc_silu_scale_to_f16_prefill -> gemm_f16_in_f16_out(w_up) ->
+    //   hc_sigmoid_mix_f16_prefill (emitting mixed_f32_out and/or mixed_f16_opt in 1 pass).
+    void run_hc_mix_prefill_f16(bool norm_ready,
+                                const float* w_norm,
+                                const quant::TensorRef& w_down,
+                                const quant::TensorRef& w_up,
+                                float* mixed_f32_out,
+                                __half* mixed_f16_opt,
+                                float* inject_out,
+                                int T) {
+        if (!norm_ready) {
+            qwen4::hc_grouped_rmsnorm_f16_prefill(pf_res_hc_, w_norm, pf_hc_xn_f16_,
+                                                  T, kHcCount, kH, kRmsEpsF, stream_.s);
+        }
+        quant_blas_->gemm_f16_in(w_down, pf_hc_xn_f16_, pf_hc_lo_inject_, T, stream_.s);
+        qwen4::hc_silu_scale_to_f16_prefill(pf_hc_lo_inject_, pf_hc_lo_f16_, inject_out,
+                                            T, kHcLowRank, kHcCount, stream_.s);
+        if (use_hc_gate_f16_) {
+            quant_blas_->gemm_f16_in_f16_out(w_up, pf_hc_lo_f16_, pf_hc_gate_f16_, T, stream_.s);
+            qwen4::hc_sigmoid_mix_f16_prefill(pf_hc_xn_f16_, pf_hc_gate_f16_,
+                                              mixed_f32_out, mixed_f16_opt,
+                                              T, kHcCount, kH, stream_.s);
+        } else {
+            quant_blas_->gemm_f16_in(w_up, pf_hc_lo_f16_, pf_hc_gate_, T, stream_.s);
+            qwen4::hc_sigmoid_mix_f16_prefill(pf_hc_xn_f16_, pf_hc_gate_,
+                                              mixed_f32_out, mixed_f16_opt,
+                                              T, kHcCount, kH, stream_.s);
+        }
+    }
+
     void run_prefill_layer(uint32_t l, uint32_t session, uint32_t start_pos, int T,
                            bool attn_norm_ready, const float* next_hc_norm_opt) {
         const auto& lw = layers_[l];
         const auto hc_sc = prefill_hc_scratch();
+        const bool use_ultra_pf = (T > 4 && quant_blas_ != nullptr && quant_blas_->skip_lo());
+        // Below T=64, [T, 8192] FP32 HC activations fit in L2 cache (<2 MiB) so FP32 HC has zero
+        // DRAM penalty while preserving full FP32 precision on short prompts.
+        const bool use_hc_f16 = use_ultra_pf && use_hc_f16_ && (T >= 64);
+        const bool use_blas_f16 = use_ultra_pf && use_blas_f16_in_;
+        // Match gemv_decode.hip WMMA-vs-dp4a crossover (total_assignments >= experts * 8 => T >= 256):
+        // below 8 tokens/expert average, dp4a avoids 16-row WMMA zero-padding waste and preserves exact decode parity.
+        const bool use_moe_f16 = use_ultra_pf && use_moe_pf_f16_ &&
+            (static_cast<uint64_t>(T) * kExpertsUsed >= uint64_t(kExperts) * 8u);
 
         // 1. Attention HC mix (uses pre-computed norm when fused from previous layer)
         timed_op(profile_.pf.hc_us, [&]() {
-            if (attn_norm_ready) {
-                qwen4::hc_mix_from_norm_forward(lw.hc_attn_down_inject, lw.hc_attn_up,
-                                                pf_mixed_, pf_hc_inject_, hc_sc, T, kHcCount, kH, kHcLowRank,
-                                                stream_.s, quant_blas_.get(), act_mode_, nullptr);
+            if (use_hc_f16) {
+                run_hc_mix_prefill_f16(attn_norm_ready, lw.hc_attn_norm,
+                                       lw.hc_attn_down_inject, lw.hc_attn_up,
+                                       use_blas_f16 ? nullptr : pf_mixed_,
+                                       use_blas_f16 ? pf_mixed_f16_ : nullptr,
+                                       pf_hc_inject_, T);
             } else {
-                qwen4::hc_mix_forward(pf_res_hc_, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
-                                      pf_mixed_, pf_hc_inject_, hc_sc, T, kHcCount, kH, kHcLowRank,
-                                      kRmsEpsF, stream_.s, quant_blas_.get(), act_mode_, nullptr);
+                if (attn_norm_ready) {
+                    qwen4::hc_mix_from_norm_forward(lw.hc_attn_down_inject, lw.hc_attn_up,
+                                                    pf_mixed_, pf_hc_inject_, hc_sc, T, kHcCount, kH, kHcLowRank,
+                                                    stream_.s, quant_blas_.get(), act_mode_, nullptr);
+                } else {
+                    qwen4::hc_mix_forward(pf_res_hc_, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
+                                          pf_mixed_, pf_hc_inject_, hc_sc, T, kHcCount, kH, kHcLowRank,
+                                          kRmsEpsF, stream_.s, quant_blas_.get(), act_mode_, nullptr);
+                }
+                if (use_blas_f16) {
+                    quant::convert_f32_to_f16_vec(pf_mixed_, pf_mixed_f16_, T * int(kH), stream_.s);
+                }
             }
         });
 
         // 2. Token mixer: Gated DeltaNet or QSA + Gated GQA
         if (!lw.is_full_attn) {
             const uint32_t ridx = recurrent_layer_index(l);
-            timed_op(profile_.pf.gdn_lin_us, [&]() {
-                linear_prefill(lw.attn_qkv_gate, pf_mixed_, pf_qkvz_, T);
-                linear_prefill(lw.ssm_beta_alpha, pf_mixed_, pf_ba_, T);
-            });
-            timed_op(profile_.pf.gdn_rec_us, [&]() {
-                qwen4::gdn_step_forward(pf_qkvz_, pf_ba_, lw.ssm_conv1d, lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
-                                        session_gdn_conv(session, ridx), session_gdn_ssm(session, ridx),
-                                        pf_gdn_out_, prefill_gdn_scratch(), 1, T, kRmsEpsF, stream_.s);
-            });
-            timed_op(profile_.pf.gdn_lin_us, [&]() {
-                linear_prefill(lw.ssm_out, pf_gdn_out_, pf_block_out_, T);
-            });
+            if (use_blas_f16) {
+                timed_op(profile_.pf.gdn_lin_us, [&]() {
+                    quant_blas_->gemm_f16_in(lw.attn_qkv_gate, pf_mixed_f16_, pf_qkvz_, T, stream_.s);
+                    quant_blas_->gemm_f16_in(lw.ssm_beta_alpha, pf_mixed_f16_, pf_ba_, T, stream_.s);
+                });
+                timed_op(profile_.pf.gdn_rec_us, [&]() {
+                    auto gdn_sc = prefill_gdn_scratch();
+                    gdn_sc.fast_f16_wmma = gdn_fast_wmma_;
+                    gdn_sc.out_f16_opt = pf_gdn_out_f16_;
+                    qwen4::gdn_step_forward(pf_qkvz_, pf_ba_, lw.ssm_conv1d, lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                                            session_gdn_conv(session, ridx), session_gdn_ssm(session, ridx),
+                                            nullptr, gdn_sc, 1, T, kRmsEpsF, stream_.s);
+                });
+                timed_op(profile_.pf.gdn_lin_us, [&]() {
+                    quant_blas_->gemm_f16_in(lw.ssm_out, pf_gdn_out_f16_, pf_block_out_, T, stream_.s);
+                });
+            } else {
+                timed_op(profile_.pf.gdn_lin_us, [&]() {
+                    linear_prefill(lw.attn_qkv_gate, pf_mixed_, pf_qkvz_, T);
+                    linear_prefill(lw.ssm_beta_alpha, pf_mixed_, pf_ba_, T);
+                });
+                timed_op(profile_.pf.gdn_rec_us, [&]() {
+                    auto gdn_sc = prefill_gdn_scratch();
+                    gdn_sc.fast_f16_wmma = use_ultra_pf && gdn_fast_wmma_;
+                    qwen4::gdn_step_forward(pf_qkvz_, pf_ba_, lw.ssm_conv1d, lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                                            session_gdn_conv(session, ridx), session_gdn_ssm(session, ridx),
+                                            pf_gdn_out_, gdn_sc, 1, T, kRmsEpsF, stream_.s);
+                });
+                timed_op(profile_.pf.gdn_lin_us, [&]() {
+                    linear_prefill(lw.ssm_out, pf_gdn_out_, pf_block_out_, T);
+                });
+            }
         } else {
             const uint32_t fa = full_attn_layer_index(l);
             const auto kv_view = make_kv_view(session, fa);
@@ -3719,11 +3876,19 @@ private:
             float* attn_out = pf_gdn_out_;
 
             timed_op(profile_.pf.qsa_lin_us, [&]() {
-                linear_prefill(lw.attn_q, pf_mixed_, q_gate_raw, T);
-                linear_prefill(lw.attn_k, pf_mixed_, k_in, T);
-                linear_prefill(lw.attn_v, pf_mixed_, v_in, T);
-                linear_prefill(lw.indexer_q_proj, pf_mixed_, idx_q_raw, T);
-                linear_prefill(lw.indexer_k_proj, pf_mixed_, idx_k_raw, T);
+                if (use_blas_f16) {
+                    quant_blas_->gemm_f16_in(lw.attn_q, pf_mixed_f16_, q_gate_raw, T, stream_.s);
+                    quant_blas_->gemm_f16_in(lw.attn_k, pf_mixed_f16_, k_in, T, stream_.s);
+                    quant_blas_->gemm_f16_in(lw.attn_v, pf_mixed_f16_, v_in, T, stream_.s);
+                    quant_blas_->gemm_f16_in(lw.indexer_q_proj, pf_mixed_f16_, idx_q_raw, T, stream_.s);
+                    quant_blas_->gemm_f16_in(lw.indexer_k_proj, pf_mixed_f16_, idx_k_raw, T, stream_.s);
+                } else {
+                    linear_prefill(lw.attn_q, pf_mixed_, q_gate_raw, T);
+                    linear_prefill(lw.attn_k, pf_mixed_, k_in, T);
+                    linear_prefill(lw.attn_v, pf_mixed_, v_in, T);
+                    linear_prefill(lw.indexer_q_proj, pf_mixed_, idx_q_raw, T);
+                    linear_prefill(lw.indexer_k_proj, pf_mixed_, idx_k_raw, T);
+                }
             });
 
             timed_op(profile_.pf.qsa_attn_us, [&]() {
@@ -3762,23 +3927,76 @@ private:
                 }
             });
             timed_op(profile_.pf.qsa_lin_us, [&]() {
-                linear_prefill(lw.attn_output, attn_out, pf_block_out_, T);
+                if (use_blas_f16) {
+                    quant::convert_f32_to_f16_vec(attn_out, pf_gdn_out_f16_,
+                                                  T * static_cast<int>(kQH * kHeadDim), stream_.s);
+                    quant_blas_->gemm_f16_in(lw.attn_output, pf_gdn_out_f16_, pf_block_out_, T, stream_.s);
+                } else {
+                    linear_prefill(lw.attn_output, attn_out, pf_block_out_, T);
+                }
             });
         }
 
         // 3. Fused Attention HC combine + FFN HC grouped RMSNorm + FFN HC mix
         timed_op(profile_.pf.hc_us, [&]() {
-            qwen4::hc_combine_and_norm_q8_1(pf_res_hc_, pf_block_out_, pf_hc_inject_,
-                                            lw.hc_ffn_norm, hc_sc.xn, nullptr,
-                                            T, kHcCount, kH, kRmsEpsF, stream_.s);
-            qwen4::hc_mix_from_norm_forward(lw.hc_ffn_down_inject, lw.hc_ffn_up,
-                                            pf_mixed_, pf_hc_inject_, hc_sc, T, kHcCount, kH, kHcLowRank,
-                                            stream_.s, quant_blas_.get(), act_mode_, nullptr);
+            if (use_hc_f16) {
+                qwen4::hc_combine_and_norm_f16_prefill(pf_res_hc_, pf_block_out_, pf_hc_inject_,
+                                                       lw.hc_ffn_norm, pf_hc_xn_f16_,
+                                                       T, kHcCount, kH, kRmsEpsF, stream_.s);
+                // Emit BOTH pf_mixed_ (FP32 for shared_expert_gate_scalar/fallback) AND
+                // pf_mixed_f16_ (FP16 for Router, MoE_pf, and SharedExp gate/up) in one pass!
+                run_hc_mix_prefill_f16(/*norm_ready=*/true, lw.hc_ffn_norm,
+                                       lw.hc_ffn_down_inject, lw.hc_ffn_up,
+                                       pf_mixed_, (use_blas_f16 || use_moe_f16) ? pf_mixed_f16_ : nullptr,
+                                       pf_hc_inject_, T);
+            } else {
+                qwen4::hc_combine_and_norm_q8_1(pf_res_hc_, pf_block_out_, pf_hc_inject_,
+                                                lw.hc_ffn_norm, hc_sc.xn, nullptr,
+                                                T, kHcCount, kH, kRmsEpsF, stream_.s);
+                qwen4::hc_mix_from_norm_forward(lw.hc_ffn_down_inject, lw.hc_ffn_up,
+                                                pf_mixed_, pf_hc_inject_, hc_sc, T, kHcCount, kH, kHcLowRank,
+                                                stream_.s, quant_blas_.get(), act_mode_, nullptr);
+                if (use_blas_f16 || use_moe_f16) {
+                    quant::convert_f32_to_f16_vec(pf_mixed_, pf_mixed_f16_, T * int(kH), stream_.s);
+                }
+            }
         });
 
         // 4. MoE Router + Single-Launch Zero-Sync GPU-Bucketed Routed MoE
+        //    When not op-profiling, fork SharedExp onto aux_stream_ right after Router's QuantBlas
+        //    call so SharedExp (14-26 ms) overlaps with MoE_pf's imbalanced expert tail!
+        const bool can_bucketed_moe =
+            (T > 4) &&
+            (act_mode_ == quant::GemvActMode::q8_1_dp4a) &&
+            (lw.ffn_gate_exps.dtype == lw.ffn_up_exps.dtype);
+        const bool pf_concurrent_shexp =
+            (!profile_.op_profile_enabled) &&
+            use_concurrent_ &&
+            use_pf_concurrent_shexp_ &&
+            use_blas_f16 &&
+            can_bucketed_moe &&
+            moe_gpu_bucket_;
+
         timed_op(profile_.pf.router_bucket_us, [&]() {
-            linear_prefill(lw.ffn_gate_inp, pf_mixed_, pf_router_logits_, T);
+            if (use_blas_f16) {
+                quant_blas_->gemm_f16_in(lw.ffn_gate_inp, pf_mixed_f16_, pf_router_logits_, T, stream_.s);
+            } else {
+                linear_prefill(lw.ffn_gate_inp, pf_mixed_, pf_router_logits_, T);
+            }
+            if (pf_concurrent_shexp) {
+                hip_check(hipEventRecord(ev_fork_.e, stream_.s), "pf shexp fork");
+                hip_check(hipStreamWaitEvent(aux_stream_.s, ev_fork_.e, 0), "pf shexp aux wait");
+                qwen4::shared_expert_gate_scalar(lw.ffn_gate_inp_shexp, pf_mixed_, pf_shexp_gate_scalar_,
+                                                 T, kH, aux_stream_.s);
+                quant_blas_->gemm_f16_in(lw.ffn_gate_shexp, pf_mixed_f16_, pf_shexp_gate_proj_, T, aux_stream_.s);
+                quant_blas_->gemm_f16_in(lw.ffn_up_shexp, pf_mixed_f16_, pf_shexp_up_proj_, T, aux_stream_.s);
+                qwen4::shared_expert_swiglu(pf_shexp_gate_proj_, pf_shexp_up_proj_, pf_shexp_hidden_,
+                                            T, kSharedExpertFfn, aux_stream_.s);
+                quant::convert_f32_to_f16_vec(pf_shexp_hidden_, pf_shexp_hidden_f16_,
+                                              T * static_cast<int>(kSharedExpertFfn), aux_stream_.s);
+                quant_blas_->gemm_f16_in(lw.ffn_down_shexp, pf_shexp_hidden_f16_, pf_shexp_down_out_, T, aux_stream_.s);
+                hip_check(hipEventRecord(ev_join_.e, aux_stream_.s), "pf shexp join rec");
+            }
             qwen4::moe_router_softmax_topk(pf_router_logits_, pf_top_ids_, pf_top_weights_, T,
                                            kExperts, kExpertsUsed, stream_.s);
         });
@@ -3790,8 +4008,7 @@ private:
                 quant::quant_moe_down_weighted_sum(lw.ffn_down_exps, pf_moe_gate_, pf_top_ids_, pf_top_weights_,
                                                    pf_block_out_, T, kExpertsUsed, stream_.s, false, act_mode_);
             });
-        } else if (act_mode_ == quant::GemvActMode::q8_1_dp4a &&
-                   lw.ffn_gate_exps.dtype == lw.ffn_up_exps.dtype) {
+        } else if (can_bucketed_moe) {
             const int total_assign = T * int(kExpertsUsed);
             if (moe_gpu_bucket_) {
                 timed_op(profile_.pf.router_bucket_us, [&]() {
@@ -3826,24 +4043,45 @@ private:
                 }
             }
             timed_op(profile_.pf.moe_prefill_us, [&]() {
-                quant::quant_q8_1_vec(pf_mixed_, pf_mixed_q8_, T, kH, stream_.s);
-                quant::quant_moe_prefill_gate_up_silu(
-                    lw.ffn_gate_exps, lw.ffn_up_exps, pf_mixed_q8_,
-                    pf_expert_offsets_, pf_sorted_tok_,
-                    nullptr, pf_moe_inter_q8_,
-                    T, total_assign, stream_.s);
-                if (moe_prefill_scatter_) {
-                    quant::quant_moe_prefill_down(
-                        lw.ffn_down_exps, pf_moe_inter_q8_, pf_expert_offsets_,
-                        pf_block_out_, total_assign, stream_.s,
-                        pf_sorted_tok_, pf_sorted_weights_, T, /*zero_scatter_out=*/true);
+                if (use_moe_f16) {
+                    quant::quant_moe_prefill_gate_up_silu_f16(
+                        lw.ffn_gate_exps, lw.ffn_up_exps, pf_mixed_f16_,
+                        pf_expert_offsets_, pf_sorted_tok_,
+                        pf_moe_inter_f16_, pf_moe_inter_scales_,
+                        T, total_assign, stream_.s);
+                    if (moe_prefill_scatter_) {
+                        quant::quant_moe_prefill_down_f16(
+                            lw.ffn_down_exps, pf_moe_inter_f16_, pf_moe_inter_scales_,
+                            pf_expert_offsets_, pf_block_out_, total_assign, stream_.s,
+                            pf_sorted_tok_, pf_sorted_weights_, T, /*zero_scatter_out=*/true);
+                    } else {
+                        quant::quant_moe_prefill_down_f16(
+                            lw.ffn_down_exps, pf_moe_inter_f16_, pf_moe_inter_scales_,
+                            pf_expert_offsets_, pf_moe_x_or_down_, total_assign, stream_.s);
+                        qwen4::moe_gather_weighted_sum(
+                            pf_moe_x_or_down_, pf_slot_to_sorted_, pf_top_weights_,
+                            pf_block_out_, T, kExpertsUsed, kH, stream_.s);
+                    }
                 } else {
-                    quant::quant_moe_prefill_down(
-                        lw.ffn_down_exps, pf_moe_inter_q8_, pf_expert_offsets_,
-                        pf_moe_x_or_down_, total_assign, stream_.s);
-                    qwen4::moe_gather_weighted_sum(
-                        pf_moe_x_or_down_, pf_slot_to_sorted_, pf_top_weights_,
-                        pf_block_out_, T, kExpertsUsed, kH, stream_.s);
+                    quant::quant_q8_1_vec(pf_mixed_, pf_mixed_q8_, T, kH, stream_.s);
+                    quant::quant_moe_prefill_gate_up_silu(
+                        lw.ffn_gate_exps, lw.ffn_up_exps, pf_mixed_q8_,
+                        pf_expert_offsets_, pf_sorted_tok_,
+                        nullptr, pf_moe_inter_q8_,
+                        T, total_assign, stream_.s);
+                    if (moe_prefill_scatter_) {
+                        quant::quant_moe_prefill_down(
+                            lw.ffn_down_exps, pf_moe_inter_q8_, pf_expert_offsets_,
+                            pf_block_out_, total_assign, stream_.s,
+                            pf_sorted_tok_, pf_sorted_weights_, T, /*zero_scatter_out=*/true);
+                    } else {
+                        quant::quant_moe_prefill_down(
+                            lw.ffn_down_exps, pf_moe_inter_q8_, pf_expert_offsets_,
+                            pf_moe_x_or_down_, total_assign, stream_.s);
+                        qwen4::moe_gather_weighted_sum(
+                            pf_moe_x_or_down_, pf_slot_to_sorted_, pf_top_weights_,
+                            pf_block_out_, T, kExpertsUsed, kH, stream_.s);
+                    }
                 }
             });
         } else {
@@ -3890,19 +4128,45 @@ private:
         }
 
         // 5. Shared expert + gated residual add into pf_block_out_
-        timed_op(profile_.pf.shexp_us, [&]() {
-            qwen4::shared_expert_gate_swiglu_add(lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
-                                                 lw.ffn_gate_inp_shexp, pf_mixed_, pf_block_out_,
-                                                 prefill_shexp_scratch(), T, stream_.s,
-                                                 quant_blas_.get(), act_mode_);
-        });
+        if (pf_concurrent_shexp) {
+            hip_check(hipStreamWaitEvent(stream_.s, ev_join_.e, 0), "pf shexp join wait");
+            qwen4::shared_expert_gated_add(pf_block_out_, pf_shexp_down_out_, pf_shexp_gate_scalar_,
+                                           pf_block_out_, T, kH, stream_.s);
+        } else {
+            timed_op(profile_.pf.shexp_us, [&]() {
+                if (use_blas_f16) {
+                    qwen4::shared_expert_gate_scalar(lw.ffn_gate_inp_shexp, pf_mixed_, pf_shexp_gate_scalar_,
+                                                     T, kH, stream_.s);
+                    quant_blas_->gemm_f16_in(lw.ffn_gate_shexp, pf_mixed_f16_, pf_shexp_gate_proj_, T, stream_.s);
+                    quant_blas_->gemm_f16_in(lw.ffn_up_shexp, pf_mixed_f16_, pf_shexp_up_proj_, T, stream_.s);
+                    qwen4::shared_expert_swiglu(pf_shexp_gate_proj_, pf_shexp_up_proj_, pf_shexp_hidden_,
+                                                T, kSharedExpertFfn, stream_.s);
+                    quant::convert_f32_to_f16_vec(pf_shexp_hidden_, pf_shexp_hidden_f16_,
+                                                  T * static_cast<int>(kSharedExpertFfn), stream_.s);
+                    quant_blas_->gemm_f16_in(lw.ffn_down_shexp, pf_shexp_hidden_f16_, pf_shexp_down_out_, T, stream_.s);
+                    qwen4::shared_expert_gated_add(pf_block_out_, pf_shexp_down_out_, pf_shexp_gate_scalar_,
+                                                   pf_block_out_, T, kH, stream_.s);
+                } else {
+                    qwen4::shared_expert_gate_swiglu_add(lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
+                                                         lw.ffn_gate_inp_shexp, pf_mixed_, pf_block_out_,
+                                                         prefill_shexp_scratch(), T, stream_.s,
+                                                         quant_blas_.get(), act_mode_);
+                }
+            });
+        }
 
         // 6. FFN HC combine (fused with next layer's attention RMSNorm when no PLE intervenes)
         timed_op(profile_.pf.hc_us, [&]() {
             if (next_hc_norm_opt != nullptr) {
-                qwen4::hc_combine_and_norm_q8_1(pf_res_hc_, pf_block_out_, pf_hc_inject_,
-                                                next_hc_norm_opt, hc_sc.xn, nullptr,
-                                                T, kHcCount, kH, kRmsEpsF, stream_.s);
+                if (use_hc_f16) {
+                    qwen4::hc_combine_and_norm_f16_prefill(pf_res_hc_, pf_block_out_, pf_hc_inject_,
+                                                           next_hc_norm_opt, pf_hc_xn_f16_,
+                                                           T, kHcCount, kH, kRmsEpsF, stream_.s);
+                } else {
+                    qwen4::hc_combine_and_norm_q8_1(pf_res_hc_, pf_block_out_, pf_hc_inject_,
+                                                    next_hc_norm_opt, hc_sc.xn, nullptr,
+                                                    T, kHcCount, kH, kRmsEpsF, stream_.s);
+                }
             } else {
                 qwen4::hc_combine_inplace(pf_res_hc_, pf_block_out_, pf_hc_inject_, T, kHcCount, kH, stream_.s);
             }
@@ -4057,14 +4321,20 @@ private:
 
                 // Output HC + LM Head
                 if (sink != nullptr) {
+                    const bool use_hc_f16 = (T >= 64 && quant_blas_ != nullptr && quant_blas_->skip_lo() && use_hc_f16_);
                     timed_op(profile_.pf.lm_head_us, [&]() {
-                        qwen4::hc_mix_forward(pf_res_hc_, w_output_hc_norm_, w_output_hc_down_, w_output_hc_up_,
-                                              pf_mixed_, nullptr, prefill_hc_scratch(), T, kHcCount, kH, kHcLowRank,
-                                              kRmsEpsF, stream_.s, quant_blas_.get(), act_mode_);
+                        if (use_hc_f16) {
+                            run_hc_mix_prefill_f16(/*norm_ready=*/false, w_output_hc_norm_,
+                                                   w_output_hc_down_, w_output_hc_up_,
+                                                   pf_mixed_, nullptr, nullptr, T);
+                        } else {
+                            qwen4::hc_mix_forward(pf_res_hc_, w_output_hc_norm_, w_output_hc_down_, w_output_hc_up_,
+                                                  pf_mixed_, nullptr, prefill_hc_scratch(), T, kHcCount, kH, kHcLowRank,
+                                                  kRmsEpsF, stream_.s, quant_blas_.get(), act_mode_);
+                        }
                     });
                     for (int t = 0; t < T; ++t) {
-                        quant::quant_gemv_decode(w_output_, pf_mixed_ + static_cast<size_t>(t) * kH,
-                                                 d_logits_, 1, stream_.s, false, act_mode_);
+                        decode_lm_head(pf_mixed_ + static_cast<size_t>(t) * kH, nullptr, d_logits_, 1);
                         hip_check(hipMemcpyAsync(sink_row.data(), d_logits_, size_t(kVocab) * sizeof(float),
                                                  hipMemcpyDeviceToHost, stream_.s), "prefill sink D2H");
                         hip_check(hipStreamSynchronize(stream_.s), "prefill sink sync");
@@ -4084,7 +4354,7 @@ private:
                                               d_mixed_, nullptr, decode_hc_scratch(), 1, kHcCount, kH, kHcLowRank,
                                               kRmsEpsF, stream_.s, nullptr, act_mode_,
                                               use_q8 ? d_mixed_q8_ : nullptr);
-                        decode_linear_maybe_q8(w_output_, d_mixed_, use_q8 ? d_mixed_q8_ : nullptr, d_logits_, 1);
+                        decode_lm_head(d_mixed_, use_q8 ? d_mixed_q8_ : nullptr, d_logits_, 1);
                     });
                 }
 
@@ -4123,10 +4393,12 @@ private:
                 const double gpu_tok_s = (gpu_tracked > 0.0) ? (static_cast<double>(tokens.size()) * 1e6 / gpu_tracked) : 0.0;
                 std::fprintf(
                     stderr,
-                    "[Qwen4-Prefill-Profile] P=%zu chunk=%u fast=%d scatter=%d wall=%.2f ms (%.1f tok/s) gpu_sum=%.2f ms (%.1f tok/s)\n"
+                    "[Qwen4-Prefill-Profile] P=%zu chunk=%u fast=%d gdn_fast=%d moe_f16=%d scatter=%d wall=%.2f ms (%.1f tok/s) gpu_sum=%.2f ms (%.1f tok/s)\n"
                     "  HC=%.2f  GDN_lin=%.2f  GDN_rec=%.2f  QSA_lin=%.2f  QSA_attn=%.2f  Router+Bkt=%.2f  MoE_pf=%.2f  SharedExp=%.2f  PLE=%.2f  Embed=%.2f  LMHead=%.2f  Sync/Host=%.2f ms (PLE_host=%.2f ms)\n",
                     tokens.size(), pf_cap_,
                     (quant_blas_ && quant_blas_->skip_lo()) ? 1 : 0,
+                    gdn_fast_wmma_ ? 1 : 0,
+                    use_moe_pf_f16_ ? 1 : 0,
                     moe_prefill_scatter_ ? 1 : 0,
                     pf.wall_us / 1000.0, tok_s, gpu_tracked / 1000.0, gpu_tok_s,
                     pf.hc_us / 1000.0, pf.gdn_lin_us / 1000.0, pf.gdn_rec_us / 1000.0,
@@ -4151,6 +4423,7 @@ private:
             ple_hist_[session] = saved_hist;
             failed_sessions_[session] = true;
             (void)hipStreamSynchronize(stream_.s);
+            (void)hipStreamSynchronize(aux_stream_.s);
             throw;
         }
     }
@@ -4190,7 +4463,7 @@ private:
 
         if (profile_.summary_enabled) {
             std::fprintf(stderr,
-                         "[Qwen4-Profile] steps=%llu graph=%d unified=%d act=%s moe_preq=%d qsa_fused=%d ple_cache_mib=%llu (hits=%llu misses=%llu)\n"
+                         "[Qwen4-Profile] steps=%llu graph=%d unified=%d act=%s moe_preq=%d qsa_fused=%d out_soa=%d mall_nt=%d ple_cache_mib=%llu (hits=%llu misses=%llu)\n"
                          "  step_gpu=%.1f us  step_wall=%.1f us  PLE_stall_p50=%.2f us p99=%.2f us  PLE_fetch_p50=%.2f us p99=%.2f us\n",
                          static_cast<unsigned long long>(profile_.decode_steps),
                          use_graph_ ? 1 : 0,
@@ -4198,6 +4471,8 @@ private:
                          act_mode_ == quant::GemvActMode::fp32_ref ? "fp32" : "q8_1",
                          moe_down_prequant_ ? 1 : 0,
                          use_qsa_fused_ ? 1 : 0,
+                         w_output_is_soa_ ? 1 : 0,
+                         use_mall_nt_ ? 1 : 0,
                          static_cast<unsigned long long>(options_.ple_cache_mib),
                          static_cast<unsigned long long>(ple_cache_.hits()),
                          static_cast<unsigned long long>(ple_cache_.misses()),
@@ -4267,6 +4542,15 @@ private:
     bool moe_down_prequant_ = false;
     bool moe_prefill_scatter_ = true;
     bool moe_gpu_bucket_ = true;
+    bool gdn_fast_wmma_ = true;
+    bool use_moe_pf_f16_ = true;
+    bool use_hc_f16_ = true;
+    bool use_hc_gate_f16_ = true;
+    bool use_blas_f16_in_ = true;
+    bool use_pf_concurrent_shexp_ = true;
+    bool use_output_soa_ = true;
+    bool use_mall_nt_ = false;
+    bool w_output_is_soa_ = false;
     double wall_clock_khz_ = 100000.0;
     uint32_t ple_step_seq_ = 0u;
     std::atomic<bool> healthy_{false};
@@ -4431,11 +4715,15 @@ private:
     float* pf_embed_ = nullptr;
     float* pf_res_hc_ = nullptr;
     float* pf_hc_xn_ = nullptr;
+    __half* pf_hc_xn_f16_ = nullptr;
     float* pf_hc_lo_inject_ = nullptr;
     float* pf_hc_lo_silu_ = nullptr;
+    __half* pf_hc_lo_f16_ = nullptr;
     float* pf_hc_gate_ = nullptr;
+    __half* pf_hc_gate_f16_ = nullptr;
     float* pf_hc_inject_ = nullptr;
     float* pf_mixed_ = nullptr;
+    __half* pf_mixed_f16_ = nullptr;
     quant::BlockQ8_1* pf_mixed_q8_ = nullptr;
     float* pf_block_out_ = nullptr;
     float* pf_ple_emb_ = nullptr;
@@ -4448,6 +4736,7 @@ private:
     float* pf_gdn_gate_ = nullptr;
     float* pf_gdn_o_ = nullptr;
     float* pf_gdn_out_ = nullptr;
+    __half* pf_gdn_out_f16_ = nullptr;
     float* pf_router_logits_ = nullptr;
     int32_t* pf_top_ids_ = nullptr;
     float* pf_top_weights_ = nullptr;
@@ -4456,11 +4745,14 @@ private:
     float* pf_sorted_weights_ = nullptr;
     int32_t* pf_slot_to_sorted_ = nullptr;
     quant::BlockQ8_1* pf_moe_inter_q8_ = nullptr;
+    __half* pf_moe_inter_f16_ = nullptr;
+    float* pf_moe_inter_scales_ = nullptr;
     float* pf_moe_x_or_down_ = nullptr;
     float* pf_moe_gate_ = nullptr;
     float* pf_moe_up_ = nullptr;
     float* pf_shexp_gate_scalar_ = nullptr;
     float* pf_shexp_hidden_ = nullptr;
+    __half* pf_shexp_hidden_f16_ = nullptr;
     float* pf_shexp_gate_proj_ = nullptr;
     float* pf_shexp_up_proj_ = nullptr;
     float* pf_shexp_down_out_ = nullptr;

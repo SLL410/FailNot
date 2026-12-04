@@ -785,20 +785,28 @@ int main(int argc, char** argv) {
         const char* graph_env = std::getenv("G4_QWEN4_GRAPH");
         const char* unified_env = std::getenv("G4_QWEN4_UNIFIED_GRAPH");
         const char* fast_env = std::getenv("G4_QWEN4_BLAS_FAST");
+        const char* gdn_fast_env = std::getenv("G4_QWEN4_GDN_FAST_WMMA");
+        const char* moe_f16_env = std::getenv("G4_QWEN4_MOE_PF_F16");
         const char* scat_env = std::getenv("G4_QWEN4_MOE_SCATTER");
         const char* preq_env = std::getenv("G4_QWEN4_MOE_DOWN_PREQUANT");
         const char* qsa_env = std::getenv("G4_QWEN4_QSA_FUSED");
+        const char* out_soa_env = std::getenv("G4_QWEN4_OUTPUT_SOA");
+        const char* mall_nt_env = std::getenv("G4_QWEN4_MALL_NT");
         std::printf("Device: %s (%s)\n", gpu.name, gpu.gcnArchName);
-        std::printf("Config: mode=%s prefill=%s chunk=%u kv=%s paged=%d ple_cache_mib=%llu act=%s graph=%s unified=%s blas_fast=%s moe_scatter=%s moe_preq=%s qsa_fused=%s ctx=%u\n",
+        std::printf("Config: mode=%s prefill=%s chunk=%u kv=%s paged=%d ple_cache_mib=%llu act=%s graph=%s unified=%s blas_fast=%s gdn_fast=%s moe_f16=%s moe_scatter=%s moe_preq=%s qsa_fused=%s out_soa=%s mall_nt=%s ctx=%u\n",
                     a.mode.c_str(), a.prefill_backend.c_str(), a.prefill_chunk, a.kv_format.c_str(),
                     a.paged_kv ? 1 : 0, static_cast<unsigned long long>(a.ple_cache_mib),
                     (act_env && *act_env) ? act_env : "q8_1(default)",
                     (graph_env && *graph_env) ? graph_env : "1(default)",
                     (unified_env && *unified_env) ? unified_env : "1(default)",
                     (fast_env && *fast_env) ? fast_env : "1(default)",
+                    (gdn_fast_env && *gdn_fast_env) ? gdn_fast_env : "1(default)",
+                    (moe_f16_env && *moe_f16_env) ? moe_f16_env : "1(default)",
                     (scat_env && *scat_env) ? scat_env : "0(default)",
                     (preq_env && *preq_env) ? preq_env : "0(default)",
                     (qsa_env && *qsa_env) ? qsa_env : "1(default)",
+                    (out_soa_env && *out_soa_env) ? out_soa_env : "1(default)",
+                    (mall_nt_env && *mall_nt_env) ? mall_nt_env : "0(default)",
                     a.context);
 
         g4::GgufReader reader(a.model_path);
