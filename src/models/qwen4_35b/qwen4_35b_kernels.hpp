@@ -1,0 +1,596 @@
+#pragma once
+
+// Phase 3A native HIP kernels and host helpers for Qwen4-35B-A3B (qwen4exp):
+//   1. Hyper-Connections (hc=4, d_model=2048, low_rank=256)
+//   2. Layer-1 PLE (Engram N-gram Hash Embedding + Dilated Conv1D, dilation=3)
+//   3. Gated DeltaNet (30 recurrent layers, 32 V-heads / 16 QK-heads modulo sharing, S[32,128,128])
+//   4. MoE Router (256->top-8 softmax+renorm), Shared Expert, and Prefill Bucketing
+//
+// Reference semantics verified line-by-line against vendor/llama.cpp commit
+// 054a1babf3f57074b0f63f415fc34bdf13435a64 (MIT License):
+//   - src/models/qwen4exp.cpp (lines 348-445, 487-574, 668-711, 1083-1263, 1293-1505)
+//   - src/models/delta-net-base.cpp
+//   - src/llama-graph.cpp (lines 2284-2422)
+//   - ggml/src/ggml-cpu/ops.cpp (lines 9859-9910, 11105-11202)
+//   - ggml/src/ggml-cuda/gated_delta_net.cu (lines 1-179)
+//   - ggml/src/ggml-cuda/unary.cu (op_sgn, op_softplus)
+//   - ggml/src/ggml-quants.c (dequantize_row_iq4_nl)
+
+#include "g4/gguf.hpp"
+#include "g4/quant/gemv_decode.hpp"
+#include "g4/quant/quant_blas.hpp"
+#include "g4/quant/types.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+namespace g4::qwen4 {
+
+// ============================================================================
+// Architecture Constants (qwen4exp / Qwen4-35B-A3B)
+// ============================================================================
+
+constexpr int kHcCount            = 4;
+constexpr int kHidden             = 2048;
+constexpr int kHcHidden           = kHcCount * kHidden; // 8192
+constexpr int kHcLowRank          = 256;
+constexpr int kHcDownInjectRows   = kHcLowRank + kHcCount; // 260
+
+constexpr int kPleNgramSize       = 3;
+constexpr int kPleHeadsPerNgram   = 8;
+constexpr int kPleNumHeads        = (kPleNgramSize - 1) * kPleHeadsPerNgram; // 16
+constexpr int kPleHeadDim         = 128;
+constexpr int kPleEmbDim          = kPleNumHeads * kPleHeadDim; // 2048
+constexpr int kPleRowBytesIq4Nl   = (kPleHeadDim / 32) * 18;    // 72 bytes
+constexpr int kPleConvKernel      = 4;
+constexpr int kPleConvDilation    = 3;
+constexpr int kPleConvHistory     = (kPleConvKernel - 1) * kPleConvDilation; // 9
+constexpr int32_t kPleEosTokenId  = 248044;
+constexpr int32_t kPleImageTokenId = 248056;
+constexpr int32_t kDefaultEosTokenId = 248046;
+
+constexpr int kGdnHeadDim         = 128;
+constexpr int kGdnNumKHeads       = 16;
+constexpr int kGdnNumVHeads       = 32;
+constexpr int kGdnInnerSize       = kGdnNumVHeads * kGdnHeadDim; // 4096
+constexpr int kGdnConvChannels    = 2 * kGdnNumKHeads * kGdnHeadDim + kGdnInnerSize; // 8192
+constexpr int kGdnQkvzDim         = kGdnConvChannels + kGdnInnerSize; // 12288
+constexpr int kGdnConvKernel      = 4;
+constexpr int kGdnConvHistory     = kGdnConvKernel - 1; // 3
+
+constexpr int kMoeNumExperts      = 256;
+constexpr int kMoeTopK            = 8;
+constexpr int kMoeIntermediate    = 512;
+constexpr int kSharedIntermediate = 512;
+
+constexpr float kRmsEps           = 1e-6f;
+constexpr float kMoeNormMinSum    = 6.103515625e-5f; // 2^-14 (ggml clamp)
+
+// ============================================================================
+// 1. Hyper-Connections (src/models/qwen4_35b/qwen4_35b_hc_ple.hip)
+// ============================================================================
+// All RMSNorm weights in qwen4exp already have (1 + w) folded in.
+// Tensor layouts:
+//   res_hc:    [tokens, hc, d_model] contiguous in d_model, i.e. [tokens, hc*d_model]
+//   w_norm:    [hc * d_model] F32
+//   w_down:    TensorRef [low_rank + hc, hc*d_model] (or [low_rank, hc*d_model] for output_hc)
+//   w_up:      TensorRef [hc*d_model, low_rank]
+//   mixed:     [tokens, d_model] F32
+//   inject:    [tokens, hc] F32 (nullptr for output_hc_mix)
+
+// Broadcast initial token embeddings [tokens, d_model] -> res_hc [tokens, hc, d_model].
+void hc_init_from_embed(const float* embed,
+                        float* res_hc,
+                        int tokens,
+                        int hc = kHcCount,
+                        int d_model = kHidden,
+                        hipStream_t stream = nullptr);
+
+// Grouped per-stream RMSNorm over d_model:
+//   xn[t, c, d] = rms_norm_d(res_hc[t, c, :], eps) * w_norm[c, d]
+// Optionally writes pre-quantized BlockQ8_1 activations into xn_q8 [tokens, (hc*d_model)/32]
+// in the same kernel launch for zero-overhead B=1..4 Q8_0 decode GEMV.
+void hc_grouped_rmsnorm(const float* res_hc,
+                        const float* w_norm,
+                        float* xn_out,
+                        g4::quant::BlockQ8_1* xn_q8_out,
+                        int tokens,
+                        int hc = kHcCount,
+                        int d_model = kHidden,
+                        float eps = kRmsEps,
+                        hipStream_t stream = nullptr);
+
+// Scale + split + SiLU helper for generic/prefill hc_mix:
+//   lo_silu[t, r] = silu(inv_hc * lo_inject[t, r])            for r in [0, low_rank)
+//   inject[t, c]  = inv_hc * lo_inject[t, low_rank + c]       for c in [0, hc) if inject != nullptr
+void hc_scale_split_silu(const float* lo_inject,
+                         float* lo_silu_out,
+                         float* inject_out,
+                         int tokens,
+                         int low_rank = kHcLowRank,
+                         int hc = kHcCount,
+                         hipStream_t stream = nullptr);
+
+// Generic sigmoid gate + stream mean:
+//   mixed[t, d] = (1.0f / hc) * sum_{c=0..hc-1} (xn[t, c, d] * sigmoid(gate[t, c, d]))
+void hc_sigmoid_mix(const float* xn,
+                    const float* gate,
+                    float* mixed_out,
+                    int tokens,
+                    int hc = kHcCount,
+                    int d_model = kHidden,
+                    hipStream_t stream = nullptr);
+
+// Scratch pointers required by hc_mix_forward.
+// Required capacities for `tokens`:
+//   xn:        tokens * hc * d_model floats
+//   xn_q8:     tokens * (hc * d_model / 32) BlockQ8_1 (optional; used for Q8_0 fused decode)
+//   lo_inject: tokens * (low_rank + hc) floats
+//   lo_silu:   tokens * low_rank floats
+//   gate:      tokens * hc * d_model floats (only needed when fallback/prefill path runs)
+struct HcMixScratch {
+    float* xn = nullptr;
+    g4::quant::BlockQ8_1* xn_q8 = nullptr;
+    float* lo_inject = nullptr;
+    float* lo_silu = nullptr;
+    float* gate = nullptr;
+};
+
+// Complete Hyper-Connection mix (handles both per-layer hc_attn/hc_ffn with inject != nullptr
+// and final output_hc_mix with inject == nullptr, w_down.rows == low_rank).
+// For tokens <= 4 and Q8_0 weights in q8_1_dp4a mode, runs the 3-launch fused decode path:
+//   (1) hc_grouped_rmsnorm (writes xn + xn_q8)
+//   (2) fused Q8_0 hc_down_inject + 0.25x scale + SiLU + inject split
+//   (3) fused Q8_0 hc_up + sigmoid + stream mean (zero global gate buffer)
+// For other dtypes, fp32_ref mode, or prefill (tokens > 4 with QuantBlas*), dispatches cleanly
+// via g4::quant::quant_gemv_decode / QuantBlas.
+void hc_mix_forward(const float* res_hc,
+                    const float* w_norm,
+                    const g4::quant::TensorRef& w_down_or_down_inject,
+                    const g4::quant::TensorRef& w_up,
+                    float* mixed_out,
+                    float* inject_out, // nullptr for output_hc_mix
+                    const HcMixScratch& scratch,
+                    int tokens,
+                    int hc = kHcCount,
+                    int d_model = kHidden,
+                    int low_rank = kHcLowRank,
+                    float eps = kRmsEps,
+                    hipStream_t stream = nullptr,
+                    g4::quant::QuantBlas* blas = nullptr,
+                    g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a);
+
+// In-place Hyper-Connection residual scatter-add:
+//   res_hc[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c]))
+void hc_combine_inplace(float* res_hc,
+                        const float* block_out,
+                        const float* inject,
+                        int tokens,
+                        int hc = kHcCount,
+                        int d_model = kHidden,
+                        hipStream_t stream = nullptr);
+
+// ============================================================================
+// 2. Layer-1 PLE: Host Hasher, IQ4_NL Dequantizer, Row Cache & GPU Forward
+//    (src/models/qwen4_35b/qwen4_35b_hc_ple.hip)
+// ============================================================================
+
+struct PleHashConfig {
+    int ngram_size       = kPleNgramSize;
+    int heads_per_ngram  = kPleHeadsPerNgram;
+    int num_heads        = kPleNumHeads;
+    int head_dim         = kPleHeadDim;
+    int32_t ple_eos_id   = kPleEosTokenId;
+    int32_t ple_image_id = kPleImageTokenId;
+    std::array<uint64_t, 3> multipliers = {
+        23703573157769ULL,
+        20109073645365ULL,
+        8052911324071ULL,
+    };
+    std::array<uint64_t, 16> head_offsets = {
+        0ULL, 10000019ULL, 20000098ULL, 30000201ULL,
+        40000322ULL, 50000461ULL, 60000602ULL, 70000771ULL,
+        80000960ULL, 90001183ULL, 100001412ULL, 110001659ULL,
+        120001912ULL, 130002173ULL, 140002444ULL, 150002747ULL,
+    };
+    std::array<uint64_t, 16> head_vocab_sizes = {
+        10000019ULL, 10000079ULL, 10000103ULL, 10000121ULL,
+        10000139ULL, 10000141ULL, 10000169ULL, 10000189ULL,
+        10000223ULL, 10000229ULL, 10000247ULL, 10000253ULL,
+        10000261ULL, 10000271ULL, 10000303ULL, 10000339ULL,
+    };
+};
+
+// Per-session 2-token predecessor history for PLE N-gram hashing.
+// Trivially copyable for O(1) snapshot/restore across prefix-cache or rollback states.
+struct PleTokenHistory {
+    int32_t prev2 = -1; // token at p-2 (-1 = before sequence start)
+    int32_t prev1 = -1; // token at p-1 (-1 = before sequence start)
+
+    void reset() noexcept {
+        prev2 = -1;
+        prev1 = -1;
+    }
+};
+
+// Computes exact 16 PLE row IDs per token matching qwen4exp.cpp:1326-1352.
+//   - Only ple_eos_id (248044) or missing (< 0) predecessors cut the context window;
+//     tokenizer.eos (248046) does NOT cut.
+//   - Current token tokens[i] is NEVER cut even if tokens[i] == ple_eos_id.
+//   - Advances `history` to reflect the trailing 2 tokens of `tokens[0..num_tokens-1]`.
+//   - out_row_ids must have capacity >= num_tokens * cfg.num_heads.
+void compute_ple_row_ids(const int32_t* tokens,
+                         int num_tokens,
+                         PleTokenHistory& history,
+                         const PleHashConfig& cfg,
+                         int32_t* out_row_ids);
+
+// Host-side exact IQ4_NL row dequantizer (128 elements = 4 blocks = 72 bytes).
+void dequant_iq4_nl_row_f32(const uint8_t* src72, float* dst128) noexcept;
+void dequant_iq4_nl_row_f16(const uint8_t* src72, uint16_t* dst128) noexcept;
+
+// Callback reading one 72-byte IQ4_NL row from Shard 2 (or an in-memory test buffer).
+using PleRowReadFn = std::function<void(int32_t row_id, uint8_t* dst72)>;
+
+// Bounded small-RAM 2-way set-associative hot-row cache for raw 72-byte IQ4_NL PLE rows.
+// Default cache_mib == 0 allocates 0 bytes and passes every read straight through to NVMe/read_fn.
+class PleRowCache {
+public:
+    explicit PleRowCache(size_t cache_mib = 0);
+
+    size_t capacity_rows() const noexcept { return slots_.size(); }
+    size_t memory_bytes() const noexcept;
+    uint64_t hits() const noexcept { return hits_; }
+    uint64_t misses() const noexcept { return misses_; }
+    void reset_stats() noexcept { hits_ = 0; misses_ = 0; }
+    void clear() noexcept;
+
+    // Fetches raw 72-byte IQ4_NL row into dst72 using cache (when enabled) or read_fn on miss.
+    void fetch_row(int32_t row_id, uint8_t* dst72, const PleRowReadFn& read_fn);
+
+private:
+    struct Slot {
+        int32_t row_id = -1;
+        uint8_t raw[kPleRowBytesIq4Nl] = {};
+    };
+    static constexpr size_t kWays = 2;
+    size_t num_sets_ = 0;
+    size_t set_mask_ = 0;
+    std::vector<Slot> slots_;
+    std::vector<uint8_t> lru_; // 1 bit per set (way to evict next)
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+};
+
+// Prefill chunk-wide deduplicated PLE row gather + IQ4_NL dequantization.
+// Fetches each unique row_id across [0, num_tokens * 16) at most once (sorted ascending by
+// row_id for NVMe locality), dequantizes once, and scatters to out_emb [num_tokens, 2048].
+// Returns the number of unique rows fetched.
+size_t gather_ple_embeddings_f32(const int32_t* row_ids,
+                                 int num_tokens,
+                                 PleRowCache* cache, // nullptr => uncached direct reads
+                                 const PleRowReadFn& read_fn,
+                                 float* out_emb);
+
+size_t gather_ple_embeddings_f16(const int32_t* row_ids,
+                                 int num_tokens,
+                                 PleRowCache* cache,
+                                 const PleRowReadFn& read_fn,
+                                 uint16_t* out_emb);
+
+// Convenience GgufReader-backed row reader (uses pread/ReadFile via read_tensor_at, zero mmap fault).
+inline PleRowReadFn make_gguf_ple_reader(const g4::GgufReader& reader,
+                                         const g4::TensorInfo& ple_tensor) {
+    return [&reader, &ple_tensor](int32_t row_id, uint8_t* dst72) {
+        const uint64_t byte_off =
+            static_cast<uint64_t>(row_id) * static_cast<uint64_t>(kPleRowBytesIq4Nl);
+        reader.read_tensor_at(ple_tensor, byte_off, dst72, kPleRowBytesIq4Nl);
+    };
+}
+
+// GPU PLE fused gate + conv RMSNorm:
+//   K = grouped_rms_norm(key_proj, w_norm_key)       [T, 4, 2048]
+//   Q = grouped_rms_norm(res_hc, w_norm_query)       [T, 4, 2048]
+//   s = sum_d(K * Q) / sqrt(d_model)                 [T, 4]
+//   gate = sigmoid(sgn(s) * sqrt(max(|s|, 1e-6)))    [T, 4]
+//   gated[t, c, d] = val_proj[t, d] * gate[t, c]     [T, 4, 2048]
+//   normed = grouped_rms_norm(gated, w_norm_conv)    [T, 4, 2048]
+void ple_gate_and_conv_norm(const float* key_proj,
+                            const float* val_proj,
+                            const float* res_hc,
+                            const float* w_norm_key,
+                            const float* w_norm_query,
+                            const float* w_norm_conv,
+                            float* gated_out,
+                            float* normed_out,
+                            int tokens,
+                            int hc = kHcCount,
+                            int d_model = kHidden,
+                            float eps = kRmsEps,
+                            hipStream_t stream = nullptr);
+
+// GPU PLE depthwise causal dilated 1D conv (kernel=4, dilation=3, history=9) + SiLU + residual add:
+//   conv_state: [9, hc*d_model] F32 (chronological: slot 0 = oldest t-9, slot 8 = newest t-1; updated in-place)
+//   ple_conv1d: [hc*d_model, 4] F16 (GGML [4, 8192]: tap k=0..3 contiguous per channel; k=0 weights t-9, k=3 weights t)
+//   res_hc[t, ch] += gated[t, ch] + silu(conv_out[t, ch])
+// Exact match between sequential T=1 decode and arbitrary chunked T>1 prefill.
+void ple_dilated_conv1d_silu_add(const float* normed,
+                                 const float* gated,
+                                 const uint16_t* ple_conv1d_f16,
+                                 float* conv_state,
+                                 float* res_hc_inplace,
+                                 int tokens,
+                                 int channels = kHcHidden,
+                                 hipStream_t stream = nullptr);
+
+// Scratch pointers for ple_forward.
+// Required capacities for `tokens`:
+//   key_proj: tokens * hc * d_model floats
+//   val_proj: tokens * d_model floats
+//   gated:    tokens * hc * d_model floats
+//   normed:   tokens * hc * d_model floats
+struct PleForwardScratch {
+    float* key_proj = nullptr;
+    float* val_proj = nullptr;
+    float* gated    = nullptr;
+    float* normed   = nullptr;
+};
+
+// Full Layer-1 GPU PLE forward pass (runs BEFORE Layer-1 hc_attn):
+//   emb:           [tokens, 2048] F32 (uploaded from host gather_ple_embeddings_f32)
+//   ple_key:       TensorRef [8192, 2048] (BF16 in GGUF)
+//   ple_value:     TensorRef [2048, 2048] (BF16 in GGUF)
+//   w_norm_key:    [8192] F32
+//   w_norm_query:  [8192] F32
+//   w_norm_conv:   [8192] F32
+//   ple_conv1d_f16:[8192, 4] F16 (raw uint16_t / __half bits)
+//   conv_state:    [9, 8192] F32 (updated in-place)
+//   res_hc:        [tokens, 4, 2048] F32 (updated in-place)
+void ple_forward(const float* emb,
+                 const g4::quant::TensorRef& ple_key,
+                 const g4::quant::TensorRef& ple_value,
+                 const float* w_norm_key,
+                 const float* w_norm_query,
+                 const float* w_norm_conv,
+                 const uint16_t* ple_conv1d_f16,
+                 float* conv_state,
+                 float* res_hc_inplace,
+                 const PleForwardScratch& scratch,
+                 int tokens,
+                 int hc = kHcCount,
+                 int d_model = kHidden,
+                 float eps = kRmsEps,
+                 hipStream_t stream = nullptr,
+                 g4::quant::QuantBlas* blas = nullptr,
+                 g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a);
+
+// ============================================================================
+// 3. Gated DeltaNet (src/models/qwen4_35b/qwen4_35b_gdn.hip)
+// ============================================================================
+// Dimensions:
+//   head_dim = 128, num_k_heads = 16, num_v_heads = 32 (modulo head-sharing: h_qk = h % 16)
+//   conv_channels = 8192 (q=2048 | k=2048 | v=4096), z = 4096
+//   conv_state: [n_seqs, 3, 8192] F32 (slot 0 = t-3, slot 1 = t-2, slot 2 = t-1)
+//   ssm_state:  [n_seqs, 32, 128, 128] F32 stored transposed: state[seq, h, j, i] = S[i][j]
+//               (row j contiguous over i in 0..127, matching ops.cpp:11155 & gated_delta_net.cu:66)
+
+// Fused GDN preparation kernel (single launch for both T=1 decode and T>1 prefill):
+//   - Computes beta = sigmoid(beta_raw), gate = softplus(alpha_raw + ssm_dt_bias) * ssm_a
+//   - Causal depthwise conv1d (k=4, 3-step history, 8192 ch, ssm_conv1d [8192, 4] F32) + SiLU
+//   - Updates conv_state [n_seqs, 3, 8192] in-place
+//   - Splits into q[n_seqs, tokens, 16, 128], k[n_seqs, tokens, 16, 128], v[n_seqs, tokens, 32, 128]
+//   - Applies exact L2 norm x / sqrt(sum(x^2) + eps) to q and k per 128-dim head
+// qkv_mixed layout: [n_seqs, tokens, qkv_row_stride] where first 8192 floats are qkv_mixed
+//                   (pass qkv_row_stride = 12288 directly for fused attn_qkv_gate output, or 8192).
+// ba_raw layout:    [n_seqs, tokens, 64] where [0..31] = beta_raw, [32..63] = alpha_raw.
+void gdn_conv1d_silu_l2norm_prep(const float* qkv_mixed,
+                                 int qkv_row_stride,
+                                 const float* ba_raw,
+                                 const float* ssm_conv1d,
+                                 const float* ssm_a,
+                                 const float* ssm_dt_bias,
+                                 float* conv_state,
+                                 float* q_out,
+                                 float* k_out,
+                                 float* v_out,
+                                 float* beta_out,
+                                 float* gate_out,
+                                 int n_seqs,
+                                 int tokens,
+                                 float eps = kRmsEps,
+                                 hipStream_t stream = nullptr);
+
+// Fused GDN recurrence over S[n_seqs, 32, 128, 128] (single-pass R+W state update in registers):
+//   For each seq, V-head h in [0..31], h_qk = h % 16, token t in [0..tokens-1]:
+//     g = exp(gate[seq, t, h])
+//     delta[j] = beta[seq, t, h] * (v[seq, t, h, j] - g * sum_i(S[i,j] * k[seq, t, h_qk, i]))
+//     S[i, j] = g * S[i, j] + k[seq, t, h_qk, i] * delta[j]
+//     o_out[seq, t, h, j] = (sum_i(S[i, j] * q[seq, t, h_qk, i])) / sqrt(128.0f)
+// Bit-consistent between T=1 sequential decode and arbitrary T>1 prefill.
+void gdn_recurrence(const float* q,
+                    const float* k,
+                    const float* v,
+                    const float* beta,
+                    const float* gate,
+                    float* ssm_state_inplace,
+                    float* o_out,
+                    int n_seqs,
+                    int tokens,
+                    hipStream_t stream = nullptr);
+
+// Gated RMSNorm for GDN output (uses sigmoid(z), NOT silu(z)!):
+//   out[seq, t, h, j] = rms_norm_j(o[seq, t, h, :], eps) * ssm_norm[j] * sigmoid(z[seq, t, h, j])
+// z layout: [n_seqs, tokens, z_row_stride] starting at z_base (pass qkvz + 8192 with z_row_stride = 12288
+//           for zero-copy direct read from fused attn_qkv_gate output, or z_row_stride = 4096).
+void gdn_gated_rmsnorm(const float* o,
+                       const float* ssm_norm,
+                       const float* z,
+                       int z_row_stride,
+                       float* out,
+                       int n_seqs,
+                       int tokens,
+                       float eps = kRmsEps,
+                       hipStream_t stream = nullptr);
+
+// Scratch pointers for gdn_step_forward (all device pointers).
+// Required capacities for total = n_seqs * tokens:
+//   q:    total * 16 * 128 floats
+//   k:    total * 16 * 128 floats
+//   v:    total * 32 * 128 floats
+//   beta: total * 32 floats
+//   gate: total * 32 floats
+//   o:    total * 32 * 128 floats
+struct GdnStepScratch {
+    float* q    = nullptr;
+    float* k    = nullptr;
+    float* v    = nullptr;
+    float* beta = nullptr;
+    float* gate = nullptr;
+    float* o    = nullptr;
+};
+
+// Complete post-projection GDN step: prep (conv1d+SiLU+L2norm+beta/gate) -> recurrence -> gated RMSNorm.
+// Consumes fused attn_qkv_gate output qkvz [n_seqs, tokens, 12288] and ssm_beta_alpha output ba [n_seqs, tokens, 64],
+// updates conv_state and ssm_state in-place, and writes out [n_seqs, tokens, 4096] ready for ssm_out projection.
+void gdn_step_forward(const float* qkvz,
+                      const float* ba_raw,
+                      const float* ssm_conv1d,
+                      const float* ssm_a,
+                      const float* ssm_dt_bias,
+                      const float* ssm_norm,
+                      float* conv_state_inplace,
+                      float* ssm_state_inplace,
+                      float* out,
+                      const GdnStepScratch& scratch,
+                      int n_seqs,
+                      int tokens,
+                      float eps = kRmsEps,
+                      hipStream_t stream = nullptr);
+
+// ============================================================================
+// 4. MoE Router, Shared Expert & Prefill Bucketing (src/models/qwen4_35b/qwen4_35b_moe.hip)
+// ============================================================================
+
+// Fused 256-expert softmax + top-8 selection (lower expert ID wins ties) + weight renormalization:
+//   probs = softmax(logits[t, :])
+//   select top_k largest probs -> top_ids[t, k], top_weights[t, k] = p_k / max(sum(p), 2^-14)
+// Optimized 1-wave32-per-token zero-LDS zero-spill path for num_experts==256, top_k==8;
+// supports general num_experts <= 1024, top_k <= 32 via LDS fallback.
+void moe_router_softmax_topk(const float* logits,
+                             int32_t* top_ids,
+                             float* top_weights,
+                             int tokens,
+                             int num_experts = kMoeNumExperts,
+                             int top_k = kMoeTopK,
+                             hipStream_t stream = nullptr);
+
+// Computes per-token shared expert sigmoid scalar gate:
+//   shared_gate_out[t] = sigmoid(dot(w_gate_inp_shexp, x[t]))
+void shared_expert_gate_scalar(const float* w_gate_inp_shexp,
+                               const float* x,
+                               float* shared_gate_out,
+                               int tokens,
+                               int d_model = kHidden,
+                               hipStream_t stream = nullptr);
+
+// Elementwise SwiGLU for shared expert (prefill path after QuantBlas gate/up projections):
+//   hidden_out[t, r] = silu(gate_proj[t, r]) * up_proj[t, r]
+void shared_expert_swiglu(const float* gate_proj,
+                          const float* up_proj,
+                          float* hidden_out,
+                          int tokens,
+                          int d_ff = kSharedIntermediate,
+                          hipStream_t stream = nullptr);
+
+// Fused shared expert gated add:
+//   out[t, d] = moe_out[t, d] + shared_gate[t] * shexp_down[t, d]
+// out == moe_out (in-place) is supported.
+void shared_expert_gated_add(const float* moe_out,
+                             const float* shexp_down,
+                             const float* shared_gate,
+                             float* out,
+                             int tokens,
+                             int d_model = kHidden,
+                             hipStream_t stream = nullptr);
+
+// Scratch pointers for shared_expert_gate_swiglu_add (device pointers):
+//   zero_ids:    int32_t[tokens] initialized to 0 (only needed for decode path tokens <= 4;
+//                if nullptr on decode path, falls back to quant_gemv_decode + shared_expert_gated_add)
+//   gate_scalar: float[tokens]
+//   hidden:      float[tokens * d_ff]
+//   gate_proj:   float[tokens * d_ff]    (only needed when tokens > 4 or zero_ids == nullptr)
+//   up_proj:     float[tokens * d_ff]    (only needed when tokens > 4 or zero_ids == nullptr)
+//   down_out:    float[tokens * d_model] (only needed when tokens > 4 or zero_ids == nullptr)
+struct SharedExpertScratch {
+    const int32_t* zero_ids = nullptr;
+    float* gate_scalar      = nullptr;
+    float* hidden           = nullptr;
+    float* gate_proj        = nullptr;
+    float* up_proj          = nullptr;
+    float* down_out         = nullptr;
+};
+
+// Complete shared expert forward + gated residual add into moe_out_inplace:
+//   moe_out_inplace += sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate_shexp(x)) * up_shexp(x))
+// Uses g4::quant::quant_moe_gate_up_silu + shared_expert_gate_scalar + quant_moe_down_weighted_sum
+// (add_residual=true, zero intermediate [d_model] buffer!) for B=1..4 decode when zero_ids != nullptr,
+// and QuantBlas (or quant_gemv_decode) + SwiGLU + shared_expert_gated_add for prefill.
+void shared_expert_gate_swiglu_add(const g4::quant::TensorRef& w_gate_shexp,
+                                   const g4::quant::TensorRef& w_up_shexp,
+                                   const g4::quant::TensorRef& w_down_shexp,
+                                   const float* w_gate_inp_shexp,
+                                   const float* x,
+                                   float* moe_out_inplace,
+                                   const SharedExpertScratch& scratch,
+                                   int tokens,
+                                   hipStream_t stream = nullptr,
+                                   g4::quant::QuantBlas* blas = nullptr,
+                                   g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a);
+
+// Prefill token-expert bucketing descriptor (T > 1 batched MoE):
+struct MoeBuckets {
+    int tokens = 0;
+    int num_experts = 0;
+    int top_k = 0;
+    std::vector<int32_t> expert_offsets;       // size num_experts + 1 (CSR prefix sums)
+    std::vector<int32_t> active_experts;       // expert IDs with count > 0, ascending
+    std::vector<int32_t> sorted_token_ids;     // size tokens * top_k: token idx per bucketed slot
+    std::vector<float>   sorted_weights;       // size tokens * top_k: router weight per bucketed slot
+    std::vector<int32_t> token_slot_to_sorted; // size tokens * top_k: inverse map for deterministic gather-sum
+};
+
+// Host-side O(T*K + E) counting-sort bucketing of top_ids[tokens * top_k] & top_weights[tokens * top_k].
+MoeBuckets build_moe_buckets(const int32_t* top_ids,
+                             const float* top_weights,
+                             int tokens,
+                             int num_experts = kMoeNumExperts,
+                             int top_k = kMoeTopK);
+
+// GPU gather of input rows for bucketed prefill MoE:
+//   x_gathered[s, d] = x[sorted_token_ids[s], d]  for s in [0, total_assignments)
+void moe_gather_tokens(const float* x,
+                       const int32_t* sorted_token_ids,
+                       float* x_gathered,
+                       int total_assignments,
+                       int d_model = kHidden,
+                       hipStream_t stream = nullptr);
+
+// Deterministic atomic-free weighted reduction of bucketed MoE expert outputs:
+//   out[t, d] = sum_{k=0..top_k-1} top_weights[t*top_k + k] *
+//               expert_outs[token_slot_to_sorted[t*top_k + k], d]
+void moe_gather_weighted_sum(const float* expert_outs,
+                             const int32_t* token_slot_to_sorted,
+                             const float* top_weights,
+                             float* out,
+                             int tokens,
+                             int top_k = kMoeTopK,
+                             int d_model = kHidden,
+                             hipStream_t stream = nullptr);
+
+} // namespace g4::qwen4
