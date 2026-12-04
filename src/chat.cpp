@@ -1319,13 +1319,18 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
     };
 
     // 1. Mandatory opening system turn (effort declaration + optional # Tools XML block).
+    //    Keep protocol scaffolding contiguous up to untrusted tool JSON so boundary merges
+    //    (e.g. ".\n\n") match Qwen4's EncodeSegment tokenization while preserving anti-injection.
     out.push_back(id_im_start);
-    literal("system\nReasoning effort is set to " + effort + ".");
-    if (!opts.tools.empty()) {
-        literal("\n\n# Tools\n\n"
+    if (opts.tools.empty()) {
+        literal("system\nReasoning effort is set to " + effort + ".");
+    } else {
+        literal("system\nReasoning effort is set to " + effort +
+                ".\n\n# Tools\n\n"
                 "You may call one or more functions to assist with the user query.\n\n"
                 "You are provided with function signatures within <tools></tools> XML tags:\n"
                 "<tools>\n");
+        std::string tools_payload;
         for (const auto& td : opts.tools) {
             JsonValue::Object fn_obj;
             fn_obj["name"] = td.name;
@@ -1335,8 +1340,10 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
             JsonValue::Object tool_obj;
             tool_obj["type"] = "function";
             tool_obj["function"] = JsonValue(std::move(fn_obj));
-            literal(dump_json(JsonValue(std::move(tool_obj))) + "\n");
+            tools_payload += dump_json(JsonValue(std::move(tool_obj)));
+            tools_payload.push_back('\n');
         }
+        literal(tools_payload);
         literal("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
         out.push_back(id_tool_call_open);
         literal("\n<function={function-name}>\n"
@@ -1413,8 +1420,7 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
         const std::string_view role = (msg.role == "developer") ? std::string_view("system") : std::string_view(msg.role);
         if (role == "system" || role == "user") {
             out.push_back(id_im_start);
-            literal(role);
-            literal("\n");
+            literal(role == "system" ? "system\n" : "user\n");
             literal(msg.content);
             out.push_back(id_im_end);
             literal("\n");
@@ -1432,9 +1438,10 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
             literal(content);
             for (const auto& tc : msg.tool_calls) {
                 out.push_back(id_tool_call_open);
-                literal("\n<function=");
-                literal(tc.name);
-                literal(">\n");
+                // Encode XML body between <tool_call> and </tool_call> as one contiguous
+                // parse_special=false segment so BPE boundary merges (e.g. "=name", ">\n")
+                // match model generation identically while preserving anti-injection.
+                std::string call_body = "\n<function=" + tc.name + ">\n";
                 const std::string_view trimmed_args = unicode_trim(tc.arguments_json);
                 if (!trimmed_args.empty()) {
                     const JsonValue parsed = parse_json(trimmed_args);
@@ -1443,18 +1450,19 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
                             "Chat: Qwen4 tool_call arguments must be a JSON object");
                     }
                     for (const auto& [arg_name, arg_val] : parsed.as_object()) {
-                        literal("<parameter=");
-                        literal(arg_name);
-                        literal(">\n");
+                        call_body += "<parameter=";
+                        call_body += arg_name;
+                        call_body += ">\n";
                         if (arg_val.is_string()) {
-                            literal(arg_val.as_string());
+                            call_body += arg_val.as_string();
                         } else {
-                            literal(dump_json(arg_val));
+                            call_body += dump_json(arg_val);
                         }
-                        literal("\n</parameter>\n");
+                        call_body += "\n</parameter>\n";
                     }
                 }
-                literal("</function>\n");
+                call_body += "</function>\n";
+                literal(call_body);
                 out.push_back(id_tool_call_close);
             }
             out.push_back(id_im_end);

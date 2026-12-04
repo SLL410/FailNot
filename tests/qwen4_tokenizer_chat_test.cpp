@@ -571,6 +571,19 @@ void test_qwen4_chat_and_parser(const g4::Tokenizer& tok) {
             "<|im_start|>assistant\n<think>";
         require(rendered_pres == expected_jinja_verbatim,
                 "preserve_thinking=true multi-turn+tools must match Jinja2 3.1.2 verbatim");
+
+        // Verify contiguous BPE token parity for XML tool_call body (matching model generation).
+        const auto expected_tc_body = tok.encode(
+            "\n<function=get_weather>\n<parameter=city>\nSeoul\n</parameter>\n"
+            "<parameter=days>\n2\n</parameter>\n</function>\n",
+            false, false);
+        const auto it_found = std::search(ids_pres.begin(), ids_pres.end(),
+                                          expected_tc_body.begin(), expected_tc_body.end());
+        require(it_found != ids_pres.end() && it_found != ids_pres.begin() &&
+                *(it_found - 1) == 248058 &&
+                (it_found + static_cast<std::ptrdiff_t>(expected_tc_body.size())) != ids_pres.end() &&
+                *(it_found + static_cast<std::ptrdiff_t>(expected_tc_body.size())) == 248059,
+                "XML tool_call body token IDs match contiguous BPE between <tool_call> and </tool_call>");
     }
 
     // 4. Unresolved tool_call_id preserves input order

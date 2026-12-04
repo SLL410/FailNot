@@ -20,7 +20,9 @@
 //   Cross-check only: llama.cpp (MIT), src/llama-vocab.cpp at commit
 //   9214bdb554544c35e4a9e2c2e8b75d8cfee330ab (Gemma4 raw UTF-8 BPE).
 // - Qwen4 / Qwen3.5 / Qwen2 byte-level GPT-2 BPE:
-//   Official HuggingFace checkpoint: https://huggingface.co/Qwen/Qwen4-35B-A3B
+//   Official HuggingFace checkpoint & tokenizer docs:
+//   https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/README-tokenizer.md
+//   (tokenization_qwen4.py / encoding_qwen4.py EncodeSegment allow_special protocol).
 //   Unsloth GGUF: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
 //   (tokenizer.ggml.model="gpt2", tokenizer.ggml.pre="qwen4", 248,320 vocab,
 //   247,587 merges, eos=248046 <|im_end|>, pad=248044 <|endoftext|>, add_bos=false).
