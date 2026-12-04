@@ -248,6 +248,34 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
                                      g4::quant::BlockQ8_1* mixed_q8_out = nullptr,
                                      bool non_temporal = false);
 
+// Phase 5D Phase-0-Free, Single-Barrier B=1 Decode HC:
+// Consumes in-place updated res_hc[4, 2048] + lock-free per-block partial sum-of-squares
+// partial_rms_sq_in[64, 4] (1 KiB) + pre-inv_rms Q8 codes y_q8_qs[4, 2048] & FP32 scales y_q8_d[4, 64] (9 KiB)
+// emitted by the preceding 64-CTA GEMV/MoE-down HcCombineEpilogue.
+// Eliminates Phase 0 (4-CTA serial bottleneck), L2 Barrier #1, and all Phase-1 res_hc/w_norm reads!
+// Falls back transparently to hc_mix_forward if shapes/dtypes/residency don't match.
+void hc_mix_from_res_rmssq_decode_q8_0(const float* res_hc,
+                                       const float* partial_rms_sq_in,
+                                       const int8_t* y_q8_qs_in,
+                                       const float* y_q8_d_in,
+                                       const float* w_norm,
+                                       const g4::quant::TensorRef& w_down_or_down_inject,
+                                       const g4::quant::TensorRef& w_up,
+                                       float* mixed_out,
+                                       float* inject_out, // nullptr for output_hc_mix
+                                       const HcMixScratch& scratch,
+                                       uint32_t* grid_bar,
+                                       int tokens,
+                                       int hc = kHcCount,
+                                       int d_model = kHidden,
+                                       int low_rank = kHcLowRank,
+                                       float eps = kRmsEps,
+                                       hipStream_t stream = nullptr,
+                                       g4::quant::QuantBlas* blas = nullptr,
+                                       g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
+                                       g4::quant::BlockQ8_1* mixed_q8_out = nullptr,
+                                       bool non_temporal = false);
+
 // Phase 5B Ultra-Prefill FP16-X Hyper-Connections pipeline (halves xn/lo_silu activation traffic
 // and feeds FP16 inputs directly into QuantBlas::gemm_f16_in and FP16 WMMA MoE_pf):
 //   1. hc_grouped_rmsnorm_f16_prefill: exact FP32 grouped RMSNorm in registers -> xn_f16 [T, hc*d_model].

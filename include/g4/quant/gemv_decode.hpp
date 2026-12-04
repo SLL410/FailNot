@@ -21,6 +21,34 @@ enum class GemvActMode : uint8_t {
     fp32_ref  = 1,
 };
 
+// Number of lock-free partial sum-of-squares slots per batch row emitted by HcCombineEpilogue
+// (64 CTAs x 4 HC streams = 256 floats = 1 KiB; each CTA owns one 32-element block and also
+// emits pre-inv_rms Q8 codes y_q8_qs[4, 2048] + FP32 scales y_q8_d[4, 64] = 9 KiB, zero atomics!).
+constexpr int kHcPartialRmsSqSlots = 64;
+
+// Optional fused Hyper-Connection (hc=4) in-place residual combine + lock-free partial sum-of-squares
+// + pre-inv_rms Q8_1 quantization epilogue for decode GEMVs (ssm_out, attn_output, MoE-8 down, d_model=2048).
+// When passed as nullptr (default), zero overhead and identical existing behavior.
+// When non-null:
+//   val = dot_out[b, d] (+ block_out2_opt[b, d] if non-null)
+//   for c in 0..3:
+//     r = res_hc[b, c, d] + val * (2.0f * sigmoid(inject[b, c]))
+//     res_hc[b, c, d] = r
+//     if partial_rms_sq_out != nullptr:
+//       - writes 32-elem block partial sum of r^2 to partial_rms_sq_out[b, blk64, c] (64x4 floats = 1 KiB)
+//       - computes y = r * w_norm[c, d] and quantizes the 32-elem block to (y_q8_qs_out, y_q8_d_out)
+//         so the following single-barrier HC kernel skips Phase 0, L2 Barrier #1, and all Phase-1 res_hc reads!
+// When hc_epilogue != nullptr on fused fast paths, `y`/`out` may be nullptr to skip d_block_out writes.
+struct HcCombineEpilogue {
+    float* res_hc = nullptr;               // [batch, 4, d_model] updated in-place
+    const float* inject = nullptr;         // [batch, 4] pre-sigmoid injection logits
+    const float* block_out2_opt = nullptr; // optional [batch, d_model] second residual (e.g. SharedExp)
+    const float* w_norm = nullptr;         // optional [4, d_model] next HC RMSNorm weight (required if partial_rms_sq_out != nullptr)
+    float* partial_rms_sq_out = nullptr;   // optional [batch, 64, 4] lock-free partial sum-of-squares
+    int8_t* y_q8_qs_out = nullptr;         // optional [batch, 4, 2048] pre-inv_rms Q8 codes of (res_hc * w_norm)
+    float* y_q8_d_out = nullptr;           // optional [batch, 4, 64] FP32 scales of (res_hc * w_norm)
+};
+
 // Standalone activation quantizer: FP32 x[rows, cols] -> BlockQ8_1 dst[rows, cols/32].
 // cols must be a positive multiple of 32.
 void quant_q8_1_vec(const float* x,
@@ -49,7 +77,8 @@ void quant_gemv_decode_q8_1(const TensorRef& w,
                             hipStream_t stream = nullptr,
                             bool add_residual = false,
                             int expert_idx = 0,
-                            bool non_temporal = false);
+                            bool non_temporal = false,
+                            const HcCombineEpilogue* hc_epilogue = nullptr);
 
 // Fused 3-matrix Q8_0 QKV decode GEMV sharing ONE pre-quantized BlockQ8_1 input x in 1 launch:
 //   y_q[b, :] = x[b, :] @ w_q^T
@@ -150,7 +179,8 @@ void quant_moe_down_weighted_sum(const TensorRef& w_down,
                                  hipStream_t stream = nullptr,
                                  bool add_residual = false,
                                  GemvActMode mode = GemvActMode::q8_1_dp4a,
-                                 bool non_temporal = false);
+                                 bool non_temporal = false,
+                                 const HcCombineEpilogue* hc_epilogue = nullptr);
 
 // Pre-quantized BlockQ8_1 variant of quant_moe_down_weighted_sum (zero hidden quantization,
 // zero h_lds; hidden_q8 has shape [batch * top_k, d_ff/32]). Supports all 18 quantized types.

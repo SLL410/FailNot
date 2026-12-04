@@ -2129,6 +2129,40 @@ void bench_b1_decode_micro() {
             kRmsEps, st, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8_bench.ptr, true);
     }, kColdLayers);
 
+    // Phase 5D: Phase-0-Free, Single-Barrier HC cold-HBM streaming microbench (NT=0 & NT=1)!
+    DevBuf<float> d_hc_rmssq_bench(kHcPartialRmsSqSlots * kHcCount);
+    DevBuf<int8_t> d_hc_yqs_bench(kHcHidden);
+    DevBuf<float> d_hc_yd_bench(kHcHidden / 32);
+    {
+        std::vector<float> init_sq(kHcPartialRmsSqSlots * kHcCount, 16.0f);
+        d_hc_rmssq_bench.upload(init_sq.data(), init_sq.size());
+        d_hc_yqs_bench.zero();
+        std::vector<float> init_yd(kHcHidden / 32, 0.01f);
+        d_hc_yd_bench.upload(init_yd.data(), init_yd.size());
+    }
+    int hc1b_idx = 0;
+    const float us_hc_1bar_cold = time_graphed_5trials([&](hipStream_t st) {
+        const int l = (hc1b_idx++) % kColdLayers;
+        TensorRef dr{d_down_ring.ptr + size_t(l) * raw_down.size(), GgmlType::Q8_0, kHcDownInjectRows, kHcHidden, 1};
+        TensorRef ur{d_up_ring.ptr + size_t(l) * raw_up.size(), GgmlType::Q8_0, kHcHidden, kHcLowRank, 1};
+        hc_mix_from_res_rmssq_decode_q8_0(
+            d_res.ptr, d_hc_rmssq_bench.ptr, d_hc_yqs_bench.ptr, d_hc_yd_bench.ptr,
+            d_wn.ptr, dr, ur,
+            d_mixed.ptr, d_inj.ptr, hc_sc, d_hc_bar_bench.ptr, 1, kHcCount, kHidden, kHcLowRank,
+            kRmsEps, st, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8_bench.ptr, false);
+    }, kColdLayers);
+    int hc1b_nt_idx = 0;
+    const float us_hc_1bar_cold_nt = time_graphed_5trials([&](hipStream_t st) {
+        const int l = (hc1b_nt_idx++) % kColdLayers;
+        TensorRef dr{d_down_ring.ptr + size_t(l) * raw_down.size(), GgmlType::Q8_0, kHcDownInjectRows, kHcHidden, 1};
+        TensorRef ur{d_up_ring.ptr + size_t(l) * raw_up.size(), GgmlType::Q8_0, kHcHidden, kHcLowRank, 1};
+        hc_mix_from_res_rmssq_decode_q8_0(
+            d_res.ptr, d_hc_rmssq_bench.ptr, d_hc_yqs_bench.ptr, d_hc_yd_bench.ptr,
+            d_wn.ptr, dr, ur,
+            d_mixed.ptr, d_inj.ptr, hc_sc, d_hc_bar_bench.ptr, 1, kHcCount, kHidden, kHcLowRank,
+            kRmsEps, st, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8_bench.ptr, true);
+    }, kColdLayers);
+
     const float us_router_old = time_graphed_5trials([&](hipStream_t st) {
         quant_gemv_decode(router_ref, d_x.ptr, d_logits.ptr, 1, st, false, GemvActMode::q8_1_dp4a);
         moe_router_softmax_topk(d_logits.ptr, d_ti.ptr, d_tw.ptr, 1, 256, 8, st);
@@ -2435,6 +2469,9 @@ void bench_b1_decode_micro() {
     std::printf("    [Phase 5C] hc_1L_cold: NT0=%.2f -> NT1=%.2f us (81x: %.0f -> %.0f us) | rtr+shexp_1L_cold: NT0=%.2f -> NT1=%.2f us (40x: %.0f -> %.0f us)\n",
                 us_hc_1l_cold, us_hc_1l_cold_nt, us_hc_1l_cold * 81.0f, us_hc_1l_cold_nt * 81.0f,
                 us_rtr_shexp_1l_cold, us_rtr_shexp_1l_cold_nt, us_rtr_shexp_1l_cold * 40.0f, us_rtr_shexp_1l_cold_nt * 40.0f);
+    std::printf("    [Phase 5D] hc_1bar_cold (Phase-0-Free): NT0=%.2f us, NT1=%.2f us (79x: %.0f -> %.0f us, delta=%+.0f us)\n",
+                us_hc_1bar_cold, us_hc_1bar_cold_nt, us_hc_1l_cold_nt * 79.0f, us_hc_1bar_cold_nt * 79.0f,
+                (us_hc_1bar_cold_nt - us_hc_1l_cold_nt) * 79.0f);
     std::printf("    [Phase 5C] gdn_30L_decode: FP32_MALL=%.2f us (30L=%.0f us), FP32_cold=%.2f us (30L=%.0f us) | BF16_MALL=%.2f us (30L=%.0f us), BF16_cold=%.2f us (30L=%.0f us)\n",
                 us_gdn_30l_fp32_mall, us_gdn_30l_fp32_mall * 30.0f,
                 us_gdn_fused_cold, us_gdn_fused_cold * 30.0f,
@@ -2458,6 +2495,119 @@ void bench_b1_decode_micro() {
     (void)hipEventDestroy(ev1);
 }
 
+void test_hc_epilogue_and_1barrier() {
+    std::printf("[Test B5D] Phase 5D Lock-Free HcCombineEpilogue + Single-Barrier HC (inject & output_hc, 3x replay)...\n");
+    std::mt19937 rng(54321);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    std::vector<float> h_res0(kHcHidden), h_bo(kHidden), h_bo2(kHidden), h_inj0(kHcCount), h_wn(kHcHidden);
+    for (auto& v : h_res0) v = dist(rng);
+    for (auto& v : h_bo)   v = dist(rng) * 0.4f;
+    for (auto& v : h_bo2)  v = dist(rng) * 0.25f;
+    for (int c = 0; c < kHcCount; ++c) h_inj0[c] = -0.5f + 0.35f * c;
+    for (auto& v : h_wn)   v = 0.8f + 0.3f * dist(rng);
+
+    std::vector<uint8_t> raw_down, raw_up, raw_out_down, raw_ssm;
+    std::vector<float> deq_down, deq_up, deq_out_down, deq_ssm;
+    make_q8_0_matrix(rng, kHcDownInjectRows, kHcHidden, 0.04f, raw_down, deq_down);
+    make_q8_0_matrix(rng, kHcHidden, kHcLowRank, 0.04f, raw_up, deq_up);
+    make_q8_0_matrix(rng, kHcLowRank, kHcHidden, 0.04f, raw_out_down, deq_out_down);
+    make_q8_0_matrix(rng, kHidden, 4096, 0.04f, raw_ssm, deq_ssm);
+
+    std::vector<float> h_x4096(4096);
+    for (auto& v : h_x4096) v = dist(rng);
+
+    DevBuf<uint8_t> d_down(raw_down.size()), d_up(raw_up.size()), d_out_down(raw_out_down.size()), d_ssm(raw_ssm.size());
+    d_down.upload(raw_down.data()); d_up.upload(raw_up.data());
+    d_out_down.upload(raw_out_down.data()); d_ssm.upload(raw_ssm.data());
+    TensorRef down_ref{d_down.ptr, GgmlType::Q8_0, kHcDownInjectRows, kHcHidden, 1};
+    TensorRef up_ref{d_up.ptr, GgmlType::Q8_0, kHcHidden, kHcLowRank, 1};
+    TensorRef out_down_ref{d_out_down.ptr, GgmlType::Q8_0, kHcLowRank, kHcHidden, 1};
+    TensorRef ssm_ref{d_ssm.ptr, GgmlType::Q8_0, kHidden, 4096, 1};
+
+    DevBuf<float> d_x4096(4096), d_bo(kHidden), d_bo2(kHidden), d_wn(kHcHidden);
+    DevBuf<BlockQ8_1> d_x4096_q8(4096 / 32);
+    d_x4096.upload(h_x4096.data()); d_bo2.upload(h_bo2.data()); d_wn.upload(h_wn.data());
+    quant_q8_1_vec(d_x4096.ptr, d_x4096_q8.ptr, 1, 4096);
+
+    DevBuf<float> d_res_ref(kHcHidden), d_res_epi(kHcHidden);
+    DevBuf<float> d_inj_ref(kHcCount), d_inj_epi(kHcCount), d_inj_out_ref(kHcCount), d_inj_out_epi(kHcCount);
+    DevBuf<float> d_mix_ref(kHidden), d_mix_epi(kHidden);
+    DevBuf<BlockQ8_1> d_mq8_ref(kHidden / 32), d_mq8_epi(kHidden / 32);
+    DevBuf<float> d_xn(kHcHidden), d_lo_inj(kHcDownInjectRows), d_lo_silu(kHcLowRank), d_gate(kHcHidden);
+    DevBuf<BlockQ8_1> d_xn_q8(kHcHidden / 32);
+    DevBuf<uint32_t> d_bar(4); d_bar.zero();
+    DevBuf<float> d_rmssq(kHcPartialRmsSqSlots * kHcCount);
+    DevBuf<int8_t> d_yqs(kHcHidden);
+    DevBuf<float> d_yd(kHcHidden / 32);
+    {
+        // Fill with non-zero poison to verify lock-free epilogue overwrites all 64 slots cleanly!
+        std::vector<float> poison(kHcPartialRmsSqSlots * kHcCount, 99.0f);
+        d_rmssq.upload(poison.data(), poison.size());
+    }
+    HcMixScratch sc{d_xn.ptr, d_xn_q8.ptr, d_lo_inj.ptr, d_lo_silu.ptr, d_gate.ptr};
+
+    // Test 1: Chain Q8_0 ssm_out [4096->2048] + Lock-Free HcCombineEpilogue -> hc_mix_from_res_rmssq (3x replay!)
+    for (int rep = 0; rep < 3; ++rep) {
+        const bool nt = (rep != 0);
+        d_res_ref.upload(h_res0.data()); d_res_epi.upload(h_res0.data());
+        d_inj_ref.upload(h_inj0.data()); d_inj_epi.upload(h_inj0.data());
+
+        // Reference: standard GEMV -> 2-barrier hc_combine_norm_mix_decode_q8_0
+        quant_gemv_decode_q8_1(ssm_ref, d_x4096_q8.ptr, d_bo.ptr, 1, nullptr, false, 0, nt);
+        hc_combine_norm_mix_decode_q8_0(
+            d_res_ref.ptr, d_bo.ptr, nullptr, d_inj_ref.ptr, d_wn.ptr, down_ref, up_ref,
+            d_mix_ref.ptr, d_inj_out_ref.ptr, sc, d_bar.ptr, 1, kHcCount, kHidden, kHcLowRank,
+            kRmsEps, nullptr, nullptr, GemvActMode::q8_1_dp4a, d_mq8_ref.ptr, nt);
+
+        // Phase 5D: lock-free fused epilogue GEMV -> 1-barrier hc_mix_from_res_rmssq_decode_q8_0
+        HcCombineEpilogue epi{d_res_epi.ptr, d_inj_epi.ptr, nullptr, d_wn.ptr, d_rmssq.ptr, d_yqs.ptr, d_yd.ptr};
+        quant_gemv_decode_q8_1(ssm_ref, d_x4096_q8.ptr, nullptr, 1, nullptr, false, 0, nt, &epi);
+        hc_mix_from_res_rmssq_decode_q8_0(
+            d_res_epi.ptr, d_rmssq.ptr, d_yqs.ptr, d_yd.ptr, d_wn.ptr, down_ref, up_ref,
+            d_mix_epi.ptr, d_inj_out_epi.ptr, sc, d_bar.ptr, 1, kHcCount, kHidden, kHcLowRank,
+            kRmsEps, nullptr, nullptr, GemvActMode::q8_1_dp4a, d_mq8_epi.ptr, nt);
+        hip_check(hipDeviceSynchronize(), "p5d hc chain sync");
+
+        std::vector<float> mr(kHidden), me(kHidden), ir(kHcCount), ie(kHcCount);
+        d_mix_ref.download(mr.data()); d_mix_epi.download(me.data());
+        d_inj_out_ref.download(ir.data()); d_inj_out_epi.download(ie.data());
+
+        const auto em = compare_vecs(mr, me);
+        const auto ei = compare_vecs(ir, ie);
+        if (em.rel_l2 > 2e-3f || ei.rel_l2 > 2e-3f) {
+            throw std::runtime_error("Phase 5D HC 1-barrier chain parity exceeded tolerance");
+        }
+        if (rep == 2) {
+            std::printf("  PASS (3x lock-free replay: mix_rel=%.2e max=%.2e, inj_rel=%.2e",
+                        em.rel_l2, em.max_abs, ei.rel_l2);
+        }
+    }
+
+    // Test 2: output_hc (inject_out == nullptr) with dual-residual block_out2!
+    d_res_ref.upload(h_res0.data()); d_res_epi.upload(h_res0.data());
+    d_inj_ref.upload(h_inj0.data()); d_inj_epi.upload(h_inj0.data());
+    quant_gemv_decode_q8_1(ssm_ref, d_x4096_q8.ptr, d_bo.ptr, 1, nullptr, false, 0, true);
+    hc_combine_norm_mix_decode_q8_0(
+        d_res_ref.ptr, d_bo.ptr, d_bo2.ptr, d_inj_ref.ptr, d_wn.ptr, out_down_ref, up_ref,
+        d_mix_ref.ptr, nullptr, sc, d_bar.ptr, 1, kHcCount, kHidden, kHcLowRank,
+        kRmsEps, nullptr, nullptr, GemvActMode::q8_1_dp4a, d_mq8_ref.ptr, true);
+    {
+        HcCombineEpilogue epi{d_res_epi.ptr, d_inj_epi.ptr, d_bo2.ptr, d_wn.ptr, d_rmssq.ptr, d_yqs.ptr, d_yd.ptr};
+        quant_gemv_decode_q8_1(ssm_ref, d_x4096_q8.ptr, nullptr, 1, nullptr, false, 0, true, &epi);
+        hc_mix_from_res_rmssq_decode_q8_0(
+            d_res_epi.ptr, d_rmssq.ptr, d_yqs.ptr, d_yd.ptr, d_wn.ptr, out_down_ref, up_ref,
+            d_mix_epi.ptr, nullptr, sc, d_bar.ptr, 1, kHcCount, kHidden, kHcLowRank,
+            kRmsEps, nullptr, nullptr, GemvActMode::q8_1_dp4a, d_mq8_epi.ptr, true);
+    }
+    hip_check(hipDeviceSynchronize(), "p5d output_hc sync");
+    std::vector<float> omr(kHidden), ome(kHidden);
+    d_mix_ref.download(omr.data()); d_mix_epi.download(ome.data());
+    const auto oem = compare_vecs(omr, ome);
+    if (oem.rel_l2 > 2e-3f) throw std::runtime_error("Phase 5D output_hc 1-barrier parity exceeded tolerance");
+    std::printf(" | output_hc+bo2 mix_rel=%.2e)\n", oem.rel_l2);
+}
+
 } // namespace
 
 int main() {
@@ -2469,6 +2619,7 @@ int main() {
         test_ple_hash_and_cache();
         test_ple_gpu_forward_and_dilated_conv();
         test_hyper_connections();
+        test_hc_epilogue_and_1barrier();
         test_gated_deltanet();
         test_moe_router_shared_and_buckets();
         test_gdn_bf16_state_drift();

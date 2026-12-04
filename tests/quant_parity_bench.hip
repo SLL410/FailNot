@@ -2576,6 +2576,153 @@ bool run_parity_suite() {
         }
     }
 
+    // 5i. Phase 5D HcCombineEpilogue Parity (Q8_0 [4096->2048] + MoE-8 down [512->2048] w/ bo2 + rms_sq)
+    std::printf("\n--- Phase 5D HcCombineEpilogue Parity (Q8_0 ssm/attn_o + MoE-8 down w/ dual-res & rms_sq) ---\n");
+    {
+        constexpr int D = 2048, KQ = 4096, KFF = 512, E = 16, TK = 8;
+        std::vector<float> h_res0(4 * D), h_inj(4), h_bo2(D), h_wn(4 * D), h_xq(KQ), h_hid(TK * KFF), h_wts(TK);
+        std::vector<int32_t> h_ids(TK);
+        for (auto& v : h_res0) v = xdist(rng);
+        for (int c = 0; c < 4; ++c) h_inj[c] = -0.6f + 0.4f * c;
+        for (auto& v : h_bo2) v = xdist(rng) * 0.3f;
+        for (auto& v : h_wn)  v = 0.8f + 0.3f * xdist(rng);
+        for (auto& v : h_xq) v = xdist(rng);
+        for (auto& v : h_hid) v = xdist(rng);
+        for (int k = 0; k < TK; ++k) { h_ids[k] = (k * 2 + 1) % E; h_wts[k] = 0.08f + 0.01f * k; }
+
+        float *d_res = nullptr, *d_inj = nullptr, *d_bo2 = nullptr, *d_wn = nullptr, *d_sq = nullptr, *d_yd = nullptr;
+        int8_t* d_yqs = nullptr;
+        float *d_xq = nullptr, *d_yref = nullptr, *d_hid = nullptr, *d_wts = nullptr;
+        BlockQ8_1* d_xq8 = nullptr;
+        int32_t* d_ids = nullptr;
+        hip_check(hipMalloc(&d_res, h_res0.size() * sizeof(float)), "epi res");
+        hip_check(hipMalloc(&d_inj, h_inj.size() * sizeof(float)), "epi inj");
+        hip_check(hipMalloc(&d_bo2, h_bo2.size() * sizeof(float)), "epi bo2");
+        hip_check(hipMalloc(&d_wn, h_wn.size() * sizeof(float)), "epi wn");
+        constexpr int kSqElems = kHcPartialRmsSqSlots * 4;
+        hip_check(hipMalloc(&d_sq, kSqElems * sizeof(float)), "epi sq");
+        hip_check(hipMalloc(&d_yqs, 4 * D * sizeof(int8_t)), "epi yqs");
+        hip_check(hipMalloc(&d_yd, 4 * (D / 32) * sizeof(float)), "epi yd");
+        hip_check(hipMalloc(&d_xq, h_xq.size() * sizeof(float)), "epi xq");
+        hip_check(hipMalloc(&d_xq8, (KQ / 32) * sizeof(BlockQ8_1)), "epi xq8");
+        hip_check(hipMalloc(&d_yref, D * sizeof(float)), "epi yref");
+        hip_check(hipMalloc(&d_hid, h_hid.size() * sizeof(float)), "epi hid");
+        hip_check(hipMalloc(&d_wts, h_wts.size() * sizeof(float)), "epi wts");
+        hip_check(hipMalloc(&d_ids, h_ids.size() * sizeof(int32_t)), "epi ids");
+        hip_check(hipMemcpy(d_inj, h_inj.data(), h_inj.size() * sizeof(float), hipMemcpyHostToDevice), "epi cinj");
+        hip_check(hipMemcpy(d_bo2, h_bo2.data(), h_bo2.size() * sizeof(float), hipMemcpyHostToDevice), "epi cbo2");
+        hip_check(hipMemcpy(d_wn, h_wn.data(), h_wn.size() * sizeof(float), hipMemcpyHostToDevice), "epi cwn");
+        hip_check(hipMemcpy(d_xq, h_xq.data(), h_xq.size() * sizeof(float), hipMemcpyHostToDevice), "epi cxq");
+        hip_check(hipMemcpy(d_hid, h_hid.data(), h_hid.size() * sizeof(float), hipMemcpyHostToDevice), "epi chid");
+        hip_check(hipMemcpy(d_wts, h_wts.data(), h_wts.size() * sizeof(float), hipMemcpyHostToDevice), "epi cwts");
+        hip_check(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice), "epi cids");
+        quant_q8_1_vec(d_xq, d_xq8, 1, KQ, nullptr);
+
+        auto verify_epi = [&](const char* label, const std::vector<float>& y_ref, bool use_bo2, bool check_sq) {
+            std::vector<float> got_res(4 * D), got_sq_slots(kSqElems, 0.0f), got_yd(4 * (D / 32), 0.0f);
+            std::vector<int8_t> got_yqs(4 * D, 0);
+            hip_check(hipMemcpy(got_res.data(), d_res, got_res.size() * sizeof(float), hipMemcpyDeviceToHost), "epi dres");
+            hip_check(hipMemcpy(got_sq_slots.data(), d_sq, kSqElems * sizeof(float), hipMemcpyDeviceToHost), "epi dsq");
+            hip_check(hipMemcpy(got_yqs.data(), d_yqs, got_yqs.size() * sizeof(int8_t), hipMemcpyDeviceToHost), "epi dyqs");
+            hip_check(hipMemcpy(got_yd.data(), d_yd, got_yd.size() * sizeof(float), hipMemcpyDeviceToHost), "epi dyd");
+            std::vector<float> got_sq(4, 0.0f);
+            for (int slot = 0; slot < kHcPartialRmsSqSlots; ++slot) {
+                for (int c = 0; c < 4; ++c) {
+                    got_sq[c] += got_sq_slots[slot * 4 + c];
+                }
+            }
+            std::vector<float> ref_res(4 * D), ref_y(4 * D), got_y_deq(4 * D);
+            std::vector<float> ref_sq(4, 0.0f);
+            for (int c = 0; c < 4; ++c) {
+                const float w = 2.0f / (1.0f + std::exp(-h_inj[c]));
+                double s = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    const float val = y_ref[d] + (use_bo2 ? h_bo2[d] : 0.0f);
+                    const float r = std::fma(val, w, h_res0[c * D + d]);
+                    ref_res[c * D + d] = r;
+                    ref_y[c * D + d] = r * h_wn[c * D + d];
+                    got_y_deq[c * D + d] = static_cast<float>(got_yqs[c * D + d]) * got_yd[c * (D / 32) + (d / 32)];
+                    s += static_cast<double>(r) * static_cast<double>(r);
+                }
+                ref_sq[c] = static_cast<float>(s);
+            }
+            const auto er = compare_vecs(ref_res, got_res);
+            double sq_rel = 0.0, yq_rel = 0.0;
+            if (check_sq) {
+                sq_rel = compare_vecs(ref_sq, got_sq).l2_rel;
+                yq_rel = compare_vecs(ref_y, got_y_deq).l2_rel;
+            } else {
+                for (float v : got_sq_slots) sq_rel = std::max(sq_rel, static_cast<double>(std::fabs(v)));
+            }
+            const bool ok = (er.max_abs <= 5e-5) && (er.l2_rel <= 1e-5) && (sq_rel <= 1e-5) && (yq_rel <= 1e-2);
+            if (!ok) all_pass = false;
+            std::printf("  HcEpi %-26s: res_max=%.2e sq_err=%.2e yq8_rel=%.2e [%s]\n",
+                        label, er.max_abs, sq_rel, yq_rel, ok ? "PASS" : "FAIL");
+        };
+
+        // Q8_0 [4096 -> 2048] NT=0 & NT=1
+        {
+            auto hw = make_random_quant_tensor(GgmlType::Q8_0, 1, D, KQ, 9701u);
+            void* dw = nullptr;
+            hip_check(hipMalloc(&dw, hw.size()), "epi q80 w");
+            hip_check(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice), "epi q80 cw");
+            TensorRef wr{dw, GgmlType::Q8_0, D, KQ, 1};
+            quant_gemv_decode_q8_1(wr, d_xq8, d_yref, 1, nullptr, false, 0, false);
+            hip_check(hipDeviceSynchronize(), "epi q80 ref");
+            std::vector<float> yref(D);
+            hip_check(hipMemcpy(yref.data(), d_yref, D * sizeof(float), hipMemcpyDeviceToHost), "epi q80 dy");
+            for (int nt = 0; nt <= 1; ++nt) {
+                hip_check(hipMemcpy(d_res, h_res0.data(), h_res0.size() * sizeof(float), hipMemcpyHostToDevice), "epi r");
+                std::vector<float> poison(kSqElems, 123.0f);
+                hip_check(hipMemcpy(d_sq, poison.data(), kSqElems * sizeof(float), hipMemcpyHostToDevice), "epi psq");
+                HcCombineEpilogue epi{d_res, d_inj, nullptr, d_wn, d_sq, d_yqs, d_yd};
+                quant_gemv_decode_q8_1(wr, d_xq8, nullptr, 1, nullptr, false, 0, nt != 0, &epi);
+                hip_check(hipDeviceSynchronize(), "epi q80 run");
+                verify_epi(nt ? "Q8_0 [4096->2048] NT=1" : "Q8_0 [4096->2048] NT=0", yref, false, true);
+            }
+            (void)hipFree(dw);
+        }
+
+        // MoE-8 down [512 -> 2048] across IQ3_XXS, IQ3_S, IQ4_XS, Q4_K (with bo2+rms_sq+yq8 AND rms_sq=nullptr!)
+        const GgmlType epi_dts[] = {GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::IQ4_XS, GgmlType::Q4_K};
+        for (GgmlType dt : epi_dts) {
+            auto hwd = make_random_quant_tensor(dt, E, D, KFF, 9800u + static_cast<uint32_t>(dt));
+            void* dwd = nullptr;
+            hip_check(hipMalloc(&dwd, hwd.size()), "epi moe wd");
+            hip_check(hipMemcpy(dwd, hwd.data(), hwd.size(), hipMemcpyHostToDevice), "epi moe cwd");
+            TensorRef rwd{dwd, dt, D, KFF, E};
+            quant_moe_down_weighted_sum(rwd, d_hid, d_ids, d_wts, d_yref, 1, TK, nullptr, false, GemvActMode::q8_1_dp4a, true);
+            hip_check(hipDeviceSynchronize(), "epi moe ref");
+            std::vector<float> yref(D);
+            hip_check(hipMemcpy(yref.data(), d_yref, D * sizeof(float), hipMemcpyDeviceToHost), "epi moe dy");
+
+            hip_check(hipMemcpy(d_res, h_res0.data(), h_res0.size() * sizeof(float), hipMemcpyHostToDevice), "epi mr");
+            std::vector<float> poison(kSqElems, -77.0f);
+            hip_check(hipMemcpy(d_sq, poison.data(), kSqElems * sizeof(float), hipMemcpyHostToDevice), "epi mpsq");
+            HcCombineEpilogue epi{d_res, d_inj, d_bo2, d_wn, d_sq, d_yqs, d_yd};
+            quant_moe_down_weighted_sum(rwd, d_hid, d_ids, d_wts, nullptr, 1, TK, nullptr, false, GemvActMode::q8_1_dp4a, true, &epi);
+            hip_check(hipDeviceSynchronize(), "epi moe run");
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "MoE-dn %-7s bo2+sq", ggml_type_name(dt));
+            verify_epi(lbl, yref, true, true);
+
+            // Also verify partial_rms_sq_out == nullptr (L0 FFN -> L1 PLE boundary mode!)
+            hip_check(hipMemcpy(d_res, h_res0.data(), h_res0.size() * sizeof(float), hipMemcpyHostToDevice), "epi mr2");
+            hip_check(hipMemset(d_sq, 0, kSqElems * sizeof(float)), "epi mzsq2");
+            HcCombineEpilogue epi_nosq{d_res, d_inj, d_bo2, nullptr, nullptr, nullptr, nullptr};
+            quant_moe_down_weighted_sum(rwd, d_hid, d_ids, d_wts, nullptr, 1, TK, nullptr, false, GemvActMode::q8_1_dp4a, true, &epi_nosq);
+            hip_check(hipDeviceSynchronize(), "epi moe nosq");
+            std::snprintf(lbl, sizeof(lbl), "MoE-dn %-7s nosq", ggml_type_name(dt));
+            verify_epi(lbl, yref, true, false);
+            (void)hipFree(dwd);
+        }
+
+        (void)hipFree(d_res); (void)hipFree(d_inj); (void)hipFree(d_bo2); (void)hipFree(d_wn);
+        (void)hipFree(d_sq); (void)hipFree(d_yqs); (void)hipFree(d_yd);
+        (void)hipFree(d_xq); (void)hipFree(d_xq8); (void)hipFree(d_yref);
+        (void)hipFree(d_hid); (void)hipFree(d_wts); (void)hipFree(d_ids);
+    }
+
     (void)hipFree(d_x);
     (void)hipFree(d_y);
     (void)hipFree(d_embed);
