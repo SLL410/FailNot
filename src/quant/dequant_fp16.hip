@@ -7,6 +7,7 @@
 
 #include "g4/quant/dequant_fp16.hpp"
 #include "g4/quant/lut_tables.hpp"
+#include "g4/quant/soa_repack.hpp"
 #include "g4/gpu_arch.hpp"
 #include "arch/gfx11/dot_ops.hpp"
 #include "arch/gfx12/dot_ops.hpp"
@@ -533,6 +534,134 @@ void k_dequant_q6_K(const uint8_t* __restrict__ src,
     out_blk[l + 96] = store_cast<OutT>(d * sc[is + 6] * static_cast<float>(q4), scale);
 }
 
+// ============================================================================
+// 3B. Aligned SoA Dequantizers for Q8_0 and Q6_K (Row-Local & Planar)
+// ============================================================================
+
+template <typename OutT, bool Indexed, bool RowLocal>
+__global__ __launch_bounds__(256)
+void k_dequant_q8_0_soa(const uint8_t* __restrict__ src,
+                        OutT* __restrict__ dst,
+                        const uint32_t* __restrict__ ids,
+                        int total_rows, int total_cols,
+                        size_t row_stride_bytes,
+                        int row_start, int row_count,
+                        int blk_start, int blk_count,
+                        float scale) {
+    const int out_row = static_cast<int>(blockIdx.y);
+    if (out_row >= row_count) return;
+    const int src_row = resolve_src_row<Indexed>(out_row, row_start, ids, total_rows);
+
+    // 8 threads per 32-element block -> 32 blocks per 256-thread CTA; each thread emits 4 elements
+    // (100% coalesced 32-bit int8 reads and contiguous 4-element writes).
+    const int blk_in_tile = static_cast<int>(blockIdx.x) * 32 + (static_cast<int>(threadIdx.x) >> 3);
+    const int j4 = static_cast<int>(threadIdx.x) & 7; // 0..7 -> elements [4*j4 .. 4*j4+3]
+    if (blk_in_tile >= blk_count) return;
+
+    OutT* out_blk = dst + static_cast<size_t>(out_row) * (static_cast<size_t>(blk_count) * 32u)
+                        + static_cast<size_t>(blk_in_tile) * 32u;
+    if (src_row < 0) {
+        out_blk[j4 * 4 + 0] = store_cast<OutT>(0.0f, 1.0f);
+        out_blk[j4 * 4 + 1] = store_cast<OutT>(0.0f, 1.0f);
+        out_blk[j4 * 4 + 2] = store_cast<OutT>(0.0f, 1.0f);
+        out_blk[j4 * 4 + 3] = store_cast<OutT>(0.0f, 1.0f);
+        return;
+    }
+
+    const int blk_idx = blk_start + blk_in_tile;
+    const int num_blk32 = total_cols >> 5;
+    uint32_t q4_word = 0u;
+    uint16_t d_bits  = 0u;
+    if constexpr (RowLocal) {
+        const uint8_t* row_ptr = src + static_cast<size_t>(src_row) * row_stride_bytes;
+        q4_word = reinterpret_cast<const uint32_t*>(row_ptr)[static_cast<size_t>(blk_idx) * 8u + static_cast<size_t>(j4)];
+        d_bits  = reinterpret_cast<const uint16_t*>(row_ptr + static_cast<size_t>(total_cols))[blk_idx];
+    } else {
+        const size_t total_blk32 = static_cast<size_t>(total_rows) * static_cast<size_t>(num_blk32);
+        const size_t blk_abs = static_cast<size_t>(src_row) * static_cast<size_t>(num_blk32) + static_cast<size_t>(blk_idx);
+        q4_word = reinterpret_cast<const uint32_t*>(src)[blk_abs * 8u + static_cast<size_t>(j4)];
+        d_bits  = reinterpret_cast<const uint16_t*>(src + total_blk32 * 32u)[blk_abs];
+    }
+
+    const float d = fp16_bits_to_f32(d_bits);
+    const int8_t q0 = static_cast<int8_t>(q4_word & 0xFFu);
+    const int8_t q1 = static_cast<int8_t>((q4_word >> 8) & 0xFFu);
+    const int8_t q2 = static_cast<int8_t>((q4_word >> 16) & 0xFFu);
+    const int8_t q3 = static_cast<int8_t>(q4_word >> 24);
+    out_blk[j4 * 4 + 0] = store_cast<OutT>(d * static_cast<float>(q0), scale);
+    out_blk[j4 * 4 + 1] = store_cast<OutT>(d * static_cast<float>(q1), scale);
+    out_blk[j4 * 4 + 2] = store_cast<OutT>(d * static_cast<float>(q2), scale);
+    out_blk[j4 * 4 + 3] = store_cast<OutT>(d * static_cast<float>(q3), scale);
+}
+
+template <typename OutT, bool Indexed, bool RowLocal>
+__global__ __launch_bounds__(256)
+void k_dequant_q6_K_soa(const uint8_t* __restrict__ src,
+                        OutT* __restrict__ dst,
+                        const uint32_t* __restrict__ ids,
+                        int total_rows, int total_cols,
+                        size_t row_stride_bytes,
+                        int row_start, int row_count,
+                        int blk_start, int blk_count,
+                        float scale) {
+    const int out_row = static_cast<int>(blockIdx.y);
+    if (out_row >= row_count) return;
+    const int src_row = resolve_src_row<Indexed>(out_row, row_start, ids, total_rows);
+
+    const int blk_in_tile = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 6);
+    const int tid = static_cast<int>(threadIdx.x) & 63;
+    if (blk_in_tile >= blk_count) return;
+
+    const int n_half = tid >> 5;
+    const int l = tid & 31;
+    OutT* out_blk = dst + static_cast<size_t>(out_row) * (static_cast<size_t>(blk_count) * 256u)
+                        + static_cast<size_t>(blk_in_tile) * 256u + 128 * n_half;
+    if (src_row < 0) {
+        out_blk[l +  0] = store_cast<OutT>(0.0f, 1.0f);
+        out_blk[l + 32] = store_cast<OutT>(0.0f, 1.0f);
+        out_blk[l + 64] = store_cast<OutT>(0.0f, 1.0f);
+        out_blk[l + 96] = store_cast<OutT>(0.0f, 1.0f);
+        return;
+    }
+
+    const size_t num_sb = static_cast<size_t>(total_cols >> 8);
+    const size_t sb = static_cast<size_t>(blk_start + blk_in_tile);
+    const uint8_t* ql = nullptr;
+    const uint8_t* qh = nullptr;
+    const int8_t*  sc = nullptr;
+    uint16_t d_bits = 0u;
+    if constexpr (RowLocal) {
+        const uint8_t* rp = src + static_cast<size_t>(src_row) * row_stride_bytes;
+        ql = rp + sb * 128u + 64 * n_half;
+        qh = rp + num_sb * 128u + sb * 64u + 32 * n_half;
+        sc = reinterpret_cast<const int8_t*>(rp + num_sb * 192u + sb * 16u + 8 * n_half);
+        d_bits = reinterpret_cast<const uint16_t*>(rp + num_sb * 208u)[sb];
+    } else {
+        const size_t total_sb = static_cast<size_t>(total_rows) * num_sb;
+        const size_t sb_abs = static_cast<size_t>(src_row) * num_sb + sb;
+        ql = src + sb_abs * 128u + 64 * n_half;
+        qh = src + total_sb * 128u + sb_abs * 64u + 32 * n_half;
+        sc = reinterpret_cast<const int8_t*>(src + total_sb * 192u + sb_abs * 16u + 8 * n_half);
+        d_bits = reinterpret_cast<const uint16_t*>(src + total_sb * 208u)[sb_abs];
+    }
+
+    const float d = fp16_bits_to_f32(d_bits);
+    const int is = l >> 4;
+    const uint8_t ql0 = ql[l];
+    const uint8_t ql1 = ql[l + 32];
+    const uint8_t qhv = qh[l];
+
+    const int q1 = static_cast<int>((ql0 & 0x0Fu) | (((qhv >> 0) & 3u) << 4)) - 32;
+    const int q2 = static_cast<int>((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32;
+    const int q3 = static_cast<int>((ql0 >> 4)    | (((qhv >> 4) & 3u) << 4)) - 32;
+    const int q4 = static_cast<int>((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32;
+
+    out_blk[l +  0] = store_cast<OutT>(d * sc[is + 0] * static_cast<float>(q1), scale);
+    out_blk[l + 32] = store_cast<OutT>(d * sc[is + 2] * static_cast<float>(q2), scale);
+    out_blk[l + 64] = store_cast<OutT>(d * sc[is + 4] * static_cast<float>(q3), scale);
+    out_blk[l + 96] = store_cast<OutT>(d * sc[is + 6] * static_cast<float>(q4), scale);
+}
+
 template <typename OutT, bool Indexed>
 __global__ __launch_bounds__(256)
 void k_dequant_iq4_xs(const uint8_t* __restrict__ src,
@@ -906,6 +1035,34 @@ void dispatch_dequant(const TensorRef& w,
         hipLaunchKernelGGL((k_dequant_blk32<OutT, Indexed, Kind>), grid, dim3(256), 0, stream,
                            src, dst, ids, w.rows, row_stride, row_start, row_count, blk_start, blk_count, scale);
     };
+
+    if (w.is_soa) {
+        if (w.dtype == GgmlType::Q8_0) {
+            const dim3 grid((blk_count + 31) / 32, row_count);
+            if (soa_q8_0_is_row_local(w.cols)) {
+                hipLaunchKernelGGL((k_dequant_q8_0_soa<OutT, Indexed, true>), grid, dim3(256), 0, stream,
+                                   src, dst, ids, w.rows, w.cols, row_stride, row_start, row_count, blk_start, blk_count, scale);
+            } else {
+                hipLaunchKernelGGL((k_dequant_q8_0_soa<OutT, Indexed, false>), grid, dim3(256), 0, stream,
+                                   src, dst, ids, w.rows, w.cols, row_stride, row_start, row_count, blk_start, blk_count, scale);
+            }
+            hip_check(hipGetLastError(), "g4::quant::dispatch_dequant(Q8_0 SoA)");
+            return;
+        }
+        if (w.dtype == GgmlType::Q6_K) {
+            const dim3 grid((blk_count + 3) / 4, row_count);
+            if (soa_q6_K_is_row_local(w.cols)) {
+                hipLaunchKernelGGL((k_dequant_q6_K_soa<OutT, Indexed, true>), grid, dim3(256), 0, stream,
+                                   src, dst, ids, w.rows, w.cols, row_stride, row_start, row_count, blk_start, blk_count, scale);
+            } else {
+                hipLaunchKernelGGL((k_dequant_q6_K_soa<OutT, Indexed, false>), grid, dim3(256), 0, stream,
+                                   src, dst, ids, w.rows, w.cols, row_stride, row_start, row_count, blk_start, blk_count, scale);
+            }
+            hip_check(hipGetLastError(), "g4::quant::dispatch_dequant(Q6_K SoA)");
+            return;
+        }
+        throw std::invalid_argument("g4::quant::dequant: is_soa only supported for Q8_0 and Q6_K");
+    }
 
     switch (w.dtype) {
         case GgmlType::F32:  launch_dense(std::integral_constant<int, 0>{}); break;

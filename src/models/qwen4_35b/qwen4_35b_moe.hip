@@ -98,10 +98,48 @@ __device__ __forceinline__ float4 dev_load_aligned_f4_nt(const float4* p) {
     }
 }
 
+template <bool NonTemporal>
+__device__ __forceinline__ uint4 dev_load_aligned_u4_nt(const uint4* p) {
+    if constexpr (NonTemporal) {
+        const nt_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const nt_u32x4*>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    } else {
+        return *p;
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint16_t dev_load_aligned_u16_nt(const uint16_t* p) {
+    if constexpr (NonTemporal) {
+        return __builtin_nontemporal_load(p);
+    } else {
+        return *p;
+    }
+}
+
 __device__ __forceinline__ float dev_fp16_bits_to_f32(uint16_t bits) {
     __half_raw raw;
     raw.x = bits;
     return __half2float(static_cast<__half>(raw));
+}
+
+template <bool NonTemporal, bool SoaWeights>
+__device__ __forceinline__ void dev_load_q8_0_half_row(const uint8_t* row_ptr,
+                                                       int cols,
+                                                       int blk,
+                                                       int sub2,
+                                                       float& wd_out,
+                                                       uint4& w4_out) {
+    if constexpr (SoaWeights) {
+        w4_out = dev_load_aligned_u4_nt<NonTemporal>(
+            reinterpret_cast<const uint4*>(row_ptr) + static_cast<size_t>(blk) * 2u + static_cast<size_t>(sub2));
+        wd_out = dev_fp16_bits_to_f32(dev_load_aligned_u16_nt<NonTemporal>(
+            reinterpret_cast<const uint16_t*>(row_ptr + cols) + blk));
+    } else {
+        const uint8_t* wb = row_ptr + static_cast<size_t>(blk) * sizeof(g4::quant::BlockQ8_0);
+        wd_out = dev_fp16_bits_to_f32(dev_load_u16_nt<NonTemporal>(wb));
+        w4_out = dev_load_u4_nt<NonTemporal>(wb + 2 + sub2 * 16);
+    }
 }
 
 template <bool NonTemporal>
@@ -520,7 +558,7 @@ void moe_router_f32_fused_256_kernel(const float* __restrict__ w_router_f32,
 //   Kernel 2c: Fused down_shexp [2048, 512] * gate_scalar + residual add into moe_out!
 //              Grid: (d_model / 8, tokens) = 256 CTAs x 128T = 1,024 waves (2x s_hid reuse!).
 // ============================================================================
-template <bool HasPreQuantX, bool NonTemporal = false>
+template <bool HasPreQuantX, bool NonTemporal = false, bool SoaWeights = false>
 __global__ __launch_bounds__(128)
 void shexp_gate_up_silu_q8_0_kernel(const uint8_t* __restrict__ w_gate_q8_0,
                                     const uint8_t* __restrict__ w_up_q8_0,
@@ -604,11 +642,10 @@ void shexp_gate_up_silu_q8_0_kernel(const uint8_t* __restrict__ w_gate_q8_0,
             x4 = dev_load_u4(s_x[b].qs + sub2 * 16);
         }
 
-        const size_t boff = static_cast<size_t>(b) * sizeof(g4::quant::BlockQ8_0);
         auto dot_row = [&](const uint8_t* w_row) -> float {
-            const uint8_t* wb = w_row + boff;
-            const float wd = dev_load_q8_0_d_pair<NonTemporal>(wb, sub2, lane);
-            const uint4 w4 = dev_load_u4_nt<NonTemporal>(wb + 2 + sub2 * 16);
+            float wd;
+            uint4 w4;
+            dev_load_q8_0_half_row<NonTemporal, SoaWeights>(w_row, num_blocks * 32, b, sub2, wd, w4);
             int32_t idot = dev_dp4a_s8(static_cast<int32_t>(w4.x), static_cast<int32_t>(x4.x), 0);
             idot = dev_dp4a_s8(static_cast<int32_t>(w4.y), static_cast<int32_t>(x4.y), idot);
             idot = dev_dp4a_s8(static_cast<int32_t>(w4.z), static_cast<int32_t>(x4.z), idot);
@@ -650,7 +687,7 @@ void shexp_gate_up_silu_q8_0_kernel(const uint8_t* __restrict__ w_gate_q8_0,
 
 // Kernel 2c: Fused Q8_0 down_shexp [2048, 512] * gate_scalar (+ optional residual add into out).
 // Grid: ((d_model + 7) / 8, tokens), Block: 128 (4 waves; each wave owns 2 rows with 2x MLP!).
-template <bool AddResidual, bool NonTemporal = false>
+template <bool AddResidual, bool NonTemporal = false, bool SoaWeights = false>
 __global__ __launch_bounds__(128)
 void shexp_down_add_q8_0_kernel(const uint8_t* __restrict__ w_down_q8_0,
                                 const float* __restrict__ hidden,
@@ -686,15 +723,14 @@ void shexp_down_add_q8_0_kernel(const uint8_t* __restrict__ w_down_q8_0,
     const uint4 x4 = dev_load_u4(s_h[blk].qs + sub2 * 16);
 
     const size_t row_bytes = static_cast<size_t>(num_blocks) * sizeof(g4::quant::BlockQ8_0);
-    const size_t boff = static_cast<size_t>(blk) * sizeof(g4::quant::BlockQ8_0);
 
     // Preload both rows r0 and r1 upfront (2x MLP!).
-    const uint8_t* wb0 = w_down_q8_0 + static_cast<size_t>(r0) * row_bytes + boff;
-    const uint8_t* wb1 = (r1 < d_model) ? (wb0 + row_bytes) : wb0;
-    const float wd0 = dev_load_q8_0_d_pair<NonTemporal>(wb0, sub2, lane);
-    const uint4 w40 = dev_load_u4_nt<NonTemporal>(wb0 + 2 + sub2 * 16);
-    const float wd1 = dev_load_q8_0_d_pair<NonTemporal>(wb1, sub2, lane);
-    const uint4 w41 = dev_load_u4_nt<NonTemporal>(wb1 + 2 + sub2 * 16);
+    const uint8_t* wr0 = w_down_q8_0 + static_cast<size_t>(r0) * row_bytes;
+    const uint8_t* wr1 = (r1 < d_model) ? (wr0 + row_bytes) : wr0;
+    float wd0, wd1;
+    uint4 w40, w41;
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(wr0, num_blocks * 32, blk, sub2, wd0, w40);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(wr1, num_blocks * 32, blk, sub2, wd1, w41);
 
     auto dot_w = [&](uint4 w4, float wd) -> float {
         int32_t idot = dev_dp4a_s8(static_cast<int32_t>(w4.x), static_cast<int32_t>(x4.x), 0);
@@ -731,7 +767,7 @@ void shexp_down_add_q8_0_kernel(const uint8_t* __restrict__ w_down_q8_0,
 //   Phase 1: Q8_0 SharedExp down * gate_scalar (16 rows/CTA -> shexp_out)
 //            + CTA 33 wave 0 (underloaded 2-CTA WGP) Router softmax+top-8+renorm overlapped!
 // Eliminates 2 full kernel launches per layer (80 launches/tok) and hides 100% of Router softmax tail.
-template <bool NonTemporal = false>
+template <bool NonTemporal = false, bool SoaWeights = false>
 __global__ __launch_bounds__(256)
 void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router_f32,
                                               const float* __restrict__ w_gate_inp_shexp,
@@ -797,17 +833,18 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
     const uint4 x4  = dev_load_u4(x_q8[blk].qs + sub2 * 16);
 
     constexpr size_t kRowBytes64 = 64u * sizeof(g4::quant::BlockQ8_0);
-    const size_t boff = static_cast<size_t>(blk) * sizeof(g4::quant::BlockQ8_0);
     const int sr0 = bid * 4 + grp * 2;
-    const uint8_t* g0p = w_gate_q8_0 + static_cast<size_t>(sr0) * kRowBytes64 + boff;
-    const uint8_t* u0p = w_up_q8_0   + static_cast<size_t>(sr0) * kRowBytes64 + boff;
-    const uint8_t* g1p = g0p + kRowBytes64;
-    const uint8_t* u1p = u0p + kRowBytes64;
+    const uint8_t* g0r = w_gate_q8_0 + static_cast<size_t>(sr0) * kRowBytes64;
+    const uint8_t* u0r = w_up_q8_0   + static_cast<size_t>(sr0) * kRowBytes64;
+    const uint8_t* g1r = g0r + kRowBytes64;
+    const uint8_t* u1r = u0r + kRowBytes64;
 
-    const float gd0 = dev_load_q8_0_d_pair<NonTemporal>(g0p, sub2, lane); const uint4 gw0 = dev_load_u4_nt<NonTemporal>(g0p + 2 + sub2 * 16);
-    const float ud0 = dev_load_q8_0_d_pair<NonTemporal>(u0p, sub2, lane); const uint4 uw0 = dev_load_u4_nt<NonTemporal>(u0p + 2 + sub2 * 16);
-    const float gd1 = dev_load_q8_0_d_pair<NonTemporal>(g1p, sub2, lane); const uint4 gw1 = dev_load_u4_nt<NonTemporal>(g1p + 2 + sub2 * 16);
-    const float ud1 = dev_load_q8_0_d_pair<NonTemporal>(u1p, sub2, lane); const uint4 uw1 = dev_load_u4_nt<NonTemporal>(u1p + 2 + sub2 * 16);
+    float gd0, ud0, gd1, ud1;
+    uint4 gw0, uw0, gw1, uw1;
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(g0r, 2048, blk, sub2, gd0, gw0);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(u0r, 2048, blk, sub2, ud0, uw0);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(g1r, 2048, blk, sub2, gd1, gw1);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(u1r, 2048, blk, sub2, ud1, uw1);
 
     auto dot_q8 = [&](uint4 wv, float wd) -> float {
         int32_t id = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(x4.x), 0);
@@ -890,11 +927,12 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
     const float dxd = s_h[dblk].d;
     const uint4 dx4 = dev_load_u4(s_h[dblk].qs + sub2 * 16);
     constexpr size_t kRowBytes16 = 16u * sizeof(g4::quant::BlockQ8_0);
-    const uint8_t* dp0 = w_down_q8_0 + static_cast<size_t>(dr0) * kRowBytes16 +
-                         static_cast<size_t>(dblk) * sizeof(g4::quant::BlockQ8_0);
-    const uint8_t* dp1 = dp0 + kRowBytes16;
-    const float dwd0 = dev_load_q8_0_d_pair<NonTemporal>(dp0, sub2, lane); const uint4 dw0 = dev_load_u4_nt<NonTemporal>(dp0 + 2 + sub2 * 16);
-    const float dwd1 = dev_load_q8_0_d_pair<NonTemporal>(dp1, sub2, lane); const uint4 dw1 = dev_load_u4_nt<NonTemporal>(dp1 + 2 + sub2 * 16);
+    const uint8_t* dr0p = w_down_q8_0 + static_cast<size_t>(dr0) * kRowBytes16;
+    const uint8_t* dr1p = dr0p + kRowBytes16;
+    float dwd0, dwd1;
+    uint4 dw0, dw1;
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(dr0p, 512, dblk, sub2, dwd0, dw0);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(dr1p, 512, dblk, sub2, dwd1, dw1);
 
     auto dot_down = [&](uint4 wv, float wd) -> float {
         int32_t id = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(dx4.x), 0);
@@ -918,7 +956,7 @@ void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router
     }
 }
 
-template <bool NonTemporal>
+template <bool NonTemporal, bool SoaWeights = false>
 bool can_launch_rtr_shexp_128x256_resident() {
     static int cached_dev = -1;
     static bool cached_ok = false;
@@ -929,7 +967,7 @@ bool can_launch_rtr_shexp_128x256_resident() {
     int max_blks = 0;
     if (hipDeviceGetAttribute(&mps, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &max_blks, moe_router_and_shexp_128x256_q8_0_kernel<NonTemporal>, 256, 0) != hipSuccess) {
+            &max_blks, moe_router_and_shexp_128x256_q8_0_kernel<NonTemporal, SoaWeights>, 256, 0) != hipSuccess) {
         cached_dev = dev;
         cached_ok = false;
         return false;
@@ -1284,71 +1322,63 @@ void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
         d_model != 2048 || d_ff != 512) {
         throw std::invalid_argument("shared_expert_decode_fused_q8_0: requires Q8_0 [512, 2048] / [2048, 512]");
     }
+    const bool gu_soa = w_gate_shexp.is_soa && w_up_shexp.is_soa && g4::quant::soa_q8_0_is_row_local(d_model);
+    if (w_gate_shexp.is_soa != w_up_shexp.is_soa) {
+        throw std::invalid_argument("shared_expert_decode_fused_q8_0: mismatched gate/up SoA layout");
+    }
     const int blocks_k1 = (d_ff + 1) / 2;
+    auto launch_gu = [&]<bool PreQ, bool NT, bool SOA>() {
+        hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<PreQ, NT, SOA>),
+                           dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
+                           dim3(128u), 0, stream,
+                           w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
+                           w_gate_inp_shexp, x, PreQ ? x_q8 : nullptr,
+                           scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+    };
     if (x_q8 != nullptr) {
         if (non_temporal) {
-            hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<true, true>),
-                               dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
-                               dim3(128u), 0, stream,
-                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
-                               w_gate_inp_shexp, x, x_q8,
-                               scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+            if (gu_soa) launch_gu.template operator()<true, true, true>();
+            else        launch_gu.template operator()<true, true, false>();
         } else {
-            hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<true, false>),
-                               dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
-                               dim3(128u), 0, stream,
-                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
-                               w_gate_inp_shexp, x, x_q8,
-                               scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+            if (gu_soa) launch_gu.template operator()<true, false, true>();
+            else        launch_gu.template operator()<true, false, false>();
         }
         hip_check(hipGetLastError(), "shexp_gate_up_silu_q8_0_preq");
     } else {
         if (non_temporal) {
-            hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<false, true>),
-                               dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
-                               dim3(128u), 0, stream,
-                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
-                               w_gate_inp_shexp, x, nullptr,
-                               scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+            if (gu_soa) launch_gu.template operator()<false, true, true>();
+            else        launch_gu.template operator()<false, true, false>();
         } else {
-            hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<false, false>),
-                               dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
-                               dim3(128u), 0, stream,
-                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
-                               w_gate_inp_shexp, x, nullptr,
-                               scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32);
+            if (gu_soa) launch_gu.template operator()<false, false, true>();
+            else        launch_gu.template operator()<false, false, false>();
         }
         hip_check(hipGetLastError(), "shexp_gate_up_silu_q8_0_otf");
     }
 
+    const bool down_soa = w_down_shexp.is_soa && g4::quant::soa_q8_0_is_row_local(d_ff);
     const int blocks_k2 = (d_model + 7) / 8;
+    auto launch_dn = [&]<bool AddR, bool NT, bool SOA>() {
+        hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<AddR, NT, SOA>),
+                           dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
+                           dim3(128u), 0, stream,
+                           w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
+                           moe_out_inplace, d_model, d_ff / 32);
+    };
     if (add_residual) {
         if (non_temporal) {
-            hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<true, true>),
-                               dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
-                               dim3(128u), 0, stream,
-                               w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
-                               moe_out_inplace, d_model, d_ff / 32);
+            if (down_soa) launch_dn.template operator()<true, true, true>();
+            else          launch_dn.template operator()<true, true, false>();
         } else {
-            hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<true, false>),
-                               dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
-                               dim3(128u), 0, stream,
-                               w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
-                               moe_out_inplace, d_model, d_ff / 32);
+            if (down_soa) launch_dn.template operator()<true, false, true>();
+            else          launch_dn.template operator()<true, false, false>();
         }
     } else {
         if (non_temporal) {
-            hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<false, true>),
-                               dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
-                               dim3(128u), 0, stream,
-                               w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
-                               moe_out_inplace, d_model, d_ff / 32);
+            if (down_soa) launch_dn.template operator()<false, true, true>();
+            else          launch_dn.template operator()<false, true, false>();
         } else {
-            hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<false, false>),
-                               dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
-                               dim3(128u), 0, stream,
-                               w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
-                               moe_out_inplace, d_model, d_ff / 32);
+            if (down_soa) launch_dn.template operator()<false, false, true>();
+            else          launch_dn.template operator()<false, false, false>();
         }
     }
     hip_check(hipGetLastError(), "shexp_down_add_q8_0");
@@ -1375,9 +1405,15 @@ void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
         !top_ids || !top_weights || !scratch_gate_scalar || !scratch_hidden || !shexp_out) {
         throw std::invalid_argument("moe_router_and_shexp_decode_q8_0: null pointer");
     }
-    const bool resident_ok = non_temporal ? can_launch_rtr_shexp_128x256_resident<true>()
-                                          : can_launch_rtr_shexp_128x256_resident<false>();
-    if (x_q8 != nullptr && grid_bar != nullptr &&
+    const bool all_soa = w_gate_shexp.is_soa && w_up_shexp.is_soa && w_down_shexp.is_soa;
+    const bool same_layout = (w_gate_shexp.is_soa == w_up_shexp.is_soa) &&
+                             (w_gate_shexp.is_soa == w_down_shexp.is_soa);
+    const bool resident_ok = all_soa
+        ? (non_temporal ? can_launch_rtr_shexp_128x256_resident<true, true>()
+                        : can_launch_rtr_shexp_128x256_resident<false, true>())
+        : (non_temporal ? can_launch_rtr_shexp_128x256_resident<true, false>()
+                        : can_launch_rtr_shexp_128x256_resident<false, false>());
+    if (same_layout && x_q8 != nullptr && grid_bar != nullptr &&
         w_gate_shexp.dtype == g4::quant::GgmlType::Q8_0 &&
         w_up_shexp.dtype == g4::quant::GgmlType::Q8_0 &&
         w_down_shexp.dtype == g4::quant::GgmlType::Q8_0 &&
@@ -1388,20 +1424,20 @@ void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
         (reinterpret_cast<uintptr_t>(w_gate_inp_shexp) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
         resident_ok) {
+        auto launch_rtr = [&]<bool NT, bool SOA>() {
+            hipLaunchKernelGGL((moe_router_and_shexp_128x256_q8_0_kernel<NT, SOA>),
+                               dim3(128u), dim3(256u), 0, stream,
+                               w_router_f32, w_gate_inp_shexp,
+                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0), w_down_shexp.expert_ptr(0),
+                               x, x_q8, scratch_router_logits, top_ids, top_weights,
+                               scratch_hidden, scratch_gate_scalar, shexp_out, grid_bar);
+        };
         if (non_temporal) {
-            hipLaunchKernelGGL((moe_router_and_shexp_128x256_q8_0_kernel<true>),
-                               dim3(128u), dim3(256u), 0, stream,
-                               w_router_f32, w_gate_inp_shexp,
-                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0), w_down_shexp.expert_ptr(0),
-                               x, x_q8, scratch_router_logits, top_ids, top_weights,
-                               scratch_hidden, scratch_gate_scalar, shexp_out, grid_bar);
+            if (all_soa) launch_rtr.template operator()<true, true>();
+            else         launch_rtr.template operator()<true, false>();
         } else {
-            hipLaunchKernelGGL((moe_router_and_shexp_128x256_q8_0_kernel<false>),
-                               dim3(128u), dim3(256u), 0, stream,
-                               w_router_f32, w_gate_inp_shexp,
-                               w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0), w_down_shexp.expert_ptr(0),
-                               x, x_q8, scratch_router_logits, top_ids, top_weights,
-                               scratch_hidden, scratch_gate_scalar, shexp_out, grid_bar);
+            if (all_soa) launch_rtr.template operator()<false, true>();
+            else         launch_rtr.template operator()<false, false>();
         }
         hip_check(hipGetLastError(), "moe_router_and_shexp_128x256_q8_0");
         return;

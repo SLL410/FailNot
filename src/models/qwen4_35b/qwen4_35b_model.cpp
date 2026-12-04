@@ -1312,6 +1312,7 @@ public:
           use_blas_f16_in_(env_flag_qwen4("G4_QWEN4_BLAS_F16_IN", true)),
           use_pf_concurrent_shexp_(env_flag_qwen4("G4_QWEN4_PF_CONCURRENT_SHEXP", true)),
           use_output_soa_(env_flag_qwen4("G4_QWEN4_OUTPUT_SOA", true)),
+          use_dense_soa_(env_flag_qwen4("G4_QWEN4_DENSE_SOA", true)),
           use_mall_nt_(env_flag_qwen4("G4_QWEN4_MALL_NT", true)),
           use_moe_iq3s_nt_(env_flag_qwen4("G4_QWEN4_MOE_IQ3S_NT", true)),
           // Opt-in (=1): wins -50..-67 us/tok across 6/6 paired ABBA 5-trial runs (189.43 tok/s short /
@@ -1934,7 +1935,7 @@ private:
         }
     }
 
-    static quant::TensorRef make_tensor_ref(const void* dev_ptr, const TensorInfo& t) {
+    static quant::TensorRef make_tensor_ref(const void* dev_ptr, const TensorInfo& t, bool is_soa = false) {
         quant::TensorRef ref{};
         ref.ptr = dev_ptr;
         ref.dtype = quant::ggml_type_from_u32(t.dtype);
@@ -1949,6 +1950,7 @@ private:
         } else {
             throw std::runtime_error("unexpected tensor rank for TensorRef: " + std::string(t.name));
         }
+        ref.is_soa = is_soa;
         quant::validate_tensor_ref(ref, std::string(t.name).c_str());
         return ref;
     }
@@ -1972,46 +1974,69 @@ private:
 
         weight_arena_ = DevBuffer(total_bytes);
         PinnedBuffer staging(kUploadStagingBytes);
+        DevBuffer tmp_packed;
+        if ((use_output_soa_ || use_dense_soa_) && act_mode_ == quant::GemvActMode::q8_1_dp4a) {
+            tmp_packed = DevBuffer(kUploadStagingBytes);
+        }
         uint8_t* base = static_cast<uint8_t*>(weight_arena_.p);
 
         for (const auto& up : uploads) {
             const TensorInfo& t = *up.info;
             uint8_t* dst = base + up.arena_offset;
-            const bool repack_output_soa =
-                (t.name == "output.weight") &&
-                use_output_soa_ &&
+            const bool is_2d = (t.dimensions.size() == 2u);
+            const bool is_output = (t.name == "output.weight");
+            const bool is_embd = (t.name == "token_embd.weight");
+            const int cols = is_2d ? static_cast<int>(t.dimensions[0]) : 0;
+            const bool want_q6k_dense_soa = use_dense_soa_ && env_flag_qwen4("G4_QWEN4_Q6K_SOA", false);
+            const bool is_beta_alpha = (t.name.find("ssm_beta_alpha") != std::string::npos);
+            const bool repack_q6k_soa =
+                is_2d && !is_embd &&
                 (act_mode_ == quant::GemvActMode::q8_1_dp4a) &&
                 (t.dtype == static_cast<uint32_t>(quant::GgmlType::Q6_K)) &&
-                (t.dimensions.size() == 2u) &&
-                quant::soa_q6_K_is_row_local(static_cast<int>(t.dimensions[0]));
-            if (repack_output_soa) {
-                // Stream output.weight (397.9 MiB Q6_K, decode-only T=1..4) into lossless 16B-aligned
-                // Row-Local SoA directly in weight_arena_ using a <=64 MiB transient staging buffer
-                // (0 B extra persistent VRAM, 100% bit-exact!).
-                const int cols = static_cast<int>(t.dimensions[0]);
+                quant::soa_q6_K_is_row_local(cols) &&
+                (is_output ? use_output_soa_ : want_q6k_dense_soa);
+            const bool repack_q8_0_soa =
+                is_2d && !is_embd && !is_output &&
+                !(is_beta_alpha && !want_q6k_dense_soa) &&
+                use_dense_soa_ &&
+                (act_mode_ == quant::GemvActMode::q8_1_dp4a) &&
+                (t.dtype == static_cast<uint32_t>(quant::GgmlType::Q8_0)) &&
+                quant::soa_q8_0_is_row_local(cols);
+
+            bool uploaded_soa = false;
+            if (repack_q6k_soa || repack_q8_0_soa) {
+                // Stream eligible dense Q6_K/Q8_0 weights into lossless 16B-aligned Row-Local SoA
+                // directly in weight_arena_ using the transient <=64 MiB staging buffer (0 B extra
+                // persistent VRAM, 100% bit-exact!).
                 const int total_rows = static_cast<int>(t.dimensions[1]);
-                const uint64_t row_bytes = quant::soa_q6_K_row_stride_bytes(cols);
+                const quant::GgmlType dt = repack_q6k_soa ? quant::GgmlType::Q6_K : quant::GgmlType::Q8_0;
+                const uint64_t row_bytes = repack_q6k_soa
+                    ? quant::soa_q6_K_row_stride_bytes(cols)
+                    : quant::soa_q8_0_row_stride_bytes(cols);
                 const int max_chunk_rows = std::max(1, static_cast<int>(kUploadStagingBytes / row_bytes));
-                const int alloc_rows = std::min(total_rows, max_chunk_rows);
-                DevBuffer tmp_packed(times64(static_cast<uint64_t>(alloc_rows), row_bytes));
                 for (int row0 = 0; row0 < total_rows; row0 += max_chunk_rows) {
                     const int chunk_rows = std::min(max_chunk_rows, total_rows - row0);
                     const uint64_t byte_off = times64(static_cast<uint64_t>(row0), row_bytes);
                     const size_t chunk_bytes = static_cast<size_t>(times64(static_cast<uint64_t>(chunk_rows), row_bytes));
                     r.read_tensor_at(t, byte_off, staging.p, chunk_bytes);
                     hip_check(hipMemcpyAsync(tmp_packed.p, staging.p, chunk_bytes,
-                                             hipMemcpyHostToDevice, stream_.s), "output.weight packed H2D");
+                                             hipMemcpyHostToDevice, stream_.s), "dense soa packed H2D");
                     quant::TensorRef sub_src{};
                     sub_src.ptr = tmp_packed.p;
-                    sub_src.dtype = quant::GgmlType::Q6_K;
+                    sub_src.dtype = dt;
                     sub_src.rows = chunk_rows;
                     sub_src.cols = cols;
                     sub_src.experts = 1;
-                    quant::repack_q6_K_to_soa(sub_src, dst + byte_off, stream_.s);
-                    hip_check(hipStreamSynchronize(stream_.s), "output.weight soa repack sync");
+                    if (repack_q6k_soa) {
+                        quant::repack_q6_K_to_soa(sub_src, dst + byte_off, stream_.s);
+                    } else {
+                        quant::repack_q8_0_to_soa(sub_src, dst + byte_off, stream_.s);
+                    }
+                    hip_check(hipStreamSynchronize(stream_.s), "dense soa repack sync");
                     r.drop_tensor_cache(t, byte_off, chunk_bytes);
                 }
-                w_output_is_soa_ = true;
+                uploaded_soa = true;
+                if (is_output) w_output_is_soa_ = true;
             } else {
                 uint64_t off = 0;
                 while (off < t.byte_size) {
@@ -2025,7 +2050,7 @@ private:
                     off += chunk;
                 }
             }
-            bind_weight_tensor(t, dst);
+            bind_weight_tensor(t, dst, uploaded_soa);
         }
     }
 
@@ -2043,9 +2068,9 @@ private:
         return static_cast<const uint16_t*>(dev_ptr);
     }
 
-    void bind_weight_tensor(const TensorInfo& t, const void* dev_ptr) {
+    void bind_weight_tensor(const TensorInfo& t, const void* dev_ptr, bool is_soa = false) {
         if (t.name == "token_embd.weight") {
-            w_token_embd_ = make_tensor_ref(dev_ptr, t);
+            w_token_embd_ = make_tensor_ref(dev_ptr, t, is_soa);
             return;
         }
         if (t.name == "output_hc_norm.weight") {
@@ -2053,15 +2078,15 @@ private:
             return;
         }
         if (t.name == "output_hc_down.weight") {
-            w_output_hc_down_ = make_tensor_ref(dev_ptr, t);
+            w_output_hc_down_ = make_tensor_ref(dev_ptr, t, is_soa);
             return;
         }
         if (t.name == "output_hc_up.weight") {
-            w_output_hc_up_ = make_tensor_ref(dev_ptr, t);
+            w_output_hc_up_ = make_tensor_ref(dev_ptr, t, is_soa);
             return;
         }
         if (t.name == "output.weight") {
-            w_output_ = make_tensor_ref(dev_ptr, t);
+            w_output_ = make_tensor_ref(dev_ptr, t, is_soa);
             return;
         }
 
@@ -2075,42 +2100,42 @@ private:
         lw.has_ple = (l == kPleLayer);
 
         if (tail == "hc_attn_norm.weight") lw.hc_attn_norm = require_f32_ptr(t, dev_ptr);
-        else if (tail == "hc_attn_down_inject.weight") lw.hc_attn_down_inject = make_tensor_ref(dev_ptr, t);
-        else if (tail == "hc_attn_up.weight") lw.hc_attn_up = make_tensor_ref(dev_ptr, t);
+        else if (tail == "hc_attn_down_inject.weight") lw.hc_attn_down_inject = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "hc_attn_up.weight") lw.hc_attn_up = make_tensor_ref(dev_ptr, t, is_soa);
         else if (tail == "hc_ffn_norm.weight") lw.hc_ffn_norm = require_f32_ptr(t, dev_ptr);
-        else if (tail == "hc_ffn_down_inject.weight") lw.hc_ffn_down_inject = make_tensor_ref(dev_ptr, t);
-        else if (tail == "hc_ffn_up.weight") lw.hc_ffn_up = make_tensor_ref(dev_ptr, t);
-        else if (tail == "ple_key.weight") lw.ple_key = make_tensor_ref(dev_ptr, t);
-        else if (tail == "ple_value.weight") lw.ple_value = make_tensor_ref(dev_ptr, t);
+        else if (tail == "hc_ffn_down_inject.weight") lw.hc_ffn_down_inject = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "hc_ffn_up.weight") lw.hc_ffn_up = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "ple_key.weight") lw.ple_key = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "ple_value.weight") lw.ple_value = make_tensor_ref(dev_ptr, t, is_soa);
         else if (tail == "ple_norm_key.weight") lw.ple_norm_key = require_f32_ptr(t, dev_ptr);
         else if (tail == "ple_norm_query.weight") lw.ple_norm_query = require_f32_ptr(t, dev_ptr);
         else if (tail == "ple_norm_conv.weight") lw.ple_norm_conv = require_f32_ptr(t, dev_ptr);
         else if (tail == "ple_conv1d.weight") lw.ple_conv1d_f16 = require_f16_ptr(t, dev_ptr);
-        else if (tail == "attn_qkv_gate.weight") lw.attn_qkv_gate = make_tensor_ref(dev_ptr, t);
-        else if (tail == "ssm_beta_alpha.weight") lw.ssm_beta_alpha = make_tensor_ref(dev_ptr, t);
+        else if (tail == "attn_qkv_gate.weight") lw.attn_qkv_gate = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "ssm_beta_alpha.weight") lw.ssm_beta_alpha = make_tensor_ref(dev_ptr, t, is_soa);
         else if (tail == "ssm_conv1d.weight") lw.ssm_conv1d = require_f32_ptr(t, dev_ptr);
         else if (tail == "ssm_a") lw.ssm_a = require_f32_ptr(t, dev_ptr);
         else if (tail == "ssm_dt.bias") lw.ssm_dt_bias = require_f32_ptr(t, dev_ptr);
         else if (tail == "ssm_norm.weight") lw.ssm_norm = require_f32_ptr(t, dev_ptr);
-        else if (tail == "ssm_out.weight") lw.ssm_out = make_tensor_ref(dev_ptr, t);
-        else if (tail == "attn_q.weight") lw.attn_q = make_tensor_ref(dev_ptr, t);
-        else if (tail == "attn_k.weight") lw.attn_k = make_tensor_ref(dev_ptr, t);
-        else if (tail == "attn_v.weight") lw.attn_v = make_tensor_ref(dev_ptr, t);
-        else if (tail == "attn_output.weight") lw.attn_output = make_tensor_ref(dev_ptr, t);
+        else if (tail == "ssm_out.weight") lw.ssm_out = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "attn_q.weight") lw.attn_q = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "attn_k.weight") lw.attn_k = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "attn_v.weight") lw.attn_v = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "attn_output.weight") lw.attn_output = make_tensor_ref(dev_ptr, t, is_soa);
         else if (tail == "attn_q_norm.weight") lw.attn_q_norm = require_f32_ptr(t, dev_ptr);
         else if (tail == "attn_k_norm.weight") lw.attn_k_norm = require_f32_ptr(t, dev_ptr);
-        else if (tail == "indexer.q_proj.weight") lw.indexer_q_proj = make_tensor_ref(dev_ptr, t);
-        else if (tail == "indexer.k_proj.weight") lw.indexer_k_proj = make_tensor_ref(dev_ptr, t);
+        else if (tail == "indexer.q_proj.weight") lw.indexer_q_proj = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "indexer.k_proj.weight") lw.indexer_k_proj = make_tensor_ref(dev_ptr, t, is_soa);
         else if (tail == "indexer.q_norm.weight") lw.indexer_q_norm = require_f32_ptr(t, dev_ptr);
         else if (tail == "indexer.k_norm.weight") lw.indexer_k_norm = require_f32_ptr(t, dev_ptr);
-        else if (tail == "ffn_gate_inp.weight") lw.ffn_gate_inp = make_tensor_ref(dev_ptr, t);
-        else if (tail == "ffn_gate_exps.weight") lw.ffn_gate_exps = make_tensor_ref(dev_ptr, t);
-        else if (tail == "ffn_up_exps.weight") lw.ffn_up_exps = make_tensor_ref(dev_ptr, t);
-        else if (tail == "ffn_down_exps.weight") lw.ffn_down_exps = make_tensor_ref(dev_ptr, t);
+        else if (tail == "ffn_gate_inp.weight") lw.ffn_gate_inp = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "ffn_gate_exps.weight") lw.ffn_gate_exps = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "ffn_up_exps.weight") lw.ffn_up_exps = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "ffn_down_exps.weight") lw.ffn_down_exps = make_tensor_ref(dev_ptr, t, is_soa);
         else if (tail == "ffn_gate_inp_shexp.weight") lw.ffn_gate_inp_shexp = require_f32_ptr(t, dev_ptr);
-        else if (tail == "ffn_gate_shexp.weight") lw.ffn_gate_shexp = make_tensor_ref(dev_ptr, t);
-        else if (tail == "ffn_up_shexp.weight") lw.ffn_up_shexp = make_tensor_ref(dev_ptr, t);
-        else if (tail == "ffn_down_shexp.weight") lw.ffn_down_shexp = make_tensor_ref(dev_ptr, t);
+        else if (tail == "ffn_gate_shexp.weight") lw.ffn_gate_shexp = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "ffn_up_shexp.weight") lw.ffn_up_shexp = make_tensor_ref(dev_ptr, t, is_soa);
+        else if (tail == "ffn_down_shexp.weight") lw.ffn_down_shexp = make_tensor_ref(dev_ptr, t, is_soa);
         else throw std::runtime_error("unrecognized Qwen4-35B tensor: " + std::string(t.name));
     }
 
@@ -2945,7 +2970,7 @@ private:
                 quant::quant_q8_1_vec(x_f32, d_mixed_q8_, B, int(kH), stream_.s);
                 q8_ptr = d_mixed_q8_;
             }
-            // Keep Q6_K lm_head at NT=0 (runs once at step end; Q6_K NT=1 regresses +74 us on gfx1100).
+            // Keep Q6_K lm_head at NT=0 (gfx1100 slc/dlc regresses +96 us on Q6_K with zero GDN MALL gain).
             quant::quant_gemv_decode_q6_K_soa_q8_1(
                 w_output_, q8_ptr, logits_out, B, stream_.s, false, 0, false);
         } else {
@@ -3012,10 +3037,12 @@ private:
             const uint32_t ridx = recurrent_layer_index(l);
             const bool want_gdn_q8 = use_q8 && is_quantized_dtype(lw.ssm_out.dtype);
             timed_op(profile_.sum_gdn_lin_us, [&]() {
-                if (use_q8 &&
+                const bool use_q6k_pair = use_q8 &&
                     lw.attn_qkv_gate.dtype == quant::GgmlType::Q6_K &&
-                    lw.ssm_beta_alpha.dtype == quant::GgmlType::Q8_0) {
-                    // Keep Q6_K attn_qkv_gate at NT=0 (Q6_K NT=1 regresses on gfx1100).
+                    lw.ssm_beta_alpha.dtype == quant::GgmlType::Q8_0 &&
+                    (lw.attn_qkv_gate.is_soa == lw.ssm_beta_alpha.is_soa);
+                if (use_q6k_pair) {
+                    // Keep Q6_K attn_qkv_gate at NT=0 (gfx1100 slc/dlc regresses +89 us on Q6_K).
                     quant::quant_gemv_decode_q6_K_q8_0_pair_q8_1(
                         lw.attn_qkv_gate, lw.ssm_beta_alpha, d_mixed_q8_, d_qkvz_, d_ba_, 1, stream_.s, false);
                 } else {
@@ -4714,6 +4741,7 @@ private:
     bool use_blas_f16_in_ = true;
     bool use_pf_concurrent_shexp_ = true;
     bool use_output_soa_ = true;
+    bool use_dense_soa_ = true;
     bool use_mall_nt_ = true;
     bool use_moe_iq3s_nt_ = true;
     bool use_hc_epilogue_ = false;

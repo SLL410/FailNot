@@ -151,6 +151,7 @@ struct TensorRef {
     int rows        = 0;
     int cols        = 0;
     int experts     = 1;
+    bool is_soa     = false;
 
     constexpr size_t row_stride_bytes() const noexcept {
         return ggml_row_bytes(dtype, cols);

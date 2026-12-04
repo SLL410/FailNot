@@ -1,6 +1,7 @@
 #include "qwen4_35b_attn.hpp"
 
 #include "g4/gpu_arch.hpp"
+#include "g4/quant/soa_repack.hpp"
 #include "arch/gfx11/qsa_wmma_gfx11.hpp"
 #include "arch/gfx12/qsa_wmma_gfx12.hpp"
 
@@ -100,10 +101,48 @@ __device__ __forceinline__ uint4 dev_load_u4(const void* p) {
     return v;
 }
 
+using nt_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint4 dev_load_aligned_u4(const uint4* p) {
+    if constexpr (NonTemporal) {
+        const nt_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const nt_u32x4*>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    } else {
+        return *p;
+    }
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint16_t dev_load_aligned_u16(const uint16_t* p) {
+    if constexpr (NonTemporal) {
+        return __builtin_nontemporal_load(p);
+    } else {
+        return *p;
+    }
+}
+
 __device__ __forceinline__ float dev_fp16_bits_to_f32(uint16_t bits) {
     __half_raw raw;
     raw.x = bits;
     return __half2float(static_cast<__half>(raw));
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ float dot_q8_0_soa_2lanes_reg(
+    const uint4* __restrict__ qs_row_u4,
+    const uint16_t* __restrict__ d_row,
+    int bi, int sub2,
+    int32_t u0, int32_t u1,
+    int32_t u2, int32_t u3,
+    float dx) {
+    const uint4 w4 = dev_load_aligned_u4<NonTemporal>(qs_row_u4 + static_cast<size_t>(bi) * 2u + static_cast<size_t>(sub2));
+    const float dw = dev_fp16_bits_to_f32(dev_load_aligned_u16<NonTemporal>(d_row + bi));
+    int32_t sumi = dev_dp4a_s8(static_cast<int32_t>(w4.x), u0, 0);
+    sumi = dev_dp4a_s8(static_cast<int32_t>(w4.y), u1, sumi);
+    sumi = dev_dp4a_s8(static_cast<int32_t>(w4.z), u2, sumi);
+    sumi = dev_dp4a_s8(static_cast<int32_t>(w4.w), u3, sumi);
+    return (dw * dx) * static_cast<float>(sumi);
 }
 
 __device__ __forceinline__ void load_half_blk32_q8_1(
@@ -428,7 +467,7 @@ void qsa_idx_qk_proj_bf16_decode_kernel(
 //   - blockIdx.x <  n_idx_ctas: Cooperative 4-wave BF16 idx_q + idx_k (4 rows/CTA, 4x x_f32 reuse,
 //                               only 2 iterations for K=2048, scheduled FIRST to avoid tail imbalance!)
 //   - blockIdx.x >= n_idx_ctas: Zero-LDS Q8_0 QKV (8 rows/CTA = 4 waves x 2 rows/wave, ~17.4 KB/CTA)
-template <int QkvRowsPerWave, int IdxRowsPerCta, bool FromPreQuant>
+template <int QkvRowsPerWave, int IdxRowsPerCta, bool FromPreQuant, bool SoaQkv = false, bool NonTemporal = false>
 __global__ __launch_bounds__(128)
 void qsa_qkv_and_idx_decode_q8_0_bf16_kernel(
     const uint8_t* __restrict__ w_q,
@@ -494,8 +533,16 @@ void qsa_qkv_and_idx_decode_q8_0_bf16_kernel(
             for (int r = 0; r < QkvRowsPerWave; ++r) {
                 const int row = base_row + r;
                 if (row < rows_cur) {
-                    acc[r] += dot_q8_0_2lanes_reg(w_cur + static_cast<size_t>(row) * row_stride + blk_off,
-                                                  sub2, u0, u1, u2, u3, dx);
+                    if constexpr (SoaQkv) {
+                        const uint8_t* rp = w_cur + static_cast<size_t>(row) * row_stride;
+                        acc[r] += dot_q8_0_soa_2lanes_reg<NonTemporal>(
+                            reinterpret_cast<const uint4*>(rp),
+                            reinterpret_cast<const uint16_t*>(rp + cols),
+                            bi, sub2, u0, u1, u2, u3, dx);
+                    } else {
+                        acc[r] += dot_q8_0_2lanes_reg(w_cur + static_cast<size_t>(row) * row_stride + blk_off,
+                                                      sub2, u0, u1, u2, u3, dx);
+                    }
                 }
             }
         }
@@ -542,7 +589,7 @@ void qsa_qkv_and_idx_decode_q8_0_bf16_kernel(
         uint4 wv[IdxRowsPerCta];
         #pragma unroll
         for (int r = 0; r < IdxRowsPerCta; ++r) {
-            wv[r] = w_ptr[r] ? w_ptr[r][i] : make_uint4(0u, 0u, 0u, 0u);
+            wv[r] = w_ptr[r] ? dev_load_aligned_u4<NonTemporal>(w_ptr[r] + i) : make_uint4(0u, 0u, 0u, 0u);
         }
         #pragma unroll
         for (int r = 0; r < IdxRowsPerCta; ++r) {
@@ -4490,36 +4537,34 @@ void qsa_qkv_and_idx_decode_q8_0_bf16(
     const int n_idx_ctas = (w_idx_q.rows + w_idx_k.rows + kIdxRowsPerCta - 1) / kIdxRowsPerCta;
     const dim3 grid(static_cast<uint32_t>(n_idx_ctas + n_qkv_ctas), static_cast<uint32_t>(batch));
 
+    const bool soa_qkv = w_q.is_soa && w_k.is_soa && w_v.is_soa && g4::quant::soa_q8_0_is_row_local(w_q.cols);
+    const bool any_soa = w_q.is_soa || w_k.is_soa || w_v.is_soa;
+    require(!any_soa || soa_qkv,
+            "qsa_qkv_and_idx_decode_q8_0_bf16: mixed or non-row-local QKV SoA layout");
+
+    auto launch_qsa_qkv = [&]<bool PreQ, bool Soa, bool NT>() {
+        hipLaunchKernelGGL(
+            (qsa_qkv_and_idx_decode_q8_0_bf16_kernel<kQkvRowsPerWave, kIdxRowsPerCta, PreQ, Soa, NT>),
+            grid, dim3(128), 0, stream,
+            static_cast<const uint8_t*>(w_q.ptr),
+            static_cast<const uint8_t*>(w_k.ptr),
+            static_cast<const uint8_t*>(w_v.ptr),
+            static_cast<const uint16_t*>(w_idx_q.ptr),
+            static_cast<const uint16_t*>(w_idx_k.ptr),
+            x_f32, PreQ ? x_q8 : nullptr,
+            y_q, y_k, y_v, idx_q_out, idx_k_out,
+            w_q.rows, w_k.rows, w_v.rows,
+            cta_q, cta_qk, n_idx_ctas,
+            w_idx_q.rows, w_idx_k.rows,
+            w_q.cols);
+    };
+
     if (x_q8 != nullptr) {
-        hipLaunchKernelGGL(
-            (qsa_qkv_and_idx_decode_q8_0_bf16_kernel<kQkvRowsPerWave, kIdxRowsPerCta, true>),
-            grid, dim3(128), 0, stream,
-            static_cast<const uint8_t*>(w_q.ptr),
-            static_cast<const uint8_t*>(w_k.ptr),
-            static_cast<const uint8_t*>(w_v.ptr),
-            static_cast<const uint16_t*>(w_idx_q.ptr),
-            static_cast<const uint16_t*>(w_idx_k.ptr),
-            x_f32, x_q8,
-            y_q, y_k, y_v, idx_q_out, idx_k_out,
-            w_q.rows, w_k.rows, w_v.rows,
-            cta_q, cta_qk, n_idx_ctas,
-            w_idx_q.rows, w_idx_k.rows,
-            w_q.cols);
+        if (soa_qkv) launch_qsa_qkv.template operator()<true, true, true>();
+        else         launch_qsa_qkv.template operator()<true, false, false>();
     } else {
-        hipLaunchKernelGGL(
-            (qsa_qkv_and_idx_decode_q8_0_bf16_kernel<kQkvRowsPerWave, kIdxRowsPerCta, false>),
-            grid, dim3(128), 0, stream,
-            static_cast<const uint8_t*>(w_q.ptr),
-            static_cast<const uint8_t*>(w_k.ptr),
-            static_cast<const uint8_t*>(w_v.ptr),
-            static_cast<const uint16_t*>(w_idx_q.ptr),
-            static_cast<const uint16_t*>(w_idx_k.ptr),
-            x_f32, nullptr,
-            y_q, y_k, y_v, idx_q_out, idx_k_out,
-            w_q.rows, w_k.rows, w_v.rows,
-            cta_q, cta_qk, n_idx_ctas,
-            w_idx_q.rows, w_idx_k.rows,
-            w_q.cols);
+        if (soa_qkv) launch_qsa_qkv.template operator()<false, true, true>();
+        else         launch_qsa_qkv.template operator()<false, false, false>();
     }
     hip_check(hipGetLastError());
 }
