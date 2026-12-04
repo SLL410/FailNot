@@ -54,7 +54,10 @@ struct JsonValue {
     bool as_bool(bool def = false) const { return is_bool() ? std::get<bool>(v) : def; }
     int64_t as_int(int64_t def = 0) const {
         if (is_int()) return std::get<int64_t>(v);
-        if (is_double()) return static_cast<int64_t>(std::get<double>(v));
+        if (is_double()) {
+            const double n = std::get<double>(v);
+            if (n >= -0x1p63 && n < 0x1p63) return static_cast<int64_t>(n);
+        }
         return def;
     }
     double as_double(double def = 0.0) const {

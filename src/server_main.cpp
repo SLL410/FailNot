@@ -27,6 +27,7 @@ inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) closesocket(
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using SocketHandle = int;
@@ -41,6 +42,7 @@ inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) ::close(s); 
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +50,7 @@ inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) ::close(s); 
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -61,6 +64,15 @@ inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) ::close(s); 
 namespace {
 
 std::atomic<bool> g_shutdown{false};
+
+struct SocketGuard {
+    SocketHandle fd;
+
+    explicit SocketGuard(SocketHandle socket) : fd(socket) {}
+    SocketGuard(const SocketGuard&) = delete;
+    SocketGuard& operator=(const SocketGuard&) = delete;
+    ~SocketGuard() { close_socket(fd); }
+};
 
 void signal_handler(int) {
     g_shutdown.store(true);
@@ -101,6 +113,27 @@ float parse_f32(const std::string& s) {
     const float v = std::strtof(s.c_str(), &end);
     if (!end || end != s.c_str() + s.size()) throw std::invalid_argument("invalid float: " + s);
     return v;
+}
+
+int64_t request_integer(const g4::JsonValue& value, const char* field,
+                        int64_t min = std::numeric_limits<int64_t>::min(),
+                        int64_t max = std::numeric_limits<int64_t>::max()) {
+    if (value.is_number()) {
+        const double number = value.as_double();
+        if (value.is_int() || (number >= -0x1p63 && number < 0x1p63 && std::trunc(number) == number)) {
+            const int64_t n = value.as_int();
+            if (n >= min && n <= max) return n;
+        }
+    }
+    throw std::invalid_argument(std::string(field) + " must be an integer in range");
+}
+
+float request_float(const g4::JsonValue& value, const char* field) {
+    const double number = value.as_double();
+    if (!value.is_number() || !(std::abs(number) <= std::numeric_limits<float>::max())) {
+        throw std::invalid_argument(std::string(field) + " must be a finite number in range");
+    }
+    return static_cast<float>(number);
 }
 
 int64_t unix_timestamp() {
@@ -174,18 +207,23 @@ bool read_http_request(SocketHandle fd, HttpRequest& req, size_t max_body_bytes 
     std::string raw;
     char buf[4096];
     size_t header_end = std::string::npos;
-
-    while (header_end == std::string::npos) {
+    auto read_more = [&](std::string& data) {
 #ifdef _WIN32
         const int n = ::recv(fd, buf, sizeof(buf), 0);
 #else
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
 #endif
         if (n <= 0) return false;
-        raw.append(buf, static_cast<size_t>(n));
+        data.append(buf, static_cast<size_t>(n));
+        return true;
+    };
+
+    while (header_end == std::string::npos) {
+        if (!read_more(raw)) return false;
         header_end = raw.find("\r\n\r\n");
         if (raw.size() > kMaxHeaderBytes && header_end == std::string::npos) return false;
     }
+    if (header_end > kMaxHeaderBytes) return false;
 
     const std::string header_part = raw.substr(0, header_end);
     std::string body_part = raw.substr(header_end + 4);
@@ -209,69 +247,66 @@ bool read_http_request(SocketHandle fd, HttpRequest& req, size_t max_body_bytes 
         if (colon == std::string::npos) continue;
         std::string k = to_lower_ascii(line.substr(0, colon));
         std::string v = line.substr(colon + 1);
-        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+        const auto first = v.find_first_not_of(" \t");
+        if (first == std::string::npos) {
+            v.clear();
+        } else {
+            v.resize(v.find_last_not_of(" \t") + 1);
+            v.erase(0, first);
+        }
+        if ((k == "content-length" || k == "transfer-encoding") && req.headers.contains(k)) return false;
         req.headers[std::move(k)] = std::move(v);
     }
 
-    const auto te_it = req.headers.find("transfer-encoding");
-    if (te_it != req.headers.end() && to_lower_ascii(te_it->second).find("chunked") != std::string::npos) {
-        std::string decoded;
-        size_t pos = 0;
+    if (const auto te = req.headers.find("transfer-encoding"); te != req.headers.end()) {
+        if (to_lower_ascii(te->second) != "chunked" || req.headers.contains("content-length")) return false;
+        size_t trailer_bytes = 0;
+        bool reading_trailers = false;
         while (true) {
-            while (body_part.find("\r\n", pos) == std::string::npos) {
-#ifdef _WIN32
-                const int n = ::recv(fd, buf, sizeof(buf), 0);
-#else
-                const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-#endif
-                if (n <= 0) return false;
-                body_part.append(buf, static_cast<size_t>(n));
-                if (body_part.size() > kMaxBodyBytes) return false;
+            size_t crlf = body_part.find("\r\n");
+            while (crlf == std::string::npos) {
+                if (body_part.size() > kMaxHeaderBytes || !read_more(body_part)) return false;
+                crlf = body_part.find("\r\n");
             }
-            const size_t crlf = body_part.find("\r\n", pos);
-            const std::string hex_len = body_part.substr(pos, crlf - pos);
+            if (crlf > kMaxHeaderBytes) return false;
+            const size_t data_start = crlf + 2;
+            if (reading_trailers) {
+                if (crlf == 0) return true;
+                trailer_bytes += data_start;
+                if (trailer_bytes > kMaxHeaderBytes) return false;
+                body_part.erase(0, data_start);
+                continue;
+            }
+            auto hex_len = std::string_view(body_part).substr(0, crlf);
+            hex_len = hex_len.substr(0, hex_len.find(';'));
             size_t chunk_len = 0;
-            try {
-                chunk_len = std::stoull(hex_len, nullptr, 16);
-            } catch (...) {
-                return false;
+            const auto [end, error] = std::from_chars(hex_len.data(), hex_len.data() + hex_len.size(), chunk_len, 16);
+            if (error != std::errc{} || end != hex_len.data() + hex_len.size() ||
+                chunk_len > kMaxBodyBytes - req.body.size()) return false;
+            if (chunk_len == 0) {
+                reading_trailers = true;
+                body_part.erase(0, data_start);
+                continue;
             }
-            pos = crlf + 2;
-            if (chunk_len == 0) break;
-            if (decoded.size() + chunk_len > kMaxBodyBytes) return false;
-            while (body_part.size() < pos + chunk_len + 2) {
-#ifdef _WIN32
-                const int n = ::recv(fd, buf, sizeof(buf), 0);
-#else
-                const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-#endif
-                if (n <= 0) return false;
-                body_part.append(buf, static_cast<size_t>(n));
+            const size_t data_end = data_start + chunk_len;
+            while (body_part.size() < data_end + 2) {
+                if (!read_more(body_part)) return false;
             }
-            decoded.append(body_part, pos, chunk_len);
-            pos += chunk_len + 2;
+            if (body_part.compare(data_end, 2, "\r\n") != 0) return false;
+            req.body.append(body_part, data_start, chunk_len);
+            body_part.erase(0, data_end + 2);
         }
-        req.body = std::move(decoded);
-        return true;
     }
 
     size_t content_len = 0;
     if (auto cl_it = req.headers.find("content-length"); cl_it != req.headers.end()) {
-        try {
-            content_len = std::stoull(cl_it->second);
-        } catch (...) {
-            return false;
-        }
+        const auto& length = cl_it->second;
+        const auto [end, error] = std::from_chars(length.data(), length.data() + length.size(), content_len);
+        if (error != std::errc{} || end != length.data() + length.size()) return false;
     }
     if (content_len > kMaxBodyBytes) return false;
     while (body_part.size() < content_len) {
-#ifdef _WIN32
-        const int n = ::recv(fd, buf, sizeof(buf), 0);
-#else
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-#endif
-        if (n <= 0) return false;
-        body_part.append(buf, static_cast<size_t>(n));
+        if (!read_more(body_part)) return false;
     }
     req.body = body_part.substr(0, content_len);
     return true;
@@ -299,7 +334,7 @@ void send_error_json(SocketHandle fd, int status, std::string_view status_text, 
     send_json_response(fd, status, status_text, g4::dump_json(g4::JsonValue(std::move(root))));
 }
 
-void send_sse_headers(SocketHandle fd) {
+bool send_sse_headers(SocketHandle fd) {
     const std::string hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -308,7 +343,7 @@ void send_sse_headers(SocketHandle fd) {
         "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Connection: close\r\n\r\n";
-    (void)send_str(fd, hdr);
+    return send_str(fd, hdr);
 }
 
 // Holds back up to (max_stop_len - 1) bytes while streaming content so partial stop
@@ -382,7 +417,6 @@ struct StreamEvent {
     uint32_t completion_tokens = 0;
     uint32_t reasoning_tokens = 0;
     std::vector<uint32_t> token_ids; // ids consumed since the previous event (opt-in).
-    bool wants_token_ids = false;    // client opted in: every text chunk must carry the key.
 };
 
 // llama.cpp-compatible choice-level "token_ids" array for token-per-timestamp tools.
@@ -428,6 +462,7 @@ struct InferenceJob {
     std::condition_variable cv;
     std::deque<StreamEvent> events;
     std::atomic<bool> cancelled{false};
+    const char* terminal_error = nullptr;
 
     void push_event(StreamEvent ev) {
         {
@@ -435,6 +470,29 @@ struct InferenceJob {
             events.push_back(std::move(ev));
         }
         cv.notify_one();
+    }
+
+    void fail(const char* message) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            terminal_error = message;
+        }
+        cv.notify_one();
+    }
+
+    StreamEvent wait_event() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&]() { return terminal_error || !events.empty(); });
+        if (terminal_error) {
+            StreamEvent ev;
+            ev.done = true;
+            ev.finish_reason = "error";
+            ev.error_message = terminal_error;
+            return ev;
+        }
+        auto ev = std::move(events.front());
+        events.pop_front();
+        return ev;
     }
 };
 
@@ -487,10 +545,15 @@ public:
     EngineScheduler(g4::Model& model, const g4::Tokenizer& tok, const ServerConfig& cfg,
                     g4::VisionEncoder* vision = nullptr)
         : model_(model), tok_(tok), cfg_(cfg), vision_(vision),
-          id_close_channel_(tok.special_token("<channel|>")) {
+          id_close_channel_(tok.special_token("<channel|>")),
+          eos_id_(static_cast<uint32_t>(tok.eos_id())) {
         slots_.resize(cfg.model_opts.sessions);
         slot_caches_.resize(cfg.model_opts.sessions);
-        worker_ = std::thread([this]() { run_loop(); });
+        int device = 0;
+        if (const auto status = hipGetDevice(&device); status != hipSuccess) {
+            throw std::runtime_error(hipGetErrorString(status));
+        }
+        worker_ = std::thread([this, device]() { run_worker(device); });
     }
 
     ~EngineScheduler() {
@@ -506,12 +569,14 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
-    void enqueue(std::shared_ptr<InferenceJob> job) {
+    bool enqueue(std::shared_ptr<InferenceJob> job) {
         {
             std::lock_guard<std::mutex> lk(q_mu_);
+            if (stopping_ || !model_.healthy() || queue_.size() >= 16) return false;
             queue_.push_back(std::move(job));
         }
         q_cv_.notify_one();
+        return true;
     }
 
     struct HealthSnapshot {
@@ -536,7 +601,7 @@ public:
             h.queued = queue_.size();
         }
         std::lock_guard<std::mutex> lk(stat_mu_);
-        h.model_healthy = model_.healthy();
+        h.model_healthy = !stopping_ && model_.healthy();
         h.active = active_count_;
         h.cached_slots = cached_slots_;
         h.reclaimable_pages = reclaimable_pages_;
@@ -579,6 +644,7 @@ private:
     const ServerConfig& cfg_;
     g4::VisionEncoder* vision_ = nullptr; // Shared single VisionEncoder, serialized on worker_ thread.
     g4::TokenId id_close_channel_ = -1;
+    uint32_t eos_id_;
 
     std::vector<ActiveSlot> slots_;
     std::vector<SlotCache> slot_caches_;
@@ -587,7 +653,8 @@ private:
     std::mutex q_mu_;
     std::condition_variable q_cv_;
     std::deque<std::shared_ptr<InferenceJob>> queue_;
-    bool stopping_ = false;
+    std::atomic<bool> stopping_{false};
+    std::shared_ptr<InferenceJob> admitting_job_;
 
     std::mutex stat_mu_;
     size_t active_count_ = 0;
@@ -603,6 +670,38 @@ private:
     g4::Model::ElasticStats last_elastic_stats_{};
     g4::MtpStats last_mtp_stats_{};
     std::thread worker_;
+
+    void run_worker(int device) {
+        const char* end_message = "server is shutting down";
+        try {
+            if (const auto status = hipSetDevice(device); status != hipSuccess) {
+                throw std::runtime_error(hipGetErrorString(status));
+            }
+            run_loop();
+        } catch (const std::exception& e) {
+            end_message = "inference worker failed";
+            std::fprintf(stderr, "failnot-server: inference worker failed: %s\n", e.what());
+        } catch (...) {
+            end_message = "inference worker failed";
+            std::fputs("failnot-server: inference worker failed\n", stderr);
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            stopping_ = true;
+            for (auto& job : queue_) job->fail(end_message);
+            queue_.clear();
+        }
+        if (admitting_job_) {
+            admitting_job_->fail(end_message);
+            admitting_job_.reset();
+        }
+        for (auto& slot : slots_) {
+            if (slot.job) slot.job->fail(end_message);
+            slot = ActiveSlot{};
+        }
+        std::lock_guard<std::mutex> lk(stat_mu_);
+        active_count_ = 0;
+    }
 
     static uint32_t common_prefix_len(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
         const size_t lim = std::min(a.size(), b.size());
@@ -765,7 +864,6 @@ private:
         ev.cached_tokens = sl.cached_tokens;
         ev.completion_tokens = sl.generated;
         ev.token_ids.swap(sl.pending_token_ids);
-        ev.wants_token_ids = sl.job->return_token_ids;
         sl.job->push_event(std::move(ev));
 
         if (reason == "error" || slot_caches_[idx].prompt_logits.empty() ||
@@ -779,6 +877,13 @@ private:
         update_stats();
     }
 
+    bool should_stop(const ActiveSlot& slot, uint32_t token) const {
+        if (token == eos_id_) {
+            return !slot.job->ignore_eos && slot.generated >= slot.job->min_tokens;
+        }
+        return model_.is_stop(token);
+    }
+
     // Processes one generated token for an active slot; returns true if slot finished.
     bool consume_generated_token(uint32_t idx, uint32_t tok_id) {
         auto& sl = slots_[idx];
@@ -787,11 +892,7 @@ private:
             finish_slot(idx, "stop");
             return true;
         }
-        const bool eos = model_.is_stop(tok_id);
-        // ignore_eos / min_tokens (llama.cpp-compatible): EOS still advances the KV
-        // context like any other token, but its finish and its text are suppressed
-        // while the forced-generation window is active.
-        if (eos && !job.ignore_eos && sl.generated >= job.min_tokens) {
+        if (should_stop(sl, tok_id)) {
             finish_slot(idx, "stop");
             return true;
         }
@@ -799,7 +900,7 @@ private:
         if (job.return_token_ids) sl.pending_token_ids.push_back(tok_id);
 
         StreamEvent ev;
-        if (!eos) {
+        if (tok_id != eos_id_) {
             if (job.is_chat) {
                 auto d = sl.parser->push(g4::TokenId(tok_id));
                 ev.reasoning_delta = std::move(d.reasoning);
@@ -823,7 +924,6 @@ private:
 
         const bool stop_hit = sl.stop_buf->hit;
         if (has_text) {
-            ev.wants_token_ids = job.return_token_ids;
             job.push_event(std::move(ev));
         }
 
@@ -874,11 +974,7 @@ private:
                 finish_reason = "stop";
                 break;
             }
-            const bool eos = model_.is_stop(tok_id);
-            // ignore_eos / min_tokens (llama.cpp-compatible): EOS still advances the KV
-            // context like any other token, but its finish and its text are suppressed
-            // while the forced-generation window is active.
-            if (eos && !job.ignore_eos && sl.generated >= job.min_tokens) {
+            if (should_stop(sl, tok_id)) {
                 finished = true;
                 finish_reason = "stop";
                 break;
@@ -886,7 +982,7 @@ private:
             ++sl.generated;
             if (job.return_token_ids) sl.pending_token_ids.push_back(tok_id);
 
-            if (!eos) {
+            if (tok_id != eos_id_) {
                 auto d = sl.parser->push(g4::TokenId(tok_id));
                 if (job.is_chat) {
                     ev.reasoning_delta += d.reasoning;
@@ -934,7 +1030,6 @@ private:
                               !ev.tool_calls.empty();
         if (has_text) {
             ev.token_ids.swap(sl.pending_token_ids);
-            ev.wants_token_ids = job.return_token_ids;
             job.push_event(std::move(ev));
         }
         if (finished) {
@@ -952,7 +1047,7 @@ private:
             }
             if (!has_idle_slot) return;
 
-            std::shared_ptr<InferenceJob> job;
+            auto& job = admitting_job_;
             int best_slot = -1;
             uint32_t best_hit = 0;
             uint32_t need_pages = 0;
@@ -962,7 +1057,7 @@ private:
                     release_job_prompt_buffers(*queue_.front());
                     queue_.pop_front();
                 }
-                if (queue_.empty()) return;
+                if (stopping_ || queue_.empty()) return;
 
                 const auto& front_tokens = queue_.front()->prompt_tokens;
                 if (front_tokens.empty() || front_tokens.size() >= cfg_.model_opts.context) {
@@ -974,6 +1069,7 @@ private:
                     ev.finish_reason = "error";
                     ev.error_message = "prompt length out of context range";
                     job->push_event(std::move(ev));
+                    job.reset();
                     continue;
                 }
 
@@ -1018,6 +1114,7 @@ private:
                         ev.finish_reason = "error";
                         ev.error_message = "prompt exceeds total paged KV pool capacity";
                         job->push_event(std::move(ev));
+                        job.reset();
                         continue;
                     }
                     uint32_t reclaimable = kv.session_pages[best_slot];
@@ -1277,13 +1374,15 @@ private:
                 job->push_event(std::move(ev));
                 update_stats();
             }
+            job.reset();
         }
     }
 
     void run_loop() {
         update_stats();
-        while (true) {
+        while (!stopping_) {
             try_admit_queued();
+            if (stopping_) break;
 
             // Check for any force-close thinking budget transitions or cancelled slots.
             std::vector<uint32_t> candidates;
@@ -1438,7 +1537,7 @@ private:
                 } else {
                     q_cv_.wait(lk, [&]() { return stopping_ || !queue_.empty(); });
                 }
-                if (stopping_ && queue_.empty()) break;
+                if (stopping_) break;
                 continue;
             }
 
@@ -1480,6 +1579,7 @@ private:
                             if (!close_delta.reasoning.empty()) {
                                 StreamEvent ev;
                                 ev.reasoning_delta = std::move(close_delta.reasoning);
+                                ev.token_ids.swap(sl.pending_token_ids);
                                 sl.job->push_event(std::move(ev));
                             }
                             if (model_.position(sidx) + 1 >= cfg_.model_opts.context) {
@@ -1544,11 +1644,6 @@ g4::JsonValue tool_calls_to_json(const std::vector<g4::ToolCall>& tcs, bool for_
 }
 
 void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer& tok, const ServerConfig& cfg) {
-    struct Guard {
-        SocketHandle s;
-        ~Guard() { close_socket(s); }
-    } guard{fd};
-
     HttpRequest req;
     const size_t max_body = cfg.mmproj_path.empty() ? (32ull << 20) : (128ull << 20);
     if (!read_http_request(fd, req, max_body)) return;
@@ -1684,48 +1779,52 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
     const bool stream = body.find("stream") ? body.find("stream")->as_bool(false) : false;
 
     try {
-        if (const auto* mt = body.find("max_completion_tokens"); mt && mt->is_number()) {
-            job->max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, mt->as_int()));
-        } else if (const auto* mt2 = body.find("max_tokens"); mt2 && mt2->is_number()) {
-            job->max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, mt2->as_int()));
+        auto number_field = [&body](const char* name) -> const g4::JsonValue* {
+            const auto* field = body.find(name);
+            return field && !field->is_null() ? field : nullptr;
+        };
+        if (const auto* mt = number_field("max_completion_tokens"); mt) {
+            job->max_tokens = static_cast<uint32_t>(request_integer(*mt, "max_completion_tokens", 0, UINT32_MAX));
+        } else if (const auto* mt2 = number_field("max_tokens"); mt2) {
+            job->max_tokens = static_cast<uint32_t>(request_integer(*mt2, "max_tokens", 0, UINT32_MAX));
         }
-        if (const auto* t = body.find("temperature"); t && t->is_number()) {
-            job->sampling.temperature = static_cast<float>(t->as_double());
+        if (const auto* t = number_field("temperature"); t) {
+            job->sampling.temperature = request_float(*t, "temperature");
             job->sampling.greedy = (job->sampling.temperature <= 0.f);
         }
-        if (const auto* tp = body.find("top_p"); tp && tp->is_number()) {
-            job->sampling.top_p = static_cast<float>(tp->as_double());
+        if (const auto* tp = number_field("top_p"); tp) {
+            job->sampling.top_p = request_float(*tp, "top_p");
         }
-        if (const auto* tk = body.find("top_k"); tk && tk->is_number()) {
-            job->sampling.top_k = std::clamp<int>(static_cast<int>(tk->as_int()), 1, 128);
+        if (const auto* tk = number_field("top_k"); tk) {
+            job->sampling.top_k = static_cast<int>(std::clamp<int64_t>(request_integer(*tk, "top_k"), 1, 128));
             if (job->sampling.top_k == 1) job->sampling.greedy = true;
         }
-        if (const auto* mp = body.find("min_p"); mp && mp->is_number()) {
-            job->sampling.min_p = static_cast<float>(mp->as_double());
+        if (const auto* mp = number_field("min_p"); mp) {
+            job->sampling.min_p = request_float(*mp, "min_p");
         }
-        if (const auto* rp = body.find("repeat_penalty"); rp && rp->is_number()) {
-            job->sampling.repeat_penalty = static_cast<float>(rp->as_double());
+        if (const auto* rp = number_field("repeat_penalty"); rp) {
+            job->sampling.repeat_penalty = request_float(*rp, "repeat_penalty");
         }
-        if (const auto* pp = body.find("presence_penalty"); pp && pp->is_number()) {
-            job->sampling.presence_penalty = static_cast<float>(pp->as_double());
+        if (const auto* pp = number_field("presence_penalty"); pp) {
+            job->sampling.presence_penalty = request_float(*pp, "presence_penalty");
         }
-        if (const auto* fp = body.find("frequency_penalty"); fp && fp->is_number()) {
-            job->sampling.frequency_penalty = static_cast<float>(fp->as_double());
+        if (const auto* fp = number_field("frequency_penalty"); fp) {
+            job->sampling.frequency_penalty = request_float(*fp, "frequency_penalty");
         }
-        if (const auto* rln = body.find("repeat_last_n"); rln && rln->is_number()) {
-            job->sampling.repeat_last_n = static_cast<uint32_t>(std::max<int64_t>(0, rln->as_int()));
+        if (const auto* rln = number_field("repeat_last_n"); rln) {
+            job->sampling.repeat_last_n = static_cast<uint32_t>(request_integer(*rln, "repeat_last_n", 0, UINT32_MAX));
         }
-        if (const auto* sd = body.find("seed"); sd && sd->is_number()) {
-            job->sampling.seed = static_cast<uint64_t>(sd->as_int());
+        if (const auto* sd = number_field("seed"); sd) {
+            job->sampling.seed = static_cast<uint64_t>(request_integer(*sd, "seed"));
         }
         if (const auto* ieg = body.find("ignore_eos"); ieg && ieg->is_bool()) {
             job->ignore_eos = ieg->as_bool();
         }
-        if (const auto* mtb = body.find("min_tokens"); mtb && mtb->is_number()) {
-            job->min_tokens = static_cast<uint32_t>(std::max<int64_t>(0, mtb->as_int()));
+        if (const auto* mtb = number_field("min_tokens"); mtb) {
+            job->min_tokens = static_cast<uint32_t>(request_integer(*mtb, "min_tokens", 0, UINT32_MAX));
         }
         if (const auto* rti = body.find("return_token_ids"); rti && rti->is_bool()) {
-            job->return_token_ids = rti->as_bool();
+            job->return_token_ids = stream && rti->as_bool();
         }
         if (const auto* st = body.find("stop")) {
             if (st->is_string() && !st->as_string().empty()) {
@@ -1747,12 +1846,12 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         if (const auto* et = body.find("enable_thinking"); et && et->is_bool()) {
             job->enable_thinking = et->as_bool();
         }
-        if (const auto* tb = body.find("thinking_budget"); tb && tb->is_number()) {
-            const int64_t v = tb->as_int();
+        if (const auto* tb = number_field("thinking_budget"); tb) {
+            const int64_t v = request_integer(*tb, "thinking_budget", std::numeric_limits<int64_t>::min(), UINT32_MAX);
             if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; }
             else { job->enable_thinking = true; job->thinking_budget = static_cast<uint32_t>(v); }
-        } else if (const auto* rb = body.find("reasoning_budget"); rb && rb->is_number()) {
-            const int64_t v = rb->as_int();
+        } else if (const auto* rb = number_field("reasoning_budget"); rb) {
+            const int64_t v = request_integer(*rb, "reasoning_budget", std::numeric_limits<int64_t>::min(), UINT32_MAX);
             if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; }
             else { job->enable_thinking = true; job->thinking_budget = static_cast<uint32_t>(v); }
         }
@@ -1815,20 +1914,21 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
     req.headers.clear();
 
     const int64_t created = unix_timestamp();
-    sched.enqueue(job);
+    if (!sched.enqueue(job)) {
+        send_error_json(fd, 503, "Service Unavailable", "inference scheduler is unavailable or full");
+        return;
+    }
+    struct CancelOnExit {
+        InferenceJob& job;
+        ~CancelOnExit() { job.cancelled.store(true); }
+    } cancel_on_exit{*job};
 
     if (stream) {
-        send_sse_headers(fd);
+        if (!send_sse_headers(fd)) return;
         bool sent_role = false;
         size_t tc_count = 0;
         while (true) {
-            StreamEvent ev;
-            {
-                std::unique_lock<std::mutex> lk(job->mu);
-                job->cv.wait(lk, [&]() { return !job->events.empty(); });
-                ev = std::move(job->events.front());
-                job->events.pop_front();
-            }
+            auto ev = job->wait_event();
             if (ev.done && ev.finish_reason == "error") {
                 g4::JsonValue::Object err;
                 err["error"] = ev.error_message;
@@ -1839,7 +1939,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
 
             if (is_chat) {
                 if (!ev.reasoning_delta.empty() || !ev.content_delta.empty() ||
-                    !ev.tool_calls.empty() || !ev.token_ids.empty()) {
+                    !ev.tool_calls.empty()) {
                     g4::JsonValue::Object delta;
                     if (!sent_role) { delta["role"] = "assistant"; sent_role = true; }
                     if (!ev.reasoning_delta.empty()) delta["reasoning_content"] = ev.reasoning_delta;
@@ -1852,7 +1952,10 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     choice["index"] = 0;
                     choice["delta"] = std::move(delta);
                     choice["finish_reason"] = nullptr;
-                    if (ev.wants_token_ids || !ev.token_ids.empty()) choice["token_ids"] = token_ids_json(ev.token_ids);
+                    if (job->return_token_ids) {
+                        choice["token_ids"] = token_ids_json(ev.token_ids);
+                        ev.token_ids.clear();
+                    }
                     g4::JsonValue::Array choices;
                     choices.push_back(std::move(choice));
                     g4::JsonValue::Object chunk;
@@ -1861,17 +1964,14 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     chunk["created"] = created;
                     chunk["model"] = cfg.model_name;
                     chunk["choices"] = std::move(choices);
-                    if (!send_str(fd, "data: " + g4::dump_json(g4::JsonValue(std::move(chunk))) + "\n\n")) {
-                        job->cancelled.store(true);
-                        return;
-                    }
+                    if (!send_str(fd, "data: " + g4::dump_json(g4::JsonValue(std::move(chunk))) + "\n\n")) return;
                 }
                 if (ev.done) {
                     g4::JsonValue::Object choice;
                     choice["index"] = 0;
                     choice["delta"] = g4::JsonValue::Object{};
                     choice["finish_reason"] = ev.finish_reason;
-                    if (ev.wants_token_ids || !ev.token_ids.empty()) choice["token_ids"] = token_ids_json(ev.token_ids);
+                    if (job->return_token_ids) choice["token_ids"] = token_ids_json(ev.token_ids);
                     g4::JsonValue::Array choices;
                     choices.push_back(std::move(choice));
                     g4::JsonValue::Object usage;
@@ -1898,7 +1998,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     choice["index"] = 0;
                     choice["text"] = ev.content_delta;
                     choice["finish_reason"] = ev.done ? g4::JsonValue(ev.finish_reason) : g4::JsonValue(nullptr);
-                    if (ev.wants_token_ids || !ev.token_ids.empty()) choice["token_ids"] = token_ids_json(ev.token_ids);
+                    if (job->return_token_ids) choice["token_ids"] = token_ids_json(ev.token_ids);
                     g4::JsonValue::Array choices;
                     choices.push_back(std::move(choice));
                     g4::JsonValue::Object chunk;
@@ -1907,10 +2007,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     chunk["created"] = created;
                     chunk["model"] = cfg.model_name;
                     chunk["choices"] = std::move(choices);
-                    if (!send_str(fd, "data: " + g4::dump_json(g4::JsonValue(std::move(chunk))) + "\n\n")) {
-                        job->cancelled.store(true);
-                        return;
-                    }
+                    if (!send_str(fd, "data: " + g4::dump_json(g4::JsonValue(std::move(chunk))) + "\n\n")) return;
                     if (ev.done) {
                         (void)send_str(fd, "data: [DONE]\n\n");
                         return;
@@ -1925,13 +2022,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
     std::vector<g4::ToolCall> full_tools;
     StreamEvent final_ev;
     while (true) {
-        StreamEvent ev;
-        {
-            std::unique_lock<std::mutex> lk(job->mu);
-            job->cv.wait(lk, [&]() { return !job->events.empty(); });
-            ev = std::move(job->events.front());
-            job->events.pop_front();
-        }
+        auto ev = job->wait_event();
         full_reasoning += ev.reasoning_delta;
         full_content += ev.content_delta;
         for (auto& tc : ev.tool_calls) full_tools.push_back(std::move(tc));
@@ -1995,6 +2086,79 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         send_json_response(fd, 200, "OK", g4::dump_json(g4::JsonValue(std::move(resp))));
     }
 }
+
+class ClientConnections {
+public:
+    ClientConnections(EngineScheduler& scheduler, const g4::Tokenizer& tokenizer, const ServerConfig& cfg)
+        : scheduler_(scheduler), tokenizer_(tokenizer), cfg_(cfg) {}
+
+    ~ClientConnections() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (const auto& client : clients_) {
+                if (client.fd == kInvalidSocket) continue;
+#ifdef _WIN32
+                ::shutdown(client.fd, SD_BOTH);
+#else
+                ::shutdown(client.fd, SHUT_RDWR);
+#endif
+            }
+        }
+        scheduler_.stop();
+        for (auto& client : clients_) {
+            if (client.worker.joinable()) client.worker.join();
+        }
+    }
+
+    void start(SocketGuard socket) {
+        const SocketHandle fd = socket.fd;
+#ifdef _WIN32
+        const DWORD timeout = 30000;
+#else
+        const timeval timeout{30, 0};
+#endif
+        const auto* timeout_data = reinterpret_cast<const char*>(&timeout);
+        if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, timeout_data, sizeof(timeout)) != 0 ||
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, timeout_data, sizeof(timeout)) != 0) return;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (auto& client : clients_) {
+                if (client.fd != kInvalidSocket) continue;
+                if (client.worker.joinable()) client.worker.join();
+                try {
+                    client.worker = std::thread([this, &client, fd]() {
+                        try {
+                            handle_client(fd, scheduler_, tokenizer_, cfg_);
+                        } catch (...) {
+                            std::fputs("failnot-server: client handler failed\n", stderr);
+                        }
+                        std::lock_guard<std::mutex> lock(mu_);
+                        close_socket(fd);
+                        client.fd = kInvalidSocket;
+                    });
+                    client.fd = fd;
+                    socket.fd = kInvalidSocket;
+                    return;
+                } catch (...) {
+                    break;
+                }
+            }
+        }
+        (void)send_str(fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+
+private:
+    struct Client {
+        SocketHandle fd = kInvalidSocket;
+        std::thread worker;
+    };
+
+    EngineScheduler& scheduler_;
+    const g4::Tokenizer& tokenizer_;
+    const ServerConfig& cfg_;
+    std::mutex mu_;
+    std::array<Client, 32> clients_;
+};
 
 void print_help() {
     std::cout
@@ -2454,6 +2618,9 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) throw std::runtime_error("WSAStartup failed");
+        struct WinsockCleanup {
+            ~WinsockCleanup() { WSACleanup(); }
+        } winsock_cleanup;
         (void)SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 #else
         std::signal(SIGPIPE, SIG_IGN);
@@ -2461,7 +2628,8 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, signal_handler);
         std::signal(SIGTERM, signal_handler);
 
-        SocketHandle listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        SocketGuard listener(::socket(AF_INET, SOCK_STREAM, 0));
+        const SocketHandle listen_fd = listener.fd;
         if (listen_fd == kInvalidSocket) throw std::runtime_error("socket() failed");
 
         int opt = 1;
@@ -2473,33 +2641,40 @@ int main(int argc, char** argv) {
         if (cfg.host == "0.0.0.0" || cfg.host == "*") {
             addr.sin_addr.s_addr = htonl(INADDR_ANY);
         } else if (::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) != 1) {
-            close_socket(listen_fd);
             throw std::invalid_argument("invalid IPv4 bind address: " + cfg.host);
         }
 
         if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            close_socket(listen_fd);
             throw std::runtime_error("bind() failed on " + cfg.host + ":" + std::to_string(cfg.port));
         }
         if (::listen(listen_fd, 64) != 0) {
-            close_socket(listen_fd);
             throw std::runtime_error("listen() failed");
         }
 
         EngineScheduler scheduler(model, tokenizer, cfg, vision.get());
+        ClientConnections clients(scheduler, tokenizer, cfg);
         std::cerr << "failnot-server listening on http://" << cfg.host << ":" << cfg.port
                   << " (OpenAI API: /v1/chat/completions, /v1/completions, /v1/models, /health)\n"
                   << std::flush;
 
         while (!g_shutdown.load()) {
+#ifdef _WIN32
             fd_set rfds;
             FD_ZERO(&rfds);
             FD_SET(listen_fd, &rfds);
             timeval tv{};
             tv.tv_sec = 0;
             tv.tv_usec = 250000;
-            const int sel = ::select(static_cast<int>(listen_fd + 1), &rfds, nullptr, nullptr, &tv);
+            const int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+            pollfd ready{listen_fd, POLLIN, 0};
+            const int sel = ::poll(&ready, 1, 250);
+#endif
             if (sel <= 0) continue;
+#ifndef _WIN32
+            if (!(ready.revents & POLLIN)) break;
+#endif
+            if (g_shutdown.load()) break;
 
             sockaddr_in cli_addr{};
             socklen_t cli_len = sizeof(cli_addr);
@@ -2509,16 +2684,11 @@ int main(int argc, char** argv) {
             int nodelay = 1;
             ::setsockopt(cli_fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
-            std::thread([cli_fd, &scheduler, &tokenizer, &cfg]() {
-                handle_client(cli_fd, scheduler, tokenizer, cfg);
-            }).detach();
+            clients.start(SocketGuard(cli_fd));
         }
 
         close_socket(listen_fd);
-        scheduler.stop();
-#ifdef _WIN32
-        WSACleanup();
-#endif
+        listener.fd = kInvalidSocket;
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "failnot-server: " << e.what() << "\n";
