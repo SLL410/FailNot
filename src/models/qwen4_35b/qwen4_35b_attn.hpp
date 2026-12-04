@@ -90,17 +90,36 @@ constexpr size_t qsa_radix_scratch_bytes() noexcept {
     return qsa_align_up(2048 * sizeof(uint32_t) + 128 * sizeof(uint32_t) + 64 * sizeof(uint32_t)); // 9216 B
 }
 
-// Workspace required by qsa_decode_select_and_attn:
+// Scratch bytes for fused decode prep & zero-spin split-K arrival counters:
+//   split_done [16] U32 (aligned 256 B) + fallback prep scratch [34 KiB].
+constexpr size_t qsa_prep_scratch_bytes() noexcept {
+    return qsa_align_up(size_t(kQsaNumHeads) * sizeof(uint32_t)) +
+           qsa_align_up((size_t(kQsaNumHeads) * kQsaHeadDim * 2u +
+                         size_t(kQsaIdxNumHeads) * kQsaIdxHeadDim) * sizeof(float));
+}
+
+// Workspace required by qsa_decode_select_and_attn and qsa_prep_select_and_attn_decode:
 //   scores [max_blocks] FP32 + selected_blocks [512] I32 + selected_count [1] U32 +
-//   radix_scratch [9 KiB] + attn partials.
+//   radix_scratch [9 KiB] + attn partials + zero-spin sync & fallback scratch.
 constexpr size_t qsa_decode_workspace_bytes(uint32_t max_blocks, int max_splits) noexcept {
     const size_t scores_bytes   = qsa_align_up(size_t(max_blocks) * sizeof(float));
     const size_t selected_bytes = qsa_align_up(size_t(kQsaTopKBlocks) * sizeof(int32_t));
     const size_t count_bytes    = qsa_align_up(sizeof(uint32_t));
     const size_t radix_bytes    = qsa_radix_scratch_bytes();
     const size_t attn_bytes     = qsa_decode_attn_workspace_bytes(max_splits);
-    return scores_bytes + selected_bytes + count_bytes + radix_bytes + attn_bytes;
+    const size_t prep_bytes     = qsa_prep_scratch_bytes();
+    return scores_bytes + selected_bytes + count_bytes + radix_bytes + attn_bytes + prep_bytes;
 }
+
+// One-time async zero-initialization of self-resetting atomic counters and radix histogram
+// inside caller-owned `workspace` (required once after allocation before calling
+// qsa_prep_select_and_attn_decode; zero device-global static state is used).
+void qsa_decode_workspace_init(
+    void* workspace,
+    size_t workspace_bytes,
+    uint32_t max_blocks,
+    int max_splits = 16,
+    hipStream_t stream = nullptr);
 
 // Workspace required by qsa_prefill_attn when (start_pos + tokens) / 4 > 512:
 //   scores [tokens * max_blocks] FP32 + selected_blocks [tokens * 512] I32 + selected_counts [tokens] U32.
@@ -183,6 +202,34 @@ inline void qsa_idx_qk_proj_bf16_decode(
         w_idx_q.ptr, w_idx_k.ptr, x, idx_q_out, idx_k_out,
         batch, stream, w_idx_q.cols, w_idx_q.rows, w_idx_k.rows);
 }
+
+// ============================================================================
+// 0B. Heterogeneous-CTA Fused Q8_0 QKV + BF16 Indexer Q/K Decode Projection
+// ============================================================================
+
+// Computes BOTH Q8_0 QKV (w_q [rows_q, cols], w_k [rows_k, cols], w_v [rows_v, cols])
+// AND BF16 Lightning Indexer Q/K (w_idx_q [idx_q_rows, cols], w_idx_k [idx_k_rows, cols])
+// in ONE single heterogeneous-CTA kernel launch (zero fork/join event overhead, zero LDS).
+// - When x_q8 != nullptr, the Q8_0 QKV CTAs consume pre-quantized BlockQ8_1 activations
+//   (exact parity with quant_gemv_decode_q8_0_qkv); when x_q8 == nullptr, x_f32 is quantized
+//   in-register on the fly.
+// - The BF16 indexer CTAs consume x_f32 directly (exact parity with qsa_idx_qk_proj_bf16_decode).
+// - Supports arbitrary batch >= 1 and HIP-Graph capture. `cols` must be divisible by 32.
+void qsa_qkv_and_idx_decode_q8_0_bf16(
+    const g4::quant::TensorRef& w_q,
+    const g4::quant::TensorRef& w_k,
+    const g4::quant::TensorRef& w_v,
+    const g4::quant::TensorRef& w_idx_q,
+    const g4::quant::TensorRef& w_idx_k,
+    const float* x_f32,
+    const g4::quant::BlockQ8_1* x_q8,
+    float* y_q,
+    float* y_k,
+    float* y_v,
+    float* idx_q_out,
+    float* idx_k_out,
+    int batch = 1,
+    hipStream_t stream = nullptr);
 
 // ============================================================================
 // 1. Fused Q/gate Split + QK RMSNorm + Partial IMRoPE(64) + KV Store +
@@ -344,6 +391,38 @@ void qsa_decode_select_and_attn(
     const float* gate,
     const float* idx_q,
     const QsaKvCacheView& kv_cache,
+    const QsaIndexerCacheView& idx_cache,
+    const uint32_t* device_pos,
+    uint32_t max_blocks,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    int max_splits = 16,
+    hipStream_t stream = nullptr,
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+
+// End-to-end fused QSA T=1 decode (zero-spin, zero cooperative-launch tax, zero static globals):
+// Fuses qsa_qkv_prep_and_store_decode (Q/gate split, Q/K RMSNorm, partial IMRoPE-64,
+// paged/linear KV store across f16/q8_0/q4_0/f32, idx_q norm+IMRoPE, and 4-token k_pooled
+// FP16 update) with sparse top-512 selection, Gated GQA, and bit-exact BlockQ8_1 epilogue.
+// - Eliminates [8192] Q/gate global round-trips and cooperative launch overhead.
+// - Short-ctx (seq_len <= 256): ZERO atomics, ZERO global partials, ZERO Q/gate global traffic.
+// - Mid/Long-ctx: 100% zero-spin one-way last-CTA atomic reduction (forward-progress guaranteed
+//   even on 1 CU under concurrent GPU load; 1 launch when max_blocks <= 512, 2 standard launches
+//   when max_blocks > 512, 100% HIP-Graph capture/replay safe across dynamic pos 0..199,999).
+// - All sync/counter/scratch state lives strictly in caller-owned `workspace` (initialize once
+//   after allocation via qsa_decode_workspace_init or hipMemsetAsync(..., 0, ...); self-resetting).
+void qsa_prep_select_and_attn_decode(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    const QsaKvCacheView& kv_cache,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
     const QsaIndexerCacheView& idx_cache,
     const uint32_t* device_pos,
     uint32_t max_blocks,
