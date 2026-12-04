@@ -1281,6 +1281,276 @@ bool run_parity_suite() {
         (void)hipFree(d_binter_q8); (void)hipFree(d_bout); (void)hipFree(d_scatter);
     }
 
+    // 5e. Phase 4C Large-Finite FP32/FP16 Overflow Guard Regression (1e5f / 1e6f / mixed magnitude)
+    // Verifies BOTH quant_moe_prefill_gate_up_silu and quant_moe_prefill_down produce 0 NaN/Inf
+    // and accurate finite FP32 outputs on large F32/BF16 weights and large/mixed BlockQ8_1 activations.
+    std::printf("\n--- Phase 4C Large-Finite FP32 Overflow Regression (1e5f / 1e6f / mixed, G+U & Down) ---\n");
+    {
+        constexpr int LD = 256, LFF = 256, LE = 4, LTOK = 160; // avg_m=40 -> MT=96 WMMA!
+        std::vector<int32_t> h_off(LE + 1);
+        std::vector<int32_t> h_btok(LTOK);
+        for (int e = 0; e <= LE; ++e) h_off[e] = e * (LTOK / LE);
+        for (int s = 0; s < LTOK; ++s) h_btok[s] = s;
+
+        int32_t *d_off = nullptr, *d_btok = nullptr;
+        hip_check(hipMalloc(&d_off, h_off.size() * sizeof(int32_t)), "ovf off");
+        hip_check(hipMalloc(&d_btok, h_btok.size() * sizeof(int32_t)), "ovf btok");
+        hip_check(hipMemcpy(d_off, h_off.data(), h_off.size() * sizeof(int32_t), hipMemcpyHostToDevice), "ovf cpy off");
+        hip_check(hipMemcpy(d_btok, h_btok.data(), h_btok.size() * sizeof(int32_t), hipMemcpyHostToDevice), "ovf cpy btok");
+
+        // Build mixed-magnitude activation vectors:
+        //   tokens 0..31:  ~1e5f
+        //   tokens 32..63: ~1e6f
+        //   tokens 64..95: mixed (even token = 1e6f, odd token = 1e-2f in the SAME WMMA tile!)
+        //   tokens 96..159: mixed across K-tiles (k<64 = 1e5f, k>=64 = 1e-2f)
+        std::vector<float> hx_big(static_cast<size_t>(LTOK) * LD);
+        std::vector<float> hhid_big(static_cast<size_t>(LTOK) * LFF);
+        for (int t = 0; t < LTOK; ++t) {
+            for (int k = 0; k < LD; ++k) {
+                float scale = 1.0f;
+                if (t < 32) scale = 1.0e5f;
+                else if (t < 64) scale = 1.0e6f;
+                else if (t < 96) scale = (t & 1) ? 1.0e-2f : 1.0e6f;
+                else scale = (k < 64) ? 1.0e5f : 1.0e-2f;
+                hx_big[static_cast<size_t>(t) * LD + k] = scale * xdist(rng);
+            }
+            for (int k = 0; k < LFF; ++k) {
+                float scale = 1.0f;
+                if (t < 32) scale = 1.0e5f;
+                else if (t < 64) scale = 1.0e6f;
+                else if (t < 96) scale = (t & 1) ? 1.0e-2f : 1.0e6f;
+                else scale = (k < 64) ? 1.0e5f : 1.0e-2f;
+                hhid_big[static_cast<size_t>(t) * LFF + k] = scale * xdist(rng);
+            }
+        }
+        // Normal-range x for large-F32/BF16 weight tests
+        std::vector<float> hx_norm(static_cast<size_t>(LTOK) * LD);
+        std::vector<float> hhid_norm(static_cast<size_t>(LTOK) * LFF);
+        for (auto& v : hx_norm) v = 0.05f * xdist(rng);
+        for (auto& v : hhid_norm) v = 0.05f * xdist(rng);
+
+        float *dx_f32 = nullptr, *dhid_f32 = nullptr, *d_binter = nullptr, *d_bout = nullptr;
+        BlockQ8_1 *dx_q8 = nullptr, *dhid_q8 = nullptr;
+        hip_check(hipMalloc(&dx_f32, hx_big.size() * sizeof(float)), "ovf dx");
+        hip_check(hipMalloc(&dhid_f32, hhid_big.size() * sizeof(float)), "ovf dhid");
+        hip_check(hipMalloc(&dx_q8, static_cast<size_t>(LTOK) * (LD / 32) * sizeof(BlockQ8_1)), "ovf dxq8");
+        hip_check(hipMalloc(&dhid_q8, static_cast<size_t>(LTOK) * (LFF / 32) * sizeof(BlockQ8_1)), "ovf dhidq8");
+        hip_check(hipMalloc(&d_binter, static_cast<size_t>(LTOK) * LFF * sizeof(float)), "ovf binter");
+        hip_check(hipMalloc(&d_bout, static_cast<size_t>(LTOK) * LD * sizeof(float)), "ovf bout");
+
+        auto check_finite_and_rel = [&](const std::vector<float>& ref, const std::vector<float>& got,
+                                        int rows_per_tok, int small_tok_start, int small_tok_end,
+                                        int& nan_inf_cnt, double& l2_all, double& l2_small) {
+            nan_inf_cnt = 0;
+            for (float v : got) {
+                if (!std::isfinite(v)) ++nan_inf_cnt;
+            }
+            l2_all = compare_vecs(ref, got).l2_rel;
+            double sn = 0.0, sd = 0.0;
+            for (int t = small_tok_start; t < small_tok_end; ++t) {
+                if ((t & 1) == 0) continue; // odd tokens in [64, 96) are the 1e-2f small tokens
+                for (int c = 0; c < rows_per_tok; ++c) {
+                    const size_t idx = static_cast<size_t>(t) * rows_per_tok + c;
+                    const double diff = double(ref[idx]) - double(got[idx]);
+                    sn += diff * diff;
+                    sd += double(ref[idx]) * double(ref[idx]);
+                }
+            }
+            l2_small = (sd > 0.0) ? std::sqrt(sn / sd) : 0.0;
+        };
+
+        // Case A: Large finite F32 weights (1e5f / 1e6f / mixed rows 1e6f & 1e-2f) with normal activations
+        {
+            hip_check(hipMemcpy(dx_f32, hx_norm.data(), hx_norm.size() * sizeof(float), hipMemcpyHostToDevice), "ovf cpy xn");
+            hip_check(hipMemcpy(dhid_f32, hhid_norm.data(), hhid_norm.size() * sizeof(float), hipMemcpyHostToDevice), "ovf cpy hn");
+            quant_q8_1_vec(dx_f32, dx_q8, LTOK, LD, nullptr);
+            quant_q8_1_vec(dhid_f32, dhid_q8, LTOK, LFF, nullptr);
+
+            std::vector<float> wg_f32(static_cast<size_t>(LE) * LFF * LD);
+            std::vector<float> wu_f32(static_cast<size_t>(LE) * LFF * LD);
+            std::vector<float> wd_f32(static_cast<size_t>(LE) * LD * LFF);
+            for (int e = 0; e < LE; ++e) {
+                for (int r = 0; r < LFF; ++r) {
+                    const float ws = (r % 3 == 0) ? 1.0e5f : ((r % 3 == 1) ? 1.0e6f : 1.0e-2f);
+                    for (int c = 0; c < LD; ++c) {
+                        const size_t idx = (static_cast<size_t>(e) * LFF + r) * LD + c;
+                        wg_f32[idx] = ws * xdist(rng);
+                        wu_f32[idx] = ws * xdist(rng);
+                    }
+                }
+                for (int r = 0; r < LD; ++r) {
+                    const float ws = (r % 3 == 0) ? 1.0e5f : ((r % 3 == 1) ? 1.0e6f : 1.0e-2f);
+                    for (int c = 0; c < LFF; ++c) {
+                        wd_f32[(static_cast<size_t>(e) * LD + r) * LFF + c] = ws * xdist(rng);
+                    }
+                }
+            }
+            void *dwg = nullptr, *dwu = nullptr, *dwd = nullptr;
+            hip_check(hipMalloc(&dwg, wg_f32.size() * sizeof(float)), "ovf wg");
+            hip_check(hipMalloc(&dwu, wu_f32.size() * sizeof(float)), "ovf wu");
+            hip_check(hipMalloc(&dwd, wd_f32.size() * sizeof(float)), "ovf wd");
+            hip_check(hipMemcpy(dwg, wg_f32.data(), wg_f32.size() * sizeof(float), hipMemcpyHostToDevice), "ovf cpy wg");
+            hip_check(hipMemcpy(dwu, wu_f32.data(), wu_f32.size() * sizeof(float), hipMemcpyHostToDevice), "ovf cpy wu");
+            hip_check(hipMemcpy(dwd, wd_f32.data(), wd_f32.size() * sizeof(float), hipMemcpyHostToDevice), "ovf cpy wd");
+
+            TensorRef rwg{dwg, GgmlType::F32, LFF, LD, LE};
+            TensorRef rwu{dwu, GgmlType::F32, LFF, LD, LE};
+            TensorRef rwd{dwd, GgmlType::F32, LD, LFF, LE};
+
+            quant_moe_prefill_gate_up_silu(rwg, rwu, dx_q8, d_off, d_btok, d_binter, nullptr, LTOK, LTOK, nullptr);
+            quant_moe_prefill_down(rwd, dhid_q8, d_off, d_bout, LTOK, nullptr);
+            hip_check(hipDeviceSynchronize(), "ovf sync A");
+
+            std::vector<float> got_gu(static_cast<size_t>(LTOK) * LFF), got_dn(static_cast<size_t>(LTOK) * LD);
+            hip_check(hipMemcpy(got_gu.data(), d_binter, got_gu.size() * sizeof(float), hipMemcpyDeviceToHost), "ovf d2h gu A");
+            hip_check(hipMemcpy(got_dn.data(), d_bout, got_dn.size() * sizeof(float), hipMemcpyDeviceToHost), "ovf d2h dn A");
+
+            std::vector<float> ref_gu(got_gu.size(), 0.0f), ref_dn(got_dn.size(), 0.0f);
+            for (int e = 0; e < LE; ++e) {
+                for (int s = h_off[e]; s < h_off[e + 1]; ++s) {
+                    const float* xt = hx_norm.data() + static_cast<size_t>(s) * LD;
+                    const float* ht = hhid_norm.data() + static_cast<size_t>(s) * LFF;
+                    for (int r = 0; r < LFF; ++r) {
+                        double sg = 0.0, su = 0.0;
+                        const size_t base = (static_cast<size_t>(e) * LFF + r) * LD;
+                        for (int c = 0; c < LD; ++c) {
+                            sg += double(wg_f32[base + c]) * double(xt[c]);
+                            su += double(wu_f32[base + c]) * double(xt[c]);
+                        }
+                        const float fg = static_cast<float>(sg);
+                        const float fu = static_cast<float>(su);
+                        ref_gu[static_cast<size_t>(s) * LFF + r] = (fg / (1.0f + std::exp(-fg))) * fu;
+                    }
+                    for (int r = 0; r < LD; ++r) {
+                        double sd = 0.0;
+                        const size_t base = (static_cast<size_t>(e) * LD + r) * LFF;
+                        for (int c = 0; c < LFF; ++c) sd += double(wd_f32[base + c]) * double(ht[c]);
+                        ref_dn[static_cast<size_t>(s) * LD + r] = static_cast<float>(sd);
+                    }
+                }
+            }
+            int nan_gu = 0, nan_dn = 0;
+            double l2_gu = 0.0, l2_gu_sm = 0.0, l2_dn = 0.0, l2_dn_sm = 0.0;
+            check_finite_and_rel(ref_gu, got_gu, LFF, 0, 0, nan_gu, l2_gu, l2_gu_sm);
+            check_finite_and_rel(ref_dn, got_dn, LD, 0, 0, nan_dn, l2_dn, l2_dn_sm);
+            // Also verify small-magnitude (1e-2f) rows r % 3 == 2 have zero underflow corruption
+            auto small_row_l2 = [&](const std::vector<float>& ref, const std::vector<float>& got, int rows) -> double {
+                double sn = 0.0, sd = 0.0;
+                for (int t = 0; t < LTOK; ++t) {
+                    for (int r = 2; r < rows; r += 3) {
+                        const size_t idx = static_cast<size_t>(t) * rows + r;
+                        const double d = double(ref[idx]) - double(got[idx]);
+                        sn += d * d;
+                        sd += double(ref[idx]) * double(ref[idx]);
+                    }
+                }
+                return (sd > 0.0) ? std::sqrt(sn / sd) : 0.0;
+            };
+            l2_gu_sm = small_row_l2(ref_gu, got_gu, LFF);
+            l2_dn_sm = small_row_l2(ref_dn, got_dn, LD);
+            const bool ok = (nan_gu == 0) && (nan_dn == 0) &&
+                            (l2_gu <= 0.025) && (l2_gu_sm <= 0.025) &&
+                            (l2_dn <= 0.025) && (l2_dn_sm <= 0.025);
+            if (!ok) all_pass = false;
+            std::printf("  Large-W F32  (1e5/1e6/1e-2) : G+U nan=%d l2=%.3e(sm=%.3e) | Down nan=%d l2=%.3e(sm=%.3e) [%s]\n",
+                        nan_gu, l2_gu, l2_gu_sm, nan_dn, l2_dn, l2_dn_sm, ok ? "PASS" : "FAIL");
+            (void)hipFree(dwg); (void)hipFree(dwu); (void)hipFree(dwd);
+        }
+
+        // Case B: Large & mixed-magnitude BlockQ8_1 activations (1e5f / 1e6f / mixed 1e6f & 1e-2f in same tile)
+        // tested across F32, IQ3_XXS, Q4_K, and Q8_0 weights for BOTH gate_up_silu and down!
+        hip_check(hipMemcpy(dx_f32, hx_big.data(), hx_big.size() * sizeof(float), hipMemcpyHostToDevice), "ovf cpy xb");
+        hip_check(hipMemcpy(dhid_f32, hhid_big.data(), hhid_big.size() * sizeof(float), hipMemcpyHostToDevice), "ovf cpy hb");
+        quant_q8_1_vec(dx_f32, dx_q8, LTOK, LD, nullptr);
+        quant_q8_1_vec(dhid_f32, dhid_q8, LTOK, LFF, nullptr);
+
+        const GgmlType ovf_types[] = {GgmlType::F32, GgmlType::IQ3_XXS, GgmlType::Q4_K, GgmlType::Q8_0};
+        for (GgmlType dt : ovf_types) {
+            const size_t gu_eb = static_cast<size_t>(LFF) * ggml_row_bytes(dt, LD);
+            const size_t dn_eb = static_cast<size_t>(LD) * ggml_row_bytes(dt, LFF);
+            auto wg = make_random_quant_tensor(dt, LE, LFF, LD, 9400u + static_cast<uint32_t>(dt));
+            auto wu = make_random_quant_tensor(dt, LE, LFF, LD, 9500u + static_cast<uint32_t>(dt));
+            auto wd = make_random_quant_tensor(dt, LE, LD, LFF, 9600u + static_cast<uint32_t>(dt));
+            if (dt == GgmlType::F32) {
+                // Keep F32 weights moderate (~1e-3) so silu(gate)*up stays cleanly within FP32 when x=1e6f
+                auto* pg = reinterpret_cast<float*>(wg.data());
+                auto* pu = reinterpret_cast<float*>(wu.data());
+                auto* pd = reinterpret_cast<float*>(wd.data());
+                for (size_t i = 0; i < wg.size() / sizeof(float); ++i) { pg[i] *= 1.0e-3f; pu[i] *= 1.0e-3f; }
+                for (size_t i = 0; i < wd.size() / sizeof(float); ++i) { pd[i] *= 1.0e-3f; }
+            }
+
+            void *dwg = nullptr, *dwu = nullptr, *dwd = nullptr;
+            hip_check(hipMalloc(&dwg, wg.size()), "ovf b wg");
+            hip_check(hipMalloc(&dwu, wu.size()), "ovf b wu");
+            hip_check(hipMalloc(&dwd, wd.size()), "ovf b wd");
+            hip_check(hipMemcpy(dwg, wg.data(), wg.size(), hipMemcpyHostToDevice), "ovf b cpy wg");
+            hip_check(hipMemcpy(dwu, wu.data(), wu.size(), hipMemcpyHostToDevice), "ovf b cpy wu");
+            hip_check(hipMemcpy(dwd, wd.data(), wd.size(), hipMemcpyHostToDevice), "ovf b cpy wd");
+
+            TensorRef rwg{dwg, dt, LFF, LD, LE};
+            TensorRef rwu{dwu, dt, LFF, LD, LE};
+            TensorRef rwd{dwd, dt, LD, LFF, LE};
+
+            quant_moe_prefill_gate_up_silu(rwg, rwu, dx_q8, d_off, d_btok, d_binter, nullptr, LTOK, LTOK, nullptr);
+            quant_moe_prefill_down(rwd, dhid_q8, d_off, d_bout, LTOK, nullptr);
+            hip_check(hipDeviceSynchronize(), "ovf sync B");
+
+            std::vector<float> got_gu(static_cast<size_t>(LTOK) * LFF), got_dn(static_cast<size_t>(LTOK) * LD);
+            hip_check(hipMemcpy(got_gu.data(), d_binter, got_gu.size() * sizeof(float), hipMemcpyDeviceToHost), "ovf d2h gu B");
+            hip_check(hipMemcpy(got_dn.data(), d_bout, got_dn.size() * sizeof(float), hipMemcpyDeviceToHost), "ovf d2h dn B");
+
+            const size_t rb_gu = ggml_row_bytes(dt, LD);
+            const size_t rb_dn = ggml_row_bytes(dt, LFF);
+            std::vector<float> ref_gu(got_gu.size(), 0.0f), ref_dn(got_dn.size(), 0.0f);
+            for (int e = 0; e < LE; ++e) {
+                std::vector<float> wg_e(LFF * LD), wu_e(LFF * LD), wd_e(LD * LFF);
+                for (int r = 0; r < LFF; ++r) {
+                    cpu_dequant_row(dt, wg.data() + e * gu_eb + r * rb_gu, wg_e.data() + r * LD, LD);
+                    cpu_dequant_row(dt, wu.data() + e * gu_eb + r * rb_gu, wu_e.data() + r * LD, LD);
+                }
+                for (int r = 0; r < LD; ++r) {
+                    cpu_dequant_row(dt, wd.data() + e * dn_eb + r * rb_dn, wd_e.data() + r * LFF, LFF);
+                }
+                for (int s = h_off[e]; s < h_off[e + 1]; ++s) {
+                    const float* xt = hx_big.data() + static_cast<size_t>(s) * LD;
+                    const float* ht = hhid_big.data() + static_cast<size_t>(s) * LFF;
+                    for (int r = 0; r < LFF; ++r) {
+                        double sg = 0.0, su = 0.0;
+                        for (int c = 0; c < LD; ++c) {
+                            sg += double(wg_e[r * LD + c]) * double(xt[c]);
+                            su += double(wu_e[r * LD + c]) * double(xt[c]);
+                        }
+                        const float fg = static_cast<float>(sg);
+                        const float fu = static_cast<float>(su);
+                        ref_gu[static_cast<size_t>(s) * LFF + r] = (fg / (1.0f + std::exp(-fg))) * fu;
+                    }
+                    for (int r = 0; r < LD; ++r) {
+                        double sd = 0.0;
+                        for (int c = 0; c < LFF; ++c) sd += double(wd_e[r * LFF + c]) * double(ht[c]);
+                        ref_dn[static_cast<size_t>(s) * LD + r] = static_cast<float>(sd);
+                    }
+                }
+            }
+            int nan_gu = 0, nan_dn = 0;
+            double l2_gu = 0.0, l2_gu_sm = 0.0, l2_dn = 0.0, l2_dn_sm = 0.0;
+            check_finite_and_rel(ref_gu, got_gu, LFF, 64, 96, nan_gu, l2_gu, l2_gu_sm);
+            check_finite_and_rel(ref_dn, got_dn, LD, 64, 96, nan_dn, l2_dn, l2_dn_sm);
+            const bool ok = (nan_gu == 0) && (nan_dn == 0) &&
+                            (l2_gu <= 0.025) && (l2_gu_sm <= 0.025) &&
+                            (l2_dn <= 0.025) && (l2_dn_sm <= 0.025);
+            if (!ok) all_pass = false;
+            std::printf("  Large-X %-8s (1e5/1e6/mix): G+U nan=%d l2=%.3e(sm=%.3e) | Down nan=%d l2=%.3e(sm=%.3e) [%s]\n",
+                        ggml_type_name(dt), nan_gu, l2_gu, l2_gu_sm, nan_dn, l2_dn, l2_dn_sm, ok ? "PASS" : "FAIL");
+            (void)hipFree(dwg); (void)hipFree(dwu); (void)hipFree(dwd);
+        }
+
+        (void)hipFree(d_off); (void)hipFree(d_btok);
+        (void)hipFree(dx_f32); (void)hipFree(dhid_f32);
+        (void)hipFree(dx_q8); (void)hipFree(dhid_q8);
+        (void)hipFree(d_binter); (void)hipFree(d_bout);
+    }
+
     // 6. Tier-1 QuantBlas parity check on representative types (N=64, M=256, K=512)
     std::printf("\n--- Tier-1 QuantBlas (hipBLASLt K/M-tiled FP16->FP32 GEMM, N=64, M=256, K=512) ---\n");
     {

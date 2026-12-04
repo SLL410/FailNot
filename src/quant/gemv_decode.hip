@@ -4361,6 +4361,9 @@ __device__ __forceinline__ ActiveWmma::Frag load_frag_swiz(const uint4* row_u4,
 
 // Dequantizes 32 elements (half in {0, 1}) of a 64-element K-tile starting at k_base
 // (multiple of 64) from one weight row into XOR-swizzled FP16 LDS dst_row_u4[0..7]. Covers all 21 types.
+// Computes per-row dynamic FP16 scale w_scale_out when |w| could exceed safe FP16 range (16384.0f),
+// preventing FP16 overflow to Inf/NaN on large finite F32/BF16/quantized weights with ~0 overhead
+// on normal-magnitude inputs (w_scale_out == 1.0f, any_scaled untouched).
 template <GgmlType Type>
 __device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restrict__ w_row,
                                                         int k_base,
@@ -4368,10 +4371,14 @@ __device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restric
                                                         int half,
                                                         int swiz,
                                                         const void* __restrict__ lut_lds,
-                                                        uint4* __restrict__ dst_row_u4) {
+                                                        uint4* __restrict__ dst_row_u4,
+                                                        float& w_scale_out,
+                                                        int& any_scaled) {
+    constexpr float kSafeWMax = 16384.0f;
     const int bi = (k_base >> 5) + half;
     const int c_half = half * 4;
-    if (w_row == nullptr || bi >= num_blk32) {
+    if (w_row == nullptr) {
+        w_scale_out = 1.0f;
         if constexpr (Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
             const uint4 z = make_uint4(0u, 0u, 0u, 0u);
             dst_row_u4[(2 * half + 0) ^ swiz] = z;
@@ -4384,299 +4391,511 @@ __device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restric
         return;
     }
 
+    auto resolve_row_scale = [&](float lmax, float& inv_ws) -> float {
+        if (__any(lmax > kSafeWMax)) {
+            const float rmax = fmaxf(lmax, __shfl_xor(lmax, 1, 32));
+            if (rmax > kSafeWMax) {
+                // Exact power-of-two scale: rmax / ws in [16384, 32768), inv_ws = 1/ws via 1 integer sub (0 divisions!).
+                const uint32_t ws_bits = (__float_as_uint(rmax) & 0x7F800000u) - (14u << 23);
+                inv_ws = __uint_as_float(0x7F000000u - ws_bits);
+                any_scaled = 1;
+                return __uint_as_float(ws_bits);
+            }
+        }
+        inv_ws = 1.0f;
+        return 1.0f;
+    };
+
+    const bool valid = (bi < num_blk32);
+
     if constexpr (Type == GgmlType::F32) {
         const float* p = reinterpret_cast<const float*>(w_row) + static_cast<size_t>(bi) * 32;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float4 v0, v1;
-            __builtin_memcpy(&v0, p + j * 8 + 0, sizeof(float4));
-            __builtin_memcpy(&v1, p + j * 8 + 4, sizeof(float4));
-            store_f16x8_swiz(dst_row_u4, c_half + j, swiz, v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+        float lmax = 0.0f;
+        if (valid) {
+#pragma nounroll
+            for (int j = 0; j < 4; ++j) {
+                float4 v0, v1;
+                __builtin_memcpy(&v0, p + j * 8 + 0, sizeof(float4));
+                __builtin_memcpy(&v1, p + j * 8 + 4, sizeof(float4));
+                lmax = fmaxf(lmax, fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))));
+                lmax = fmaxf(lmax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+            }
+        }
+        float inv_ws = 1.0f;
+        w_scale_out = resolve_row_scale(lmax, inv_ws);
+        if (valid) {
+#pragma nounroll
+            for (int j = 0; j < 4; ++j) {
+                float4 v0, v1;
+                __builtin_memcpy(&v0, p + j * 8 + 0, sizeof(float4));
+                __builtin_memcpy(&v1, p + j * 8 + 4, sizeof(float4));
+                store_f16x8_swiz(dst_row_u4, c_half + j, swiz,
+                    v0.x * inv_ws, v0.y * inv_ws, v0.z * inv_ws, v0.w * inv_ws,
+                    v1.x * inv_ws, v1.y * inv_ws, v1.z * inv_ws, v1.w * inv_ws);
+            }
+        } else {
+            store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
         }
     } else if constexpr (Type == GgmlType::F16) {
-        const uint8_t* p = w_row + static_cast<size_t>(bi) * 64;
-        dst_row_u4[(c_half + 0) ^ swiz] = load_u4(p +  0);
-        dst_row_u4[(c_half + 1) ^ swiz] = load_u4(p + 16);
-        dst_row_u4[(c_half + 2) ^ swiz] = load_u4(p + 32);
-        dst_row_u4[(c_half + 3) ^ swiz] = load_u4(p + 48);
+        w_scale_out = 1.0f;
+        if (valid) {
+            const uint8_t* p = w_row + static_cast<size_t>(bi) * 64;
+            dst_row_u4[(c_half + 0) ^ swiz] = load_u4(p +  0);
+            dst_row_u4[(c_half + 1) ^ swiz] = load_u4(p + 16);
+            dst_row_u4[(c_half + 2) ^ swiz] = load_u4(p + 32);
+            dst_row_u4[(c_half + 3) ^ swiz] = load_u4(p + 48);
+        } else {
+            store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
+        }
     } else if constexpr (Type == GgmlType::BF16) {
         const uint8_t* p = w_row + static_cast<size_t>(bi) * 64;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint4 wv = load_u4(p + j * 16);
-            store_f16x8_swiz(dst_row_u4, c_half + j, swiz,
-                bf16_bits_to_f32(static_cast<uint16_t>(wv.x & 0xFFFFu)),
-                bf16_bits_to_f32(static_cast<uint16_t>(wv.x >> 16)),
-                bf16_bits_to_f32(static_cast<uint16_t>(wv.y & 0xFFFFu)),
-                bf16_bits_to_f32(static_cast<uint16_t>(wv.y >> 16)),
-                bf16_bits_to_f32(static_cast<uint16_t>(wv.z & 0xFFFFu)),
-                bf16_bits_to_f32(static_cast<uint16_t>(wv.z >> 16)),
-                bf16_bits_to_f32(static_cast<uint16_t>(wv.w & 0xFFFFu)),
-                bf16_bits_to_f32(static_cast<uint16_t>(wv.w >> 16)));
+        float lmax = 0.0f;
+        if (valid) {
+#pragma nounroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 wv = load_u4(p + j * 16);
+                lmax = fmaxf(lmax, fmaxf(fabsf(bf16_bits_to_f32(static_cast<uint16_t>(wv.x & 0xFFFFu))),
+                                         fabsf(bf16_bits_to_f32(static_cast<uint16_t>(wv.x >> 16)))));
+                lmax = fmaxf(lmax, fmaxf(fabsf(bf16_bits_to_f32(static_cast<uint16_t>(wv.y & 0xFFFFu))),
+                                         fabsf(bf16_bits_to_f32(static_cast<uint16_t>(wv.y >> 16)))));
+                lmax = fmaxf(lmax, fmaxf(fabsf(bf16_bits_to_f32(static_cast<uint16_t>(wv.z & 0xFFFFu))),
+                                         fabsf(bf16_bits_to_f32(static_cast<uint16_t>(wv.z >> 16)))));
+                lmax = fmaxf(lmax, fmaxf(fabsf(bf16_bits_to_f32(static_cast<uint16_t>(wv.w & 0xFFFFu))),
+                                         fabsf(bf16_bits_to_f32(static_cast<uint16_t>(wv.w >> 16)))));
+            }
+        }
+        float inv_ws = 1.0f;
+        w_scale_out = resolve_row_scale(lmax, inv_ws);
+        if (valid) {
+#pragma nounroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 wv = load_u4(p + j * 16);
+                store_f16x8_swiz(dst_row_u4, c_half + j, swiz,
+                    bf16_bits_to_f32(static_cast<uint16_t>(wv.x & 0xFFFFu)) * inv_ws,
+                    bf16_bits_to_f32(static_cast<uint16_t>(wv.x >> 16))      * inv_ws,
+                    bf16_bits_to_f32(static_cast<uint16_t>(wv.y & 0xFFFFu)) * inv_ws,
+                    bf16_bits_to_f32(static_cast<uint16_t>(wv.y >> 16))      * inv_ws,
+                    bf16_bits_to_f32(static_cast<uint16_t>(wv.z & 0xFFFFu)) * inv_ws,
+                    bf16_bits_to_f32(static_cast<uint16_t>(wv.z >> 16))      * inv_ws,
+                    bf16_bits_to_f32(static_cast<uint16_t>(wv.w & 0xFFFFu)) * inv_ws,
+                    bf16_bits_to_f32(static_cast<uint16_t>(wv.w >> 16))      * inv_ws);
+            }
+        } else {
+            store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
         }
     } else if constexpr (ggml_block_elements(Type) == 32) {
         constexpr int kBlkBytes = ggml_block_bytes(Type);
-        const uint8_t* bp = w_row + static_cast<size_t>(bi) * kBlkBytes;
+        const uint8_t* bp = valid ? (w_row + static_cast<size_t>(bi) * kBlkBytes) : nullptr;
         if constexpr (Type == GgmlType::Q8_0) {
-            const float d = fp16_bits_to_f32(load_u16(bp));
-            const uint4 a0 = load_u4(bp + 2);
-            const uint4 a1 = load_u4(bp + 18);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, static_cast<int32_t>(a0.x), static_cast<int32_t>(a0.y), d);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, static_cast<int32_t>(a0.z), static_cast<int32_t>(a0.w), d);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, static_cast<int32_t>(a1.x), static_cast<int32_t>(a1.y), d);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, static_cast<int32_t>(a1.z), static_cast<int32_t>(a1.w), d);
-        } else if constexpr (Type == GgmlType::IQ4_NL || Type == GgmlType::MXFP4) {
-            const float d = (Type == GgmlType::IQ4_NL) ? fp16_bits_to_f32(load_u16(bp)) : e8m0_to_fp32_half(bp[0]);
-            const uint4 qv = load_u4(bp + ((Type == GgmlType::IQ4_NL) ? 2 : 1));
-            const uint32_t p0 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm0 : kMxfp4Perm0;
-            const uint32_t p1 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm1 : kMxfp4Perm1;
-            const uint32_t p2 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm2 : kMxfp4Perm2;
-            const uint32_t p3 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm3 : kMxfp4Perm3;
-            const int2 v0 = lut16_perm_pair(qv.x, p0, p1, p2, p3);
-            const int2 v1 = lut16_perm_pair(qv.y, p0, p1, p2, p3);
-            const int2 v2 = lut16_perm_pair(qv.z, p0, p1, p2, p3);
-            const int2 v3 = lut16_perm_pair(qv.w, p0, p1, p2, p3);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, v0.x, v1.x, d);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, v2.x, v3.x, d);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, v0.y, v1.y, d);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, v2.y, v3.y, d);
-        } else if constexpr (Type == GgmlType::Q4_0 || Type == GgmlType::Q4_1) {
-            const float d = fp16_bits_to_f32(load_u16(bp));
-            const float m = (Type == GgmlType::Q4_0) ? (-8.0f * d) : fp16_bits_to_f32(load_u16(bp + 2));
-            const uint4 qv = load_u4(bp + ((Type == GgmlType::Q4_0) ? 2 : 4));
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, qv.x & 0x0F0F0F0Fu, qv.y & 0x0F0F0F0Fu, d, m);
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, qv.z & 0x0F0F0F0Fu, qv.w & 0x0F0F0F0Fu, d, m);
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, (qv.x >> 4) & 0x0F0F0F0Fu, (qv.y >> 4) & 0x0F0F0F0Fu, d, m);
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, (qv.z >> 4) & 0x0F0F0F0Fu, (qv.w >> 4) & 0x0F0F0F0Fu, d, m);
-        } else if constexpr (Type == GgmlType::Q5_0 || Type == GgmlType::Q5_1) {
-            const float d = fp16_bits_to_f32(load_u16(bp));
-            const float m = (Type == GgmlType::Q5_0) ? (-16.0f * d) : fp16_bits_to_f32(load_u16(bp + 2));
-            const uint32_t qh_all = load_u32(bp + ((Type == GgmlType::Q5_1) ? 4 : 2));
-            const uint4 qv = load_u4(bp + ((Type == GgmlType::Q5_1) ? 8 : 6));
-            const uint32_t qs[4] = {qv.x, qv.y, qv.z, qv.w};
-            uint32_t lo[4], hi[4];
-#pragma unroll
-            for (int idx = 0; idx < 4; ++idx) {
-                const uint32_t vl = qs[idx];
-                const uint32_t vh = qh_all >> (4 * idx);
-                lo[idx] = (vl & 0x0F0F0F0Fu) | ((vh << 4) & 0x00000010u) | ((vh << 11) & 0x00001000u) |
-                          ((vh << 18) & 0x00100000u) | ((vh << 25) & 0x10000000u);
-                hi[idx] = ((vl >> 4) & 0x0F0F0F0Fu) | ((vh >> 12) & 0x00000010u) | ((vh >> 5) & 0x00001000u) |
-                          ((vh << 2) & 0x00100000u) | ((vh << 9) & 0x10000000u);
+            float d = valid ? fp16_bits_to_f32(load_u16(bp)) : 0.0f;
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(128.0f * fabsf(d), inv_ws);
+            if (valid) {
+                d *= inv_ws;
+                const uint4 a0 = load_u4(bp + 2);
+                const uint4 a1 = load_u4(bp + 18);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, static_cast<int32_t>(a0.x), static_cast<int32_t>(a0.y), d);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, static_cast<int32_t>(a0.z), static_cast<int32_t>(a0.w), d);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, static_cast<int32_t>(a1.x), static_cast<int32_t>(a1.y), d);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, static_cast<int32_t>(a1.z), static_cast<int32_t>(a1.w), d);
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
             }
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, lo[0], lo[1], d, m);
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, lo[2], lo[3], d, m);
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, hi[0], hi[1], d, m);
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, hi[2], hi[3], d, m);
+        } else if constexpr (Type == GgmlType::IQ4_NL || Type == GgmlType::MXFP4) {
+            float d = valid ? ((Type == GgmlType::IQ4_NL) ? fp16_bits_to_f32(load_u16(bp)) : e8m0_to_fp32_half(bp[0])) : 0.0f;
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(128.0f * fabsf(d), inv_ws);
+            if (valid) {
+                d *= inv_ws;
+                const uint4 qv = load_u4(bp + ((Type == GgmlType::IQ4_NL) ? 2 : 1));
+                const uint32_t p0 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm0 : kMxfp4Perm0;
+                const uint32_t p1 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm1 : kMxfp4Perm1;
+                const uint32_t p2 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm2 : kMxfp4Perm2;
+                const uint32_t p3 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm3 : kMxfp4Perm3;
+                const int2 v0 = lut16_perm_pair(qv.x, p0, p1, p2, p3);
+                const int2 v1 = lut16_perm_pair(qv.y, p0, p1, p2, p3);
+                const int2 v2 = lut16_perm_pair(qv.z, p0, p1, p2, p3);
+                const int2 v3 = lut16_perm_pair(qv.w, p0, p1, p2, p3);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, v0.x, v1.x, d);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, v2.x, v3.x, d);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, v0.y, v1.y, d);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, v2.y, v3.y, d);
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
+            }
+        } else if constexpr (Type == GgmlType::Q4_0 || Type == GgmlType::Q4_1) {
+            float d = valid ? fp16_bits_to_f32(load_u16(bp)) : 0.0f;
+            float m = valid ? ((Type == GgmlType::Q4_0) ? (-8.0f * d) : fp16_bits_to_f32(load_u16(bp + 2))) : 0.0f;
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(16.0f * fabsf(d) + fabsf(m), inv_ws);
+            if (valid) {
+                d *= inv_ws; m *= inv_ws;
+                const uint4 qv = load_u4(bp + ((Type == GgmlType::Q4_0) ? 2 : 4));
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, qv.x & 0x0F0F0F0Fu, qv.y & 0x0F0F0F0Fu, d, m);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, qv.z & 0x0F0F0F0Fu, qv.w & 0x0F0F0F0Fu, d, m);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, (qv.x >> 4) & 0x0F0F0F0Fu, (qv.y >> 4) & 0x0F0F0F0Fu, d, m);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, (qv.z >> 4) & 0x0F0F0F0Fu, (qv.w >> 4) & 0x0F0F0F0Fu, d, m);
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
+            }
+        } else if constexpr (Type == GgmlType::Q5_0 || Type == GgmlType::Q5_1) {
+            float d = valid ? fp16_bits_to_f32(load_u16(bp)) : 0.0f;
+            float m = valid ? ((Type == GgmlType::Q5_0) ? (-16.0f * d) : fp16_bits_to_f32(load_u16(bp + 2))) : 0.0f;
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(32.0f * fabsf(d) + fabsf(m), inv_ws);
+            if (valid) {
+                d *= inv_ws; m *= inv_ws;
+                const uint32_t qh_all = load_u32(bp + ((Type == GgmlType::Q5_1) ? 4 : 2));
+                const uint4 qv = load_u4(bp + ((Type == GgmlType::Q5_1) ? 8 : 6));
+                const uint32_t qs[4] = {qv.x, qv.y, qv.z, qv.w};
+                uint32_t lo[4], hi[4];
+#pragma unroll
+                for (int idx = 0; idx < 4; ++idx) {
+                    const uint32_t vl = qs[idx];
+                    const uint32_t vh = qh_all >> (4 * idx);
+                    lo[idx] = (vl & 0x0F0F0F0Fu) | ((vh << 4) & 0x00000010u) | ((vh << 11) & 0x00001000u) |
+                              ((vh << 18) & 0x00100000u) | ((vh << 25) & 0x10000000u);
+                    hi[idx] = ((vl >> 4) & 0x0F0F0F0Fu) | ((vh >> 12) & 0x00000010u) | ((vh >> 5) & 0x00001000u) |
+                              ((vh << 2) & 0x00100000u) | ((vh << 9) & 0x10000000u);
+                }
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, lo[0], lo[1], d, m);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, lo[2], lo[3], d, m);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, hi[0], hi[1], d, m);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, hi[2], hi[3], d, m);
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
+            }
         }
     } else {
         constexpr int kBlkBytes = ggml_block_bytes(Type);
         const int sb = k_base >> 8;
         const int g = (k_base >> 6) & 3;
         const int ib32 = (g << 1) + half; // 0..7 inside the 256-elem super-block
-        const uint8_t* bp = w_row + static_cast<size_t>(sb) * kBlkBytes;
+        const uint8_t* bp = valid ? (w_row + static_cast<size_t>(sb) * kBlkBytes) : nullptr;
 
         if constexpr (Type == GgmlType::IQ3_XXS) {
             const auto* grid = static_cast<const uint32_t*>(lut_lds);
-            const float d = fp16_bits_to_f32(load_u16(bp));
-            const uint2 q0123 = load_u2(bp + 2 + 8 * ib32);
-            const uint32_t aux32 = load_u32(bp + 66 + 4 * ib32);
-            const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+            float db = 0.0f;
+            uint32_t aux32 = 0u;
+            if (valid) {
+                const float d = fp16_bits_to_f32(load_u16(bp));
+                aux32 = load_u32(bp + 66 + 4 * ib32);
+                db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+            }
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(128.0f * fabsf(db), inv_ws);
+            if (valid) {
+                db *= inv_ws;
+                const uint2 q0123 = load_u2(bp + 2 + 8 * ib32);
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
-                const uint32_t s8 = unpack_ksigns_7bit(aux32 >> (7 * l));
-                const int32_t v1 = apply_signs_4bytes(grid[qw & 0xFFu], s8);
-                const int32_t v2 = apply_signs_4bytes(grid[(qw >> 8) & 0xFFu], s8 >> 4);
-                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v1, v2, db);
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
+                    const uint32_t s8 = unpack_ksigns_7bit(aux32 >> (7 * l));
+                    const int32_t v1 = apply_signs_4bytes(grid[qw & 0xFFu], s8);
+                    const int32_t v2 = apply_signs_4bytes(grid[(qw >> 8) & 0xFFu], s8 >> 4);
+                    store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v1, v2, db);
+                }
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
             }
         } else if constexpr (Type == GgmlType::IQ3_S) {
             const auto* grid = static_cast<const uint32_t*>(lut_lds);
-            const float d = fp16_bits_to_f32(load_u16(bp));
-            const uint2 q0123 = load_u2(bp + 2 + 8 * ib32);
-            const uint32_t qh = bp[66 + ib32];
-            const uint32_t s4 = load_u32(bp + 74 + 4 * ib32);
-            const uint8_t sc = bp[106 + (ib32 >> 1)];
-            const uint32_t ls = (ib32 & 1) ? (sc >> 4) : (sc & 0x0Fu);
-            const float db = d * static_cast<float>(1u + 2u * ls);
+            float db = 0.0f;
+            if (valid) {
+                const float d = fp16_bits_to_f32(load_u16(bp));
+                const uint8_t sc = bp[106 + (ib32 >> 1)];
+                const uint32_t ls = (ib32 & 1) ? (sc >> 4) : (sc & 0x0Fu);
+                db = d * static_cast<float>(1u + 2u * ls);
+            }
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(128.0f * fabsf(db), inv_ws);
+            if (valid) {
+                db *= inv_ws;
+                const uint2 q0123 = load_u2(bp + 2 + 8 * ib32);
+                const uint32_t qh = bp[66 + ib32];
+                const uint32_t s4 = load_u32(bp + 74 + 4 * ib32);
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
-                const uint32_t idx1 = (qw & 0xFFu)        | ((qh << (8 - 2 * l)) & 0x100u);
-                const uint32_t idx2 = ((qw >> 8) & 0xFFu) | ((qh << (7 - 2 * l)) & 0x100u);
-                const uint32_t s8 = (s4 >> (8 * l)) & 0xFFu;
-                const int32_t v1 = apply_signs_4bytes(grid[idx1], s8);
-                const int32_t v2 = apply_signs_4bytes(grid[idx2], s8 >> 4);
-                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v1, v2, db);
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
+                    const uint32_t idx1 = (qw & 0xFFu)        | ((qh << (8 - 2 * l)) & 0x100u);
+                    const uint32_t idx2 = ((qw >> 8) & 0xFFu) | ((qh << (7 - 2 * l)) & 0x100u);
+                    const uint32_t s8 = (s4 >> (8 * l)) & 0xFFu;
+                    const int32_t v1 = apply_signs_4bytes(grid[idx1], s8);
+                    const int32_t v2 = apply_signs_4bytes(grid[idx2], s8 >> 4);
+                    store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v1, v2, db);
+                }
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
             }
         } else if constexpr (Type == GgmlType::IQ4_XS) {
-            const uint2 hdr = load_u2(bp);
-            const float d = fp16_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
-            const uint32_t scales_h = hdr.x >> 16;
-            const uint32_t scales_l = hdr.y;
-            const int ls = static_cast<int>(((scales_l >> (4 * ib32)) & 0x0Fu) |
-                                            (((scales_h >> (2 * ib32)) & 3u) << 4));
-            const float dl = d * static_cast<float>(ls - 32);
-            const uint4 qv = load_u4(bp + 8 + 16 * ib32);
-            const int2 v0 = lut16_perm_pair(qv.x, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
-            const int2 v1 = lut16_perm_pair(qv.y, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
-            const int2 v2 = lut16_perm_pair(qv.z, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
-            const int2 v3 = lut16_perm_pair(qv.w, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, v0.x, v1.x, dl);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, v2.x, v3.x, dl);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, v0.y, v1.y, dl);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, v2.y, v3.y, dl);
+            float dl = 0.0f;
+            if (valid) {
+                const uint2 hdr = load_u2(bp);
+                const float d = fp16_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+                const uint32_t scales_h = hdr.x >> 16;
+                const uint32_t scales_l = hdr.y;
+                const int ls = static_cast<int>(((scales_l >> (4 * ib32)) & 0x0Fu) |
+                                                (((scales_h >> (2 * ib32)) & 3u) << 4));
+                dl = d * static_cast<float>(ls - 32);
+            }
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(128.0f * fabsf(dl), inv_ws);
+            if (valid) {
+                dl *= inv_ws;
+                const uint4 qv = load_u4(bp + 8 + 16 * ib32);
+                const int2 v0 = lut16_perm_pair(qv.x, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+                const int2 v1 = lut16_perm_pair(qv.y, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+                const int2 v2 = lut16_perm_pair(qv.z, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+                const int2 v3 = lut16_perm_pair(qv.w, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, v0.x, v1.x, dl);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, v2.x, v3.x, dl);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, v0.y, v1.y, dl);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, v2.y, v3.y, dl);
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
+            }
         } else if constexpr (Type == GgmlType::Q4_K) {
-            float d, dmin;
-            uint32_t sc0, m0, sc1, m1;
-            unpack_q4k_hdr_scales(load_u4(bp), g, d, dmin, sc0, m0, sc1, m1);
-            const float d0 = d * static_cast<float>(sc0);
-            const float mn0 = -dmin * static_cast<float>(m0);
-            const float d1 = d * static_cast<float>(sc1);
-            const float mn1 = -dmin * static_cast<float>(m1);
-            const uint4 qv = load_u4(bp + 16 + 32 * g + 16 * half);
-            store_u8x8_affine_swiz(dst_row_u4, 2 * half + 0, swiz, qv.x & 0x0F0F0F0Fu, qv.y & 0x0F0F0F0Fu, d0, mn0);
-            store_u8x8_affine_swiz(dst_row_u4, 2 * half + 1, swiz, qv.z & 0x0F0F0F0Fu, qv.w & 0x0F0F0F0Fu, d0, mn0);
-            store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 0, swiz, (qv.x >> 4) & 0x0F0F0F0Fu, (qv.y >> 4) & 0x0F0F0F0Fu, d1, mn1);
-            store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 1, swiz, (qv.z >> 4) & 0x0F0F0F0Fu, (qv.w >> 4) & 0x0F0F0F0Fu, d1, mn1);
+            float d0 = 0.0f, mn0 = 0.0f, d1 = 0.0f, mn1 = 0.0f;
+            if (valid) {
+                float d, dmin;
+                uint32_t sc0, m0, sc1, m1;
+                unpack_q4k_hdr_scales(load_u4(bp), g, d, dmin, sc0, m0, sc1, m1);
+                d0 = d * static_cast<float>(sc0);
+                mn0 = -dmin * static_cast<float>(m0);
+                d1 = d * static_cast<float>(sc1);
+                mn1 = -dmin * static_cast<float>(m1);
+            }
+            const float lmax = 16.0f * fmaxf(fabsf(d0), fabsf(d1)) + fmaxf(fabsf(mn0), fabsf(mn1));
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(lmax, inv_ws);
+            if (valid) {
+                d0 *= inv_ws; mn0 *= inv_ws; d1 *= inv_ws; mn1 *= inv_ws;
+                const uint4 qv = load_u4(bp + 16 + 32 * g + 16 * half);
+                store_u8x8_affine_swiz(dst_row_u4, 2 * half + 0, swiz, qv.x & 0x0F0F0F0Fu, qv.y & 0x0F0F0F0Fu, d0, mn0);
+                store_u8x8_affine_swiz(dst_row_u4, 2 * half + 1, swiz, qv.z & 0x0F0F0F0Fu, qv.w & 0x0F0F0F0Fu, d0, mn0);
+                store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 0, swiz, (qv.x >> 4) & 0x0F0F0F0Fu, (qv.y >> 4) & 0x0F0F0F0Fu, d1, mn1);
+                store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 1, swiz, (qv.z >> 4) & 0x0F0F0F0Fu, (qv.w >> 4) & 0x0F0F0F0Fu, d1, mn1);
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                dst_row_u4[(2 * half + 0) ^ swiz] = z;
+                dst_row_u4[(2 * half + 1) ^ swiz] = z;
+                dst_row_u4[(4 + 2 * half + 0) ^ swiz] = z;
+                dst_row_u4[(4 + 2 * half + 1) ^ swiz] = z;
+            }
         } else if constexpr (Type == GgmlType::Q5_K) {
-            float d, dmin;
-            uint32_t sc0, m0, sc1, m1;
-            unpack_q4k_hdr_scales(load_u4(bp), g, d, dmin, sc0, m0, sc1, m1);
-            const float d0 = d * static_cast<float>(sc0);
-            const float mn0 = -dmin * static_cast<float>(m0);
-            const float d1 = d * static_cast<float>(sc1);
-            const float mn1 = -dmin * static_cast<float>(m1);
-            const uint4 qhv = load_u4(bp + 16 + 16 * half);
-            const uint4 qlv = load_u4(bp + 48 + 32 * g + 16 * half);
-            const int sh0 = 2 * g;
-            const int sh1 = 2 * g + 1;
-            const uint32_t lo0 = (qlv.x & 0x0F0F0F0Fu) | (((qhv.x >> sh0) << 4) & 0x10101010u);
-            const uint32_t lo1 = (qlv.y & 0x0F0F0F0Fu) | (((qhv.y >> sh0) << 4) & 0x10101010u);
-            const uint32_t lo2 = (qlv.z & 0x0F0F0F0Fu) | (((qhv.z >> sh0) << 4) & 0x10101010u);
-            const uint32_t lo3 = (qlv.w & 0x0F0F0F0Fu) | (((qhv.w >> sh0) << 4) & 0x10101010u);
-            const uint32_t hi0 = ((qlv.x >> 4) & 0x0F0F0F0Fu) | (((qhv.x >> sh1) << 4) & 0x10101010u);
-            const uint32_t hi1 = ((qlv.y >> 4) & 0x0F0F0F0Fu) | (((qhv.y >> sh1) << 4) & 0x10101010u);
-            const uint32_t hi2 = ((qlv.z >> 4) & 0x0F0F0F0Fu) | (((qhv.z >> sh1) << 4) & 0x10101010u);
-            const uint32_t hi3 = ((qlv.w >> 4) & 0x0F0F0F0Fu) | (((qhv.w >> sh1) << 4) & 0x10101010u);
-            store_u8x8_affine_swiz(dst_row_u4, 2 * half + 0, swiz, lo0, lo1, d0, mn0);
-            store_u8x8_affine_swiz(dst_row_u4, 2 * half + 1, swiz, lo2, lo3, d0, mn0);
-            store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 0, swiz, hi0, hi1, d1, mn1);
-            store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 1, swiz, hi2, hi3, d1, mn1);
+            float d0 = 0.0f, mn0 = 0.0f, d1 = 0.0f, mn1 = 0.0f;
+            if (valid) {
+                float d, dmin;
+                uint32_t sc0, m0, sc1, m1;
+                unpack_q4k_hdr_scales(load_u4(bp), g, d, dmin, sc0, m0, sc1, m1);
+                d0 = d * static_cast<float>(sc0);
+                mn0 = -dmin * static_cast<float>(m0);
+                d1 = d * static_cast<float>(sc1);
+                mn1 = -dmin * static_cast<float>(m1);
+            }
+            const float lmax = 32.0f * fmaxf(fabsf(d0), fabsf(d1)) + fmaxf(fabsf(mn0), fabsf(mn1));
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(lmax, inv_ws);
+            if (valid) {
+                d0 *= inv_ws; mn0 *= inv_ws; d1 *= inv_ws; mn1 *= inv_ws;
+                const uint4 qhv = load_u4(bp + 16 + 16 * half);
+                const uint4 qlv = load_u4(bp + 48 + 32 * g + 16 * half);
+                const int sh0 = 2 * g;
+                const int sh1 = 2 * g + 1;
+                const uint32_t lo0 = (qlv.x & 0x0F0F0F0Fu) | (((qhv.x >> sh0) << 4) & 0x10101010u);
+                const uint32_t lo1 = (qlv.y & 0x0F0F0F0Fu) | (((qhv.y >> sh0) << 4) & 0x10101010u);
+                const uint32_t lo2 = (qlv.z & 0x0F0F0F0Fu) | (((qhv.z >> sh0) << 4) & 0x10101010u);
+                const uint32_t lo3 = (qlv.w & 0x0F0F0F0Fu) | (((qhv.w >> sh0) << 4) & 0x10101010u);
+                const uint32_t hi0 = ((qlv.x >> 4) & 0x0F0F0F0Fu) | (((qhv.x >> sh1) << 4) & 0x10101010u);
+                const uint32_t hi1 = ((qlv.y >> 4) & 0x0F0F0F0Fu) | (((qhv.y >> sh1) << 4) & 0x10101010u);
+                const uint32_t hi2 = ((qlv.z >> 4) & 0x0F0F0F0Fu) | (((qhv.z >> sh1) << 4) & 0x10101010u);
+                const uint32_t hi3 = ((qlv.w >> 4) & 0x0F0F0F0Fu) | (((qhv.w >> sh1) << 4) & 0x10101010u);
+                store_u8x8_affine_swiz(dst_row_u4, 2 * half + 0, swiz, lo0, lo1, d0, mn0);
+                store_u8x8_affine_swiz(dst_row_u4, 2 * half + 1, swiz, lo2, lo3, d0, mn0);
+                store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 0, swiz, hi0, hi1, d1, mn1);
+                store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 1, swiz, hi2, hi3, d1, mn1);
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                dst_row_u4[(2 * half + 0) ^ swiz] = z;
+                dst_row_u4[(2 * half + 1) ^ swiz] = z;
+                dst_row_u4[(4 + 2 * half + 0) ^ swiz] = z;
+                dst_row_u4[(4 + 2 * half + 1) ^ swiz] = z;
+            }
         } else if constexpr (Type == GgmlType::Q6_K) {
             const int n_half = ib32 >> 2;
             const int sub_q = ib32 & 3;
-            const float d = fp16_bits_to_f32(load_u16(bp + 208));
-            const uint8_t* ql_p = bp + 64 * n_half + 32 * (sub_q & 1);
-            const uint8_t* qh_p = bp + 128 + 32 * n_half;
-            const int8_t* sc_p = reinterpret_cast<const int8_t*>(bp + 192 + 8 * n_half + 2 * sub_q);
-            const int ql_sh = (sub_q & 2) ? 4 : 0;
-            const int qh_sh = 2 * sub_q;
-            const float s0 = d * static_cast<float>(sc_p[0]);
-            const float s1 = d * static_cast<float>(sc_p[1]);
-            const uint4 ql0 = load_u4(ql_p + 0);
-            const uint4 qh0 = load_u4(qh_p + 0);
-            const uint4 ql1 = load_u4(ql_p + 16);
-            const uint4 qh1 = load_u4(qh_p + 16);
-            auto q6_word = [&](uint32_t qlw, uint32_t qhw) -> int32_t {
-                return q6_to_signed4(((qlw >> ql_sh) & 0x0F0F0F0Fu) | (((qhw >> qh_sh) << 4) & 0x30303030u));
-            };
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, q6_word(ql0.x, qh0.x), q6_word(ql0.y, qh0.y), s0);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, q6_word(ql0.z, qh0.z), q6_word(ql0.w, qh0.w), s0);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, q6_word(ql1.x, qh1.x), q6_word(ql1.y, qh1.y), s1);
-            store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, q6_word(ql1.z, qh1.z), q6_word(ql1.w, qh1.w), s1);
+            float s0 = 0.0f, s1 = 0.0f;
+            if (valid) {
+                const float d = fp16_bits_to_f32(load_u16(bp + 208));
+                const int8_t* sc_p = reinterpret_cast<const int8_t*>(bp + 192 + 8 * n_half + 2 * sub_q);
+                s0 = d * static_cast<float>(sc_p[0]);
+                s1 = d * static_cast<float>(sc_p[1]);
+            }
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(32.0f * fmaxf(fabsf(s0), fabsf(s1)), inv_ws);
+            if (valid) {
+                s0 *= inv_ws; s1 *= inv_ws;
+                const uint8_t* ql_p = bp + 64 * n_half + 32 * (sub_q & 1);
+                const uint8_t* qh_p = bp + 128 + 32 * n_half;
+                const int ql_sh = (sub_q & 2) ? 4 : 0;
+                const int qh_sh = 2 * sub_q;
+                const uint4 ql0 = load_u4(ql_p + 0);
+                const uint4 qh0 = load_u4(qh_p + 0);
+                const uint4 ql1 = load_u4(ql_p + 16);
+                const uint4 qh1 = load_u4(qh_p + 16);
+                auto q6_word = [&](uint32_t qlw, uint32_t qhw) -> int32_t {
+                    return q6_to_signed4(((qlw >> ql_sh) & 0x0F0F0F0Fu) | (((qhw >> qh_sh) << 4) & 0x30303030u));
+                };
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, q6_word(ql0.x, qh0.x), q6_word(ql0.y, qh0.y), s0);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, q6_word(ql0.z, qh0.z), q6_word(ql0.w, qh0.w), s0);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, q6_word(ql1.x, qh1.x), q6_word(ql1.y, qh1.y), s1);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, q6_word(ql1.z, qh1.z), q6_word(ql1.w, qh1.w), s1);
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
+            }
         } else if constexpr (Type == GgmlType::Q2_K) {
             const int n_half = ib32 >> 2;
             const int j = ib32 & 3;
-            const float d = fp16_bits_to_f32(load_u16(bp + 80));
-            const float dmin = fp16_bits_to_f32(load_u16(bp + 82));
-            const uint8_t sc0 = bp[8 * n_half + 2 * j + 0];
-            const uint8_t sc1 = bp[8 * n_half + 2 * j + 1];
-            const uint4 q_lo = load_u4(bp + 16 + 32 * n_half + 0);
-            const uint4 q_hi = load_u4(bp + 16 + 32 * n_half + 16);
-            const int sh = 2 * j;
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, (q_lo.x >> sh) & 0x03030303u, (q_lo.y >> sh) & 0x03030303u,
-                                   d * static_cast<float>(sc0 & 0x0Fu), -dmin * static_cast<float>(sc0 >> 4));
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, (q_lo.z >> sh) & 0x03030303u, (q_lo.w >> sh) & 0x03030303u,
-                                   d * static_cast<float>(sc0 & 0x0Fu), -dmin * static_cast<float>(sc0 >> 4));
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, (q_hi.x >> sh) & 0x03030303u, (q_hi.y >> sh) & 0x03030303u,
-                                   d * static_cast<float>(sc1 & 0x0Fu), -dmin * static_cast<float>(sc1 >> 4));
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, (q_hi.z >> sh) & 0x03030303u, (q_hi.w >> sh) & 0x03030303u,
-                                   d * static_cast<float>(sc1 & 0x0Fu), -dmin * static_cast<float>(sc1 >> 4));
+            float d0 = 0.0f, mn0 = 0.0f, d1 = 0.0f, mn1 = 0.0f;
+            if (valid) {
+                const float d = fp16_bits_to_f32(load_u16(bp + 80));
+                const float dmin = fp16_bits_to_f32(load_u16(bp + 82));
+                const uint8_t sc0 = bp[8 * n_half + 2 * j + 0];
+                const uint8_t sc1 = bp[8 * n_half + 2 * j + 1];
+                d0 = d * static_cast<float>(sc0 & 0x0Fu);
+                mn0 = -dmin * static_cast<float>(sc0 >> 4);
+                d1 = d * static_cast<float>(sc1 & 0x0Fu);
+                mn1 = -dmin * static_cast<float>(sc1 >> 4);
+            }
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(4.0f * fmaxf(fabsf(d0), fabsf(d1)) + fmaxf(fabsf(mn0), fabsf(mn1)), inv_ws);
+            if (valid) {
+                d0 *= inv_ws; mn0 *= inv_ws; d1 *= inv_ws; mn1 *= inv_ws;
+                const uint4 q_lo = load_u4(bp + 16 + 32 * n_half + 0);
+                const uint4 q_hi = load_u4(bp + 16 + 32 * n_half + 16);
+                const int sh = 2 * j;
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, (q_lo.x >> sh) & 0x03030303u, (q_lo.y >> sh) & 0x03030303u, d0, mn0);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, (q_lo.z >> sh) & 0x03030303u, (q_lo.w >> sh) & 0x03030303u, d0, mn0);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, (q_hi.x >> sh) & 0x03030303u, (q_hi.y >> sh) & 0x03030303u, d1, mn1);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, (q_hi.z >> sh) & 0x03030303u, (q_hi.w >> sh) & 0x03030303u, d1, mn1);
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
+            }
         } else if constexpr (Type == GgmlType::Q3_K) {
             const int n_half = ib32 >> 2;
             const int j = ib32 & 3;
-            const float d_all = fp16_bits_to_f32(load_u16(bp + 108));
-            const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
-            const uint32_t s0_raw = load_u32(bp + 96), s1_raw = load_u32(bp + 100), tmp = load_u32(bp + 104);
-            const uint32_t a0 = (s0_raw & kmask2) | (((tmp >> 0) & kmask1) << 4);
-            const uint32_t a1 = (s1_raw & kmask2) | (((tmp >> 2) & kmask1) << 4);
-            const uint32_t a2 = ((s0_raw >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-            const uint32_t a3 = ((s1_raw >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-            const uint32_t sw = (n_half == 0) ? ((j < 2) ? a0 : a1) : ((j < 2) ? a2 : a3);
-            const int sc0_i = static_cast<int>(static_cast<int8_t>((sw >> ((j & 1) << 4)) & 0xFFu)) - 32;
-            const int sc1_i = static_cast<int>(static_cast<int8_t>((sw >> (((j & 1) << 4) + 8)) & 0xFFu)) - 32;
-            const float dl0 = d_all * static_cast<float>(sc0_i);
-            const float dl1 = d_all * static_cast<float>(sc1_i);
-            const uint4 hm0 = load_u4(bp + 0);
-            const uint4 hm1 = load_u4(bp + 16);
-            const uint4 q0 = load_u4(bp + 32 + 32 * n_half + 0);
-            const uint4 q1 = load_u4(bp + 32 + 32 * n_half + 16);
-            const int sh = 2 * j;
-            const int hm_sh = 4 * n_half + j;
-            auto q3_word = [&](uint32_t qw, uint32_t hmw) -> uint32_t {
-                return ((qw >> sh) & 0x03030303u) | (((hmw >> hm_sh) << 2) & 0x04040404u);
-            };
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, q3_word(q0.x, hm0.x), q3_word(q0.y, hm0.y), dl0, -4.0f * dl0);
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, q3_word(q0.z, hm0.z), q3_word(q0.w, hm0.w), dl0, -4.0f * dl0);
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, q3_word(q1.x, hm1.x), q3_word(q1.y, hm1.y), dl1, -4.0f * dl1);
-            store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, q3_word(q1.z, hm1.z), q3_word(q1.w, hm1.w), dl1, -4.0f * dl1);
+            float dl0 = 0.0f, dl1 = 0.0f;
+            if (valid) {
+                const float d_all = fp16_bits_to_f32(load_u16(bp + 108));
+                const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+                const uint32_t s0_raw = load_u32(bp + 96), s1_raw = load_u32(bp + 100), tmp = load_u32(bp + 104);
+                const uint32_t a0 = (s0_raw & kmask2) | (((tmp >> 0) & kmask1) << 4);
+                const uint32_t a1 = (s1_raw & kmask2) | (((tmp >> 2) & kmask1) << 4);
+                const uint32_t a2 = ((s0_raw >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+                const uint32_t a3 = ((s1_raw >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+                const uint32_t sw = (n_half == 0) ? ((j < 2) ? a0 : a1) : ((j < 2) ? a2 : a3);
+                const int sc0_i = static_cast<int>(static_cast<int8_t>((sw >> ((j & 1) << 4)) & 0xFFu)) - 32;
+                const int sc1_i = static_cast<int>(static_cast<int8_t>((sw >> (((j & 1) << 4) + 8)) & 0xFFu)) - 32;
+                dl0 = d_all * static_cast<float>(sc0_i);
+                dl1 = d_all * static_cast<float>(sc1_i);
+            }
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(4.0f * fmaxf(fabsf(dl0), fabsf(dl1)), inv_ws);
+            if (valid) {
+                dl0 *= inv_ws; dl1 *= inv_ws;
+                const uint4 hm0 = load_u4(bp + 0);
+                const uint4 hm1 = load_u4(bp + 16);
+                const uint4 q0 = load_u4(bp + 32 + 32 * n_half + 0);
+                const uint4 q1 = load_u4(bp + 32 + 32 * n_half + 16);
+                const int sh = 2 * j;
+                const int hm_sh = 4 * n_half + j;
+                auto q3_word = [&](uint32_t qw, uint32_t hmw) -> uint32_t {
+                    return ((qw >> sh) & 0x03030303u) | (((hmw >> hm_sh) << 2) & 0x04040404u);
+                };
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, q3_word(q0.x, hm0.x), q3_word(q0.y, hm0.y), dl0, -4.0f * dl0);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, q3_word(q0.z, hm0.z), q3_word(q0.w, hm0.w), dl0, -4.0f * dl0);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, q3_word(q1.x, hm1.x), q3_word(q1.y, hm1.y), dl1, -4.0f * dl1);
+                store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, q3_word(q1.z, hm1.z), q3_word(q1.w, hm1.w), dl1, -4.0f * dl1);
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
+            }
         } else if constexpr (Type == GgmlType::IQ2_XXS) {
             const auto* grid = static_cast<const uint64_t*>(lut_lds);
-            const float d = fp16_bits_to_f32(load_u16(bp));
-            const uint2 aux = load_u2(bp + 2 + 8 * ib32);
-            const float db = d * (0.5f + static_cast<float>(aux.y >> 28)) * 0.25f;
+            float db = 0.0f;
+            uint2 aux = make_uint2(0u, 0u);
+            if (valid) {
+                const float d = fp16_bits_to_f32(load_u16(bp));
+                aux = load_u2(bp + 2 + 8 * ib32);
+                db = d * (0.5f + static_cast<float>(aux.y >> 28)) * 0.25f;
+            }
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(128.0f * fabsf(db), inv_ws);
+            if (valid) {
+                db *= inv_ws;
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint64_t g64 = grid[(aux.x >> (8 * l)) & 0xFFu];
-                const uint32_t s8 = unpack_ksigns_7bit(aux.y >> (7 * l));
-                const int32_t v0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
-                const int32_t v1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
-                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v0, v1, db);
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t g64 = grid[(aux.x >> (8 * l)) & 0xFFu];
+                    const uint32_t s8 = unpack_ksigns_7bit(aux.y >> (7 * l));
+                    const int32_t v0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
+                    const int32_t v1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
+                    store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v0, v1, db);
+                }
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
             }
         } else if constexpr (Type == GgmlType::IQ2_XS) {
             const auto* grid = static_cast<const uint64_t*>(lut_lds);
-            const float d = fp16_bits_to_f32(load_u16(bp));
-            const uint2 q0123 = load_u2(bp + 2 + 8 * ib32);
-            const uint8_t sc = bp[66 + ib32];
-            const float db0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
-            const float db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+            float db0 = 0.0f, db1 = 0.0f;
+            if (valid) {
+                const float d = fp16_bits_to_f32(load_u16(bp));
+                const uint8_t sc = bp[66 + ib32];
+                db0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+                db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+            }
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(128.0f * fmaxf(fabsf(db0), fabsf(db1)), inv_ws);
+            if (valid) {
+                db0 *= inv_ws; db1 *= inv_ws;
+                const uint2 q0123 = load_u2(bp + 2 + 8 * ib32);
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint32_t q16 = (l < 2) ? ((q0123.x >> (16 * l)) & 0xFFFFu) : ((q0123.y >> (16 * (l - 2))) & 0xFFFFu);
-                const uint64_t g64 = grid[q16 & 511u];
-                const uint32_t s8 = unpack_ksigns_7bit(q16 >> 9);
-                const int32_t v0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
-                const int32_t v1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
-                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v0, v1, (l < 2) ? db0 : db1);
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t q16 = (l < 2) ? ((q0123.x >> (16 * l)) & 0xFFFFu) : ((q0123.y >> (16 * (l - 2))) & 0xFFFFu);
+                    const uint64_t g64 = grid[q16 & 511u];
+                    const uint32_t s8 = unpack_ksigns_7bit(q16 >> 9);
+                    const int32_t v0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
+                    const int32_t v1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
+                    store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v0, v1, (l < 2) ? db0 : db1);
+                }
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
             }
         } else if constexpr (Type == GgmlType::IQ2_S) {
             const auto* grid = static_cast<const uint64_t*>(lut_lds);
-            const float d = fp16_bits_to_f32(load_u16(bp));
-            const uint32_t qlo4 = load_u32(bp + 2 + 4 * ib32);
-            const uint32_t s4 = load_u32(bp + 34 + 4 * ib32);
-            const uint32_t qh = bp[66 + ib32];
-            const uint8_t sc = bp[74 + ib32];
-            const float db0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
-            const float db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+            float db0 = 0.0f, db1 = 0.0f;
+            if (valid) {
+                const float d = fp16_bits_to_f32(load_u16(bp));
+                const uint8_t sc = bp[74 + ib32];
+                db0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+                db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+            }
+            float inv_ws = 1.0f;
+            w_scale_out = resolve_row_scale(128.0f * fmaxf(fabsf(db0), fabsf(db1)), inv_ws);
+            if (valid) {
+                db0 *= inv_ws; db1 *= inv_ws;
+                const uint32_t qlo4 = load_u32(bp + 2 + 4 * ib32);
+                const uint32_t s4 = load_u32(bp + 34 + 4 * ib32);
+                const uint32_t qh = bp[66 + ib32];
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint32_t idx = ((qlo4 >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
-                const uint64_t g64 = grid[idx];
-                const uint32_t s8 = (s4 >> (8 * l)) & 0xFFu;
-                const int32_t v0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
-                const int32_t v1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
-                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v0, v1, (l < 2) ? db0 : db1);
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t idx = ((qlo4 >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+                    const uint64_t g64 = grid[idx];
+                    const uint32_t s8 = (s4 >> (8 * l)) & 0xFFu;
+                    const int32_t v0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
+                    const int32_t v1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
+                    store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v0, v1, (l < 2) ? db0 : db1);
+                }
+            } else {
+                store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
             }
         }
     }
@@ -4710,6 +4929,40 @@ __device__ __forceinline__ void wmma_k64_2n(const uint4 (&x_lds)[MT][8],
             acc0[2] = ActiveWmma::mma(a2, b0, acc0[2]);
             acc1[2] = ActiveWmma::mma(a2, b1, acc1[2]);
         }
+    }
+}
+
+// In-place per-token / per-row power-of-two FP32 accumulator scaling helper (0 divisions, 0 temp accs!).
+// Called ONLY on K-tiles where tile_scaled[parity] != 0: multiplies acc by 1/(sx*sw) before WMMA
+// (computed via exact IEEE-754 exponent negation: 0x7F000000u - bits) and by (sx*sw) after WMMA.
+template <bool IsPreScale, int MT, int MaxM>
+__device__ __forceinline__ void wmma_scale_acc_2n(const float (&x_scale_lds)[MT],
+                                                  const float (&w_scale_lds)[128],
+                                                  int m0, int m1, int m2,
+                                                  int active_m,
+                                                  int n0, int n1,
+                                                  int lane,
+                                                  WmmaFloat8 (&acc0)[MaxM],
+                                                  WmmaFloat8 (&acc1)[MaxM]) {
+    auto pow2_factor = [](float s) -> float {
+        return IsPreScale ? __uint_as_float(0x7F000000u - __float_as_uint(s)) : s;
+    };
+    const float f_sw0 = pow2_factor(w_scale_lds[n0 + ActiveWmma::c_col(lane)]);
+    const float f_sw1 = pow2_factor(w_scale_lds[n1 + ActiveWmma::c_col(lane)]);
+    auto apply_one = [&](int mb, WmmaFloat8& d0, WmmaFloat8& d1) {
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const float f_sx = pow2_factor(x_scale_lds[mb + ActiveWmma::c_row(lane, g)]);
+            d0[g] = (d0[g] * f_sx) * f_sw0;
+            d1[g] = (d1[g] * f_sx) * f_sw1;
+        }
+    };
+    if (active_m >= 1) apply_one(m0, acc0[0], acc1[0]);
+    if constexpr (MaxM >= 2) {
+        if (active_m >= 2) apply_one(m1, acc0[1], acc1[1]);
+    }
+    if constexpr (MaxM >= 3) {
+        if (active_m >= 3) apply_one(m2, acc0[2], acc1[2]);
     }
 }
 
@@ -4749,6 +5002,9 @@ void k_moe_prefill_gate_up_silu_wmma(const uint8_t* __restrict__ w_gate,
     alignas(16) __shared__ LutElem lut_lds[kLutCount > 0 ? kLutCount : 1];
     alignas(16) __shared__ SharedBuf smem;
     __shared__ int32_t tok_ids_lds[MT];
+    __shared__ float x_scale_lds[MT];
+    __shared__ float w_scale_lds[128];
+    __shared__ int tile_scaled[2];
 
     if constexpr (kLutCount > 0) {
         load_lut_to_lds<LutElem, kLutCount>(lut_lds, static_cast<const LutElem*>(lut_global));
@@ -4800,6 +5056,14 @@ void k_moe_prefill_gate_up_silu_wmma(const uint8_t* __restrict__ w_gate,
         const int t_pad16 = (t_cur + 15) & ~15;
         if (tid < MT) {
             tok_ids_lds[tid] = (tid < t_cur) ? bucket_token_ids[s_base + tid] : 0;
+            x_scale_lds[tid] = 1.0f;
+        }
+        if (tid < 128) {
+            w_scale_lds[tid] = 1.0f;
+        }
+        if (tid == 0) {
+            tile_scaled[0] = 0;
+            tile_scaled[1] = 0;
         }
         __syncthreads();
 
@@ -4825,6 +5089,9 @@ void k_moe_prefill_gate_up_silu_wmma(const uint8_t* __restrict__ w_gate,
         }
 
         for (int k_base = 0; k_base < d_model; k_base += 64) {
+            const int parity = (k_base >> 6) & 1;
+            int any_scaled = 0;
+
             // 1. Batched global loads for all MT/32 X passes (overlaps latency in flight!)
             const bool bi_valid = ((k_base >> 5) + x_blk_sub) < num_blk32;
             uint2 q8_r[MT / 32];
@@ -4843,9 +5110,22 @@ void k_moe_prefill_gate_up_silu_wmma(const uint8_t* __restrict__ w_gate,
 #pragma unroll
             for (int pass = 0; pass < MT / 32; ++pass) {
                 const int m = pass * 32 + x_m_off;
+                const bool x_valid = (x_tok_ptr[pass] != nullptr && bi_valid);
+                const uint16_t d_bits = x_valid ? d_r[pass] : 0u;
+                float xd = x_valid ? fp16_bits_to_f32(d_bits) : 0.0f;
+                if (__any((d_bits & 0x7FFFu) >= 0x6000u)) {
+                    const float xd_abs = fabsf(xd);
+                    const float d_max = fmaxf(xd_abs, __shfl_xor(xd_abs, 4, 32));
+                    if (d_max >= 512.0f) {
+                        // Exact power-of-two scale: d_max / xs in [256, 512) -> |q*xd_scaled| < 65024 <= 65504!
+                        const uint32_t xs_bits = (__float_as_uint(d_max) & 0x7F800000u) - (8u << 23);
+                        xd *= __uint_as_float(0x7F000000u - xs_bits);
+                        any_scaled = 1;
+                        if (x_c8 == 0) x_scale_lds[m] = __uint_as_float(xs_bits);
+                    }
+                }
                 if (m < t_pad16) {
-                    if (x_tok_ptr[pass] != nullptr && bi_valid) {
-                        const float xd = fp16_bits_to_f32(d_r[pass]);
+                    if (x_valid) {
                         store_i8x8_scaled_swiz(smem.tile.x[m], x_c8, x_m_off & 7,
                                                static_cast<int32_t>(q8_r[pass].x),
                                                static_cast<int32_t>(q8_r[pass].y), xd);
@@ -4856,10 +5136,25 @@ void k_moe_prefill_gate_up_silu_wmma(const uint8_t* __restrict__ w_gate,
             }
 
             // 2. Cooperative quantized weight dequant into XOR-swizzled smem.tile.w[128][8]
-            dequant_k64_half_to_f16<Type>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds, smem.tile.w[w_row_idx]);
+            float w_scale = 1.0f;
+            dequant_k64_half_to_f16<Type>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
+                                          smem.tile.w[w_row_idx], w_scale, any_scaled);
+            if (w_scale != 1.0f && w_half == 0) {
+                w_scale_lds[w_row_idx] = w_scale;
+            }
+            if (any_scaled) {
+                tile_scaled[parity] = 1;
+            }
+            if (tid == 0) {
+                tile_scaled[1 - parity] = 0;
+            }
             __syncthreads();
 
-            // 3. Branchless 4x K-step WMMA sharing X across gate & up
+            // 3. Branchless 4x K-step WMMA sharing X across gate & up (zero-overhead unscaled fast path)
+            const int is_scaled = tile_scaled[parity];
+            if (is_scaled != 0 && active_m > 0) {
+                wmma_scale_acc_2n<true>(x_scale_lds, w_scale_lds, m0, m1, m2, active_m, n_gate, n_up, lane, acc_g, acc_u);
+            }
             if constexpr (kMTilesPerWave == 3) {
                 if (active_m == 3) {
                     wmma_k64_2n<3>(smem.tile.x, smem.tile.w, m0, m1, m2, n_gate, n_up, lane_mn, lane_hi, lane_swiz, acc_g, acc_u);
@@ -4872,6 +5167,14 @@ void k_moe_prefill_gate_up_silu_wmma(const uint8_t* __restrict__ w_gate,
                 if (active_m == 1) {
                     wmma_k64_2n<1>(smem.tile.x, smem.tile.w, m0, m1, m2, n_gate, n_up, lane_mn, lane_hi, lane_swiz, acc_g, acc_u);
                 }
+            }
+            if (is_scaled != 0) {
+                if (active_m > 0) {
+                    wmma_scale_acc_2n<false>(x_scale_lds, w_scale_lds, m0, m1, m2, active_m, n_gate, n_up, lane, acc_g, acc_u);
+                }
+                __syncthreads();
+                if (tid < MT) x_scale_lds[tid] = 1.0f;
+                if (tid < 128) w_scale_lds[tid] = 1.0f;
             }
             if (k_base + 64 < d_model) __syncthreads();
         }
@@ -4976,6 +5279,9 @@ void k_moe_prefill_down_wmma(const uint8_t* __restrict__ w_down,
     alignas(16) __shared__ uint4 w_lds[128][8];
     __shared__ int32_t tok_ids_lds[MT];
     __shared__ float wt_lds[MT];
+    __shared__ float x_scale_lds[MT];
+    __shared__ float w_scale_lds[128];
+    __shared__ int tile_scaled[2];
 
     if constexpr (kLutCount > 0) {
         load_lut_to_lds<LutElem, kLutCount>(lut_lds, static_cast<const LutElem*>(lut_global));
@@ -5024,6 +5330,17 @@ void k_moe_prefill_down_wmma(const uint8_t* __restrict__ w_down,
             tok_ids_lds[tid] = (tid < t_cur) ? bucket_token_ids[s_base + tid] : 0;
             wt_lds[tid] = (tid < t_cur) ? bucket_weights[s_base + tid] : 0.0f;
         }
+        if (tid < MT) {
+            x_scale_lds[tid] = 1.0f;
+        }
+        if (tid < 128) {
+            w_scale_lds[tid] = 1.0f;
+        }
+        if (tid == 0) {
+            tile_scaled[0] = 0;
+            tile_scaled[1] = 0;
+        }
+        __syncthreads();
 
         WmmaFloat8 acc0[kMTilesPerWave];
         WmmaFloat8 acc1[kMTilesPerWave];
@@ -5047,6 +5364,9 @@ void k_moe_prefill_down_wmma(const uint8_t* __restrict__ w_down,
         }
 
         for (int k_base = 0; k_base < d_ff; k_base += 64) {
+            const int parity = (k_base >> 6) & 1;
+            int any_scaled = 0;
+
             const bool bi_valid = ((k_base >> 5) + x_blk_sub) < num_blk32;
             uint2 q8_r[MT / 32];
             uint16_t d_r[MT / 32];
@@ -5064,9 +5384,22 @@ void k_moe_prefill_down_wmma(const uint8_t* __restrict__ w_down,
 #pragma unroll
             for (int pass = 0; pass < MT / 32; ++pass) {
                 const int m = pass * 32 + x_m_off;
+                const bool x_valid = (x_tok_ptr[pass] != nullptr && bi_valid);
+                const uint16_t d_bits = x_valid ? d_r[pass] : 0u;
+                float xd = x_valid ? fp16_bits_to_f32(d_bits) : 0.0f;
+                if (__any((d_bits & 0x7FFFu) >= 0x6000u)) {
+                    const float xd_abs = fabsf(xd);
+                    const float d_max = fmaxf(xd_abs, __shfl_xor(xd_abs, 4, 32));
+                    if (d_max >= 512.0f) {
+                        // Exact power-of-two scale: d_max / xs in [256, 512) -> |q*xd_scaled| < 65024 <= 65504!
+                        const uint32_t xs_bits = (__float_as_uint(d_max) & 0x7F800000u) - (8u << 23);
+                        xd *= __uint_as_float(0x7F000000u - xs_bits);
+                        any_scaled = 1;
+                        if (x_c8 == 0) x_scale_lds[m] = __uint_as_float(xs_bits);
+                    }
+                }
                 if (m < t_pad16) {
-                    if (x_tok_ptr[pass] != nullptr && bi_valid) {
-                        const float xd = fp16_bits_to_f32(d_r[pass]);
+                    if (x_valid) {
                         store_i8x8_scaled_swiz(x_lds[m], x_c8, x_m_off & 7,
                                                static_cast<int32_t>(q8_r[pass].x),
                                                static_cast<int32_t>(q8_r[pass].y), xd);
@@ -5076,9 +5409,24 @@ void k_moe_prefill_down_wmma(const uint8_t* __restrict__ w_down,
                 }
             }
 
-            dequant_k64_half_to_f16<Type>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds, w_lds[w_row_idx]);
+            float w_scale = 1.0f;
+            dequant_k64_half_to_f16<Type>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds,
+                                          w_lds[w_row_idx], w_scale, any_scaled);
+            if (w_scale != 1.0f && w_half == 0) {
+                w_scale_lds[w_row_idx] = w_scale;
+            }
+            if (any_scaled) {
+                tile_scaled[parity] = 1;
+            }
+            if (tid == 0) {
+                tile_scaled[1 - parity] = 0;
+            }
             __syncthreads();
 
+            const int is_scaled = tile_scaled[parity];
+            if (is_scaled != 0 && active_m > 0) {
+                wmma_scale_acc_2n<true>(x_scale_lds, w_scale_lds, m0, m1, m2, active_m, n0, n1, lane, acc0, acc1);
+            }
             if constexpr (kMTilesPerWave == 3) {
                 if (active_m == 3) {
                     wmma_k64_2n<3>(x_lds, w_lds, m0, m1, m2, n0, n1, lane_mn, lane_hi, lane_swiz, acc0, acc1);
@@ -5091,6 +5439,14 @@ void k_moe_prefill_down_wmma(const uint8_t* __restrict__ w_down,
                 if (active_m == 1) {
                     wmma_k64_2n<1>(x_lds, w_lds, m0, m1, m2, n0, n1, lane_mn, lane_hi, lane_swiz, acc0, acc1);
                 }
+            }
+            if (is_scaled != 0) {
+                if (active_m > 0) {
+                    wmma_scale_acc_2n<false>(x_scale_lds, w_scale_lds, m0, m1, m2, active_m, n0, n1, lane, acc0, acc1);
+                }
+                __syncthreads();
+                if (tid < MT) x_scale_lds[tid] = 1.0f;
+                if (tid < 128) w_scale_lds[tid] = 1.0f;
             }
             if (k_base + 64 < d_ff) __syncthreads();
         }
