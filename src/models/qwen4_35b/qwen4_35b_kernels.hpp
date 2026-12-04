@@ -245,6 +245,62 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
                                      g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
                                      g4::quant::BlockQ8_1* mixed_q8_out = nullptr);
 
+// Phase 5B Ultra-Prefill FP16-X Hyper-Connections pipeline (halves xn/lo_silu activation traffic
+// and feeds FP16 inputs directly into QuantBlas::gemm_f16_in and FP16 WMMA MoE_pf):
+//   1. hc_grouped_rmsnorm_f16_prefill: exact FP32 grouped RMSNorm in registers -> xn_f16 [T, hc*d_model].
+//   2. hc_combine_and_norm_f16_prefill: in-place FP32 residual scatter-add (+ optional block_out2_opt)
+//      fused with exact FP32 grouped RMSNorm -> next_xn_f16 [T, hc*d_model].
+//   3. hc_silu_scale_to_f16_prefill: (1/hc) scale + SiLU(lo) -> lo_f16 [T, low_rank] + optional inject [T, hc].
+//   4. hc_sigmoid_mix_f16_prefill: reads xn_f16 [T, hc*d_model] + gate [T, hc*d_model] (FP32 or FP16),
+//      computes (1/hc) * sum_c(xn * sigmoid(gate)) in FP32, and emits mixed_f32_out (if non-null)
+//      AND optional mixed_f16_opt [T, d_model] in one coalesced pass.
+void hc_grouped_rmsnorm_f16_prefill(const float* res_hc,
+                                    const float* w_norm,
+                                    __half* xn_f16_out,
+                                    int tokens,
+                                    int hc = kHcCount,
+                                    int d_model = kHidden,
+                                    float eps = kRmsEps,
+                                    hipStream_t stream = nullptr);
+
+void hc_combine_and_norm_f16_prefill(float* res_hc_inplace,
+                                     const float* block_out,
+                                     const float* inject,
+                                     const float* next_w_norm,
+                                     __half* next_xn_f16_out,
+                                     int tokens,
+                                     int hc = kHcCount,
+                                     int d_model = kHidden,
+                                     float eps = kRmsEps,
+                                     hipStream_t stream = nullptr,
+                                     const float* block_out2_opt = nullptr);
+
+void hc_silu_scale_to_f16_prefill(const float* lo_inject,
+                                  __half* lo_f16_out,
+                                  float* inject_out, // nullptr for output_hc_mix
+                                  int tokens,
+                                  int low_rank = kHcLowRank,
+                                  int hc = kHcCount,
+                                  hipStream_t stream = nullptr);
+
+void hc_sigmoid_mix_f16_prefill(const __half* xn_f16,
+                                const float* gate,
+                                float* mixed_f32_out,
+                                __half* mixed_f16_opt,
+                                int tokens,
+                                int hc = kHcCount,
+                                int d_model = kHidden,
+                                hipStream_t stream = nullptr);
+
+void hc_sigmoid_mix_f16_prefill(const __half* xn_f16,
+                                const __half* gate_f16,
+                                float* mixed_f32_out,
+                                __half* mixed_f16_opt,
+                                int tokens,
+                                int hc = kHcCount,
+                                int d_model = kHidden,
+                                hipStream_t stream = nullptr);
+
 // ============================================================================
 // 2. Layer-1 PLE: Host Hasher, IQ4_NL Dequantizer, Row Cache & GPU Forward
 //    (src/models/qwen4_35b/qwen4_35b_hc_ple.hip)
@@ -527,7 +583,28 @@ void gdn_gated_rmsnorm(const float* o,
                        int n_seqs,
                        int tokens,
                        float eps = kRmsEps,
-                       hipStream_t stream = nullptr);
+                       hipStream_t stream = nullptr,
+                       __half* out_f16_opt = nullptr);
+
+// Phase 5B Ultra-Prefill 1-WMMA FP16 Chunked WY Gated DeltaNet with fused sigmoid(z) Gated RMSNorm
+// epilogue and optional FP16 output emit (eliminates gdn_gated_rmsnorm launch & [T, 4096] o round-trip).
+// Uses 1 CTA per V-head (V=128) so head RMSNorm fuses in-CTA with zero cross-CTA atomics.
+// Works natively on gfx1100 (RDNA3 Half16 w32) and gfx1201 (RDNA4 Half8 w32_gfx12).
+void gdn_recurrence_chunked_wmma_fast_f16(const float* q,
+                                         const float* k,
+                                         const float* v,
+                                         const float* beta,
+                                         const float* gate,
+                                         const float* ssm_norm,
+                                         const float* z,
+                                         int z_row_stride,
+                                         float* ssm_state_inplace,
+                                         float* out,
+                                         __half* out_f16_opt,
+                                         int n_seqs,
+                                         int tokens,
+                                         float eps = kRmsEps,
+                                         hipStream_t stream = nullptr);
 
 // Scratch pointers for gdn_step_forward (all device pointers).
 // Required capacities for total = n_seqs * tokens:
@@ -536,12 +613,15 @@ void gdn_gated_rmsnorm(const float* o,
 //   v:         total * 32 * 128 floats
 //   beta:      total * 32 floats
 //   gate:      total * 32 floats
-//   o:         total * 32 * 128 floats
+//   o:         total * 32 * 128 floats (not read/written when fast_f16_wmma == true && tokens >= 32)
 // Optional Phase 4A/4C fused decode fields (default nullptr keeps full compatibility):
 //   head_sq:   n_seqs * 32 floats   (zero-initialized once; self-resets in 1-launch decode!)
 //   head_done: n_seqs * 32 uint32_t (zero-initialized once; self-resets in 1-launch decode!)
 //   out_q8:    total * 128 BlockQ8_1 (optional pre-quantized output for ssm_out GEMV!)
 //   qk_done:   n_seqs * 16 uint32_t (zero-initialized once; enables 1-launch fused GDN decode!)
+// Optional Phase 5B Ultra-Prefill fields (default false/nullptr keeps exact 3-WMMA hi+lo default!):
+//   fast_f16_wmma: if true and tokens >= 32 on WMMA arch, runs 1-WMMA FP16 WY + fused Gated RMSNorm
+//   out_f16_opt:   optional [n_seqs, tokens, 4096] __half output emitted in the same epilogue pass
 struct GdnStepScratch {
     float* q    = nullptr;
     float* k    = nullptr;
@@ -553,6 +633,8 @@ struct GdnStepScratch {
     uint32_t* head_done = nullptr;
     g4::quant::BlockQ8_1* out_q8 = nullptr;
     uint32_t* qk_done = nullptr;
+    bool fast_f16_wmma = false;
+    __half* out_f16_opt = nullptr;
 };
 
 // Complete post-projection GDN step: prep (conv1d+SiLU+L2norm+beta/gate) -> recurrence -> gated RMSNorm.

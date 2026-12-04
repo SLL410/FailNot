@@ -139,6 +139,34 @@ __device__ __forceinline__ void dev_store_f4(void* p, float4 v) {
     __builtin_memcpy(p, &v, sizeof(v));
 }
 
+__device__ __forceinline__ uint2 dev_load_u2(const void* p) {
+    uint2 v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+__device__ __forceinline__ void dev_store_u2(void* p, uint2 v) {
+    __builtin_memcpy(p, &v, sizeof(v));
+}
+
+__device__ __forceinline__ uint2 dev_pack_f4_to_u2(float4 v) {
+    const __half2 h01 = __float22half2_rn(make_float2(v.x, v.y));
+    const __half2 h23 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 out;
+    __builtin_memcpy(&out.x, &h01, sizeof(uint32_t));
+    __builtin_memcpy(&out.y, &h23, sizeof(uint32_t));
+    return out;
+}
+
+__device__ __forceinline__ float4 dev_unpack_u2_to_f4(uint2 u) {
+    __half2 h01, h23;
+    __builtin_memcpy(&h01, &u.x, sizeof(uint32_t));
+    __builtin_memcpy(&h23, &u.y, sizeof(uint32_t));
+    const float2 f01 = __half22float2(h01);
+    const float2 f23 = __half22float2(h23);
+    return make_float4(f01.x, f01.y, f23.x, f23.y);
+}
+
 __device__ __forceinline__ uint16_t dev_load_u16(const void* p) {
     uint16_t v;
     __builtin_memcpy(&v, p, sizeof(v));
@@ -160,6 +188,10 @@ __device__ __forceinline__ uint16_t dev_f32_to_fp16_bits(float v) {
 
 __device__ __forceinline__ float dev_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float dev_sigmoid_fast(float x) {
+    return __frcp_rn(1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float dev_silu(float x) {
@@ -1060,6 +1092,344 @@ void hc_combine_inplace_scalar_kernel(float* __restrict__ res_hc,
 }
 
 // ============================================================================
+// Phase 5B Ultra-Prefill FP16-X Hyper-Connections Kernels
+// ============================================================================
+
+// Exact FP32 grouped RMSNorm over d_model == 2048 -> coalesced FP16 xn_f16 [T, hc*2048].
+// Grid: (hc, tokens), Block: 256 (8 waves of 32; 2 coalesced float4 loads + 2 uint2 FP16 stores/thread).
+__global__ __launch_bounds__(256)
+void hc_grouped_rmsnorm_f16_2048_kernel(const float* __restrict__ res_hc,
+                                        const float* __restrict__ w_norm,
+                                        __half* __restrict__ xn_f16_out,
+                                        int hc,
+                                        float eps) {
+    const int c    = static_cast<int>(blockIdx.x);
+    const int t    = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    const size_t stream_off = (static_cast<size_t>(t) * static_cast<size_t>(hc) + static_cast<size_t>(c)) * 2048u;
+    const float* x_ptr = res_hc + stream_off;
+    const float* w_ptr = w_norm + static_cast<size_t>(c) * 2048u;
+    __half* y_ptr      = xn_f16_out + stream_off;
+
+    const int o0 = tid * 4;
+    const int o1 = (tid + 256) * 4;
+
+    const float4 x0 = dev_load_f4(x_ptr + o0);
+    const float4 x1 = dev_load_f4(x_ptr + o1);
+
+    float sq = (x0.x * x0.x + x0.y * x0.y + x0.z * x0.z + x0.w * x0.w) +
+               (x1.x * x1.x + x1.y * x1.y + x1.z * x1.z + x1.w * x1.w);
+    sq = subwarp_reduce_sum<32>(sq);
+
+    __shared__ float s_wave_sq[8];
+    if (lane == 0) s_wave_sq[wave] = sq;
+    __syncthreads();
+
+    float total_sq = (lane < 8) ? s_wave_sq[lane] : 0.0f;
+    total_sq = __shfl(subwarp_reduce_sum<8>(total_sq), 0, 32);
+    const float inv_rms = rsqrtf(total_sq * (1.0f / 2048.0f) + eps);
+
+    const float4 w0 = dev_load_f4(w_ptr + o0);
+    const float4 w1 = dev_load_f4(w_ptr + o1);
+    const float4 v0 = make_float4(x0.x * inv_rms * w0.x, x0.y * inv_rms * w0.y,
+                                  x0.z * inv_rms * w0.z, x0.w * inv_rms * w0.w);
+    const float4 v1 = make_float4(x1.x * inv_rms * w1.x, x1.y * inv_rms * w1.y,
+                                  x1.z * inv_rms * w1.z, x1.w * inv_rms * w1.w);
+
+    dev_store_u2(y_ptr + o0, dev_pack_f4_to_u2(v0));
+    dev_store_u2(y_ptr + o1, dev_pack_f4_to_u2(v1));
+}
+
+__global__ __launch_bounds__(256)
+void hc_grouped_rmsnorm_f16_generic_kernel(const float* __restrict__ res_hc,
+                                           const float* __restrict__ w_norm,
+                                           __half* __restrict__ xn_f16_out,
+                                           int hc,
+                                           int d_model,
+                                           float eps) {
+    const int c    = static_cast<int>(blockIdx.x);
+    const int t    = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    const size_t stream_off = (static_cast<size_t>(t) * static_cast<size_t>(hc) + static_cast<size_t>(c)) *
+                              static_cast<size_t>(d_model);
+    const float* x_ptr = res_hc + stream_off;
+    const float* w_ptr = w_norm + static_cast<size_t>(c) * static_cast<size_t>(d_model);
+    __half* y_ptr      = xn_f16_out + stream_off;
+
+    float sq = 0.0f;
+    for (int d = tid; d < d_model; d += 256) {
+        const float v = x_ptr[d];
+        sq += v * v;
+    }
+    sq = subwarp_reduce_sum<32>(sq);
+    __shared__ float s_wave_sq[8];
+    if (lane == 0) s_wave_sq[wave] = sq;
+    __syncthreads();
+
+    float total_sq = (lane < 8) ? s_wave_sq[lane] : 0.0f;
+    total_sq = __shfl(subwarp_reduce_sum<8>(total_sq), 0, 32);
+    const float inv_rms = rsqrtf(total_sq / static_cast<float>(d_model) + eps);
+
+    for (int d = tid; d < d_model; d += 256) {
+        y_ptr[d] = __float2half(x_ptr[d] * inv_rms * w_ptr[d]);
+    }
+}
+
+// Fused HC residual combine (+ optional block_out2) + exact FP32 grouped RMSNorm -> FP16 xn_f16.
+// Grid: (hc, tokens), Block: 256 (4 consecutive stream CTAs share block_out[t] in L2 with zero serial barrier!).
+template <bool HasSecond>
+__global__ __launch_bounds__(256)
+void hc_combine_and_norm_f16_2048_kernel(float* __restrict__ res_hc,
+                                         const float* __restrict__ block_out,
+                                         const float* __restrict__ block_out2,
+                                         const float* __restrict__ inject,
+                                         const float* __restrict__ next_w_norm,
+                                         __half* __restrict__ next_xn_f16_out,
+                                         int hc,
+                                         float eps) {
+    const int c    = static_cast<int>(blockIdx.x);
+    const int t    = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    const size_t stream_off = (static_cast<size_t>(t) * static_cast<size_t>(hc) + static_cast<size_t>(c)) * 2048u;
+    float* r_ptr        = res_hc + stream_off;
+    const float* bo_ptr = block_out + static_cast<size_t>(t) * 2048u;
+    const float* bo2_ptr = HasSecond ? (block_out2 + static_cast<size_t>(t) * 2048u) : nullptr;
+    const float* w_ptr  = next_w_norm + static_cast<size_t>(c) * 2048u;
+    __half* y_ptr       = next_xn_f16_out + stream_off;
+
+    const float w_inj = 2.0f * dev_sigmoid_fast(inject[static_cast<size_t>(t) * static_cast<size_t>(hc) + static_cast<size_t>(c)]);
+
+    const int o0 = tid * 4;
+    const int o1 = (tid + 256) * 4;
+
+    float4 x0  = dev_load_f4(r_ptr + o0);
+    float4 x1  = dev_load_f4(r_ptr + o1);
+    float4 bo0 = dev_load_f4(bo_ptr + o0);
+    float4 bo1 = dev_load_f4(bo_ptr + o1);
+    if constexpr (HasSecond) {
+        const float4 b20 = dev_load_f4(bo2_ptr + o0);
+        const float4 b21 = dev_load_f4(bo2_ptr + o1);
+        bo0.x += b20.x; bo0.y += b20.y; bo0.z += b20.z; bo0.w += b20.w;
+        bo1.x += b21.x; bo1.y += b21.y; bo1.z += b21.z; bo1.w += b21.w;
+    }
+
+    x0.x = __builtin_fmaf(bo0.x, w_inj, x0.x);
+    x0.y = __builtin_fmaf(bo0.y, w_inj, x0.y);
+    x0.z = __builtin_fmaf(bo0.z, w_inj, x0.z);
+    x0.w = __builtin_fmaf(bo0.w, w_inj, x0.w);
+    x1.x = __builtin_fmaf(bo1.x, w_inj, x1.x);
+    x1.y = __builtin_fmaf(bo1.y, w_inj, x1.y);
+    x1.z = __builtin_fmaf(bo1.z, w_inj, x1.z);
+    x1.w = __builtin_fmaf(bo1.w, w_inj, x1.w);
+
+    dev_store_f4(r_ptr + o0, x0);
+    dev_store_f4(r_ptr + o1, x1);
+
+    float sq = (x0.x * x0.x + x0.y * x0.y + x0.z * x0.z + x0.w * x0.w) +
+               (x1.x * x1.x + x1.y * x1.y + x1.z * x1.z + x1.w * x1.w);
+    sq = subwarp_reduce_sum<32>(sq);
+
+    __shared__ float s_wave_sq[8];
+    if (lane == 0) s_wave_sq[wave] = sq;
+    __syncthreads();
+
+    float total_sq = (lane < 8) ? s_wave_sq[lane] : 0.0f;
+    total_sq = __shfl(subwarp_reduce_sum<8>(total_sq), 0, 32);
+    const float inv_rms = rsqrtf(total_sq * (1.0f / 2048.0f) + eps);
+
+    const float4 w0 = dev_load_f4(w_ptr + o0);
+    const float4 w1 = dev_load_f4(w_ptr + o1);
+    const float4 v0 = make_float4(x0.x * inv_rms * w0.x, x0.y * inv_rms * w0.y,
+                                  x0.z * inv_rms * w0.z, x0.w * inv_rms * w0.w);
+    const float4 v1 = make_float4(x1.x * inv_rms * w1.x, x1.y * inv_rms * w1.y,
+                                  x1.z * inv_rms * w1.z, x1.w * inv_rms * w1.w);
+
+    dev_store_u2(y_ptr + o0, dev_pack_f4_to_u2(v0));
+    dev_store_u2(y_ptr + o1, dev_pack_f4_to_u2(v1));
+}
+
+// Vectorized 0.25x scale + SiLU(lo) -> FP16 lo_f16 [T, 256] + optional inject [T, 4].
+// Grid: (tokens), Block: 64 (2 waves of 32 = 256 elements as 64 float4s).
+template <bool HasInject>
+__global__ __launch_bounds__(64)
+void hc_silu_scale_to_f16_256_kernel(const float* __restrict__ lo_inject,
+                                     __half* __restrict__ lo_f16_out,
+                                     float* __restrict__ inject_out) {
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x); // 0..63
+    constexpr size_t kSrcStride = HasInject ? 260u : 256u;
+
+    const float* src = lo_inject + static_cast<size_t>(t) * kSrcStride;
+    __half* dst      = lo_f16_out + static_cast<size_t>(t) * 256u;
+
+    const float4 v = dev_load_f4(src + tid * 4);
+    const float4 s = make_float4(dev_silu(0.25f * v.x), dev_silu(0.25f * v.y),
+                                 dev_silu(0.25f * v.z), dev_silu(0.25f * v.w));
+    dev_store_u2(dst + tid * 4, dev_pack_f4_to_u2(s));
+
+    if constexpr (HasInject) {
+        if (tid == 0) {
+            const float4 inj = dev_load_f4(src + 256u);
+            dev_store_f4(inject_out + static_cast<size_t>(t) * 4u,
+                         make_float4(0.25f * inj.x, 0.25f * inj.y, 0.25f * inj.z, 0.25f * inj.w));
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void hc_silu_scale_to_f16_generic_kernel(const float* __restrict__ lo_inject,
+                                         __half* __restrict__ lo_f16_out,
+                                         float* __restrict__ inject_out,
+                                         int tokens,
+                                         int low_rank,
+                                         int hc,
+                                         int src_stride) {
+    const int tid   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int total = tokens * src_stride;
+    if (tid >= total) return;
+    const int t = tid / src_stride;
+    const int r = tid - t * src_stride;
+    const float scaled = lo_inject[tid] / static_cast<float>(hc);
+    if (r < low_rank) {
+        lo_f16_out[static_cast<size_t>(t) * static_cast<size_t>(low_rank) + r] = __float2half(dev_silu(scaled));
+    } else if (inject_out != nullptr) {
+        const int c = r - low_rank;
+        if (c < hc) {
+            inject_out[static_cast<size_t>(t) * static_cast<size_t>(hc) + c] = scaled;
+        }
+    }
+}
+
+// Vectorized FP16-X sigmoid gate + stream mean -> FP32 mixed_out + optional FP16 mixed_f16_opt.
+// Supports both FP32 gate and FP16 gate inputs via GateT template.
+// Grid: ((d_vec4 + 255) / 256, tokens), Block: 256 (zero integer division, 100% coalesced).
+template <typename GateT, int HcConst>
+__global__ __launch_bounds__(256)
+void hc_sigmoid_mix_f16_vec4_kernel(const __half* __restrict__ xn_f16,
+                                    const GateT* __restrict__ gate,
+                                    float* __restrict__ mixed_f32_out,
+                                    __half* __restrict__ mixed_f16_opt,
+                                    int hc_dyn,
+                                    int d_model) {
+    const int v4 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int d  = v4 * 4;
+    if (d >= d_model) return;
+    const int t  = static_cast<int>(blockIdx.y);
+    const int hc = (HcConst > 0) ? HcConst : hc_dyn;
+
+    const size_t base = static_cast<size_t>(t) * static_cast<size_t>(hc) * static_cast<size_t>(d_model) +
+                        static_cast<size_t>(d);
+    const size_t stride = static_cast<size_t>(d_model);
+
+    auto load_gate4 = [&](size_t idx) -> float4 {
+        if constexpr (std::is_same_v<GateT, __half>) {
+            return dev_unpack_u2_to_f4(dev_load_u2(gate + idx));
+        } else {
+            return dev_load_f4(gate + idx);
+        }
+    };
+
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (HcConst == 4) {
+        const uint2 xh0 = dev_load_u2(xn_f16 + base + 0u * stride);
+        const uint2 xh1 = dev_load_u2(xn_f16 + base + 1u * stride);
+        const uint2 xh2 = dev_load_u2(xn_f16 + base + 2u * stride);
+        const uint2 xh3 = dev_load_u2(xn_f16 + base + 3u * stride);
+        const float4 g0 = load_gate4(base + 0u * stride);
+        const float4 g1 = load_gate4(base + 1u * stride);
+        const float4 g2 = load_gate4(base + 2u * stride);
+        const float4 g3 = load_gate4(base + 3u * stride);
+
+        const float4 x0 = dev_unpack_u2_to_f4(xh0);
+        const float4 x1 = dev_unpack_u2_to_f4(xh1);
+        const float4 x2 = dev_unpack_u2_to_f4(xh2);
+        const float4 x3 = dev_unpack_u2_to_f4(xh3);
+
+        sum.x = 0.25f * __builtin_fmaf(x0.x, dev_sigmoid_fast(g0.x),
+                        __builtin_fmaf(x1.x, dev_sigmoid_fast(g1.x),
+                        __builtin_fmaf(x2.x, dev_sigmoid_fast(g2.x), x3.x * dev_sigmoid_fast(g3.x))));
+        sum.y = 0.25f * __builtin_fmaf(x0.y, dev_sigmoid_fast(g0.y),
+                        __builtin_fmaf(x1.y, dev_sigmoid_fast(g1.y),
+                        __builtin_fmaf(x2.y, dev_sigmoid_fast(g2.y), x3.y * dev_sigmoid_fast(g3.y))));
+        sum.z = 0.25f * __builtin_fmaf(x0.z, dev_sigmoid_fast(g0.z),
+                        __builtin_fmaf(x1.z, dev_sigmoid_fast(g1.z),
+                        __builtin_fmaf(x2.z, dev_sigmoid_fast(g2.z), x3.z * dev_sigmoid_fast(g3.z))));
+        sum.w = 0.25f * __builtin_fmaf(x0.w, dev_sigmoid_fast(g0.w),
+                        __builtin_fmaf(x1.w, dev_sigmoid_fast(g1.w),
+                        __builtin_fmaf(x2.w, dev_sigmoid_fast(g2.w), x3.w * dev_sigmoid_fast(g3.w))));
+    } else {
+        for (int c = 0; c < hc; ++c) {
+            const size_t idx = base + static_cast<size_t>(c) * stride;
+            const float4 xv = dev_unpack_u2_to_f4(dev_load_u2(xn_f16 + idx));
+            const float4 gv = load_gate4(idx);
+            sum.x = __builtin_fmaf(xv.x, dev_sigmoid_fast(gv.x), sum.x);
+            sum.y = __builtin_fmaf(xv.y, dev_sigmoid_fast(gv.y), sum.y);
+            sum.z = __builtin_fmaf(xv.z, dev_sigmoid_fast(gv.z), sum.z);
+            sum.w = __builtin_fmaf(xv.w, dev_sigmoid_fast(gv.w), sum.w);
+        }
+        const float inv_hc = 1.0f / static_cast<float>(hc);
+        sum.x *= inv_hc;
+        sum.y *= inv_hc;
+        sum.z *= inv_hc;
+        sum.w *= inv_hc;
+    }
+
+    const size_t out_idx = static_cast<size_t>(t) * stride + static_cast<size_t>(d);
+    if (mixed_f32_out != nullptr) {
+        dev_store_f4(mixed_f32_out + out_idx, sum);
+    }
+    if (mixed_f16_opt != nullptr) {
+        dev_store_u2(mixed_f16_opt + out_idx, dev_pack_f4_to_u2(sum));
+    }
+}
+
+template <typename GateT>
+__global__ __launch_bounds__(256)
+void hc_sigmoid_mix_f16_scalar_kernel(const __half* __restrict__ xn_f16,
+                                      const GateT* __restrict__ gate,
+                                      float* __restrict__ mixed_f32_out,
+                                      __half* __restrict__ mixed_f16_opt,
+                                      int tokens,
+                                      int hc,
+                                      int d_model) {
+    const int tid   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int total = tokens * d_model;
+    if (tid >= total) return;
+    const int t = tid / d_model;
+    const int d = tid - t * d_model;
+    const size_t base = static_cast<size_t>(t) * static_cast<size_t>(hc) * static_cast<size_t>(d_model) +
+                        static_cast<size_t>(d);
+    float sum = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t idx = base + static_cast<size_t>(c) * static_cast<size_t>(d_model);
+        const float xv = __half2float(xn_f16[idx]);
+        float gv;
+        if constexpr (std::is_same_v<GateT, __half>) {
+            gv = __half2float(gate[idx]);
+        } else {
+            gv = gate[idx];
+        }
+        sum = __builtin_fmaf(xv, dev_sigmoid(gv), sum);
+    }
+    const float out_val = sum / static_cast<float>(hc);
+    if (mixed_f32_out != nullptr) {
+        mixed_f32_out[tid] = out_val;
+    }
+    if (mixed_f16_opt != nullptr) {
+        mixed_f16_opt[tid] = __float2half(out_val);
+    }
+}
+
+// ============================================================================
 // 2. Layer-1 PLE GPU Kernels
 // ============================================================================
 
@@ -1780,6 +2150,153 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
     hc_mix_from_norm_forward(w_down_or_down_inject, w_up, mixed_out, inject_out,
                              scratch, tokens, hc, d_model, low_rank,
                              stream, blas, mode, mixed_q8_out);
+}
+
+void hc_grouped_rmsnorm_f16_prefill(const float* res_hc,
+                                    const float* w_norm,
+                                    __half* xn_f16_out,
+                                    int tokens,
+                                    int hc,
+                                    int d_model,
+                                    float eps,
+                                    hipStream_t stream) {
+    if (tokens <= 0 || hc <= 0 || d_model <= 0) return;
+    if (d_model == 2048) {
+        hipLaunchKernelGGL(hc_grouped_rmsnorm_f16_2048_kernel,
+                           dim3(static_cast<unsigned>(hc), static_cast<unsigned>(tokens)),
+                           dim3(256), 0, stream,
+                           res_hc, w_norm, xn_f16_out, hc, eps);
+        hip_check(hipGetLastError(), "hc_grouped_rmsnorm_f16_2048");
+    } else {
+        hipLaunchKernelGGL(hc_grouped_rmsnorm_f16_generic_kernel,
+                           dim3(static_cast<unsigned>(hc), static_cast<unsigned>(tokens)),
+                           dim3(256), 0, stream,
+                           res_hc, w_norm, xn_f16_out, hc, d_model, eps);
+        hip_check(hipGetLastError(), "hc_grouped_rmsnorm_f16_generic");
+    }
+}
+
+void hc_combine_and_norm_f16_prefill(float* res_hc_inplace,
+                                     const float* block_out,
+                                     const float* inject,
+                                     const float* next_w_norm,
+                                     __half* next_xn_f16_out,
+                                     int tokens,
+                                     int hc,
+                                     int d_model,
+                                     float eps,
+                                     hipStream_t stream,
+                                     const float* block_out2_opt) {
+    if (tokens <= 0 || hc <= 0 || d_model <= 0) return;
+    if (d_model == 2048) {
+        if (block_out2_opt != nullptr) {
+            hipLaunchKernelGGL((hc_combine_and_norm_f16_2048_kernel<true>),
+                               dim3(static_cast<unsigned>(hc), static_cast<unsigned>(tokens)),
+                               dim3(256), 0, stream,
+                               res_hc_inplace, block_out, block_out2_opt, inject, next_w_norm,
+                               next_xn_f16_out, hc, eps);
+        } else {
+            hipLaunchKernelGGL((hc_combine_and_norm_f16_2048_kernel<false>),
+                               dim3(static_cast<unsigned>(hc), static_cast<unsigned>(tokens)),
+                               dim3(256), 0, stream,
+                               res_hc_inplace, block_out, nullptr, inject, next_w_norm,
+                               next_xn_f16_out, hc, eps);
+        }
+        hip_check(hipGetLastError(), "hc_combine_and_norm_f16_2048");
+    } else {
+        hc_combine_inplace(res_hc_inplace, block_out, inject, tokens, hc, d_model, stream, block_out2_opt);
+        hc_grouped_rmsnorm_f16_prefill(res_hc_inplace, next_w_norm, next_xn_f16_out,
+                                       tokens, hc, d_model, eps, stream);
+    }
+}
+
+void hc_silu_scale_to_f16_prefill(const float* lo_inject,
+                                  __half* lo_f16_out,
+                                  float* inject_out,
+                                  int tokens,
+                                  int low_rank,
+                                  int hc,
+                                  hipStream_t stream) {
+    if (tokens <= 0 || low_rank <= 0 || hc <= 0) return;
+    if (low_rank == 256 && hc == 4) {
+        if (inject_out != nullptr) {
+            hipLaunchKernelGGL((hc_silu_scale_to_f16_256_kernel<true>),
+                               dim3(static_cast<unsigned>(tokens)), dim3(64), 0, stream,
+                               lo_inject, lo_f16_out, inject_out);
+        } else {
+            hipLaunchKernelGGL((hc_silu_scale_to_f16_256_kernel<false>),
+                               dim3(static_cast<unsigned>(tokens)), dim3(64), 0, stream,
+                               lo_inject, lo_f16_out, nullptr);
+        }
+        hip_check(hipGetLastError(), "hc_silu_scale_to_f16_256");
+    } else {
+        const int src_stride = (inject_out != nullptr) ? (low_rank + hc) : low_rank;
+        const int total = tokens * src_stride;
+        const int blocks = (total + 255) / 256;
+        hipLaunchKernelGGL(hc_silu_scale_to_f16_generic_kernel, dim3(blocks), dim3(256), 0, stream,
+                           lo_inject, lo_f16_out, inject_out, tokens, low_rank, hc, src_stride);
+        hip_check(hipGetLastError(), "hc_silu_scale_to_f16_generic");
+    }
+}
+
+namespace {
+
+template <typename GateT>
+void launch_hc_sigmoid_mix_f16_prefill(const __half* xn_f16,
+                                       const GateT* gate,
+                                       float* mixed_f32_out,
+                                       __half* mixed_f16_opt,
+                                       int tokens,
+                                       int hc,
+                                       int d_model,
+                                       hipStream_t stream) {
+    if (tokens <= 0 || hc <= 0 || d_model <= 0) return;
+    if (mixed_f32_out == nullptr && mixed_f16_opt == nullptr) return;
+    if ((d_model & 3) == 0) {
+        const int d_vec4 = d_model >> 2;
+        const unsigned bx = static_cast<unsigned>((d_vec4 + 255) / 256);
+        const dim3 grid(bx, static_cast<unsigned>(tokens));
+        if (hc == 4) {
+            hipLaunchKernelGGL((hc_sigmoid_mix_f16_vec4_kernel<GateT, 4>), grid, dim3(256), 0, stream,
+                               xn_f16, gate, mixed_f32_out, mixed_f16_opt, hc, d_model);
+        } else {
+            hipLaunchKernelGGL((hc_sigmoid_mix_f16_vec4_kernel<GateT, 0>), grid, dim3(256), 0, stream,
+                               xn_f16, gate, mixed_f32_out, mixed_f16_opt, hc, d_model);
+        }
+        hip_check(hipGetLastError(), "hc_sigmoid_mix_f16_vec4");
+    } else {
+        const int total = tokens * d_model;
+        const int blocks = (total + 255) / 256;
+        hipLaunchKernelGGL((hc_sigmoid_mix_f16_scalar_kernel<GateT>), dim3(blocks), dim3(256), 0, stream,
+                           xn_f16, gate, mixed_f32_out, mixed_f16_opt, tokens, hc, d_model);
+        hip_check(hipGetLastError(), "hc_sigmoid_mix_f16_scalar");
+    }
+}
+
+} // namespace
+
+void hc_sigmoid_mix_f16_prefill(const __half* xn_f16,
+                                const float* gate,
+                                float* mixed_f32_out,
+                                __half* mixed_f16_opt,
+                                int tokens,
+                                int hc,
+                                int d_model,
+                                hipStream_t stream) {
+    launch_hc_sigmoid_mix_f16_prefill<float>(xn_f16, gate, mixed_f32_out, mixed_f16_opt,
+                                             tokens, hc, d_model, stream);
+}
+
+void hc_sigmoid_mix_f16_prefill(const __half* xn_f16,
+                                const __half* gate_f16,
+                                float* mixed_f32_out,
+                                __half* mixed_f16_opt,
+                                int tokens,
+                                int hc,
+                                int d_model,
+                                hipStream_t stream) {
+    launch_hc_sigmoid_mix_f16_prefill<__half>(xn_f16, gate_f16, mixed_f32_out, mixed_f16_opt,
+                                              tokens, hc, d_model, stream);
 }
 
 // ============================================================================

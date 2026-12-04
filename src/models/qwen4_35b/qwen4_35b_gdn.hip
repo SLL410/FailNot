@@ -23,6 +23,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -60,6 +61,19 @@ __device__ __forceinline__ float4 dev_load_f4(const void* p) {
 
 __device__ __forceinline__ void dev_store_f4(void* p, float4 v) {
     __builtin_memcpy(p, &v, sizeof(v));
+}
+
+__device__ __forceinline__ void dev_store_u2(void* p, uint2 v) {
+    __builtin_memcpy(p, &v, sizeof(v));
+}
+
+__device__ __forceinline__ uint2 dev_pack_f4_to_u2(float4 v) {
+    const __half2 h01 = __float22half2_rn(make_float2(v.x, v.y));
+    const __half2 h23 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 out;
+    __builtin_memcpy(&out.x, &h01, sizeof(uint32_t));
+    __builtin_memcpy(&out.y, &h23, sizeof(uint32_t));
+    return out;
 }
 
 __device__ __forceinline__ uint16_t dev_f32_to_fp16_bits(float v) {
@@ -915,6 +929,102 @@ struct alignas(16) GdnChunkSmemV64 {
 };
 static_assert(sizeof(GdnChunkSmemV64) == 57600, "GdnChunkSmemV64 size check");
 
+// ============================================================================
+// Phase 5B Ultra-Prefill: 1-WMMA FP16 Chunked WY Gated DeltaNet + Fused Gated-RMSNorm
+// Single-term XOR-swizzled FP16 LDS matrix (0 padding, 0 bank conflicts on RDNA3/RDNA4).
+// C must be 32 (mask=3), 64 (mask=7), or 128 (mask=7).
+// ============================================================================
+template <int R, int C>
+struct alignas(16) SwizFp16 {
+    static constexpr int kMask = (C >= 64) ? 7 : 3;
+    _Float16 data[R][C];
+
+    __device__ __forceinline__ static int swiz_col(int r, int c) {
+        return (((c >> 3) ^ (r & kMask)) << 3) | (c & 7);
+    }
+
+    __device__ __forceinline__ void store(int r, int c, float val) {
+        data[r][swiz_col(r, c)] = static_cast<_Float16>(val);
+    }
+
+    __device__ __forceinline__ void store_f4(int r, int c_base, float4 v) {
+        const int sc = swiz_col(r, c_base);
+        const uint2 packed = dev_pack_f4_to_u2(v);
+        __builtin_memcpy(&data[r][sc], &packed, sizeof(packed));
+    }
+
+    __device__ __forceinline__ WmmaFrag load_frag(int r_base, int k_base, int l16, int half_w) const {
+        const int r = r_base + l16;
+        const _Float16* row_ptr = data[r];
+#if G4_DEVICE_WMMA_GFX11
+        (void)half_w;
+        const int u0 = k_base >> 3;
+        const uint4 v0 = *reinterpret_cast<const uint4*>(&row_ptr[(u0 ^ (r & kMask)) << 3]);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(&row_ptr[((u0 + 1) ^ (r & kMask)) << 3]);
+        WmmaFrag f;
+        __builtin_memcpy(&f, &v0, 16);
+        __builtin_memcpy(reinterpret_cast<char*>(&f) + 16, &v1, 16);
+        return f;
+#else
+        const int u = (k_base >> 3) + half_w;
+        const uint4 v = *reinterpret_cast<const uint4*>(&row_ptr[(u ^ (r & kMask)) << 3]);
+        WmmaFrag f;
+        __builtin_memcpy(&f, &v, 16);
+        return f;
+#endif
+    }
+};
+
+template <int K, int AR, int AC, int BR, int BC>
+__device__ __forceinline__ Float8 wmma_dot_1term(Float8 acc,
+                                                 const SwizFp16<AR, AC>& A,
+                                                 const SwizFp16<BR, BC>& B,
+                                                 int m_base,
+                                                 int n_base,
+                                                 int l16,
+                                                 int half_w) {
+#pragma unroll 2
+    for (int kk = 0; kk < K; kk += 16) {
+        const WmmaFrag a = A.load_frag(m_base, kk, l16, half_w);
+        const WmmaFrag b = B.load_frag(n_base, kk, l16, half_w);
+        acc = wmma_mma(a, b, acc);
+    }
+    return acc;
+}
+
+// 56,320 B LDS layout for C = 32, V = 128 (1 CTA per V-head, 16 warps = 512T).
+// Owns ALL 128 V-columns in one CTA -> fuses sigmoid(z) Gated RMSNorm + optional FP16 emit
+// with ZERO global o_scratch traffic and ZERO cross-CTA atomics!
+struct alignas(16) GdnChunkSmemFastC32 {
+    SwizFp16<32, 128> k;               //  8,192 B
+    union {
+        SwizFp16<32, 128> q;           //  8,192 B (live Steps 1..2b)
+        SwizFp16<128, 32> u_T;         //  8,192 B (live Steps 4..5a)
+    } q_or_uT;                         //  8,192 B
+    union {
+        SwizFp16<128, 128> state;      // 32,768 B (live Steps 1..2a)
+        struct {
+            SwizFp16<32, 32> inv;      //  2,048 B (offset 0..2,048)
+            SwizFp16<128, 32> delta_T; //  8,192 B (offset 2,048..10,240)
+            uint8_t pad[14336];        // 14,336 B (offset 10,240..24,576)
+            SwizFp16<128, 32> u_dec_T; //  8,192 B (offset 24,576..32,768)
+        } step34;
+        struct {
+            SwizFp16<128, 32> k_T;     //  8,192 B (offset 0..8,192)
+            float o_buf[32][128];      // 16,384 B (offset 8,192..24,576)
+            SwizFp16<128, 32> u_dec_T; //  8,192 B (offset 24,576..32,768)
+        } step56;
+    } big;                             // 32,768 B
+    SwizFp16<32, 32> p;                //  2,048 B
+    float lower[32][32];               //  4,096 B
+    float ssm_norm[128];               //    512 B
+    float prefix[32];                  //    128 B
+    float exp_prefix[32];              //    128 B
+    float exp_dec[32];                 //    128 B
+    float beta[32];                    //    128 B
+};
+static_assert(sizeof(GdnChunkSmemFastC32) == 56320, "GdnChunkSmemFastC32 size check");
+
 #endif // G4_DEVICE_WMMA_GFX11 || G4_DEVICE_WMMA_GFX12
 
 // Grid: (32 V-heads * 2 V-slices = 64, n_seqs), Block: (32 lanes, 8 warps) = 256 threads.
@@ -1233,6 +1343,318 @@ void gdn_recurrence_chunked_wmma_kernel(const float* __restrict__ q,
 }
 
 // ============================================================================
+// Kernel 2d: Phase 5B Ultra-Prefill 1-WMMA FP16 Chunked WY GDN + Fused Gated RMSNorm (C=32, V=128)
+// Grid: (32 V-heads, n_seqs), Block: (32 lanes, 16 warps) = 512 threads.
+// ============================================================================
+__global__ __launch_bounds__(512, 1)
+void gdn_recurrence_chunked_wmma_fast_c32_kernel(const float* __restrict__ q,
+                                                 const float* __restrict__ k,
+                                                 const float* __restrict__ v,
+                                                 const float* __restrict__ beta,
+                                                 const float* __restrict__ gate,
+                                                 const float* __restrict__ ssm_norm,
+                                                 const float* __restrict__ z,
+                                                 int z_row_stride,
+                                                 float* __restrict__ ssm_state,
+                                                 float* __restrict__ out,
+                                                 __half* __restrict__ out_f16_opt,
+                                                 int tokens,
+                                                 float eps) {
+#if G4_DEVICE_WMMA_GFX11 || G4_DEVICE_WMMA_GFX12
+    constexpr int C = 32;
+    constexpr int D = 128;
+    constexpr float kAttnScale = 0.08838834764831845f; // 1.0f / sqrtf(128.0f)
+
+    __shared__ GdnChunkSmemFastC32 smem;
+
+    const int lane   = static_cast<int>(threadIdx.x); // 0..31
+    const int warp   = static_cast<int>(threadIdx.y); // 0..15
+    const int tid    = warp * 32 + lane;              // 0..511
+    const int l16    = lane & 15;
+    const int half_w = lane >> 4;
+
+    const int h_v  = static_cast<int>(blockIdx.x); // 0..31
+    const int seq  = static_cast<int>(blockIdx.y);
+    const int h_qk = h_v & 15;                     // exact modulo sharing h_v % 16
+
+    if (tid < D) {
+        smem.ssm_norm[tid] = ssm_norm[tid];
+    }
+
+    const size_t state_head_off =
+        (static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v)) * (D * D);
+    const size_t seq_tok_base = static_cast<size_t>(seq) * static_cast<size_t>(tokens);
+
+    // 16 warps partition S[128, 128] into 2 V-halves x 8 D-tiles -> 4 Float8 tiles/warp (32 VGPRs).
+    const int d_warp     = warp & 7;      // 0..7
+    const int v_base_reg = (warp >> 3) * 64; // 0 or 64
+    const int d_col      = d_warp * 16 + l16;
+
+    Float8 state_reg[4];
+#pragma unroll
+    for (int vt = 0; vt < 4; ++vt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int v_row = v_base_reg + vt * 16 + wmma_acc_row(i, half_w);
+            state_reg[vt][i] = ssm_state[state_head_off + static_cast<size_t>(v_row) * D + d_col];
+        }
+    }
+
+    // Tile coordinates for 16-warp [32, 128] operations (2 T-tiles x 8 V-tiles = 1 tile/warp).
+    const int w_t_tile = (warp >> 3) * 16; // 0 or 16
+    const int w_v_tile = (warp & 7) * 16;  // 0, 16, ..., 112
+    const int w_v_col  = w_v_tile + l16;
+
+    for (int t0 = 0; t0 < tokens; t0 += C) {
+        const int valid = (tokens - t0 < C) ? (tokens - t0) : C;
+
+        // 1a. Cooperatively stage unscaled Q and K [32, 128] into LDS (2 rows/warp, float4/lane).
+#pragma unroll
+        for (int r_iter = 0; r_iter < 2; ++r_iter) {
+            const int t_loc = warp * 2 + r_iter;
+            float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (t_loc < valid) {
+                const size_t row = seq_tok_base + static_cast<size_t>(t0 + t_loc);
+                const size_t qk_off = (row * kGdnNumKHeads + static_cast<size_t>(h_qk)) * D + lane * 4;
+                qv = dev_load_f4(q + qk_off);
+                kv = dev_load_f4(k + qk_off);
+            }
+            smem.q_or_uT.q.store_f4(t_loc, lane * 4, qv);
+            smem.k.store_f4(t_loc, lane * 4, kv);
+        }
+
+        // 1b. Dump ALL 128x128 state -> smem.big.state in one pass (no half-staging barrier!).
+#pragma unroll
+        for (int vt = 0; vt < 4; ++vt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int v_loc = v_base_reg + vt * 16 + wmma_acc_row(i, half_w);
+                smem.big.state.store(v_loc, d_col, state_reg[vt][i]);
+            }
+        }
+
+        // 1c. Warp 0 computes inclusive FP32 log-decay prefix scan, precomputes exp tables, & loads beta.
+        if (warp == 0) {
+            float g_val = 0.0f;
+            float b_val = 0.0f;
+            if (lane < valid) {
+                const size_t bg_off = (seq_tok_base + static_cast<size_t>(t0 + lane)) * kGdnNumVHeads +
+                                      static_cast<size_t>(h_v);
+                g_val = gate[bg_off];
+                b_val = beta[bg_off];
+            }
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const float prev = __shfl_up(g_val, off, 32);
+                if (lane >= off) g_val += prev;
+            }
+            const float g_end_w0 = __shfl(g_val, valid - 1, 32);
+            smem.prefix[lane]     = g_val;
+            smem.exp_prefix[lane] = __expf(g_val);
+            smem.exp_dec[lane]    = (lane < valid) ? __expf(g_end_w0 - g_val) : 0.0f;
+            smem.beta[lane]       = b_val;
+        }
+        __syncthreads();
+
+        // 2a. ALL 16 warps compute Q @ S (-> base_reg) AND K @ S (-> delta_reg) in ONE fused K-loop
+        //     (loads smem.big.state ONCE per K-step -> 2x less state LDS traffic & 2x WMMA ILP!).
+        Float8 base_reg;
+        Float8 delta_reg;
+        {
+            Float8 qs{};
+            Float8 ks{};
+#pragma unroll 2
+            for (int kk = 0; kk < D; kk += 16) {
+                const WmmaFrag sf = smem.big.state.load_frag(w_v_tile, kk, l16, half_w);
+                const WmmaFrag qf = smem.q_or_uT.q.load_frag(w_t_tile, kk, l16, half_w);
+                const WmmaFrag kf = smem.k.load_frag(w_t_tile, kk, l16, half_w);
+                qs = wmma_mma(qf, sf, qs);
+                ks = wmma_mma(kf, sf, ks);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int t_loc = w_t_tile + wmma_acc_row(i, half_w);
+                const float exp_p = smem.exp_prefix[t_loc];
+                base_reg[i] = exp_p * qs[i];
+                if (t_loc < valid) {
+                    const size_t row = seq_tok_base + static_cast<size_t>(t0 + t_loc);
+                    const float vv = v[(row * kGdnNumVHeads + static_cast<size_t>(h_v)) * D + w_v_col];
+                    delta_reg[i] = smem.beta[t_loc] * (vv - exp_p * ks[i]);
+                } else {
+                    delta_reg[i] = 0.0f;
+                }
+            }
+        }
+
+        // 2b. Lower-triangular K @ K^T (warps 0..2 -> smem.lower) & Q @ K^T (warps 4..6 -> smem.p, warp 7 zeroes (0,1)).
+        // No barrier needed before 2b: smem.lower & smem.p are disjoint from smem.big.state & smem.q_or_uT.q!
+        if (warp < 3) {
+            const int r_tile = (warp == 0) ? 0 : 16;
+            const int c_tile = (warp == 2) ? 16 : 0;
+            const Float8 kk = wmma_dot_1term<D>(Float8{}, smem.k, smem.k, r_tile, c_tile, l16, half_w);
+            const int c_loc = c_tile + l16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r_loc = r_tile + wmma_acc_row(i, half_w);
+                float val = 0.0f;
+                if (r_loc < valid && c_loc < r_loc) {
+                    val = smem.beta[r_loc] * __expf(smem.prefix[r_loc] - smem.prefix[c_loc]) * kk[i];
+                }
+                smem.lower[r_loc][c_loc] = val;
+            }
+        } else if (warp >= 4 && warp < 7) {
+            const int ti = warp - 4;
+            const int r_tile = (ti == 0) ? 0 : 16;
+            const int c_tile = (ti == 2) ? 16 : 0;
+            const Float8 qk = wmma_dot_1term<D>(Float8{}, smem.q_or_uT.q, smem.k, r_tile, c_tile, l16, half_w);
+            const int c_loc = c_tile + l16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r_loc = r_tile + wmma_acc_row(i, half_w);
+                float val = 0.0f;
+                if (r_loc < valid && c_loc <= r_loc) {
+                    val = __expf(smem.prefix[r_loc] - smem.prefix[c_loc]) * qk[i];
+                }
+                smem.p.store(r_loc, c_loc, val);
+            }
+        } else if (warp == 7) {
+            // Zero strictly upper-right tile (0, 1) of smem.p so P @ U WMMA sees exact zeros.
+            const int c_loc = 16 + l16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                smem.p.store(wmma_acc_row(i, half_w), c_loc, 0.0f);
+            }
+        }
+        __syncthreads(); // smem.big.state and smem.q_or_uT.q are now 100% dead!
+
+        // 3a. ALL 16 warps store delta_reg -> smem.big.step34.delta_T [128, 32].
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int t_loc = w_t_tile + wmma_acc_row(i, half_w);
+            smem.big.step34.delta_T.store(w_v_col, t_loc, delta_reg[i]);
+        }
+
+        // 3b. ALL 16 warps compute L = (I + A)^-1 via exact FP32 wave32 forward substitution
+        // with balanced paired rows (warp, 31 - warp) -> 30 pivot iterations per warp!
+        const int inv_rows[2] = {warp, 31 - warp};
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            const int row = inv_rows[ri];
+            float x = (lane == row) ? 1.0f : ((lane < row) ? -smem.lower[row][lane] : 0.0f);
+            for (int pivot = row - 1; pivot > 0; --pivot) {
+                const float xp = __shfl(x, pivot, 32);
+                if (lane < pivot) {
+                    x -= xp * smem.lower[pivot][lane];
+                }
+            }
+            smem.big.step34.inv.store(row, lane, x);
+        }
+        __syncthreads();
+
+        // 4. ALL 16 warps compute U = L @ delta (1 tile/warp, 2 WMMAs) -> u_T & u_dec_T!
+        const float chunk_decay = smem.exp_prefix[valid - 1];
+        {
+            const Float8 u_tile = wmma_dot_1term<C>(Float8{}, smem.big.step34.inv, smem.big.step34.delta_T,
+                                                    w_t_tile, w_v_tile, l16, half_w);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int t_loc = w_t_tile + wmma_acc_row(i, half_w);
+                const float uv = (t_loc < valid) ? u_tile[i] : 0.0f;
+                smem.q_or_uT.u_T.store(w_v_col, t_loc, uv);
+                smem.big.step34.u_dec_T.store(w_v_col, t_loc, uv * smem.exp_dec[t_loc]);
+            }
+        }
+        __syncthreads(); // smem.big.step34.inv and delta_T are now 100% dead!
+
+        // 5a. ALL 16 warps compute O = kAttnScale * (base_reg + P @ U) -> smem.big.step56.o_buf [32, 128]
+        //     AND transpose smem.k [32, 128] -> smem.big.step56.k_T [128, 32] in parallel!
+        {
+            const Float8 pu = wmma_dot_1term<C>(base_reg, smem.p, smem.q_or_uT.u_T,
+                                                w_t_tile, w_v_tile, l16, half_w);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int t_loc = w_t_tile + wmma_acc_row(i, half_w);
+                smem.big.step56.o_buf[t_loc][w_v_col] = pu[i] * kAttnScale;
+            }
+            for (int d_idx = warp; d_idx < D; d_idx += 16) {
+                const int src_c = SwizFp16<C, D>::swiz_col(lane, d_idx);
+                const int dst_c = SwizFp16<D, C>::swiz_col(d_idx, lane);
+                smem.big.step56.k_T.data[d_idx][dst_c] = smem.k.data[lane][src_c];
+            }
+        }
+        __syncthreads();
+
+        // 5b. Fused sigmoid(z) Gated RMSNorm epilogue + optional FP16 emit (2 tokens/warp, 100% coalesced!).
+        // Runs with zero barrier before Step 6 because o_buf is disjoint from u_dec_T & k_T!
+        const float4 sn = dev_load_f4(&smem.ssm_norm[lane * 4]);
+#pragma unroll
+        for (int r_iter = 0; r_iter < 2; ++r_iter) {
+            const int t_loc = warp * 2 + r_iter;
+            if (t_loc < valid) {
+                const float4 ov = dev_load_f4(&smem.big.step56.o_buf[t_loc][lane * 4]);
+                const float total_sq = subwarp_reduce_sum<32>(dot4(ov, ov));
+                const float inv_rms  = rsqrtf(total_sq * (1.0f / 128.0f) + eps);
+                const size_t row = seq_tok_base + static_cast<size_t>(t0 + t_loc);
+                const float4 zv = dev_load_f4(
+                    z + row * static_cast<size_t>(z_row_stride) +
+                    static_cast<size_t>(h_v) * D + static_cast<size_t>(lane * 4));
+                float4 res;
+                res.x = (ov.x * inv_rms) * sn.x * dev_sigmoid(zv.x);
+                res.y = (ov.y * inv_rms) * sn.y * dev_sigmoid(zv.y);
+                res.z = (ov.z * inv_rms) * sn.z * dev_sigmoid(zv.z);
+                res.w = (ov.w * inv_rms) * sn.w * dev_sigmoid(zv.w);
+                const size_t out_off = (row * kGdnNumVHeads + static_cast<size_t>(h_v)) * D +
+                                       static_cast<size_t>(lane * 4);
+                if (out != nullptr) {
+                    dev_store_f4(out + out_off, res);
+                }
+                if (out_f16_opt != nullptr) {
+                    dev_store_u2(out_f16_opt + out_off, dev_pack_f4_to_u2(res));
+                }
+            }
+        }
+
+        // 6. State update: state_reg[0..3] = exp(g_end) * state_reg + U_dec_T @ K_T^T (ALL 16 warps!).
+        //    Outer kk loop loads k_T ONCE per K-step across all 4 V-tiles (4x fewer k_T LDS loads!).
+#pragma unroll
+        for (int vt = 0; vt < 4; ++vt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                state_reg[vt][i] *= chunk_decay;
+            }
+        }
+#pragma unroll
+        for (int kk = 0; kk < C; kk += 16) {
+            const WmmaFrag kf = smem.big.step56.k_T.load_frag(d_warp * 16, kk, l16, half_w);
+#pragma unroll
+            for (int vt = 0; vt < 4; ++vt) {
+                const WmmaFrag uf = smem.big.step56.u_dec_T.load_frag(v_base_reg + vt * 16, kk, l16, half_w);
+                state_reg[vt] = wmma_mma(uf, kf, state_reg[vt]);
+            }
+        }
+        if (t0 + C < tokens) {
+            __syncthreads();
+        }
+    }
+
+    // Store final state_reg[0..3] back to global ssm_state [seq, h_v, 0..127, 0..127].
+#pragma unroll
+    for (int vt = 0; vt < 4; ++vt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int v_row = v_base_reg + vt * 16 + wmma_acc_row(i, half_w);
+            ssm_state[state_head_off + static_cast<size_t>(v_row) * D + d_col] = state_reg[vt][i];
+        }
+    }
+#else
+    (void)q; (void)k; (void)v; (void)beta; (void)gate; (void)ssm_norm; (void)z;
+    (void)z_row_stride; (void)ssm_state; (void)out; (void)out_f16_opt; (void)tokens; (void)eps;
+    __builtin_trap();
+#endif
+}
+
+// ============================================================================
 // Kernel 3: Fast Zero-LDS Float4 Gated RMSNorm with sigmoid(z) (qwen4exp.cpp:701-711)
 // Grid: (32 V-heads, n_seqs * tokens), Block: 32 (1 wave32 per head, 4 elems/lane as float4).
 // ============================================================================
@@ -1242,6 +1664,7 @@ void gdn_gated_rmsnorm_128_kernel(const float* __restrict__ o,
                                   const float* __restrict__ z,
                                   int z_row_stride,
                                   float* __restrict__ out,
+                                  __half* __restrict__ out_f16_opt,
                                   float eps) {
     const int h    = static_cast<int>(blockIdx.x); // 0..31
     const int row  = static_cast<int>(blockIdx.y); // 0..(n_seqs * tokens - 1)
@@ -1264,7 +1687,12 @@ void gdn_gated_rmsnorm_128_kernel(const float* __restrict__ o,
     res.y = (ov.y * inv_rms) * sn.y * dev_sigmoid(zv.y);
     res.z = (ov.z * inv_rms) * sn.z * dev_sigmoid(zv.z);
     res.w = (ov.w * inv_rms) * sn.w * dev_sigmoid(zv.w);
-    dev_store_f4(out + o_off, res);
+    if (out != nullptr) {
+        dev_store_f4(out + o_off, res);
+    }
+    if (out_f16_opt != nullptr) {
+        dev_store_u2(out_f16_opt + o_off, dev_pack_f4_to_u2(res));
+    }
 }
 
 } // namespace
@@ -1354,7 +1782,8 @@ void gdn_gated_rmsnorm(const float* o,
                        int n_seqs,
                        int tokens,
                        float eps,
-                       hipStream_t stream) {
+                       hipStream_t stream,
+                       __half* out_f16_opt) {
     if (n_seqs <= 0 || tokens <= 0) return;
     if (z_row_stride < kGdnInnerSize) {
         throw std::invalid_argument("gdn_gated_rmsnorm: z_row_stride < 4096");
@@ -1363,8 +1792,38 @@ void gdn_gated_rmsnorm(const float* o,
     hipLaunchKernelGGL(gdn_gated_rmsnorm_128_kernel,
                        dim3(static_cast<unsigned>(kGdnNumVHeads), total_rows),
                        dim3(32u), 0, stream,
-                       o, ssm_norm, z, z_row_stride, out, eps);
+                       o, ssm_norm, z, z_row_stride, out, out_f16_opt, eps);
     hip_check(hipGetLastError(), "gdn_gated_rmsnorm");
+}
+
+void gdn_recurrence_chunked_wmma_fast_f16(const float* q,
+                                         const float* k,
+                                         const float* v,
+                                         const float* beta,
+                                         const float* gate,
+                                         const float* ssm_norm,
+                                         const float* z,
+                                         int z_row_stride,
+                                         float* ssm_state_inplace,
+                                         float* out,
+                                         __half* out_f16_opt,
+                                         int n_seqs,
+                                         int tokens,
+                                         float eps,
+                                         hipStream_t stream) {
+    if (n_seqs <= 0 || tokens <= 0) return;
+    if (z_row_stride < kGdnInnerSize) {
+        throw std::invalid_argument("gdn_recurrence_chunked_wmma_fast_f16: z_row_stride < 4096");
+    }
+    if (!g4::gpu_arch::is_supported_wmma_arch()) {
+        throw std::runtime_error("gdn_recurrence_chunked_wmma_fast_f16: requires gfx1100 or gfx1201 WMMA arch");
+    }
+    hipLaunchKernelGGL(gdn_recurrence_chunked_wmma_fast_c32_kernel,
+                       dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs)),
+                       dim3(32u, 16u), 0, stream,
+                       q, k, v, beta, gate, ssm_norm, z, z_row_stride,
+                       ssm_state_inplace, out, out_f16_opt, tokens, eps);
+    hip_check(hipGetLastError(), "gdn_recurrence_chunked_wmma_fast_c32");
 }
 
 void gdn_step_forward(const float* qkvz,
@@ -1438,6 +1897,19 @@ void gdn_step_forward(const float* qkvz,
                                 scratch.beta, scratch.gate,
                                 n_seqs, tokens, eps, stream);
 
+    // Phase 5B Ultra-Prefill fast path: 1-WMMA FP16 WY + fused sigmoid(z) Gated RMSNorm + optional FP16 emit.
+    if (tokens >= 32 && scratch.fast_f16_wmma && g4::gpu_arch::is_supported_wmma_arch()) {
+        gdn_recurrence_chunked_wmma_fast_f16(scratch.q, scratch.k, scratch.v,
+                                             scratch.beta, scratch.gate,
+                                             ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                                             ssm_state_inplace, out, scratch.out_f16_opt,
+                                             n_seqs, tokens, eps, stream);
+        if (scratch.out_q8 != nullptr && out != nullptr) {
+            g4::quant::quant_q8_1_vec(out, scratch.out_q8, n_seqs * tokens, kGdnInnerSize, stream);
+        }
+        return;
+    }
+
     // 2. Single-pass S[32,128,128] recurrence (chunked WY WMMA for T >= 32, register-resident for T < 32).
     gdn_recurrence(scratch.q, scratch.k, scratch.v,
                    scratch.beta, scratch.gate,
@@ -1446,9 +1918,9 @@ void gdn_step_forward(const float* qkvz,
 
     // 3. Zero-LDS float4 Gated RMSNorm with sigmoid(z), reading z directly at qkvz + 8192 (stride 12288).
     gdn_gated_rmsnorm(scratch.o, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                      out, n_seqs, tokens, eps, stream);
+                      out, n_seqs, tokens, eps, stream, scratch.out_f16_opt);
 
-    if (scratch.out_q8 != nullptr) {
+    if (scratch.out_q8 != nullptr && out != nullptr) {
         g4::quant::quant_q8_1_vec(out, scratch.out_q8, n_seqs * tokens, kGdnInnerSize, stream);
     }
 }

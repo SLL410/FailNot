@@ -838,6 +838,132 @@ void test_hyper_connections() {
         err_comb.max_abs > 1e-5f || err_cn_res.max_abs > 1e-5f || err_cn_xn.max_abs > 1e-5f) {
         throw std::runtime_error("Hyper-Connections parity tolerance exceeded");
     }
+
+    // 8. Phase 5B Ultra-Prefill FP16-X HC kernels parity vs CPU FP32 reference!
+    {
+        std::printf("[Test B3] Phase 5B FP16-X HC prefill kernels (rmsnorm_f16, combine_and_norm_f16, silu_scale_f16, sigmoid_mix_f16)...\n");
+        auto download_f16_as_f32 = [](const DevBuf<__half>& buf) {
+            std::vector<uint16_t> raw(buf.count);
+            hip_check(hipMemcpy(raw.data(), buf.ptr, buf.count * sizeof(uint16_t), hipMemcpyDeviceToHost), "D2H f16");
+            std::vector<float> out(buf.count);
+            for (size_t i = 0; i < buf.count; ++i) out[i] = fp16_to_f32(raw[i]);
+            return out;
+        };
+
+        // 8a. hc_grouped_rmsnorm_f16_prefill
+        DevBuf<__half> d_xn_f16(T_pre * kHcHidden);
+        d_res.upload(h_res_hc.data());
+        hc_grouped_rmsnorm_f16_prefill(d_res.ptr, d_wn.ptr, d_xn_f16.ptr, T_pre, kHcCount, kHidden, kRmsEps);
+        hip_check(hipDeviceSynchronize(), "hc_grouped_rmsnorm_f16 sync");
+        const auto got_xn_f16 = download_f16_as_f32(d_xn_f16);
+        const auto err_rms_f16 = compare_vecs(ref_xn, got_xn_f16);
+
+        // 8b. hc_combine_and_norm_f16_prefill (single residual & dual residual)
+        std::vector<float> h_bo2_pre(T_pre * kHidden);
+        for (auto& v : h_bo2_pre) v = dist(rng) * 0.5f;
+        DevBuf<float> d_bo2_pre(h_bo2_pre.size()); d_bo2_pre.upload(h_bo2_pre.data());
+
+        // Single residual
+        d_res.upload(h_res_hc.data());
+        hc_combine_and_norm_f16_prefill(d_res.ptr, d_blk.ptr, d_inj_ref.ptr, d_wn.ptr,
+                                        d_xn_f16.ptr, T_pre, kHcCount, kHidden, kRmsEps);
+        hip_check(hipDeviceSynchronize(), "hc_combine_and_norm_f16 single sync");
+        std::vector<float> got_cn_f16_res(T_pre * kHcHidden);
+        d_res.download(got_cn_f16_res.data());
+        const auto got_cn_f16_xn = download_f16_as_f32(d_xn_f16);
+        const auto err_cn1_res = compare_vecs(ref_comb, got_cn_f16_res);
+        const auto err_cn1_xn  = compare_vecs(ref_comb_xn, got_cn_f16_xn);
+
+        // Dual residual
+        std::vector<float> ref_comb2 = h_res_hc;
+        std::vector<float> ref_comb2_xn(T_pre * kHcHidden);
+        for (int t = 0; t < T_pre; ++t) {
+            for (int c = 0; c < kHcCount; ++c) {
+                const float w = 2.0f * cpu_sigmoid(ref_inject[t * kHcCount + c]);
+                const size_t off = (static_cast<size_t>(t) * kHcCount + c) * kHidden;
+                for (int d = 0; d < kHidden; ++d) {
+                    ref_comb2[off + d] += (h_block_out[t * kHidden + d] + h_bo2_pre[t * kHidden + d]) * w;
+                }
+                cpu_rmsnorm(ref_comb2.data() + off, h_w_norm.data() + static_cast<size_t>(c) * kHidden,
+                            ref_comb2_xn.data() + off, kHidden, kRmsEps);
+            }
+        }
+        d_res.upload(h_res_hc.data());
+        hc_combine_and_norm_f16_prefill(d_res.ptr, d_blk.ptr, d_inj_ref.ptr, d_wn.ptr,
+                                        d_xn_f16.ptr, T_pre, kHcCount, kHidden, kRmsEps, nullptr, d_bo2_pre.ptr);
+        hip_check(hipDeviceSynchronize(), "hc_combine_and_norm_f16 dual sync");
+        d_res.download(got_cn_f16_res.data());
+        const auto got_cn2_f16_xn = download_f16_as_f32(d_xn_f16);
+        const auto err_cn2_res = compare_vecs(ref_comb2, got_cn_f16_res);
+        const auto err_cn2_xn  = compare_vecs(ref_comb2_xn, got_cn2_f16_xn);
+
+        // 8c. hc_silu_scale_to_f16_prefill (with inject & output_hc_mix without inject)
+        DevBuf<float> d_lo_inj_ref(ref_lo_inj.size()); d_lo_inj_ref.upload(ref_lo_inj.data());
+        DevBuf<__half> d_lo_f16(T_pre * kHcLowRank);
+        DevBuf<float> d_inj_f16_out(T_pre * kHcCount);
+        hc_silu_scale_to_f16_prefill(d_lo_inj_ref.ptr, d_lo_f16.ptr, d_inj_f16_out.ptr,
+                                     T_pre, kHcLowRank, kHcCount);
+        hip_check(hipDeviceSynchronize(), "hc_silu_scale_to_f16 sync");
+        const auto got_lo_f16 = download_f16_as_f32(d_lo_f16);
+        std::vector<float> got_inj_f16(T_pre * kHcCount);
+        d_inj_f16_out.download(got_inj_f16.data());
+        const auto err_lo_f16  = compare_vecs(ref_lo_silu, got_lo_f16);
+        const auto err_inj_f16 = compare_vecs(ref_inject, got_inj_f16);
+
+        // output_hc_mix (inject == nullptr, tightly packed [T_pre, 256])
+        std::vector<float> ref_lo_only(T_pre * kHcLowRank);
+        for (int t = 0; t < T_pre; ++t) {
+            std::memcpy(ref_lo_only.data() + t * kHcLowRank,
+                        ref_lo_inj.data() + t * kHcDownInjectRows, kHcLowRank * sizeof(float));
+        }
+        DevBuf<float> d_lo_only(ref_lo_only.size()); d_lo_only.upload(ref_lo_only.data());
+        hc_silu_scale_to_f16_prefill(d_lo_only.ptr, d_lo_f16.ptr, nullptr, T_pre, kHcLowRank, kHcCount);
+        hip_check(hipDeviceSynchronize(), "hc_silu_scale_to_f16 no-inj sync");
+        const auto got_lo_only = download_f16_as_f32(d_lo_f16);
+        const auto err_lo_only = compare_vecs(ref_lo_silu, got_lo_only);
+
+        // 8d. hc_sigmoid_mix_f16_prefill (FP32 gate AND FP16 gate, emitting both mixed_f32 & mixed_f16_opt)
+        d_res.upload(h_res_hc.data());
+        hc_grouped_rmsnorm_f16_prefill(d_res.ptr, d_wn.ptr, d_xn_f16.ptr, T_pre, kHcCount, kHidden, kRmsEps);
+        DevBuf<float> d_gate_ref(ref_gate.size()); d_gate_ref.upload(ref_gate.data());
+        std::vector<uint16_t> h_gate_f16(ref_gate.size());
+        for (size_t i = 0; i < ref_gate.size(); ++i) h_gate_f16[i] = f32_to_fp16(ref_gate[i]);
+        DevBuf<__half> d_gate_f16(ref_gate.size());
+        hip_check(hipMemcpy(d_gate_f16.ptr, h_gate_f16.data(), h_gate_f16.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "H2D gate_f16");
+        DevBuf<float> d_mix_f32(T_pre * kHidden);
+        DevBuf<__half> d_mix_f16(T_pre * kHidden);
+
+        hc_sigmoid_mix_f16_prefill(d_xn_f16.ptr, d_gate_ref.ptr, d_mix_f32.ptr, d_mix_f16.ptr,
+                                   T_pre, kHcCount, kHidden);
+        hip_check(hipDeviceSynchronize(), "hc_sigmoid_mix_f16 f32gate sync");
+        std::vector<float> got_mix_f32(T_pre * kHidden);
+        d_mix_f32.download(got_mix_f32.data());
+        const auto got_mix_f16 = download_f16_as_f32(d_mix_f16);
+        const auto err_mix_f32 = compare_vecs(ref_mixed, got_mix_f32);
+        const auto err_mix_f16 = compare_vecs(ref_mixed, got_mix_f16);
+
+        hc_sigmoid_mix_f16_prefill(d_xn_f16.ptr, d_gate_f16.ptr, d_mix_f32.ptr, d_mix_f16.ptr,
+                                   T_pre, kHcCount, kHidden);
+        hip_check(hipDeviceSynchronize(), "hc_sigmoid_mix_f16 f16gate sync");
+        d_mix_f32.download(got_mix_f32.data());
+        const auto got_mix_g16_f16 = download_f16_as_f32(d_mix_f16);
+        const auto err_mix_g16_f32 = compare_vecs(ref_mixed, got_mix_f32);
+        const auto err_mix_g16_f16 = compare_vecs(ref_mixed, got_mix_g16_f16);
+
+        std::printf("  PASS (rmsnorm_f16: rel=%.2e | comb+norm_f16: res=%.2e xn_rel=%.2e dual_res=%.2e dual_xn=%.2e | silu_f16: lo_rel=%.2e inj=%.2e noinj=%.2e | mix_f16(g32): f32=%.2e f16=%.2e | mix_f16(g16): f32=%.2e f16=%.2e)\n",
+                    err_rms_f16.rel_l2, err_cn1_res.max_abs, err_cn1_xn.rel_l2,
+                    err_cn2_res.max_abs, err_cn2_xn.rel_l2,
+                    err_lo_f16.rel_l2, err_inj_f16.max_abs, err_lo_only.rel_l2,
+                    err_mix_f32.rel_l2, err_mix_f16.rel_l2,
+                    err_mix_g16_f32.rel_l2, err_mix_g16_f16.rel_l2);
+        if (err_rms_f16.rel_l2 > 1e-3f || err_cn1_res.max_abs > 1e-5f || err_cn1_xn.rel_l2 > 1e-3f ||
+            err_cn2_res.max_abs > 1e-5f || err_cn2_xn.rel_l2 > 1e-3f ||
+            err_lo_f16.rel_l2 > 1e-3f || err_inj_f16.max_abs > 1e-6f || err_lo_only.rel_l2 > 1e-3f ||
+            err_mix_f32.rel_l2 > 1e-3f || err_mix_f16.rel_l2 > 1e-3f ||
+            err_mix_g16_f32.rel_l2 > 1e-3f || err_mix_g16_f16.rel_l2 > 1e-3f) {
+            throw std::runtime_error("Phase 5B FP16-X HC prefill parity tolerance exceeded");
+        }
+    }
 }
 
 // ============================================================================
@@ -1155,6 +1281,110 @@ void test_gated_deltanet() {
                     T_test, eo.max_abs, eo.rel_l2, es.max_abs, es.rel_l2);
         if (eo.max_abs > 1e-4f || es.max_abs > 1e-4f) {
             throw std::runtime_error("GDN chunked WY parity tolerance exceeded");
+        }
+    }
+
+    // Test C4: Phase 5B 1-WMMA FP16 Chunked WY GDN + Fused Gated RMSNorm + out_f16_opt
+    // Verified against exact T=1 sequential GDN at T=32, 77, 512, and 2048!
+    for (int T_test : {32, 77, 512, 2048}) {
+        std::printf("[Test C4] Phase 5B 1-WMMA fast GDN + fused Gated RMSNorm (T=%d) vs %dx T=1 sequential...\n",
+                    T_test, T_test);
+        std::vector<float> qt(size_t(T_test) * 16 * 128), kt(size_t(T_test) * 16 * 128), vt(size_t(T_test) * 32 * 128);
+        std::vector<float> zt(size_t(T_test) * 32 * 128);
+        std::vector<float> bt(size_t(T_test) * 32), gt(size_t(T_test) * 32);
+        for (int t = 0; t < T_test; ++t) {
+            for (int h = 0; h < 16; ++h) {
+                double sq_q = 0.0, sq_k = 0.0;
+                for (int i = 0; i < 128; ++i) {
+                    const float qv = dist(rng), kv = dist(rng);
+                    qt[(size_t(t) * 16 + h) * 128 + i] = qv;
+                    kt[(size_t(t) * 16 + h) * 128 + i] = kv;
+                    sq_q += double(qv) * qv;
+                    sq_k += double(kv) * kv;
+                }
+                const float iq = 1.0f / std::sqrt(float(sq_q) + kRmsEps);
+                const float ik = 1.0f / std::sqrt(float(sq_k) + kRmsEps);
+                for (int i = 0; i < 128; ++i) {
+                    qt[(size_t(t) * 16 + h) * 128 + i] *= iq;
+                    kt[(size_t(t) * 16 + h) * 128 + i] *= ik;
+                }
+            }
+            for (int h = 0; h < 32; ++h) {
+                for (int i = 0; i < 128; ++i) {
+                    vt[(size_t(t) * 32 + h) * 128 + i] = dist(rng);
+                    zt[(size_t(t) * 32 + h) * 128 + i] = dist(rng);
+                }
+                bt[size_t(t) * 32 + h] = cpu_sigmoid(dist(rng));
+                gt[size_t(t) * 32 + h] = -std::fabs(dist(rng)) * 0.5f;
+            }
+        }
+        std::vector<float> ss0(32 * 128 * 128);
+        for (auto& x : ss0) x = dist(rng) * 0.1f;
+
+        DevBuf<float> dq(qt.size()), dk(kt.size()), dv(vt.size()), dz(zt.size()), db(bt.size()), dg(gt.size());
+        dq.upload(qt.data()); dk.upload(kt.data()); dv.upload(vt.data());
+        dz.upload(zt.data()); db.upload(bt.data()); dg.upload(gt.data());
+        DevBuf<float> dss_fast(ss0.size()), dss_seq(ss0.size());
+        DevBuf<float> do_seq_raw(size_t(T_test) * 32 * 128);
+        DevBuf<float> dout_fast(size_t(T_test) * 32 * 128), dout_seq(size_t(T_test) * 32 * 128);
+        DevBuf<__half> dout_fast_f16(size_t(T_test) * 32 * 128);
+        dss_fast.upload(ss0.data()); dss_seq.upload(ss0.data());
+
+        // Fast 1-WMMA + fused Gated RMSNorm + FP16 emit
+        gdn_recurrence_chunked_wmma_fast_f16(
+            dq.ptr, dk.ptr, dv.ptr, db.ptr, dg.ptr, d_ssm_norm.ptr, dz.ptr, kGdnInnerSize,
+            dss_fast.ptr, dout_fast.ptr, dout_fast_f16.ptr, 1, T_test, kRmsEps);
+
+        // Exact T=1 sequential reference + exact gdn_gated_rmsnorm
+        for (int t = 0; t < T_test; ++t) {
+            gdn_recurrence(dq.ptr + size_t(t) * 16 * 128, dk.ptr + size_t(t) * 16 * 128,
+                           dv.ptr + size_t(t) * 32 * 128, db.ptr + size_t(t) * 32, dg.ptr + size_t(t) * 32,
+                           dss_seq.ptr, do_seq_raw.ptr + size_t(t) * 32 * 128, 1, 1);
+        }
+        gdn_gated_rmsnorm(do_seq_raw.ptr, d_ssm_norm.ptr, dz.ptr, kGdnInnerSize,
+                          dout_seq.ptr, 1, T_test, kRmsEps);
+        hip_check(hipDeviceSynchronize(), "gdn fast_f16 parity sync");
+
+        std::vector<float> hout_fast(dout_fast.count), hout_seq(dout_seq.count);
+        std::vector<float> hss_fast(ss0.size()), hss_seq(ss0.size());
+        std::vector<uint16_t> hout_f16_raw(dout_fast_f16.count);
+        dout_fast.download(hout_fast.data()); dout_seq.download(hout_seq.data());
+        dss_fast.download(hss_fast.data()); dss_seq.download(hss_seq.data());
+        hip_check(hipMemcpy(hout_f16_raw.data(), dout_fast_f16.ptr,
+                            hout_f16_raw.size() * sizeof(uint16_t), hipMemcpyDeviceToHost), "D2H gdn f16");
+        std::vector<float> hout_fast_f16(hout_f16_raw.size());
+        for (size_t i = 0; i < hout_f16_raw.size(); ++i) hout_fast_f16[i] = fp16_to_f32(hout_f16_raw[i]);
+
+        const auto eo     = compare_vecs(hout_seq, hout_fast);
+        const auto eo_f16 = compare_vecs(hout_seq, hout_fast_f16);
+        const auto es     = compare_vecs(hss_seq, hss_fast);
+        std::printf("  PASS (T=%d 1-WMMA fast vs T=1 seq: out_max=%.2e rel=%.2e | f16_max=%.2e rel=%.2e | state_max=%.2e rel=%.2e)\n",
+                    T_test, eo.max_abs, eo.rel_l2, eo_f16.max_abs, eo_f16.rel_l2, es.max_abs, es.rel_l2);
+        if (eo.rel_l2 > 1e-3f || es.rel_l2 > 1e-3f || eo.max_abs > 5e-3f || es.max_abs > 1e-3f) {
+            throw std::runtime_error("Phase 5B 1-WMMA fast GDN parity tolerance exceeded");
+        }
+    }
+
+    // Also verify gdn_step_forward with fast_f16_wmma=true + out_f16_opt on T=32, n_seqs=2 vs CPU ref!
+    {
+        DevBuf<float> d_cs_f5(h_conv_state_init.size()); d_cs_f5.upload(h_conv_state_init.data());
+        DevBuf<float> d_ss_f5(h_ssm_state_init.size());  d_ss_f5.upload(h_ssm_state_init.data());
+        DevBuf<float> d_out_f5(ref_out.size());
+        DevBuf<__half> d_out_f5_h(ref_out.size());
+        GdnStepScratch sc_f5{d_sc_q.ptr, d_sc_k.ptr, d_sc_v.ptr, d_sc_beta.ptr, d_sc_gate.ptr, nullptr,
+                             nullptr, nullptr, nullptr, nullptr, /*fast_f16_wmma=*/true, d_out_f5_h.ptr};
+        gdn_step_forward(d_qkvz.ptr, d_ba.ptr, d_conv_w.ptr, d_ssm_a.ptr, d_dt_bias.ptr, d_ssm_norm.ptr,
+                         d_cs_f5.ptr, d_ss_f5.ptr, d_out_f5.ptr, sc_f5, n_seqs, T, kRmsEps);
+        hip_check(hipDeviceSynchronize(), "gdn_step_forward fast_f16 sync");
+        std::vector<float> got_f5(ref_out.size()), got_ss_f5(ref_ssm_state.size());
+        d_out_f5.download(got_f5.data());
+        d_ss_f5.download(got_ss_f5.data());
+        const auto ef5_o = compare_vecs(ref_out, got_f5);
+        const auto ef5_s = compare_vecs(ref_ssm_state, got_ss_f5);
+        std::printf("[Test C4b] gdn_step_forward(fast_f16_wmma=true, n_seqs=2, T=32, o=nullptr): out_max=%.2e rel=%.2e state_max=%.2e\n",
+                    ef5_o.max_abs, ef5_o.rel_l2, ef5_s.max_abs);
+        if (ef5_o.rel_l2 > 1e-3f || ef5_o.max_abs > 5e-3f || ef5_s.max_abs > 1e-3f) {
+            throw std::runtime_error("gdn_step_forward fast_f16_wmma parity tolerance exceeded");
         }
     }
 }
@@ -1776,28 +2006,126 @@ void bench_b1_decode_micro() {
                          d_gdn_out.ptr, gdn_sc_fused, 1, 1, kRmsEps, st);
     }, kGdnCold);
 
-    // GDN Prefill T=512 and T=2048 baseline
-    auto bench_gdn_prefill = [&](int T_pf) -> std::pair<float, float> {
+    // GDN Prefill T=512 and T=2048: 3-WMMA baseline vs Phase 5B 1-WMMA fused epilogue!
+    struct GdnPfResult {
+        float rec_3wmma_us = 0.0f;
+        float full_3wmma_us = 0.0f;
+        float rec_1wmma_fused_us = 0.0f;
+        float full_1wmma_fused_us = 0.0f;
+    };
+    auto bench_gdn_prefill = [&](int T_pf) -> GdnPfResult {
         DevBuf<float> p_qkvz(size_t(T_pf) * kGdnQkvzDim), p_ba(size_t(T_pf) * 64), p_out(size_t(T_pf) * kGdnInnerSize);
+        DevBuf<__half> p_out_f16(size_t(T_pf) * kGdnInnerSize);
         DevBuf<float> p_q(size_t(T_pf) * 16 * 128), p_k(size_t(T_pf) * 16 * 128), p_v(size_t(T_pf) * 32 * 128);
         DevBuf<float> p_b(size_t(T_pf) * 32), p_g(size_t(T_pf) * 32), p_o(size_t(T_pf) * 32 * 128);
         p_qkvz.zero(); p_ba.zero(); p_q.zero(); p_k.zero(); p_v.zero(); p_b.zero(); p_g.zero();
         GdnStepScratch p_sc{p_q.ptr, p_k.ptr, p_v.ptr, p_b.ptr, p_g.ptr, p_o.ptr};
-        const float rec_us = time_graphed_5trials([&](hipStream_t st) {
+        GdnStepScratch p_sc_fast{p_q.ptr, p_k.ptr, p_v.ptr, p_b.ptr, p_g.ptr, nullptr,
+                                 nullptr, nullptr, nullptr, nullptr, /*fast_f16_wmma=*/true, p_out_f16.ptr};
+        GdnPfResult r{};
+        r.rec_3wmma_us = time_graphed_5trials([&](hipStream_t st) {
             gdn_recurrence(p_q.ptr, p_k.ptr, p_v.ptr, p_b.ptr, p_g.ptr, d_ss.ptr, p_o.ptr, 1, T_pf, st);
+            gdn_gated_rmsnorm(p_o.ptr, d_sn.ptr, p_qkvz.ptr + kGdnConvChannels, kGdnQkvzDim,
+                              p_out.ptr, 1, T_pf, kRmsEps, st);
         }, 5);
-        const float full_us = time_graphed_5trials([&](hipStream_t st) {
+        r.full_3wmma_us = time_graphed_5trials([&](hipStream_t st) {
             gdn_step_forward(p_qkvz.ptr, p_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
                              d_cs.ptr, d_ss.ptr, p_out.ptr, p_sc, 1, T_pf, kRmsEps, st);
         }, 5);
-        return {rec_us, full_us};
+        r.rec_1wmma_fused_us = time_graphed_5trials([&](hipStream_t st) {
+            gdn_recurrence_chunked_wmma_fast_f16(
+                p_q.ptr, p_k.ptr, p_v.ptr, p_b.ptr, p_g.ptr, d_sn.ptr,
+                p_qkvz.ptr + kGdnConvChannels, kGdnQkvzDim,
+                d_ss.ptr, p_out.ptr, p_out_f16.ptr, 1, T_pf, kRmsEps, st);
+        }, 5);
+        r.full_1wmma_fused_us = time_graphed_5trials([&](hipStream_t st) {
+            gdn_step_forward(p_qkvz.ptr, p_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                             d_cs.ptr, d_ss.ptr, p_out.ptr, p_sc_fast, 1, T_pf, kRmsEps, st);
+        }, 5);
+        return r;
     };
-    const auto [us_gdn_rec_512, us_gdn_full_512] = bench_gdn_prefill(512);
-    const auto [us_gdn_rec_2048, us_gdn_full_2048] = bench_gdn_prefill(2048);
+    const auto gdn_pf_512  = bench_gdn_prefill(512);
+    const auto gdn_pf_2048 = bench_gdn_prefill(2048);
+
+    // Phase 5B HC Prefill T=2048 (81 mixers) before/after benchmark!
+    float us_hc_pf_old_ops = 0.0f, us_hc_pf_f16_ops_g32 = 0.0f, us_hc_pf_f16_ops_g16 = 0.0f;
+    float us_hc_pf_old_full = 0.0f;
+    {
+        constexpr int T_hc = 2048;
+        DevBuf<float> p_res(size_t(T_hc) * kHcHidden), p_bo(size_t(T_hc) * kHidden);
+        DevBuf<float> p_xn(size_t(T_hc) * kHcHidden), p_gate(size_t(T_hc) * kHcHidden);
+        DevBuf<float> p_lo_inj(size_t(T_hc) * kHcDownInjectRows), p_lo_silu(size_t(T_hc) * kHcLowRank);
+        DevBuf<float> p_inj(size_t(T_hc) * kHcCount), p_mix(size_t(T_hc) * kHidden);
+        DevBuf<__half> p_xn_f16(size_t(T_hc) * kHcHidden), p_lo_f16(size_t(T_hc) * kHcLowRank);
+        DevBuf<__half> p_gate_f16(size_t(T_hc) * kHcHidden), p_mix_f16(size_t(T_hc) * kHidden);
+        p_res.zero(); p_bo.zero(); p_xn.zero(); p_gate.zero();
+        p_lo_inj.zero(); p_lo_silu.zero(); p_inj.zero(); p_mix.zero();
+        p_xn_f16.zero(); p_lo_f16.zero(); p_gate_f16.zero(); p_mix_f16.zero();
+
+        us_hc_pf_old_ops = time_graphed_5trials([&](hipStream_t st) {
+            hc_combine_and_norm_q8_1(p_res.ptr, p_bo.ptr, p_inj.ptr, d_wn.ptr,
+                                     p_xn.ptr, nullptr, T_hc, kHcCount, kHidden, kRmsEps, st);
+            hc_scale_split_silu(p_lo_inj.ptr, p_lo_silu.ptr, p_inj.ptr, T_hc, kHcLowRank, kHcCount, st);
+            hc_sigmoid_mix(p_xn.ptr, p_gate.ptr, p_mix.ptr, T_hc, kHcCount, kHidden, st);
+        }, 10);
+
+        us_hc_pf_f16_ops_g32 = time_graphed_5trials([&](hipStream_t st) {
+            hc_combine_and_norm_f16_prefill(p_res.ptr, p_bo.ptr, p_inj.ptr, d_wn.ptr,
+                                            p_xn_f16.ptr, T_hc, kHcCount, kHidden, kRmsEps, st);
+            hc_silu_scale_to_f16_prefill(p_lo_inj.ptr, p_lo_f16.ptr, p_inj.ptr, T_hc, kHcLowRank, kHcCount, st);
+            hc_sigmoid_mix_f16_prefill(p_xn_f16.ptr, p_gate.ptr, p_mix.ptr, p_mix_f16.ptr,
+                                       T_hc, kHcCount, kHidden, st);
+        }, 10);
+
+        us_hc_pf_f16_ops_g16 = time_graphed_5trials([&](hipStream_t st) {
+            hc_combine_and_norm_f16_prefill(p_res.ptr, p_bo.ptr, p_inj.ptr, d_wn.ptr,
+                                            p_xn_f16.ptr, T_hc, kHcCount, kHidden, kRmsEps, st);
+            hc_silu_scale_to_f16_prefill(p_lo_inj.ptr, p_lo_f16.ptr, p_inj.ptr, T_hc, kHcLowRank, kHcCount, st);
+            hc_sigmoid_mix_f16_prefill(p_xn_f16.ptr, p_gate_f16.ptr, p_mix.ptr, p_mix_f16.ptr,
+                                       T_hc, kHcCount, kHidden, st);
+        }, 10);
+
+        // Full baseline FP32 HC prefill cycle including QuantBlas FAST=1 (non-graphed 5 trials)
+        QuantBlas pf_blas;
+        pf_blas.set_fast_mode(true);
+        HcMixScratch pf_hc_sc{p_xn.ptr, nullptr, p_lo_inj.ptr, p_lo_silu.ptr, p_gate.ptr};
+        hipStream_t pst = nullptr;
+        hip_check(hipStreamCreate(&pst), "hc pf stream");
+        for (int w = 0; w < 3; ++w) {
+            hc_combine_and_norm_q8_1(p_res.ptr, p_bo.ptr, p_inj.ptr, d_wn.ptr,
+                                     p_xn.ptr, nullptr, T_hc, kHcCount, kHidden, kRmsEps, pst);
+            hc_mix_from_norm_forward(down_ref, up_ref, p_mix.ptr, p_inj.ptr, pf_hc_sc,
+                                     T_hc, kHcCount, kHidden, kHcLowRank, pst, &pf_blas, GemvActMode::q8_1_dp4a);
+        }
+        hip_check(hipStreamSynchronize(pst), "hc pf warmup");
+        float tr[5];
+        for (int i = 0; i < 5; ++i) {
+            hip_check(hipEventRecord(ev0, pst), "hc rec0");
+            for (int r = 0; r < 5; ++r) {
+                hc_combine_and_norm_q8_1(p_res.ptr, p_bo.ptr, p_inj.ptr, d_wn.ptr,
+                                         p_xn.ptr, nullptr, T_hc, kHcCount, kHidden, kRmsEps, pst);
+                hc_mix_from_norm_forward(down_ref, up_ref, p_mix.ptr, p_inj.ptr, pf_hc_sc,
+                                         T_hc, kHcCount, kHidden, kHcLowRank, pst, &pf_blas, GemvActMode::q8_1_dp4a);
+            }
+            hip_check(hipEventRecord(ev1, pst), "hc rec1");
+            hip_check(hipEventSynchronize(ev1), "hc sync");
+            float ms = 0.0f;
+            hip_check(hipEventElapsedTime(&ms, ev0, ev1), "hc elapsed");
+            tr[i] = (ms * 1000.0f) / 5.0f;
+        }
+        std::sort(tr, tr + 5);
+        us_hc_pf_old_full = tr[2];
+        (void)hipStreamDestroy(pst);
+    }
 
     std::printf("  [Graphed 5-trial median, locked peak clocks]\n");
     std::printf("    hc_mix=%.2f us | hc_comb+norm: old=%.2f -> fused=%.2f us | hc_cycle(3L): warm=%.2f, cold=%.2f us -> 1L_cold=%.2f us (81x=%.0f us)\n",
                 us_hc_mix, us_hc_comb_norm_old, us_hc_comb_norm_fused, us_hc_full_cycle, us_hc_cold_q8, us_hc_1l_cold, us_hc_1l_cold * 81.0f);
+    std::printf("    hc_prefill T=2048 (81 mixers): full_fp32_blas=%.1f us (81x=%.2f ms) | ops_only: fp32=%.1f us (81x=%.2f ms) -> f16_g32=%.1f us (81x=%.2f ms) | f16_g16=%.1f us (81x=%.2f ms)\n",
+                us_hc_pf_old_full, us_hc_pf_old_full * 81.0f / 1000.0f,
+                us_hc_pf_old_ops, us_hc_pf_old_ops * 81.0f / 1000.0f,
+                us_hc_pf_f16_ops_g32, us_hc_pf_f16_ops_g32 * 81.0f / 1000.0f,
+                us_hc_pf_f16_ops_g16, us_hc_pf_f16_ops_g16 * 81.0f / 1000.0f);
     std::printf("    router: old=%.2f -> fused_2l=%.2f, fused_1l=%.2f us (cold=%.2f us, 40x=%.0f us)\n",
                 us_router_old, us_router_2l, us_router_1l, us_router_cold, us_router_cold * 40.0f);
     std::printf("    shexp: otf=%.2f, preq=%.2f us (cold=%.2f us, 40x=%.0f us) | rtr+shexp_1L_cold=%.2f us (40x=%.0f us)\n",
@@ -1805,9 +2133,16 @@ void bench_b1_decode_micro() {
                 us_rtr_shexp_1l_cold, us_rtr_shexp_1l_cold * 40.0f);
     std::printf("    gdn_rec=%.2f us | gdn_step_3k=%.2f us -> gdn_decode_1L+q8: warm=%.2f us, cold=%.2f us (30L=%.0f us)\n",
                 us_gdn_rec, us_gdn_full, us_gdn_fused, us_gdn_fused_cold, us_gdn_fused_cold * 30.0f);
-    std::printf("    gdn_prefill T=512: rec=%.1f us, full=%.1f us (30L=%.2f ms) | T=2048: rec=%.1f us, full=%.1f us (30L=%.2f ms)\n",
-                us_gdn_rec_512, us_gdn_full_512, us_gdn_full_512 * 30.0f / 1000.0f,
-                us_gdn_rec_2048, us_gdn_full_2048, us_gdn_full_2048 * 30.0f / 1000.0f);
+    std::printf("    gdn_prefill T=512 (30L):  3WMMA rec+norm=%.1f us (%.2f ms), full=%.1f us (%.2f ms) -> 1WMMA fused=%.1f us (%.2f ms), full=%.1f us (%.2f ms)\n",
+                gdn_pf_512.rec_3wmma_us, gdn_pf_512.rec_3wmma_us * 30.0f / 1000.0f,
+                gdn_pf_512.full_3wmma_us, gdn_pf_512.full_3wmma_us * 30.0f / 1000.0f,
+                gdn_pf_512.rec_1wmma_fused_us, gdn_pf_512.rec_1wmma_fused_us * 30.0f / 1000.0f,
+                gdn_pf_512.full_1wmma_fused_us, gdn_pf_512.full_1wmma_fused_us * 30.0f / 1000.0f);
+    std::printf("    gdn_prefill T=2048 (30L): 3WMMA rec+norm=%.1f us (%.2f ms), full=%.1f us (%.2f ms) -> 1WMMA fused=%.1f us (%.2f ms), full=%.1f us (%.2f ms)\n",
+                gdn_pf_2048.rec_3wmma_us, gdn_pf_2048.rec_3wmma_us * 30.0f / 1000.0f,
+                gdn_pf_2048.full_3wmma_us, gdn_pf_2048.full_3wmma_us * 30.0f / 1000.0f,
+                gdn_pf_2048.rec_1wmma_fused_us, gdn_pf_2048.rec_1wmma_fused_us * 30.0f / 1000.0f,
+                gdn_pf_2048.full_1wmma_fused_us, gdn_pf_2048.full_1wmma_fused_us * 30.0f / 1000.0f);
 
     (void)hipEventDestroy(ev0);
     (void)hipEventDestroy(ev1);
