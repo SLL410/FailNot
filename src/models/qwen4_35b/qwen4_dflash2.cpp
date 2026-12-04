@@ -1,0 +1,1035 @@
+// DFlash 2 Draft Model GGUF inspection, dual-dtype (BF16 + Q8_0) GPU weight loader,
+// per-session 2048-token circular sliding-window KV ring, and forward orchestration.
+//
+// Reference provenance:
+//   vendor/llama.cpp commit 054a1babf3f57074b0f63f415fc34bdf13435a64 (MIT License):
+//     src/models/dflash.cpp, src/models/dflash2.cpp, common/speculative.cpp.
+
+#include "g4/models/qwen4_dflash2.hpp"
+#include "g4/quant/dequant_fp16.hpp"
+#include "g4/quant/gemv_decode.hpp"
+#include "g4/quant/quant_blas.hpp"
+#include "g4/quant/soa_repack.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace g4 {
+namespace {
+
+constexpr int kInjectChunkTokens = 256;
+constexpr uint64_t kUploadStagingBytes = 32ull << 20;
+
+inline void hip_check(hipError_t e, const char* ctx) {
+    if (e != hipSuccess) {
+        throw std::runtime_error(std::string("DFlash2 HIP ") + ctx + ": " + hipGetErrorString(e));
+    }
+}
+
+inline uint64_t align256(uint64_t n) noexcept {
+    return (n + 255ull) & ~255ull;
+}
+
+std::optional<bool> get_bool_meta(const GgufReader& r, std::string_view key) {
+    const auto& meta = r.metadata();
+    const auto it = meta.find(key);
+    if (it == meta.end()) return std::nullopt;
+    if (it->second.type != MetadataType::boolean) {
+        throw std::runtime_error("DFlash2 metadata key '" + std::string(key) + "' is not boolean");
+    }
+    return std::get<bool>(std::get<MetadataScalar>(it->second.value));
+}
+
+uint64_t scalar_to_u64(const MetadataScalar& sc, std::string_view key) {
+    return std::visit([&](auto&& v) -> uint64_t {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t> ||
+                      std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>) {
+            return static_cast<uint64_t>(v);
+        } else if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t> ||
+                             std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
+            if (v < 0) {
+                throw std::runtime_error("DFlash2 metadata key '" + std::string(key) +
+                                         "' contains negative integer");
+            }
+            return static_cast<uint64_t>(v);
+        } else {
+            throw std::runtime_error("DFlash2 metadata key '" + std::string(key) +
+                                     "' array element is not an integer");
+        }
+    }, sc);
+}
+
+std::optional<std::vector<uint32_t>> get_u32_array_meta(const GgufReader& r, std::string_view key) {
+    const auto& meta = r.metadata();
+    const auto it = meta.find(key);
+    if (it == meta.end()) return std::nullopt;
+    if (it->second.type != MetadataType::array) {
+        throw std::runtime_error("DFlash2 metadata key '" + std::string(key) + "' is not an array");
+    }
+    const auto& arr = std::get<MetadataArray>(it->second.value);
+    std::vector<uint32_t> out;
+    out.reserve(arr.values.size());
+    for (const auto& elem : arr.values) {
+        const uint64_t u = scalar_to_u64(elem, key);
+        if (u > std::numeric_limits<uint32_t>::max()) {
+            throw std::runtime_error("DFlash2 metadata key '" + std::string(key) + "' u32 overflow");
+        }
+        out.push_back(static_cast<uint32_t>(u));
+    }
+    return out;
+}
+
+std::optional<std::vector<bool>> get_bool_array_meta(const GgufReader& r, std::string_view key) {
+    const auto& meta = r.metadata();
+    const auto it = meta.find(key);
+    if (it == meta.end()) return std::nullopt;
+    if (it->second.type != MetadataType::array) {
+        throw std::runtime_error("DFlash2 metadata key '" + std::string(key) + "' is not an array");
+    }
+    const auto& arr = std::get<MetadataArray>(it->second.value);
+    if (arr.element_type != MetadataType::boolean) {
+        throw std::runtime_error("DFlash2 metadata key '" + std::string(key) + "' is not a bool array");
+    }
+    std::vector<bool> out;
+    out.reserve(arr.values.size());
+    for (const auto& elem : arr.values) {
+        out.push_back(std::get<bool>(elem));
+    }
+    return out;
+}
+
+uint64_t require_uint_eq(const GgufReader& r, std::string_view key, uint64_t expected) {
+    const auto v = r.get_uint(key);
+    if (!v.has_value() || *v != expected) {
+        throw std::runtime_error("DFlash2 metadata mismatch for '" + std::string(key) +
+                                 "': expected " + std::to_string(expected) +
+                                 ", got " + (v.has_value() ? std::to_string(*v) : std::string("<missing>")));
+    }
+    return *v;
+}
+
+double require_float_near(const GgufReader& r, std::string_view key, double expected, double rel_tol) {
+    const auto v = r.get_float(key);
+    if (!v.has_value()) {
+        throw std::runtime_error("DFlash2 metadata missing '" + std::string(key) + "'");
+    }
+    const double diff = std::abs(*v - expected);
+    const double scale = std::max(1.0, std::abs(expected));
+    if (diff > rel_tol * scale && diff > rel_tol * std::abs(expected)) {
+        throw std::runtime_error("DFlash2 metadata mismatch for '" + std::string(key) + "'");
+    }
+    return *v;
+}
+
+const TensorInfo& require_tensor(const GgufReader& r,
+                                 const std::string& name,
+                                 std::initializer_list<uint64_t> expected_dims,
+                                 bool require_f32) {
+    const TensorInfo* ti = r.find_tensor(name);
+    if (!ti) {
+        throw std::runtime_error("DFlash2 missing required tensor: " + name);
+    }
+    if (ti->dimensions.size() != expected_dims.size()) {
+        throw std::runtime_error("DFlash2 tensor rank mismatch for " + name);
+    }
+    size_t idx = 0;
+    for (uint64_t d : expected_dims) {
+        if (ti->dimensions[idx] != d) {
+            throw std::runtime_error("DFlash2 tensor shape mismatch for " + name +
+                                     " at dim " + std::to_string(idx) +
+                                     ": expected " + std::to_string(d) +
+                                     ", got " + std::to_string(ti->dimensions[idx]));
+        }
+        ++idx;
+    }
+    const quant::GgmlType dt = quant::ggml_type_from_u32(ti->dtype);
+    if (require_f32) {
+        if (dt != quant::GgmlType::F32) {
+            throw std::runtime_error("DFlash2 tensor " + name + " must be F32, got " +
+                                     quant::ggml_type_name(dt));
+        }
+    } else {
+        if (dt != quant::GgmlType::BF16 && dt != quant::GgmlType::Q8_0) {
+            throw std::runtime_error("DFlash2 2D tensor " + name +
+                                     " must be BF16 or Q8_0, got " + quant::ggml_type_name(dt));
+        }
+    }
+    return *ti;
+}
+
+struct WeightMat {
+    quant::TensorRef ref{};
+    bool is_row_local_soa = false;
+};
+
+struct LayerWeights {
+    const float* attn_norm = nullptr;
+    const float* attn_conv_base = nullptr;
+    WeightMat attn_conv_proj{};
+    WeightMat attn_q{};
+    WeightMat attn_k{};
+    WeightMat attn_v{};
+    WeightMat attn_output{};
+    const float* attn_q_norm = nullptr;
+    const float* attn_k_norm = nullptr;
+
+    const float* ffn_norm = nullptr;
+    const float* ffn_conv_base = nullptr;
+    WeightMat ffn_conv_proj{};
+    WeightMat ffn_gate{};
+    WeightMat ffn_up{};
+    WeightMat ffn_down{};
+};
+
+struct SessionRingState {
+    int pos_end = 0;     // Next expected logical position (exclusive end of valid context)
+    int valid_count = 0; // Number of valid contiguous tokens ending at pos_end (<= 2048)
+};
+
+} // namespace
+
+// ============================================================================
+// Host-Only Inspection & Detection
+// ============================================================================
+
+bool is_dflash2_model(const GgufReader& r) {
+    return r.get_string("general.architecture") == "dflash" &&
+           r.find_tensor("selector_hidden.weight") != nullptr;
+}
+
+DFlash2Inspection inspect_dflash2(const GgufReader& r) {
+    if (!is_dflash2_model(r)) {
+        throw std::runtime_error("GGUF is not a DFlash 2 model (requires general.architecture='dflash' and selector_hidden.weight)");
+    }
+
+    DFlash2Inspection info{};
+    info.kv_count = static_cast<uint32_t>(r.metadata().size());
+    info.tensor_count = static_cast<uint32_t>(r.tensors().size());
+
+    info.block_count = static_cast<uint32_t>(require_uint_eq(r, "dflash.block_count", kDFlash2Layers));
+    const auto ctx_opt = r.get_uint("dflash.context_length");
+    if (!ctx_opt.has_value() || *ctx_opt < kDFlash2SlidingWindow) {
+        throw std::runtime_error("DFlash2 metadata invalid or missing dflash.context_length");
+    }
+    info.context_length = *ctx_opt;
+    info.embedding_length = static_cast<uint32_t>(require_uint_eq(r, "dflash.embedding_length", kDFlash2Hidden));
+    info.feed_forward_length = static_cast<uint32_t>(require_uint_eq(r, "dflash.feed_forward_length", kDFlash2Ffn));
+    info.head_count = static_cast<uint32_t>(require_uint_eq(r, "dflash.attention.head_count", kDFlash2QueryHeads));
+    info.head_count_kv = static_cast<uint32_t>(require_uint_eq(r, "dflash.attention.head_count_kv", kDFlash2KvHeads));
+    info.key_length = static_cast<uint32_t>(require_uint_eq(r, "dflash.attention.key_length", kDFlash2HeadDim));
+    info.value_length = static_cast<uint32_t>(require_uint_eq(r, "dflash.attention.value_length", kDFlash2HeadDim));
+    info.rope_dimension_count = static_cast<uint32_t>(require_uint_eq(r, "dflash.rope.dimension_count", kDFlash2RopeDim));
+    info.rope_freq_base = require_float_near(r, "dflash.rope.freq_base", kDFlash2RopeFreqBase, 1e-5);
+    info.rms_eps = require_float_near(r, "dflash.attention.layer_norm_rms_epsilon", 1e-6, 1e-4);
+
+    info.block_size = static_cast<uint32_t>(require_uint_eq(r, "dflash.block_size", kDFlash2BlockSize));
+    info.conv_kernel_size = static_cast<uint32_t>(require_uint_eq(r, "dflash.conv_kernel_size", kDFlash2ConvKernelSize));
+    info.conv_group_size = static_cast<uint32_t>(require_uint_eq(r, "dflash.conv_group_size", kDFlash2ConvGroupSize));
+    info.selector_rank = static_cast<uint32_t>(require_uint_eq(r, "dflash.selector_rank", kDFlash2SelectorRank));
+    info.selector_top_k = static_cast<uint32_t>(require_uint_eq(r, "dflash.selector_top_k", kDFlash2SelectorTopK));
+    info.logit_scale = r.get_float("dflash.logit_scale").value_or(1.0);
+    if (std::abs(info.logit_scale - 1.0) > 1e-5) {
+        throw std::runtime_error("DFlash2 unexpected dflash.logit_scale != 1.0");
+    }
+
+    info.sliding_window = static_cast<uint32_t>(require_uint_eq(r, "dflash.attention.sliding_window", kDFlash2SlidingWindow));
+    const auto causal_opt = get_bool_meta(r, "dflash.attention.causal");
+    if (!causal_opt.has_value() || !*causal_opt) {
+        throw std::runtime_error("DFlash2 requires dflash.attention.causal == true");
+    }
+    info.causal = *causal_opt;
+
+    info.mask_token_id = static_cast<uint32_t>(require_uint_eq(r, "tokenizer.ggml.mask_token_id", kDFlash2MaskTokenId));
+
+    const auto tl_opt = get_u32_array_meta(r, "dflash.target_layers");
+    if (!tl_opt.has_value() || tl_opt->size() != kDFlash2Layers) {
+        throw std::runtime_error("DFlash2 missing or invalid dflash.target_layers");
+    }
+    for (size_t i = 0; i < kDFlash2Layers; ++i) {
+        if ((*tl_opt)[i] != kDFlash2TargetLayers[i]) {
+            throw std::runtime_error("DFlash2 dflash.target_layers mismatch (expected [20,24,28,32,36])");
+        }
+    }
+    info.target_layers = *tl_opt;
+
+    const auto swa_pat = get_bool_array_meta(r, "dflash.attention.sliding_window_pattern");
+    if (!swa_pat.has_value() || swa_pat->size() != kDFlash2Layers) {
+        throw std::runtime_error("DFlash2 missing or invalid dflash.attention.sliding_window_pattern");
+    }
+    for (bool b : *swa_pat) {
+        if (!b) {
+            throw std::runtime_error("DFlash2 expected all-true dflash.attention.sliding_window_pattern");
+        }
+    }
+    info.sliding_window_pattern = *swa_pat;
+
+    if (const auto rope_sec = get_u32_array_meta(r, "dflash.rope.dimension_sections"); rope_sec.has_value()) {
+        if (rope_sec->size() != 4 || (*rope_sec)[0] != 64u ||
+            (*rope_sec)[1] != 0u || (*rope_sec)[2] != 0u || (*rope_sec)[3] != 0u) {
+            throw std::runtime_error("DFlash2 unexpected dflash.rope.dimension_sections (expected [64,0,0,0])");
+        }
+        for (size_t i = 0; i < 4; ++i) info.rope_dimension_sections[i] = (*rope_sec)[i];
+    }
+
+    // Validate all 81 tensors and sum exact byte size.
+    if (r.tensors().size() != kDFlash2ExpectedTensors) {
+        throw std::runtime_error("DFlash2 expected exactly 81 tensors, got " +
+                                 std::to_string(r.tensors().size()));
+    }
+
+    uint64_t total_bytes = 0;
+    auto check_t = [&](const std::string& name, std::initializer_list<uint64_t> dims, bool f32) -> const TensorInfo& {
+        const auto& ti = require_tensor(r, name, dims, f32);
+        total_bytes += ti.byte_size;
+        return ti;
+    };
+
+    const auto& fc_t = check_t("fc.weight", {kDFlash2AuxInputDim, kDFlash2Hidden}, false);
+    info.primary_weight_dtype = quant::ggml_type_from_u32(fc_t.dtype);
+    check_t("enc.output_norm.weight", {kDFlash2Hidden}, true);
+    check_t("output_norm.weight", {kDFlash2Hidden}, true);
+    check_t("selector_hidden.weight", {kDFlash2Hidden, kDFlash2SelectorRank}, false);
+    const auto& pred_t = check_t("selector_predecessor.weight", {kDFlash2SelectorRank, kDFlash2VocabSize}, false);
+    check_t("selector_successor.weight", {kDFlash2SelectorRank, kDFlash2VocabSize}, false);
+    info.vocab_size = static_cast<uint32_t>(pred_t.dimensions[1]);
+
+    for (uint32_t il = 0; il < kDFlash2Layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        check_t(p + "attn_norm.weight", {kDFlash2Hidden}, true);
+        check_t(p + "attn_conv_base", {kDFlash2Hidden, kDFlash2ConvKernelSize, 2}, true);
+        check_t(p + "attn_conv_proj.weight", {kDFlash2Hidden, kDFlash2ConvProjDim}, false);
+        check_t(p + "attn_q.weight", {kDFlash2Hidden, kDFlash2QueryHeads * kDFlash2HeadDim}, false);
+        check_t(p + "attn_k.weight", {kDFlash2Hidden, kDFlash2KvHeads * kDFlash2HeadDim}, false);
+        check_t(p + "attn_v.weight", {kDFlash2Hidden, kDFlash2KvHeads * kDFlash2HeadDim}, false);
+        check_t(p + "attn_output.weight", {kDFlash2QueryHeads * kDFlash2HeadDim, kDFlash2Hidden}, false);
+        check_t(p + "attn_q_norm.weight", {kDFlash2HeadDim}, true);
+        check_t(p + "attn_k_norm.weight", {kDFlash2HeadDim}, true);
+
+        check_t(p + "ffn_norm.weight", {kDFlash2Hidden}, true);
+        check_t(p + "ffn_conv_base", {kDFlash2Hidden, kDFlash2ConvKernelSize, 2}, true);
+        check_t(p + "ffn_conv_proj.weight", {kDFlash2Hidden, kDFlash2ConvProjDim}, false);
+        check_t(p + "ffn_gate.weight", {kDFlash2Hidden, kDFlash2Ffn}, false);
+        check_t(p + "ffn_up.weight", {kDFlash2Hidden, kDFlash2Ffn}, false);
+        check_t(p + "ffn_down.weight", {kDFlash2Ffn, kDFlash2Hidden}, false);
+    }
+
+    info.total_weight_bytes = total_bytes;
+    info.kv_bytes_per_session =
+        uint64_t(kDFlash2Layers) * 2ull * uint64_t(kDFlash2SlidingWindow) *
+        uint64_t(kDFlash2KvHeads) * uint64_t(kDFlash2HeadDim) * sizeof(uint16_t);
+    return info;
+}
+
+DFlash2Inspection inspect_dflash2(const std::string& path) {
+    GgufReader r(path);
+    return inspect_dflash2(r);
+}
+
+// ============================================================================
+// DFlash2Engine::Impl
+// ============================================================================
+
+struct DFlash2Engine::Impl {
+    DFlash2Inspection info{};
+    int max_sessions = 1;
+    quant::QuantBlas* shared_blas = nullptr;
+    std::unique_ptr<quant::QuantBlas> owned_blas;
+
+    // Device arenas
+    uint8_t* d_weight_arena = nullptr;
+    __half*  d_kv_arena = nullptr;
+    uint8_t* d_scratch_arena = nullptr;
+
+    // Resident weights
+    WeightMat fc{};
+    const float* enc_output_norm = nullptr;
+    const float* output_norm = nullptr;
+    WeightMat selector_hidden{};
+    WeightMat selector_predecessor{};
+    WeightMat selector_successor{};
+    std::array<LayerWeights, kDFlash2Layers> layers{};
+
+    // Per-session ring state
+    std::vector<SessionRingState> sessions;
+    size_t kv_layer_half_elems = 0; // 2 * 2048 * 128 = 524,288 halves (1 MiB) per K or V
+
+    // Scratch pointers (carved from d_scratch_arena)
+    uint32_t* d_tokens = nullptr;
+    float* d_h0 = nullptr;         // [8, 2048]
+    float* d_h1 = nullptr;         // [8, 2048] (also holds final post-output_norm hidden)
+    float* d_norm = nullptr;       // [8, 2048]
+    float* d_conv_in = nullptr;    // [8, 2048]
+    float* d_dyn = nullptr;        // [8, 512]
+    float* d_q_blk = nullptr;      // [8, 2048]
+    float* d_k_blk = nullptr;      // [8, 256]
+    float* d_v_blk = nullptr;      // [8, 256]
+    float* d_attn_out = nullptr;   // [8, 2048]
+    float* d_wo_out = nullptr;     // [8, 2048]
+    float* d_ffn_inter = nullptr;  // [8, 6144]
+    quant::BlockQ8_1* d_x_q8 = nullptr; // [8, 10240 / 32]
+    float* d_sel_gate = nullptr;   // [7, 256]
+    int32_t* d_cand_ids = nullptr; // [7, 16]
+    float* d_unary_vals = nullptr; // [7, 16]
+    float* d_topk_vals = nullptr;  // [7, 128 * 16]
+    int32_t* d_topk_ids = nullptr; // [7, 128 * 16]
+    float* d_logits = nullptr;     // [7, 248320]
+    float* d_inject_c = nullptr;   // [256, 2048]
+    float* d_inject_k = nullptr;   // [256, 256]
+    float* d_inject_v = nullptr;   // [256, 256]
+
+    explicit Impl(const GgufReader& r, const DFlash2Options& opts) {
+        if (opts.max_sessions < 1 || opts.max_sessions > static_cast<int>(kDFlash2MaxSessions)) {
+            throw std::invalid_argument("DFlash2Engine: max_sessions must be in 1..4");
+        }
+        info = inspect_dflash2(r);
+        max_sessions = opts.max_sessions;
+        shared_blas = opts.shared_blas;
+        sessions.assign(static_cast<size_t>(max_sessions), SessionRingState{});
+        kv_layer_half_elems = static_cast<size_t>(kDFlash2KvHeads) * kDFlash2SlidingWindow * kDFlash2HeadDim;
+
+        try {
+            upload_weights(r);
+            allocate_kv_and_scratch();
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    ~Impl() noexcept {
+        release();
+    }
+
+    void release() noexcept {
+        owned_blas.reset();
+        if (d_scratch_arena) { (void)hipFree(d_scratch_arena); d_scratch_arena = nullptr; }
+        if (d_kv_arena)      { (void)hipFree(d_kv_arena);      d_kv_arena = nullptr; }
+        if (d_weight_arena)  { (void)hipFree(d_weight_arena);  d_weight_arena = nullptr; }
+    }
+
+    __half* k_ring_ptr(int session, int layer) noexcept {
+        const size_t sess_stride = static_cast<size_t>(kDFlash2Layers) * 2u * kv_layer_half_elems;
+        return d_kv_arena + static_cast<size_t>(session) * sess_stride +
+               (static_cast<size_t>(layer) * 2u + 0u) * kv_layer_half_elems;
+    }
+
+    __half* v_ring_ptr(int session, int layer) noexcept {
+        const size_t sess_stride = static_cast<size_t>(kDFlash2Layers) * 2u * kv_layer_half_elems;
+        return d_kv_arena + static_cast<size_t>(session) * sess_stride +
+               (static_cast<size_t>(layer) * 2u + 1u) * kv_layer_half_elems;
+    }
+
+    quant::QuantBlas* ensure_blas() {
+        if (shared_blas) return shared_blas;
+        if (!owned_blas) {
+            owned_blas = std::make_unique<quant::QuantBlas>();
+        }
+        return owned_blas.get();
+    }
+
+    void upload_weights(const GgufReader& r) {
+        struct PlanEntry {
+            const TensorInfo* ti = nullptr;
+            uint64_t arena_off = 0;
+            bool repack_q8_soa = false;
+            WeightMat* dst_mat = nullptr;
+            const float** dst_f32 = nullptr;
+        };
+
+        std::vector<PlanEntry> plan;
+        plan.reserve(kDFlash2ExpectedTensors);
+        uint64_t total_arena = 0;
+        uint64_t max_repack_bytes = 0;
+
+        auto schedule_mat = [&](const std::string& name, WeightMat& dst, bool allow_soa) {
+            const TensorInfo* ti = r.find_tensor(name);
+            if (!ti) throw std::runtime_error("DFlash2 upload missing tensor: " + name);
+            const quant::GgmlType dt = quant::ggml_type_from_u32(ti->dtype);
+            const int cols = static_cast<int>(ti->dimensions[0]);
+            const bool do_soa = allow_soa && (dt == quant::GgmlType::Q8_0) && quant::soa_q8_0_is_row_local(cols);
+            if (do_soa) {
+                max_repack_bytes = std::max<uint64_t>(max_repack_bytes, ti->byte_size);
+            }
+            plan.push_back(PlanEntry{ti, total_arena, do_soa, &dst, nullptr});
+            total_arena += align256(ti->byte_size);
+        };
+
+        auto schedule_f32 = [&](const std::string& name, const float*& dst) {
+            const TensorInfo* ti = r.find_tensor(name);
+            if (!ti) throw std::runtime_error("DFlash2 upload missing tensor: " + name);
+            plan.push_back(PlanEntry{ti, total_arena, false, nullptr, &dst});
+            total_arena += align256(ti->byte_size);
+        };
+
+        // Keep fc, attn_k, attn_v, selector_predecessor, selector_successor packed (QuantBlas/walk compatible).
+        // Repack draft-only Q8_0 matrices into 16B-aligned Row-Local SoA (0 B extra VRAM).
+        schedule_mat("fc.weight", fc, false);
+        schedule_f32("enc.output_norm.weight", enc_output_norm);
+        schedule_f32("output_norm.weight", output_norm);
+        schedule_mat("selector_hidden.weight", selector_hidden, true);
+        schedule_mat("selector_predecessor.weight", selector_predecessor, false);
+        schedule_mat("selector_successor.weight", selector_successor, false);
+
+        for (uint32_t il = 0; il < kDFlash2Layers; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            auto& lw = layers[il];
+            schedule_f32(p + "attn_norm.weight", lw.attn_norm);
+            schedule_f32(p + "attn_conv_base", lw.attn_conv_base);
+            schedule_mat(p + "attn_conv_proj.weight", lw.attn_conv_proj, true);
+            schedule_mat(p + "attn_q.weight", lw.attn_q, true);
+            schedule_mat(p + "attn_k.weight", lw.attn_k, false);
+            schedule_mat(p + "attn_v.weight", lw.attn_v, false);
+            schedule_mat(p + "attn_output.weight", lw.attn_output, true);
+            schedule_f32(p + "attn_q_norm.weight", lw.attn_q_norm);
+            schedule_f32(p + "attn_k_norm.weight", lw.attn_k_norm);
+
+            schedule_f32(p + "ffn_norm.weight", lw.ffn_norm);
+            schedule_f32(p + "ffn_conv_base", lw.ffn_conv_base);
+            schedule_mat(p + "ffn_conv_proj.weight", lw.ffn_conv_proj, true);
+            schedule_mat(p + "ffn_gate.weight", lw.ffn_gate, true);
+            schedule_mat(p + "ffn_up.weight", lw.ffn_up, true);
+            schedule_mat(p + "ffn_down.weight", lw.ffn_down, true);
+        }
+
+        hip_check(hipMalloc(&d_weight_arena, total_arena), "hipMalloc(weights)");
+
+        void* d_repack_tmp = nullptr;
+        if (max_repack_bytes > 0) {
+            hip_check(hipMalloc(&d_repack_tmp, max_repack_bytes), "hipMalloc(repack_tmp)");
+        }
+
+        std::vector<uint8_t> staging(std::min<uint64_t>(kUploadStagingBytes, total_arena));
+        try {
+            for (const auto& entry : plan) {
+                const TensorInfo& ti = *entry.ti;
+                uint8_t* dst_dev = d_weight_arena + entry.arena_off;
+                uint8_t* upload_dev = entry.repack_q8_soa ? static_cast<uint8_t*>(d_repack_tmp) : dst_dev;
+
+                uint64_t off = 0;
+                while (off < ti.byte_size) {
+                    const size_t chunk = static_cast<size_t>(
+                        std::min<uint64_t>(staging.size(), ti.byte_size - off));
+                    r.read_tensor_at(ti, off, staging.data(), chunk);
+                    hip_check(hipMemcpy(upload_dev + off, staging.data(), chunk, hipMemcpyHostToDevice),
+                              "hipMemcpy(weight)");
+                    off += chunk;
+                }
+                r.drop_tensor_cache(ti);
+
+                if (entry.dst_f32) {
+                    *entry.dst_f32 = reinterpret_cast<const float*>(dst_dev);
+                } else if (entry.dst_mat) {
+                    quant::TensorRef ref{};
+                    ref.ptr = dst_dev;
+                    ref.dtype = quant::ggml_type_from_u32(ti.dtype);
+                    ref.cols = static_cast<int>(ti.dimensions[0]);
+                    ref.rows = static_cast<int>(ti.dimensions[1]);
+                    ref.experts = 1;
+
+                    if (entry.repack_q8_soa) {
+                        quant::TensorRef src_ref = ref;
+                        src_ref.ptr = d_repack_tmp;
+                        quant::repack_q8_0_to_soa(src_ref, dst_dev, nullptr);
+                        hip_check(hipDeviceSynchronize(), "sync(repack_q8_0_to_soa)");
+                        entry.dst_mat->is_row_local_soa = true;
+                    } else {
+                        entry.dst_mat->is_row_local_soa = false;
+                    }
+                    entry.dst_mat->ref = ref;
+                }
+            }
+        } catch (...) {
+            if (d_repack_tmp) (void)hipFree(d_repack_tmp);
+            throw;
+        }
+        if (d_repack_tmp) {
+            (void)hipFree(d_repack_tmp);
+        }
+    }
+
+    void allocate_kv_and_scratch() {
+        const size_t total_kv_bytes = static_cast<size_t>(max_sessions) * info.kv_bytes_per_session;
+        hip_check(hipMalloc(&d_kv_arena, total_kv_bytes), "hipMalloc(kv_ring)");
+        hip_check(hipMemset(d_kv_arena, 0, total_kv_bytes), "hipMemset(kv_ring)");
+
+        uint64_t off = 0;
+        auto reserve = [&](size_t bytes) -> uint64_t {
+            const uint64_t cur = off;
+            off += align256(bytes);
+            return cur;
+        };
+
+        const uint64_t o_tokens    = reserve(kDFlash2BlockSize * sizeof(uint32_t));
+        const uint64_t o_h0        = reserve(kDFlash2BlockSize * kDFlash2Hidden * sizeof(float));
+        const uint64_t o_h1        = reserve(kDFlash2BlockSize * kDFlash2Hidden * sizeof(float));
+        const uint64_t o_norm      = reserve(kDFlash2BlockSize * kDFlash2Hidden * sizeof(float));
+        const uint64_t o_conv_in   = reserve(kDFlash2BlockSize * kDFlash2Hidden * sizeof(float));
+        const uint64_t o_dyn       = reserve(kDFlash2BlockSize * kDFlash2ConvProjDim * sizeof(float));
+        const uint64_t o_q_blk     = reserve(kDFlash2BlockSize * kDFlash2Hidden * sizeof(float));
+        const uint64_t o_k_blk     = reserve(kDFlash2BlockSize * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
+        const uint64_t o_v_blk     = reserve(kDFlash2BlockSize * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
+        const uint64_t o_attn_out  = reserve(kDFlash2BlockSize * kDFlash2Hidden * sizeof(float));
+        const uint64_t o_wo_out    = reserve(kDFlash2BlockSize * kDFlash2Hidden * sizeof(float));
+        const uint64_t o_ffn_inter = reserve(kDFlash2BlockSize * kDFlash2Ffn * sizeof(float));
+        const uint64_t o_x_q8      = reserve(kDFlash2BlockSize * (kDFlash2AuxInputDim / 32u) * sizeof(quant::BlockQ8_1));
+        const uint64_t o_sel_gate  = reserve(kDFlash2DraftTokens * kDFlash2SelectorRank * sizeof(float));
+        const uint64_t o_cand_ids  = reserve(kDFlash2DraftTokens * kDFlash2SelectorTopK * sizeof(int32_t));
+        const uint64_t o_unary     = reserve(kDFlash2DraftTokens * kDFlash2SelectorTopK * sizeof(float));
+        const uint64_t o_tk_vals   = reserve(kDFlash2DraftTokens * dflash2_ops::kTopK16Stage1Chunks * 16u * sizeof(float));
+        const uint64_t o_tk_ids    = reserve(kDFlash2DraftTokens * dflash2_ops::kTopK16Stage1Chunks * 16u * sizeof(int32_t));
+        const uint64_t o_logits    = reserve(kDFlash2DraftTokens * kDFlash2VocabSize * sizeof(float));
+        const uint64_t o_inj_c     = reserve(static_cast<size_t>(kInjectChunkTokens) * kDFlash2Hidden * sizeof(float));
+        const uint64_t o_inj_k     = reserve(static_cast<size_t>(kInjectChunkTokens) * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
+        const uint64_t o_inj_v     = reserve(static_cast<size_t>(kInjectChunkTokens) * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
+
+        hip_check(hipMalloc(&d_scratch_arena, off), "hipMalloc(scratch)");
+
+        auto ptr_at = [&](uint64_t byte_off) -> void* { return d_scratch_arena + byte_off; };
+        d_tokens     = static_cast<uint32_t*>(ptr_at(o_tokens));
+        d_h0         = static_cast<float*>(ptr_at(o_h0));
+        d_h1         = static_cast<float*>(ptr_at(o_h1));
+        d_norm       = static_cast<float*>(ptr_at(o_norm));
+        d_conv_in    = static_cast<float*>(ptr_at(o_conv_in));
+        d_dyn        = static_cast<float*>(ptr_at(o_dyn));
+        d_q_blk      = static_cast<float*>(ptr_at(o_q_blk));
+        d_k_blk      = static_cast<float*>(ptr_at(o_k_blk));
+        d_v_blk      = static_cast<float*>(ptr_at(o_v_blk));
+        d_attn_out   = static_cast<float*>(ptr_at(o_attn_out));
+        d_wo_out     = static_cast<float*>(ptr_at(o_wo_out));
+        d_ffn_inter  = static_cast<float*>(ptr_at(o_ffn_inter));
+        d_x_q8       = static_cast<quant::BlockQ8_1*>(ptr_at(o_x_q8));
+        d_sel_gate   = static_cast<float*>(ptr_at(o_sel_gate));
+        d_cand_ids   = static_cast<int32_t*>(ptr_at(o_cand_ids));
+        d_unary_vals = static_cast<float*>(ptr_at(o_unary));
+        d_topk_vals  = static_cast<float*>(ptr_at(o_tk_vals));
+        d_topk_ids   = static_cast<int32_t*>(ptr_at(o_tk_ids));
+        d_logits     = static_cast<float*>(ptr_at(o_logits));
+        d_inject_c   = static_cast<float*>(ptr_at(o_inj_c));
+        d_inject_k   = static_cast<float*>(ptr_at(o_inj_k));
+        d_inject_v   = static_cast<float*>(ptr_at(o_inj_v));
+    }
+
+    void check_session(int session) const {
+        if (session < 0 || session >= max_sessions) {
+            throw std::out_of_range("DFlash2Engine: session index out of range");
+        }
+    }
+
+    void run_backbone(int session,
+                      int anchor_token_id,
+                      int pos_start,
+                      const quant::TensorRef& target_tok_embd,
+                      hipStream_t stream) {
+        check_session(session);
+        if (pos_start < 0) {
+            throw std::invalid_argument("DFlash2Engine::draft_block: pos_start must be >= 0");
+        }
+        if (anchor_token_id < 0 || anchor_token_id >= static_cast<int>(info.vocab_size)) {
+            throw std::invalid_argument("DFlash2Engine::draft_block: anchor_token_id out of range");
+        }
+        quant::validate_tensor_ref(target_tok_embd, "DFlash2Engine::draft_block(target_tok_embd)");
+        if (target_tok_embd.cols != static_cast<int>(kDFlash2Hidden)) {
+            throw std::invalid_argument("DFlash2Engine::draft_block: target_tok_embd cols must be 2048");
+        }
+
+        const auto& st = sessions[static_cast<size_t>(session)];
+        int ctx_pos_begin = pos_start;
+        if (st.valid_count > 0 && st.pos_end >= pos_start) {
+            ctx_pos_begin = std::max(0, st.pos_end - st.valid_count);
+        } else if (st.valid_count > 0) {
+            ctx_pos_begin = std::max(0, st.pos_end - st.valid_count);
+        }
+
+        constexpr int B = static_cast<int>(kDFlash2BlockSize);
+        constexpr int H = static_cast<int>(kDFlash2Hidden);
+        constexpr int I = static_cast<int>(kDFlash2Ffn);
+        constexpr int QH = static_cast<int>(kDFlash2QueryHeads);
+        constexpr int KVH = static_cast<int>(kDFlash2KvHeads);
+        constexpr int D = static_cast<int>(kDFlash2HeadDim);
+        constexpr int W = static_cast<int>(kDFlash2SlidingWindow);
+        constexpr int G = static_cast<int>(kDFlash2ConvGroupSize);
+        const float eps = static_cast<float>(info.rms_eps);
+
+        // 1. Embed [anchor_token_id, mask_token_id x 7]
+        dflash2_ops::fill_block_tokens(d_tokens,
+                                       static_cast<uint32_t>(anchor_token_id),
+                                       info.mask_token_id, B, stream);
+        quant::quant_embed_lookup(target_tok_embd, d_tokens, d_h0, B, 1.0f, stream);
+
+        // 2. 5 DFlash 2 decoder layers
+        float* cur = d_h0;
+        float* alt = d_h1;
+        for (int il = 0; il < static_cast<int>(kDFlash2Layers); ++il) {
+            const auto& lw = layers[static_cast<size_t>(il)];
+
+            // --- Attention sub-block ---
+            const bool acp_q8 = (lw.attn_conv_proj.ref.dtype == quant::GgmlType::Q8_0);
+            dflash2_ops::rmsnorm(cur, lw.attn_norm, d_norm, acp_q8 ? d_x_q8 : nullptr,
+                                 B, H, eps, stream);
+            dflash2_ops::gemv_b8(lw.attn_conv_proj.ref, lw.attn_conv_proj.is_row_local_soa,
+                                 d_norm, d_x_q8, d_dyn, B, stream);
+
+            const bool qkv_q8 = (lw.attn_q.ref.dtype == quant::GgmlType::Q8_0);
+            dflash2_ops::conv_2tap(d_norm, d_dyn, lw.attn_conv_base, d_conv_in,
+                                   nullptr, qkv_q8 ? d_x_q8 : nullptr, B, H, G, 0, stream);
+
+            dflash2_ops::gemv_qkv_b8(lw.attn_q.ref, lw.attn_q.is_row_local_soa,
+                                     lw.attn_k.ref, lw.attn_v.ref,
+                                     d_conv_in, d_x_q8, d_q_blk, d_k_blk, d_v_blk, B, stream);
+
+            dflash2_ops::qk_norm_rope(d_q_blk, d_k_blk, lw.attn_q_norm, lw.attn_k_norm,
+                                      B, pos_start, QH, KVH, D, eps, info.rope_freq_base, stream);
+
+            dflash2_ops::causal_swa_attn(d_q_blk, d_k_blk, d_v_blk,
+                                         k_ring_ptr(session, il), v_ring_ptr(session, il),
+                                         d_attn_out, B, pos_start, ctx_pos_begin,
+                                         QH, KVH, D, W, stream);
+
+            if (lw.attn_output.ref.dtype == quant::GgmlType::Q8_0) {
+                quant::quant_q8_1_vec(d_attn_out, d_x_q8, B, H, stream);
+            }
+            dflash2_ops::gemv_b8(lw.attn_output.ref, lw.attn_output.is_row_local_soa,
+                                 d_attn_out, d_x_q8, d_wo_out, B, stream);
+
+            // side=1 conv + fused residual -> alt = cur + attn_conv_out
+            dflash2_ops::conv_2tap(d_wo_out, d_dyn, lw.attn_conv_base, alt, cur, nullptr,
+                                   B, H, G, 1, stream);
+
+            // --- FFN sub-block ---
+            const bool fcp_q8 = (lw.ffn_conv_proj.ref.dtype == quant::GgmlType::Q8_0);
+            dflash2_ops::rmsnorm(alt, lw.ffn_norm, d_norm, fcp_q8 ? d_x_q8 : nullptr,
+                                 B, H, eps, stream);
+            dflash2_ops::gemv_b8(lw.ffn_conv_proj.ref, lw.ffn_conv_proj.is_row_local_soa,
+                                 d_norm, d_x_q8, d_dyn, B, stream);
+
+            const bool gu_q8 = (lw.ffn_gate.ref.dtype == quant::GgmlType::Q8_0);
+            dflash2_ops::conv_2tap(d_norm, d_dyn, lw.ffn_conv_base, d_conv_in,
+                                   nullptr, gu_q8 ? d_x_q8 : nullptr, B, H, G, 0, stream);
+
+            dflash2_ops::gemv_ffn_gate_up_silu_b8(lw.ffn_gate.ref, lw.ffn_up.ref,
+                                                  lw.ffn_gate.is_row_local_soa,
+                                                  d_conv_in, d_x_q8, d_ffn_inter, B, stream);
+
+            if (lw.ffn_down.ref.dtype == quant::GgmlType::Q8_0) {
+                quant::quant_q8_1_vec(d_ffn_inter, d_x_q8, B, I, stream);
+            }
+            dflash2_ops::gemv_b8(lw.ffn_down.ref, lw.ffn_down.is_row_local_soa,
+                                 d_ffn_inter, d_x_q8, d_wo_out, B, stream);
+
+            // side=1 conv + fused residual -> cur = alt + ffn_conv_out
+            dflash2_ops::conv_2tap(d_wo_out, d_dyn, lw.ffn_conv_base, cur, alt, nullptr,
+                                   B, H, G, 1, stream);
+        }
+
+        // 3. Final output_norm across all 8 block positions -> d_h1 [8, 2048]
+        dflash2_ops::rmsnorm(cur, output_norm, d_h1, nullptr, B, H, eps, stream);
+    }
+
+    void run_selector(int anchor_token_id,
+                      int* d_draft_tokens_out,
+                      float* d_draft_probs_opt,
+                      bool greedy,
+                      float temperature,
+                      uint64_t rng_seed,
+                      hipStream_t stream) {
+        constexpr int kDraft = static_cast<int>(kDFlash2DraftTokens);
+        constexpr int H = static_cast<int>(kDFlash2Hidden);
+        const float* h_sel = d_h1 + H; // Positions t = 1..7
+
+        if (selector_hidden.ref.dtype == quant::GgmlType::Q8_0) {
+            quant::quant_q8_1_vec(h_sel, d_x_q8, kDraft, H, stream);
+        }
+        dflash2_ops::gemv_b8(selector_hidden.ref, selector_hidden.is_row_local_soa,
+                             h_sel, d_x_q8, d_sel_gate, kDraft, stream);
+
+        dflash2_ops::selector_walk(anchor_token_id,
+                                   d_cand_ids,
+                                   d_unary_vals,
+                                   d_sel_gate,
+                                   selector_predecessor.ref,
+                                   selector_successor.ref,
+                                   d_draft_tokens_out,
+                                   d_draft_probs_opt,
+                                   kDraft,
+                                   static_cast<int>(info.selector_top_k),
+                                   static_cast<int>(info.selector_rank),
+                                   greedy,
+                                   temperature,
+                                   rng_seed,
+                                   stream);
+    }
+};
+
+// ============================================================================
+// DFlash2Engine Public Methods
+// ============================================================================
+
+DFlash2Engine::DFlash2Engine(const GgufReader& r, const DFlash2Options& opts)
+    : impl_(std::make_unique<Impl>(r, opts)) {}
+
+DFlash2Engine::DFlash2Engine(const std::string& path, const DFlash2Options& opts) {
+    GgufReader r(path);
+    impl_ = std::make_unique<Impl>(r, opts);
+}
+
+DFlash2Engine::~DFlash2Engine() noexcept = default;
+DFlash2Engine::DFlash2Engine(DFlash2Engine&&) noexcept = default;
+DFlash2Engine& DFlash2Engine::operator=(DFlash2Engine&&) noexcept = default;
+
+const DFlash2Inspection& DFlash2Engine::inspection() const noexcept {
+    return impl_->info;
+}
+
+int DFlash2Engine::max_sessions() const noexcept {
+    return impl_->max_sessions;
+}
+
+int DFlash2Engine::session_ring_pos_end(int session) const {
+    impl_->check_session(session);
+    return impl_->sessions[static_cast<size_t>(session)].pos_end;
+}
+
+int DFlash2Engine::session_ring_valid_count(int session) const {
+    impl_->check_session(session);
+    return impl_->sessions[static_cast<size_t>(session)].valid_count;
+}
+
+void DFlash2Engine::reset_session(int session) {
+    impl_->check_session(session);
+    impl_->sessions[static_cast<size_t>(session)] = SessionRingState{};
+}
+
+void DFlash2Engine::inject_target_hidden(int session,
+                                         const float* d_aux_hidden,
+                                         int n_tokens,
+                                         int pos_start,
+                                         hipStream_t stream) {
+    impl_->check_session(session);
+    if (!d_aux_hidden) {
+        throw std::invalid_argument("DFlash2Engine::inject_target_hidden: null d_aux_hidden");
+    }
+    if (n_tokens <= 0 || n_tokens > static_cast<int>(kDFlash2SlidingWindow)) {
+        throw std::invalid_argument("DFlash2Engine::inject_target_hidden: n_tokens must be in 1..2048");
+    }
+    if (pos_start < 0) {
+        throw std::invalid_argument("DFlash2Engine::inject_target_hidden: pos_start must be >= 0");
+    }
+
+    const float eps = static_cast<float>(impl_->info.rms_eps);
+    const double rope_base = impl_->info.rope_freq_base;
+
+    if (n_tokens <= static_cast<int>(kDFlash2BlockSize)) {
+        // Low-latency decode path (n_tokens <= 8): single-weight-read GEMVs, zero QuantBlas overhead.
+        if (impl_->fc.ref.dtype == quant::GgmlType::Q8_0) {
+            quant::quant_q8_1_vec(d_aux_hidden, impl_->d_x_q8, n_tokens,
+                                  static_cast<int>(kDFlash2AuxInputDim), stream);
+        }
+        dflash2_ops::gemv_b8(impl_->fc.ref, false, d_aux_hidden, impl_->d_x_q8,
+                             impl_->d_inject_c, n_tokens, stream);
+
+        bool any_kv_q8 = false;
+        for (const auto& lw : impl_->layers) {
+            if (lw.attn_k.ref.dtype == quant::GgmlType::Q8_0 ||
+                lw.attn_v.ref.dtype == quant::GgmlType::Q8_0) {
+                any_kv_q8 = true;
+                break;
+            }
+        }
+        dflash2_ops::rmsnorm(impl_->d_inject_c, impl_->enc_output_norm, impl_->d_inject_c,
+                             any_kv_q8 ? impl_->d_x_q8 : nullptr,
+                             n_tokens, static_cast<int>(kDFlash2Hidden), eps, stream);
+
+        for (int il = 0; il < static_cast<int>(kDFlash2Layers); ++il) {
+            const auto& lw = impl_->layers[static_cast<size_t>(il)];
+            dflash2_ops::gemv_kv_b8(lw.attn_k.ref, lw.attn_v.ref,
+                                    impl_->d_inject_c, impl_->d_x_q8,
+                                    impl_->d_inject_k, impl_->d_inject_v, n_tokens, stream);
+            dflash2_ops::kv_inject_ring(impl_->d_inject_k, impl_->d_inject_v,
+                                        lw.attn_k_norm,
+                                        impl_->k_ring_ptr(session, il),
+                                        impl_->v_ring_ptr(session, il),
+                                        n_tokens, pos_start,
+                                        static_cast<int>(kDFlash2KvHeads),
+                                        static_cast<int>(kDFlash2HeadDim),
+                                        static_cast<int>(kDFlash2SlidingWindow),
+                                        eps, rope_base, stream);
+        }
+    } else {
+        // Chunked prefill tail path (8 < n_tokens <= 2048) via QuantBlas.
+        quant::QuantBlas* blas = impl_->ensure_blas();
+        for (int off = 0; off < n_tokens; off += kInjectChunkTokens) {
+            const int chunk = std::min(kInjectChunkTokens, n_tokens - off);
+            const float* src = d_aux_hidden + static_cast<size_t>(off) * kDFlash2AuxInputDim;
+
+            blas->enqueue(impl_->fc.ref, src, impl_->d_inject_c, chunk, stream);
+            dflash2_ops::rmsnorm(impl_->d_inject_c, impl_->enc_output_norm, impl_->d_inject_c,
+                                 nullptr, chunk, static_cast<int>(kDFlash2Hidden), eps, stream);
+
+            for (int il = 0; il < static_cast<int>(kDFlash2Layers); ++il) {
+                const auto& lw = impl_->layers[static_cast<size_t>(il)];
+                blas->enqueue(lw.attn_k.ref, impl_->d_inject_c, impl_->d_inject_k, chunk, stream);
+                blas->enqueue(lw.attn_v.ref, impl_->d_inject_c, impl_->d_inject_v, chunk, stream);
+                dflash2_ops::kv_inject_ring(impl_->d_inject_k, impl_->d_inject_v,
+                                            lw.attn_k_norm,
+                                            impl_->k_ring_ptr(session, il),
+                                            impl_->v_ring_ptr(session, il),
+                                            chunk, pos_start + off,
+                                            static_cast<int>(kDFlash2KvHeads),
+                                            static_cast<int>(kDFlash2HeadDim),
+                                            static_cast<int>(kDFlash2SlidingWindow),
+                                            eps, rope_base, stream);
+            }
+        }
+    }
+
+    // Update circular ring tracking
+    auto& st = impl_->sessions[static_cast<size_t>(session)];
+    if (st.valid_count > 0 && pos_start == st.pos_end) {
+        st.valid_count = std::min(static_cast<int>(kDFlash2SlidingWindow), st.valid_count + n_tokens);
+        st.pos_end = pos_start + n_tokens;
+    } else {
+        st.valid_count = std::min(static_cast<int>(kDFlash2SlidingWindow), n_tokens);
+        st.pos_end = pos_start + n_tokens;
+    }
+}
+
+void DFlash2Engine::draft_block(int session,
+                                int anchor_token_id,
+                                int pos_start,
+                                const quant::TensorRef& target_tok_embd,
+                                const quant::TensorRef& target_lm_head_soa,
+                                const uint32_t* target_lm_head_soa_ptr_opt,
+                                int* d_draft_tokens_out,
+                                float* d_draft_probs_opt,
+                                bool greedy,
+                                float temperature,
+                                uint64_t rng_seed,
+                                hipStream_t stream) {
+    if (!d_draft_tokens_out) {
+        throw std::invalid_argument("DFlash2Engine::draft_block: null d_draft_tokens_out");
+    }
+    quant::validate_tensor_ref(target_lm_head_soa, "DFlash2Engine::draft_block(target_lm_head)");
+    if (target_lm_head_soa.cols != static_cast<int>(kDFlash2Hidden) ||
+        target_lm_head_soa.rows != static_cast<int>(impl_->info.vocab_size)) {
+        throw std::invalid_argument("DFlash2Engine::draft_block: target_lm_head shape mismatch");
+    }
+
+    impl_->run_backbone(session, anchor_token_id, pos_start, target_tok_embd, stream);
+
+    constexpr int kDraft = static_cast<int>(kDFlash2DraftTokens);
+    constexpr int H = static_cast<int>(kDFlash2Hidden);
+    const float* h_sel = impl_->d_h1 + H; // positions t = 1..7
+
+    if (target_lm_head_soa_ptr_opt != nullptr &&
+        target_lm_head_soa.dtype == quant::GgmlType::Q6_K) {
+        quant::TensorRef soa_ref = target_lm_head_soa;
+        soa_ref.ptr = target_lm_head_soa_ptr_opt;
+        quant::quant_q8_1_vec(h_sel, impl_->d_x_q8, kDraft, H, stream);
+        quant::quant_gemv_decode_q6_K_soa_q8_1(soa_ref, impl_->d_x_q8, impl_->d_logits,
+                                               kDraft, stream, false, 0, false);
+    } else if (target_lm_head_soa_ptr_opt != nullptr &&
+               target_lm_head_soa.dtype == quant::GgmlType::Q8_0) {
+        quant::TensorRef soa_ref = target_lm_head_soa;
+        soa_ref.ptr = target_lm_head_soa_ptr_opt;
+        quant::quant_q8_1_vec(h_sel, impl_->d_x_q8, kDraft, H, stream);
+        dflash2_ops::gemv_b8(soa_ref, quant::soa_q8_0_is_row_local(H),
+                             nullptr, impl_->d_x_q8, impl_->d_logits, kDraft, stream);
+    } else if (target_lm_head_soa.dtype == quant::GgmlType::Q8_0) {
+        quant::quant_q8_1_vec(h_sel, impl_->d_x_q8, kDraft, H, stream);
+        dflash2_ops::gemv_b8(target_lm_head_soa, false, nullptr, impl_->d_x_q8,
+                             impl_->d_logits, kDraft, stream);
+    } else if (target_lm_head_soa.dtype == quant::GgmlType::BF16) {
+        dflash2_ops::gemv_b8(target_lm_head_soa, false, h_sel, nullptr,
+                             impl_->d_logits, kDraft, stream);
+    } else {
+        quant::quant_gemv_decode(target_lm_head_soa, h_sel, impl_->d_logits, kDraft, stream);
+    }
+
+    dflash2_ops::topk16(impl_->d_logits, kDraft, static_cast<int>(impl_->info.vocab_size),
+                        static_cast<float>(impl_->info.logit_scale),
+                        impl_->d_topk_vals, impl_->d_topk_ids,
+                        impl_->d_cand_ids, impl_->d_unary_vals, stream);
+
+    impl_->run_selector(anchor_token_id, d_draft_tokens_out, d_draft_probs_opt,
+                        greedy, temperature, rng_seed, stream);
+}
+
+void DFlash2Engine::draft_block(int session,
+                                int anchor_token_id,
+                                int pos_start,
+                                const quant::TensorRef& target_tok_embd,
+                                const DFlash2LmHeadFn& lm_head_fn,
+                                int* d_draft_tokens_out,
+                                float* d_draft_probs_opt,
+                                bool greedy,
+                                float temperature,
+                                uint64_t rng_seed,
+                                hipStream_t stream) {
+    if (!d_draft_tokens_out || !lm_head_fn) {
+        throw std::invalid_argument("DFlash2Engine::draft_block: null output or lm_head_fn");
+    }
+
+    impl_->run_backbone(session, anchor_token_id, pos_start, target_tok_embd, stream);
+
+    constexpr int kDraft = static_cast<int>(kDFlash2DraftTokens);
+    constexpr int H = static_cast<int>(kDFlash2Hidden);
+    lm_head_fn(impl_->d_h1 + H, kDraft, impl_->d_logits, stream);
+
+    dflash2_ops::topk16(impl_->d_logits, kDraft, static_cast<int>(impl_->info.vocab_size),
+                        static_cast<float>(impl_->info.logit_scale),
+                        impl_->d_topk_vals, impl_->d_topk_ids,
+                        impl_->d_cand_ids, impl_->d_unary_vals, stream);
+
+    impl_->run_selector(anchor_token_id, d_draft_tokens_out, d_draft_probs_opt,
+                        greedy, temperature, rng_seed, stream);
+}
+
+void DFlash2Engine::draft_block(int session,
+                                int anchor_token_id,
+                                int pos_start,
+                                const quant::TensorRef& target_tok_embd,
+                                const DFlash2LmHeadTopKFn& lm_head_topk_fn,
+                                int* d_draft_tokens_out,
+                                float* d_draft_probs_opt,
+                                bool greedy,
+                                float temperature,
+                                uint64_t rng_seed,
+                                hipStream_t stream) {
+    if (!d_draft_tokens_out || !lm_head_topk_fn) {
+        throw std::invalid_argument("DFlash2Engine::draft_block: null output or lm_head_topk_fn");
+    }
+
+    impl_->run_backbone(session, anchor_token_id, pos_start, target_tok_embd, stream);
+
+    constexpr int kDraft = static_cast<int>(kDFlash2DraftTokens);
+    constexpr int H = static_cast<int>(kDFlash2Hidden);
+    lm_head_topk_fn(impl_->d_h1 + H, kDraft, impl_->d_cand_ids, impl_->d_unary_vals, stream);
+
+    impl_->run_selector(anchor_token_id, d_draft_tokens_out, d_draft_probs_opt,
+                        greedy, temperature, rng_seed, stream);
+}
+
+const int32_t* DFlash2Engine::last_cand_ids_device() const noexcept {
+    return impl_->d_cand_ids;
+}
+
+const float* DFlash2Engine::last_hidden_device() const noexcept {
+    return impl_->d_h1;
+}
+
+} // namespace g4

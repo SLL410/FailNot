@@ -1,0 +1,396 @@
+#pragma once
+
+// Standalone DFlash 2 Draft Model module for Qwen4-35B-A3B.
+// Supports both BF16 and Q8_0 GGUF checkpoints without dtype hardcoding,
+// per-session 2048-token circular sliding-window KV ring (10 MiB/session),
+// and dual-arch (gfx1100 RDNA3 + gfx1201 RDNA4, wave32) HIP kernels.
+//
+// Reference provenance:
+//   vendor/llama.cpp commit 054a1babf3f57074b0f63f415fc34bdf13435a64 (MIT License):
+//     src/models/dflash.cpp, src/models/dflash2.cpp, common/speculative.cpp.
+
+#include "g4/gguf.hpp"
+#include "g4/quant/quant_blas.hpp"
+#include "g4/quant/types.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace g4 {
+
+// ============================================================================
+// Fixed Qwen4-35B-A3B DFlash 2 Geometry Constants
+// ============================================================================
+
+constexpr uint32_t kDFlash2Layers         = 5;
+constexpr uint32_t kDFlash2Hidden         = 2048;
+constexpr uint32_t kDFlash2AuxInputDim    = kDFlash2Layers * kDFlash2Hidden; // 10240
+constexpr uint32_t kDFlash2Ffn            = 6144;
+constexpr uint32_t kDFlash2QueryHeads     = 16;
+constexpr uint32_t kDFlash2KvHeads        = 2;
+constexpr uint32_t kDFlash2HeadDim        = 128;
+constexpr uint32_t kDFlash2RopeDim        = 128;
+constexpr double   kDFlash2RopeFreqBase   = 10000000.0;
+constexpr float    kDFlash2RmsEps         = 1e-6f;
+constexpr uint32_t kDFlash2BlockSize      = 8;
+constexpr uint32_t kDFlash2DraftTokens    = kDFlash2BlockSize - 1; // 7
+constexpr uint32_t kDFlash2ConvKernelSize = 2;
+constexpr uint32_t kDFlash2ConvGroupSize  = 16;
+constexpr uint32_t kDFlash2ConvGroups     = kDFlash2Hidden / kDFlash2ConvGroupSize; // 128
+constexpr uint32_t kDFlash2ConvProjDim    = 2 * kDFlash2ConvKernelSize * kDFlash2ConvGroups; // 512
+constexpr uint32_t kDFlash2SelectorRank   = 256;
+constexpr uint32_t kDFlash2SelectorTopK   = 16;
+constexpr uint32_t kDFlash2SlidingWindow  = 2048;
+constexpr uint32_t kDFlash2MaskTokenId    = 248077;
+constexpr uint32_t kDFlash2VocabSize      = 248320;
+constexpr uint32_t kDFlash2ExpectedTensors = 81;
+constexpr uint32_t kDFlash2MaxSessions    = 4;
+constexpr std::array<uint32_t, kDFlash2Layers> kDFlash2TargetLayers = {{20, 24, 28, 32, 36}};
+
+// ============================================================================
+// GGUF Inspection & Architecture Detection (Host-only, CPU-safe)
+// ============================================================================
+
+struct DFlash2Inspection {
+    uint32_t block_count = 0;
+    uint64_t context_length = 0;
+    uint32_t embedding_length = 0;
+    uint32_t feed_forward_length = 0;
+    uint32_t head_count = 0;
+    uint32_t head_count_kv = 0;
+    uint32_t key_length = 0;
+    uint32_t value_length = 0;
+    uint32_t rope_dimension_count = 0;
+    double   rope_freq_base = 0.0;
+    double   rms_eps = 0.0;
+    uint32_t block_size = 0;
+    uint32_t conv_kernel_size = 0;
+    uint32_t conv_group_size = 0;
+    uint32_t selector_rank = 0;
+    uint32_t selector_top_k = 0;
+    double   logit_scale = 1.0;
+    uint32_t sliding_window = 0;
+    bool     causal = false;
+    uint32_t mask_token_id = 0;
+    uint32_t vocab_size = 0;
+    std::vector<uint32_t> target_layers;
+    std::vector<bool>     sliding_window_pattern;
+    std::array<uint32_t, 4> rope_dimension_sections = {{0, 0, 0, 0}};
+
+    uint32_t kv_count = 0;
+    uint32_t tensor_count = 0;
+    quant::GgmlType primary_weight_dtype = quant::GgmlType::BF16;
+    uint64_t total_weight_bytes = 0;
+    uint64_t kv_bytes_per_session = 0; // 10 MiB/session (5L x 2(K,V) x 2048 x 2 x 128 x 2B)
+};
+
+// Fast check: true iff general.architecture == "dflash" and selector_hidden.weight is present.
+bool is_dflash2_model(const GgufReader& r);
+
+// Validates all required DFlash 2 metadata keys and all 81 tensor shapes/dtypes.
+// Supports both BF16 and Q8_0 checkpoints without dtype hardcoding.
+// Throws std::runtime_error / std::invalid_argument on any mismatch.
+DFlash2Inspection inspect_dflash2(const GgufReader& r);
+DFlash2Inspection inspect_dflash2(const std::string& path);
+
+// ============================================================================
+// DFlash 2 Engine (GPU Weight Resident + Per-Session 2048-Token KV Ring)
+// ============================================================================
+
+struct DFlash2Options {
+    int max_sessions = 1; // 1..4
+    // Optional externally-owned QuantBlas instance (e.g., shared from Qwen4_35B_Engine)
+    // used for large prefill-tail injections (n_tokens > 8). When nullptr, DFlash2Engine
+    // lazily creates its own QuantBlas only if inject_target_hidden is called with n_tokens > 8.
+    quant::QuantBlas* shared_blas = nullptr;
+};
+
+// Optional custom target LM head callback:
+//   Projects d_hidden[n_rows, 2048] FP32 -> d_logits_out[n_rows, vocab_size] FP32.
+using DFlash2LmHeadFn = std::function<void(
+    const float* d_hidden,
+    int n_rows,
+    float* d_logits_out,
+    hipStream_t stream)>;
+
+// Optional fused target LM head + top-16 callback (skips materializing [7, vocab_size] logits):
+//   Projects d_hidden[n_rows, 2048] FP32 and writes descending top-16
+//   d_cand_ids[n_rows, 16] (int32) and d_unary_vals[n_rows, 16] (float, already scaled by logit_scale).
+using DFlash2LmHeadTopKFn = std::function<void(
+    const float* d_hidden,
+    int n_rows,
+    int32_t* d_cand_ids,
+    float* d_unary_vals,
+    hipStream_t stream)>;
+
+class DFlash2Engine {
+public:
+    explicit DFlash2Engine(const GgufReader& r, const DFlash2Options& opts = {});
+    explicit DFlash2Engine(const std::string& path, const DFlash2Options& opts = {});
+    ~DFlash2Engine() noexcept;
+
+    DFlash2Engine(const DFlash2Engine&) = delete;
+    DFlash2Engine& operator=(const DFlash2Engine&) = delete;
+    DFlash2Engine(DFlash2Engine&&) noexcept;
+    DFlash2Engine& operator=(DFlash2Engine&&) noexcept;
+
+    const DFlash2Inspection& inspection() const noexcept;
+    int max_sessions() const noexcept;
+    int session_ring_pos_end(int session) const;
+    int session_ring_valid_count(int session) const;
+
+    // Resets a session's circular KV ring state (O(1), zero GPU rollback required).
+    void reset_session(int session);
+
+    // Projects target multi-layer hidden features d_aux_hidden[n_tokens, 10240] FP32
+    // through fc.weight + enc.output_norm + 5-layer K/V + k_norm + NeoX-128 RoPE
+    // and writes into the session's 2048-token FP16 circular ring at [(pos_start + t) % 2048].
+    // Fast path for n_tokens <= 8 (single-weight-read GEMV); chunked QuantBlas path for n_tokens <= 2048.
+    void inject_target_hidden(int session,
+                              const float* d_aux_hidden,
+                              int n_tokens,
+                              int pos_start,
+                              hipStream_t stream = nullptr);
+
+    // Runs one 8-token DFlash 2 draft pass at [pos_start .. pos_start + 7]:
+    //   1) Embeds [anchor_token_id, mask_token_id x 7] via target_tok_embd
+    //   2) Executes 5 causal SWA + 2-tap dynamic conv layers (B=8)
+    //   3) Applies output_norm on positions t=1..7
+    //   4) Projects target LM head (t=1..7) + exact per-row top-16 extraction
+    //   5) Projects selector_hidden (t=1..7) + 1-CTA sequential selector walk -> d_draft_tokens_out[7]
+    //      (and optional d_draft_probs_opt[7 * 16] softmax distribution over the top-16 candidates).
+    void draft_block(int session,
+                     int anchor_token_id,
+                     int pos_start,
+                     const quant::TensorRef& target_tok_embd,
+                     const quant::TensorRef& target_lm_head_soa,
+                     const uint32_t* target_lm_head_soa_ptr_opt,
+                     int* d_draft_tokens_out,
+                     float* d_draft_probs_opt,
+                     bool greedy,
+                     float temperature,
+                     uint64_t rng_seed,
+                     hipStream_t stream = nullptr);
+
+    // Overload accepting a custom target LM head projection callback (e.g., Qwen4_35B_Engine's
+    // peak-BW Q6_K SoA B=7 LM head) instead of default dispatch on target_lm_head_soa.
+    void draft_block(int session,
+                     int anchor_token_id,
+                     int pos_start,
+                     const quant::TensorRef& target_tok_embd,
+                     const DFlash2LmHeadFn& lm_head_fn,
+                     int* d_draft_tokens_out,
+                     float* d_draft_probs_opt,
+                     bool greedy,
+                     float temperature,
+                     uint64_t rng_seed,
+                     hipStream_t stream = nullptr);
+
+    // Overload accepting a fused target LM head + top-16 callback (avoids [7, vocab] logit buffer).
+    void draft_block(int session,
+                     int anchor_token_id,
+                     int pos_start,
+                     const quant::TensorRef& target_tok_embd,
+                     const DFlash2LmHeadTopKFn& lm_head_topk_fn,
+                     int* d_draft_tokens_out,
+                     float* d_draft_probs_opt,
+                     bool greedy,
+                     float temperature,
+                     uint64_t rng_seed,
+                     hipStream_t stream = nullptr);
+
+    // Device pointer to the most recent top-16 candidate IDs [7, 16] (int32) written by draft_block
+    // (corresponds 1:1 with d_draft_probs_opt[7, 16] for non-greedy target rejection sampling).
+    const int32_t* last_cand_ids_device() const noexcept;
+
+    // Device pointer to the most recent post-output_norm hidden states [8, 2048] FP32 (for parity tests).
+    const float* last_hidden_device() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ============================================================================
+// Low-Level DFlash 2 HIP Kernel Launchers (Exposed for Unit Parity Testing)
+// ============================================================================
+
+namespace dflash2_ops {
+
+// Standard RMSNorm: out[t, d] = x[t, d] * rsqrt(mean(x[t]^2) + eps) * w[d].
+// When out_q8_opt != nullptr (requires cols % 32 == 0), also quantizes out to BlockQ8_1 in-register.
+void rmsnorm(const float* x,
+             const float* w,
+             float* out,
+             quant::BlockQ8_1* out_q8_opt,
+             int n_tokens,
+             int cols,
+             float eps,
+             hipStream_t stream = nullptr);
+
+// Exact 2-tap grouped causal dynamic depthwise convolution (side in {0, 1}):
+//   w0(t, d) = base[(side*2 + 0)*H + d] + dynamic[t*512 + (side*2 + 0)*128 + (d >> 4)]
+//   w1(t, d) = base[(side*2 + 1)*H + d] + dynamic[t*512 + (side*2 + 1)*128 + (d >> 4)]
+//   y[t, d]  = w0 * hidden[t, d] + (t > 0 ? w1 * hidden[t - 1, d] : 0)
+// If residual_opt != nullptr, writes out[t, d] = residual_opt[t, d] + y[t, d].
+// If out_q8_opt != nullptr (only when residual_opt == nullptr), also quantizes y to BlockQ8_1.
+void conv_2tap(const float* hidden,
+               const float* dynamic,
+               const float* base,
+               float* out,
+               const float* residual_opt,
+               quant::BlockQ8_1* out_q8_opt,
+               int n_tokens,
+               int hidden_size,
+               int group_size,
+               int side,
+               hipStream_t stream = nullptr);
+
+// Headwise RMSNorm + NeoX-128 RoPE on K, then FP16 write of K & V into circular ring
+// k_ring/v_ring layout: [kv_heads=2, sliding_window=2048, head_dim=128] FP16.
+void kv_inject_ring(const float* k_raw,
+                    const float* v_raw,
+                    const float* k_norm_w,
+                    __half* k_ring,
+                    __half* v_ring,
+                    int n_tokens,
+                    int pos_start,
+                    int kv_heads,
+                    int head_dim,
+                    int sliding_window,
+                    float rms_eps,
+                    double rope_freq_base,
+                    hipStream_t stream = nullptr);
+
+// In-place headwise RMSNorm + NeoX-128 RoPE on block Q [B, q_heads, D] and K [B, kv_heads, D].
+void qk_norm_rope(float* q_blk,
+                  float* k_blk,
+                  const float* q_norm_w,
+                  const float* k_norm_w,
+                  int n_tokens,
+                  int pos_start,
+                  int q_heads,
+                  int kv_heads,
+                  int head_dim,
+                  float rms_eps,
+                  double rope_freq_base,
+                  hipStream_t stream = nullptr);
+
+// Causal sliding-window attention for B<=8 draft block:
+//   Query t in [0..B-1] at pos_q = pos_start + t attends to:
+//     - Cached ring positions [max(ctx_pos_begin, pos_q - (W - 1)) .. pos_start - 1]
+//     - Ephemeral block positions [0 .. t] (strictly causal)
+void causal_swa_attn(const float* q_blk,
+                     const float* k_blk,
+                     const float* v_blk,
+                     const __half* k_ring,
+                     const __half* v_ring,
+                     float* out,
+                     int n_tokens,
+                     int pos_start,
+                     int ctx_pos_begin,
+                     int q_heads,
+                     int kv_heads,
+                     int head_dim,
+                     int sliding_window,
+                     hipStream_t stream = nullptr);
+
+// High-BW B<=8 single-weight-read GEMV: y[B, M] = x[B, K] @ W[M, K]^T.
+// Supports:
+//   - Q8_0 (packed or Row-Local SoA when is_row_local_soa == true), consuming x_q8 [B, K/32]
+//   - BF16, consuming x_f32 [B, K]
+void gemv_b8(const quant::TensorRef& w,
+             bool is_row_local_soa,
+             const float* x_f32,
+             const quant::BlockQ8_1* x_q8,
+             float* y,
+             int batch,
+             hipStream_t stream = nullptr);
+
+// High-BW B<=8 fused QKV projection sharing ONE input x[B, K]:
+//   y_q[B, M_q], y_k[B, M_k], y_v[B, M_v].
+// w_q may be Row-Local SoA (q_is_soa) while w_k/w_v remain packed (or BF16).
+void gemv_qkv_b8(const quant::TensorRef& w_q,
+                 bool q_is_soa,
+                 const quant::TensorRef& w_k,
+                 const quant::TensorRef& w_v,
+                 const float* x_f32,
+                 const quant::BlockQ8_1* x_q8,
+                 float* y_q,
+                 float* y_k,
+                 float* y_v,
+                 int batch,
+                 hipStream_t stream = nullptr);
+
+// High-BW B<=8 fused KV projection sharing ONE input x[B, K] (for inject_target_hidden n<=8).
+void gemv_kv_b8(const quant::TensorRef& w_k,
+                const quant::TensorRef& w_v,
+                const float* x_f32,
+                const quant::BlockQ8_1* x_q8,
+                float* y_k,
+                float* y_v,
+                int batch,
+                hipStream_t stream = nullptr);
+
+// High-BW B<=8 fused FFN gate + up + SiLU*mul:
+//   out[b, r] = silu(dot(w_gate[r], x[b])) * dot(w_up[r], x[b]).
+void gemv_ffn_gate_up_silu_b8(const quant::TensorRef& w_gate,
+                              const quant::TensorRef& w_up,
+                              bool is_row_local_soa,
+                              const float* x_f32,
+                              const quant::BlockQ8_1* x_q8,
+                              float* out,
+                              int batch,
+                              hipStream_t stream = nullptr);
+
+// Exact per-row Top-16 extraction on logits[n_rows, vocab_size] FP32 (multiplied by logit_scale).
+// Writes descending top-16 cand_ids[n_rows, 16] and unary_vals[n_rows, 16].
+// scratch_vals and scratch_ids must each hold at least n_rows * 128 * 16 elements.
+constexpr int kTopK16Stage1Chunks = 128;
+void topk16(const float* logits,
+            int n_rows,
+            int vocab_size,
+            float logit_scale,
+            float* scratch_vals,
+            int32_t* scratch_ids,
+            int32_t* out_cand_ids,
+            float* out_unary_vals,
+            hipStream_t stream = nullptr);
+
+// 1-CTA sequential left-to-right DFlash 2 candidate path selector walk (steps = n_draft = 7).
+// Supports both BF16 and Q8_0 selector_predecessor / selector_successor tables [vocab, rank=256].
+// Outputs draft_tokens_out[n_draft] and optional draft_probs_opt[n_draft * top_k].
+void selector_walk(int anchor_token_id,
+                   const int32_t* cand_ids,
+                   const float* unary_vals,
+                   const float* gate,
+                   const quant::TensorRef& selector_predecessor,
+                   const quant::TensorRef& selector_successor,
+                   int* draft_tokens_out,
+                   float* draft_probs_opt,
+                   int n_draft,
+                   int top_k,
+                   int rank,
+                   bool greedy,
+                   float temperature,
+                   uint64_t rng_seed,
+                   hipStream_t stream = nullptr);
+
+// Writes [anchor_token_id, mask_token_id, ..., mask_token_id] (length = block_size) on device.
+void fill_block_tokens(uint32_t* d_tokens,
+                       uint32_t anchor_token_id,
+                       uint32_t mask_token_id,
+                       int block_size,
+                       hipStream_t stream = nullptr);
+
+} // namespace dflash2_ops
+
+} // namespace g4

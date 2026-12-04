@@ -268,7 +268,9 @@ if(G4_ENABLE_HIP)
       src/models/qwen4_35b/qwen4_35b_gdn.hip
       src/models/qwen4_35b/qwen4_35b_moe.hip
       src/models/qwen4_35b/qwen4_35b_attn.hip
-      src/models/qwen4_35b/qwen4_35b_model.cpp)
+      src/models/qwen4_35b/qwen4_35b_model.cpp
+      src/models/qwen4_35b/qwen4_dflash2.hip
+      src/models/qwen4_35b/qwen4_dflash2.cpp)
   endif()
   add_library(g4_model ${G4_MODEL_SOURCES})
   target_link_libraries(g4_model PUBLIC g4_core g4_prefill_gpu g4_fast_misc hip::host)
@@ -493,6 +495,11 @@ if(G4_ENABLE_HIP)
       target_link_libraries(qwen4_qsa_attn_test PRIVATE g4_model)
       target_compile_options(qwen4_qsa_attn_test PRIVATE ${G4_HIP_WARN_FLAGS})
       add_test(NAME qwen4_qsa_attn COMMAND qwen4_qsa_attn_test)
+
+      add_executable(qwen4_dflash2_unit_test tests/qwen4_dflash2_unit_test.cpp)
+      target_link_libraries(qwen4_dflash2_unit_test PRIVATE g4_model)
+      target_compile_options(qwen4_dflash2_unit_test PRIVATE ${G4_CXX_WARN_FLAGS})
+      add_test(NAME qwen4_dflash2_unit_cpu COMMAND qwen4_dflash2_unit_test --cpu-only)
     endif()
   endif()
 endif()
