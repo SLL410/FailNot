@@ -144,10 +144,10 @@ struct HcMixScratch {
 
 // Complete Hyper-Connection mix (handles both per-layer hc_attn/hc_ffn with inject != nullptr
 // and final output_hc_mix with inject == nullptr, w_down.rows == low_rank).
-// For tokens <= 4 and Q8_0 weights in q8_1_dp4a mode, runs the 3-launch fused decode path:
+// For tokens <= 4 and Q8_0 weights in q8_1_dp4a mode, runs the high-BW fused decode path:
 //   (1) hc_grouped_rmsnorm (writes xn + xn_q8)
-//   (2) fused Q8_0 hc_down_inject + 0.25x scale + SiLU + inject split
-//   (3) fused Q8_0 hc_up + sigmoid + stream mean (zero global gate buffer)
+//   (2) high-BW coalesced Q8_0 hc_down_inject + 0.25x scale + SiLU + inject split
+//   (3) high-BW coalesced Q8_0 hc_up + sigmoid + stream mean (+ optional mixed_q8_out)
 // For other dtypes, fp32_ref mode, or prefill (tokens > 4 with QuantBlas*), dispatches cleanly
 // via g4::quant::quant_gemv_decode / QuantBlas.
 void hc_mix_forward(const float* res_hc,
@@ -164,7 +164,24 @@ void hc_mix_forward(const float* res_hc,
                     float eps = kRmsEps,
                     hipStream_t stream = nullptr,
                     g4::quant::QuantBlas* blas = nullptr,
-                    g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a);
+                    g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
+                    g4::quant::BlockQ8_1* mixed_q8_out = nullptr);
+
+// Hyper-Connection mix starting from pre-computed normalized streams (scratch.xn and scratch.xn_q8),
+// intended to follow hc_combine_and_norm_q8_1 without redundant RMSNorm or res_hc memory traffic.
+void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
+                              const g4::quant::TensorRef& w_up,
+                              float* mixed_out,
+                              float* inject_out, // nullptr for output_hc_mix
+                              const HcMixScratch& scratch,
+                              int tokens,
+                              int hc = kHcCount,
+                              int d_model = kHidden,
+                              int low_rank = kHcLowRank,
+                              hipStream_t stream = nullptr,
+                              g4::quant::QuantBlas* blas = nullptr,
+                              g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
+                              g4::quant::BlockQ8_1* mixed_q8_out = nullptr);
 
 // In-place Hyper-Connection residual scatter-add:
 //   res_hc[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c]))
@@ -175,6 +192,23 @@ void hc_combine_inplace(float* res_hc,
                         int hc = kHcCount,
                         int d_model = kHidden,
                         hipStream_t stream = nullptr);
+
+// Fused Hyper-Connection residual scatter-add + next block's grouped RMSNorm (+ optional Q8_1 quant):
+//   res_hc[t, c, d]      += block_out[t, d] * (2.0f * sigmoid(inject[t, c]))
+//   next_xn_out[t, c, d]  = rms_norm_d(res_hc[t, c, :], eps) * next_w_norm[c, d]
+//   next_xn_q8_out        = quant_q8_1(next_xn_out)  (if non-null)
+// Eliminates 1 launch and 1 global R+W pass over res_hc per layer block.
+void hc_combine_and_norm_q8_1(float* res_hc_inplace,
+                              const float* block_out,
+                              const float* inject,
+                              const float* next_w_norm,
+                              float* next_xn_out,
+                              g4::quant::BlockQ8_1* next_xn_q8_out,
+                              int tokens,
+                              int hc = kHcCount,
+                              int d_model = kHidden,
+                              float eps = kRmsEps,
+                              hipStream_t stream = nullptr);
 
 // ============================================================================
 // 2. Layer-1 PLE: Host Hasher, IQ4_NL Dequantizer, Row Cache & GPU Forward
@@ -440,12 +474,16 @@ void gdn_gated_rmsnorm(const float* o,
 
 // Scratch pointers for gdn_step_forward (all device pointers).
 // Required capacities for total = n_seqs * tokens:
-//   q:    total * 16 * 128 floats
-//   k:    total * 16 * 128 floats
-//   v:    total * 32 * 128 floats
-//   beta: total * 32 floats
-//   gate: total * 32 floats
-//   o:    total * 32 * 128 floats
+//   q:         total * 16 * 128 floats
+//   k:         total * 16 * 128 floats
+//   v:         total * 32 * 128 floats
+//   beta:      total * 32 floats
+//   gate:      total * 32 floats
+//   o:         total * 32 * 128 floats
+// Optional Phase 4A fused decode fields (default nullptr keeps full compatibility):
+//   head_sq:   n_seqs * 32 floats   (zeroed inside Kernel A; enables 2-kernel fused decode!)
+//   head_done: n_seqs * 32 uint32_t (zeroed inside Kernel A; enables 2-kernel fused decode!)
+//   out_q8:    total * 128 BlockQ8_1 (optional pre-quantized output for ssm_out GEMV!)
 struct GdnStepScratch {
     float* q    = nullptr;
     float* k    = nullptr;
@@ -453,6 +491,9 @@ struct GdnStepScratch {
     float* beta = nullptr;
     float* gate = nullptr;
     float* o    = nullptr;
+    float* head_sq = nullptr;
+    uint32_t* head_done = nullptr;
+    g4::quant::BlockQ8_1* out_q8 = nullptr;
 };
 
 // Complete post-projection GDN step: prep (conv1d+SiLU+L2norm+beta/gate) -> recurrence -> gated RMSNorm.
@@ -489,6 +530,40 @@ void moe_router_softmax_topk(const float* logits,
                              int num_experts = kMoeNumExperts,
                              int top_k = kMoeTopK,
                              hipStream_t stream = nullptr);
+
+// High-BW fused F32 router projection [num_experts, d_model] + softmax + top-k + renorm
+// for decode (tokens <= 4, num_experts == 256, top_k == 8, d_model % 4 == 0).
+//   logits_scratch: device buffer of >= tokens * num_experts floats (required).
+//   done_counter:   optional zero-initialized device uint32_t[tokens] for 1-launch last-CTA
+//                   fused epilogue (self-resets to 0 for hipGraph replay!). When nullptr,
+//                   runs deterministic 2-launch high-BW F32 GEMV + softmax/topk.
+void moe_router_f32_fused_decode(const float* w_router_f32,
+                                 const float* x,
+                                 int32_t* top_ids,
+                                 float* top_weights,
+                                 float* logits_scratch,
+                                 int tokens,
+                                 int num_experts = kMoeNumExperts,
+                                 int d_model = kHidden,
+                                 int top_k = kMoeTopK,
+                                 hipStream_t stream = nullptr,
+                                 uint32_t* done_counter = nullptr);
+
+// High-BW 2-launch fused Q8_0 Shared Expert decode + gated residual add into moe_out_inplace:
+//   moe_out_inplace += sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate_shexp(x)) * up_shexp(x))
+// Supports optional pre-quantized BlockQ8_1* x_q8 (e.g. from hc_mix_forward mixed_q8_out) to skip
+// activation quantization. Requires scratch_gate_scalar[tokens] and scratch_hidden[tokens * d_ff].
+void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
+                                     const g4::quant::TensorRef& w_up_shexp,
+                                     const g4::quant::TensorRef& w_down_shexp,
+                                     const float* w_gate_inp_shexp,
+                                     const float* x,
+                                     const g4::quant::BlockQ8_1* x_q8, // optional (nullptr quantizes x)
+                                     float* moe_out_inplace,
+                                     float* scratch_gate_scalar,
+                                     float* scratch_hidden,
+                                     int tokens,
+                                     hipStream_t stream = nullptr);
 
 // Computes per-token shared expert sigmoid scalar gate:
 //   shared_gate_out[t] = sigmoid(dot(w_gate_inp_shexp, x[t]))
