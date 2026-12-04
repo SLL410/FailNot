@@ -3,6 +3,7 @@
 #include "g4/models/gemma4_31b.hpp"
 #include "g4/models/gemma4_31b_mtp.hpp"
 #include "g4/models/gemma4_26b_mtp.hpp"
+#include "g4/models/qwen4_35b.hpp"
 #include "g4/kernels.hpp"
 #ifdef G4_HAS_GEMMA4_26B
 #include "g4/models/gemma4_26b_verify_attn.hpp"
@@ -59,7 +60,6 @@
 // src/models/gemma4.cpp and conversion/gemma.py. No engine is invoked or linked.
 namespace g4 {
 namespace {
-constexpr uint32_t V=262144;
 uint64_t plus(uint64_t a,uint64_t b) {
     if(b>UINT64_MAX-a) throw std::overflow_error("model memory sum overflow");
     return a+b;
@@ -92,6 +92,7 @@ void validate_parallel_options(const ParallelConfig& parallel, bool apply_device
     }
 }
 #ifdef G4_HAS_GEMMA4_26B
+constexpr uint32_t V=262144;
 constexpr uint32_t H=2816;
 constexpr uint32_t kLocalAttentionWindow=1024;
 constexpr uint64_t kExpertGateUpBytes=1408ull*(H/32u)*18ull; // 2,230,272 B
@@ -620,6 +621,13 @@ bool supports_gemma4_31b() noexcept {
     return false;
 #endif
 }
+bool supports_qwen4_35b() noexcept {
+#ifdef G4_HAS_QWEN4_35B
+    return true;
+#else
+    return false;
+#endif
+}
 bool is_mtp_model(const GgufReader& r) {
     if(r.get_string("general.architecture")!="gemma4-assistant") return false;
     const auto h_out=r.get_uint("gemma4-assistant.embedding_length_out");
@@ -640,6 +648,7 @@ MtpInspection inspect_mtp(const GgufReader& r) {
     if(!h_out)
         throw std::invalid_argument("MTP GGUF missing gemma4-assistant.embedding_length_out");
     MtpInspection out{};
+    (void)out;
     if(*h_out==2816u) {
 #ifdef G4_HAS_GEMMA4_26B
         const auto p=inspect_gemma4_26b_mtp(r);
@@ -681,6 +690,13 @@ uint64_t ModelInspection::total_bytes() const {
 }
 ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
     validate_parallel_options(o.parallel,false);
+    if(is_qwen4_35b(r)) {
+#ifdef G4_HAS_QWEN4_35B
+        return inspect_qwen4_35b(r,o);
+#else
+        throw std::logic_error("Qwen4-35B-A3B MoE engine is not enabled in this build (rebuild with -DG4_ENABLE_QWEN4_35B=ON)");
+#endif
+    }
     if(is_gemma4_31b(r)) {
 #ifdef G4_HAS_GEMMA4_31B
         return inspect_gemma4_31b(r,o);
@@ -852,6 +868,14 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
 }
 uint32_t recommend_paged_kv_pool_tokens(const GgufReader& r,const ModelOptions& o,uint64_t available) {
     validate_parallel_options(o.parallel,false);
+    if(is_qwen4_35b(r)) {
+#ifdef G4_HAS_QWEN4_35B
+        return recommend_paged_kv_pool_tokens_qwen4(r,o,available);
+#else
+        (void)available;
+        throw std::logic_error("Qwen4-35B-A3B MoE engine is not enabled in this build (rebuild with -DG4_ENABLE_QWEN4_35B=ON)");
+#endif
+    }
     if(is_gemma4_31b(r)) {
 #ifdef G4_HAS_GEMMA4_31B
         return recommend_paged_kv_pool_tokens_31b(r,o,available);
@@ -884,10 +908,11 @@ uint32_t recommend_paged_kv_pool_tokens(const GgufReader& r,const ModelOptions& 
 void require_memory(const ModelInspection& i,uint64_t available) {
     if(i.total_bytes()>available)throw std::runtime_error("aggregate device memory admission rejected: required="+std::to_string(i.total_bytes())+" available="+std::to_string(available));
 }
-void validate_request(uint32_t context,std::span<const uint32_t> p,uint32_t n) {
+void validate_request(uint32_t context,std::span<const uint32_t> p,uint32_t n,std::size_t vocab_size) {
     if(p.empty())throw std::invalid_argument("empty token prompt");
+    if(vocab_size==0)throw std::invalid_argument("invalid vocabulary size");
     if(p.size()>context || n>context-p.size())throw std::invalid_argument("prompt plus max output exceeds context");
-    for(auto t:p)if(t>=V)throw std::invalid_argument("token ID outside vocabulary");
+    for(auto t:p)if(static_cast<std::size_t>(t)>=vocab_size)throw std::invalid_argument("token ID outside vocabulary");
 }
 
 #ifdef G4_HAS_GEMMA4_26B
@@ -6609,6 +6634,13 @@ const char* linear_backend_name() noexcept {
 namespace {
 std::unique_ptr<IModelEngine> make_model_engine(const GgufReader& r,ModelOptions o) {
     validate_parallel_options(o.parallel,true);
+    if(is_qwen4_35b(r)) {
+#ifdef G4_HAS_QWEN4_35B
+        return make_qwen4_35b_engine(r,std::move(o));
+#else
+        throw std::logic_error("Qwen4-35B-A3B MoE engine is not enabled in this build (rebuild with -DG4_ENABLE_QWEN4_35B=ON)");
+#endif
+    }
     if(is_gemma4_31b(r)) {
 #ifdef G4_HAS_GEMMA4_31B
         return make_gemma4_31b_engine(r,std::move(o));

@@ -55,6 +55,28 @@ std::string read_text_file(const std::string& path) {
     return ss.str();
 }
 std::string json_string(const std::string& s) { return g4::escape_json_string(s); }
+uint32_t read_model_embedding_length(const g4::GgufReader& r) {
+    if (const auto arch = r.get_string("general.architecture"); arch && !arch->empty()) {
+        if (const auto v = r.get_uint(std::string(*arch) + ".embedding_length")) {
+            return static_cast<uint32_t>(*v);
+        }
+    }
+    if (const auto v = r.get_uint("gemma4.embedding_length")) {
+        return static_cast<uint32_t>(*v);
+    }
+    return 0u;
+}
+std::size_t read_model_vocab_size(const g4::GgufReader& r) {
+    if (const auto* emb = r.find_tensor("token_embd.weight"); emb && emb->dimensions.size() >= 2u && emb->dimensions[1] > 0u) {
+        return static_cast<std::size_t>(emb->dimensions[1]);
+    }
+    return 262144u;
+}
+g4::TokenId close_thinking_token(const g4::Tokenizer& tok) {
+    return tok.family() == g4::TokenizerFamily::qwen_bpe
+        ? tok.special_token("</think>")
+        : tok.special_token("<channel|>");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -94,9 +116,13 @@ int main(int argc, char** argv) {
         g4::ImageLimits image_limits{};
         bool text_given = false, chat = false, kv_pool_auto = false;
         bool enable_thinking = false;
+        bool started_in_thinking = false;
         uint32_t thinking_budget = 0; // 0 = unlimited when thinking is enabled.
         std::vector<std::string> stop_strings;
         g4::ModelOptions options;
+        if (const char* v = std::getenv("G4_PLE_CACHE_MIB"); v && *v) {
+            options.ple_cache_mib = number64(v);
+        }
         std::vector<uint32_t> tokens;
         uint32_t output = 16;
         bool inspect = false, prefill_chunk_given = false;
@@ -159,8 +185,10 @@ int main(int argc, char** argv) {
             else if (a == "--no-elastic-offload") options.elastic_offload = false;
             else if (a == "--offload-experts-per-layer") {
                 const uint32_t k = number(value());
-                if (k > 128u) throw std::invalid_argument("--offload-experts-per-layer must be 0..128");
+                if (k > 512u) throw std::invalid_argument("--offload-experts-per-layer must be 0..512");
                 options.offload_experts_per_layer = k;
+            } else if (a == "--ple-cache-mib") {
+                options.ple_cache_mib = number64(value());
             } else if (a == "--vram-budget-mib") {
                 const uint64_t mib = number64(value());
                 if (mib > (std::numeric_limits<uint64_t>::max() >> 20))
@@ -256,7 +284,7 @@ int main(int argc, char** argv) {
                           << "[--gpu auto|N] [--devices 0,1,...] [--list-gpus]\n"
                           << "[--mtp-model PATH|NAME|auto] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--fast | --no-fast] [--no-keqv-kv]\n"
                           << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
-                          << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..128] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
+                          << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..512] [--ple-cache-mib N] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"
                           << "[--thinking | --no-thinking] [--thinking-budget N] [--tools-json PATH] [--stop STR]\n"
                           << "[--temp 0.3] [--top-k 64] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--presence-penalty 0.0] [--frequency-penalty 0.0] [--repeat-last-n 64] [--seed 42] [--greedy]\n"
@@ -334,8 +362,7 @@ int main(int argc, char** argv) {
         }
         std::cerr << "[startup] opening GGUF " << path << "..." << std::endl;
         auto reader = std::make_unique<g4::GgufReader>(path);
-        const uint32_t target_hidden_dim =
-            static_cast<uint32_t>(reader->get_uint("gemma4.embedding_length").value_or(0u));
+        const uint32_t target_hidden_dim = read_model_embedding_length(*reader);
         std::unique_ptr<g4::GgufReader> mtp_reader;
         std::optional<g4::MtpInspection> mtp_plan;
         if (!mtp_model_path.empty()) {
@@ -403,11 +430,13 @@ int main(int argc, char** argv) {
             vision_plan = g4::inspect_vision(std::filesystem::path(mmproj_path), vision_options);
         }
         if (vision_plan) {
-            if (const auto emb_len = reader->get_uint("gemma4.embedding_length");
-                emb_len && *emb_len != vision_plan->projection_dim) {
+            if (reader->get_string("general.architecture") == "qwen4exp") {
+                throw std::invalid_argument("vision projector (--mmproj) is not supported for Qwen4 text-only models");
+            }
+            if (target_hidden_dim != 0u && target_hidden_dim != vision_plan->projection_dim) {
                 throw std::invalid_argument(
                     "mmproj projection_dim (" + std::to_string(vision_plan->projection_dim) +
-                    ") does not match model embedding_length (" + std::to_string(*emb_len) + ")");
+                    ") does not match model embedding_length (" + std::to_string(target_hidden_dim) + ")");
             }
         }
         const uint64_t vision_bytes = vision_plan ? vision_plan->total_bytes() : 0;
@@ -458,6 +487,9 @@ int main(int argc, char** argv) {
                           << ",\"vision_batch_tokens\":" << vision_plan->max_batch_soft_tokens;
             }
             if (estimated_vision_memory) std::cout << ",\"kv_pool_auto_estimated\":true";
+            if (plan.architecture == "qwen4exp" || options.ple_cache_mib > 0) {
+                std::cout << ",\"ple_cache_mib\":" << options.ple_cache_mib;
+            }
             std::cout << ",\"context\":" << options.context
                       << ",\"sessions\":" << options.sessions << ",\"kv_format\":" << json_string(kv_format)
                       << ",\"kv_k_format\":" << json_string(kv_k_fmt) << ",\"kv_v_format\":" << json_string(kv_v_fmt)
@@ -507,6 +539,9 @@ int main(int argc, char** argv) {
             tokenizer = std::make_unique<g4::Tokenizer>(*reader);
             std::vector<g4::TokenId> encoded;
             if (!image_paths.empty()) {
+                if (tokenizer->family() != g4::TokenizerFamily::gemma4) {
+                    throw std::invalid_argument("--image is only supported for Gemma 4 multimodal checkpoints");
+                }
                 std::vector<g4::ChatMessage> msgs;
                 if (!system_text.empty()) msgs.push_back({"system", system_text, "", {}, "", ""});
                 g4::ChatMessage user_msg;
@@ -540,6 +575,7 @@ int main(int argc, char** argv) {
             } else if (chat) {
                 if (!enable_thinking && system_text.empty() && tools_json_path.empty()) {
                     encoded = tokenizer->encode_chat_user(text);
+                    started_in_thinking = false;
                 } else {
                     std::vector<g4::ChatMessage> msgs;
                     if (!system_text.empty()) msgs.push_back({"system", system_text, "", {}, "", ""});
@@ -549,7 +585,8 @@ int main(int argc, char** argv) {
                     if (!tools_json_path.empty()) {
                         copts.tools = g4::parse_openai_tools(g4::parse_json(read_text_file(tools_json_path)));
                     }
-                    encoded = g4::encode_gemma4_chat(*tokenizer, msgs, copts);
+                    encoded = g4::encode_chat(*tokenizer, msgs, copts);
+                    started_in_thinking = g4::chat_starts_in_thinking(*tokenizer, copts);
                 }
             } else {
                 encoded = tokenizer->encode(text);
@@ -559,7 +596,8 @@ int main(int argc, char** argv) {
                 tokens.push_back(uint32_t(id));
             }
         }
-        g4::validate_request(options.context, tokens, (!options.dump_dir.empty() || !dump_prefix.empty()) ? 0 : output);
+        const std::size_t vocab_size = tokenizer ? tokenizer->vocab_size() : read_model_vocab_size(*reader);
+        g4::validate_request(options.context, tokens, (!options.dump_dir.empty() || !dump_prefix.empty()) ? 0 : output, vocab_size);
         // Include vision initialization and image encoding in the measured device memory use.
         std::cerr << "[startup] sizing KV pool / loading model weights to GPU..." << std::endl;
         size_kv_pool(false);
@@ -751,7 +789,8 @@ int main(int argc, char** argv) {
                 write(".hidden.f32", hidden);
             }
             std::cout << "{\"kind\":\"diagnostic_reference_dump\",\"steps\":" << tokens.size()
-                      << ",\"logits_format\":\"raw_f32_native_endian_262144\",\"hidden_format\":\"post_output_norm_f32_"
+                      << ",\"logits_format\":\"raw_f32_native_endian_" << model.inspection().vocab_size
+                      << "\",\"hidden_format\":\"post_output_norm_f32_"
                       << model.hidden_dim() << "\",\"reference_gate\":\"NOT_RUN\"}\n";
             return 0;
         }
@@ -766,7 +805,7 @@ int main(int argc, char** argv) {
             results = model.generate_batch(requests);
         } else {
             // Run each session to completion before advancing to the next.
-            const g4::TokenId id_close_channel = tokenizer ? tokenizer->special_token("<channel|>") : -1;
+            const g4::TokenId id_close_channel = tokenizer ? close_thinking_token(*tokenizer) : -1;
             results.resize(options.sessions);
             for (uint32_t s = 0; s < options.sessions; ++s) model.reset(s);
             if (device_encode_pending) {
@@ -783,8 +822,8 @@ int main(int argc, char** argv) {
                 auto t1 = std::chrono::steady_clock::now();
                 results[s].prefill_seconds = std::chrono::duration<double>(t1 - t0).count();
                 if (output == 0) continue;
-                std::unique_ptr<g4::Gemma4OutputParser> parser =
-                    tokenizer ? std::make_unique<g4::Gemma4OutputParser>(*tokenizer, false) : nullptr;
+                std::unique_ptr<g4::ChatOutputParser> parser =
+                    tokenizer ? std::make_unique<g4::ChatOutputParser>(*tokenizer, started_in_thinking) : nullptr;
                 bool budget_closed = false;
                 auto d0 = std::chrono::steady_clock::now();
                 auto process_token = [&](uint32_t tok, bool& hit_stop, bool& need_force_close) -> bool {
@@ -917,7 +956,7 @@ int main(int argc, char** argv) {
                 std::vector<g4::TokenId> ids(r.tokens.begin(), r.tokens.end());
                 std::cout << ",\"text\":" << json_string(tokenizer->decode(ids, g4::DecodePolicy::tool_calls));
                 if (chat) {
-                    g4::Gemma4OutputParser parser(*tokenizer, false);
+                    g4::ChatOutputParser parser(*tokenizer, started_in_thinking);
                     for (auto id : ids) parser.push(id);
                     parser.finish();
                     std::string content = parser.full_content();

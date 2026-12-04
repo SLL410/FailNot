@@ -1,6 +1,5 @@
 param(
     [string]$HipPath = "",
-    [ValidateSet("all", "26b", "31b")]
     [string]$Models = "all",
     [string]$HipArch = "gfx1100",
     [string]$BuildDir = "",
@@ -80,9 +79,38 @@ if (-not $ClangExe) {
 
 Import-VsDevEnvironmentIfNeeded
 
-$ModelSlug = $Models.ToLowerInvariant()
-$Enable26B = if ($ModelSlug -eq "31b") { "OFF" } else { "ON" }
-$Enable31B = if ($ModelSlug -eq "26b") { "OFF" } else { "ON" }
+$Enable26B = "OFF"
+$Enable31B = "OFF"
+$EnableQwen4 = "OFF"
+foreach ($rawItem in ($Models.ToLowerInvariant() -split ',')) {
+    $item = $rawItem.Trim()
+    if (-not $item) { continue }
+    switch ($item) {
+        "all" {
+            $Enable26B = "ON"
+            $Enable31B = "ON"
+            $EnableQwen4 = "ON"
+        }
+        "26b" { $Enable26B = "ON" }
+        "31b" { $Enable31B = "ON" }
+        "qwen4" { $EnableQwen4 = "ON" }
+        default {
+            throw "Invalid -Models '$Models' (expected all, 26b, 31b, qwen4, or comma-separated subset)"
+        }
+    }
+}
+if ($Enable26B -eq "OFF" -and $Enable31B -eq "OFF" -and $EnableQwen4 -eq "OFF") {
+    throw "Invalid -Models '$Models': selected no model engines"
+}
+if ($Enable26B -eq "ON" -and $Enable31B -eq "ON" -and $EnableQwen4 -eq "ON") {
+    $ModelSlug = "all"
+} else {
+    $slugParts = @()
+    if ($Enable26B -eq "ON") { $slugParts += "26b" }
+    if ($Enable31B -eq "ON") { $slugParts += "31b" }
+    if ($EnableQwen4 -eq "ON") { $slugParts += "qwen4" }
+    $ModelSlug = ($slugParts -join '-')
+}
 
 $NormalizedArch = $HipArch.Replace(',', ';')
 $TargetArches = @($NormalizedArch -split ';' | ForEach-Object { ($_ -split ':')[0].Trim() } | Where-Object { $_ })
@@ -124,6 +152,7 @@ Write-Host "Configuring CMake in $BuildPath (Models: $ModelSlug, HIP arch: $Norm
     "-DG4_ENABLE_HIP=ON" `
     "-DG4_ENABLE_GEMMA4_26B=$Enable26B" `
     "-DG4_ENABLE_GEMMA4_31B=$Enable31B" `
+    "-DG4_ENABLE_QWEN4_35B=$EnableQwen4" `
     "-DG4_ENABLE_GFX1100_LOCAL_PV=$EnableLocalPvFlag" `
     "-DBUILD_TESTING=OFF"
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }

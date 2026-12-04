@@ -48,29 +48,50 @@ if [[ -z "$ROCM_ROOT" || -z "$HIP_COMPILER" ]]; then
   exit 1
 fi
 
-# Model family selection: all (default: 26B + 31B), 26b (26B-A4B MoE only), or 31b (31B Dense + MTP only).
+# Model family selection: all (default: 26B + 31B + Qwen4), 26b, 31b, qwen4,
+# or a comma-separated subset (e.g. "26b,qwen4").
 G4_MODELS="${G4_MODELS:-all}"
-case "${G4_MODELS,,}" in
-  all)
-    ENABLE_26B=ON
-    ENABLE_31B=ON
-    MODEL_SLUG="all"
-    ;;
-  26b)
-    ENABLE_26B=ON
-    ENABLE_31B=OFF
-    MODEL_SLUG="26b"
-    ;;
-  31b)
-    ENABLE_26B=OFF
-    ENABLE_31B=ON
-    MODEL_SLUG="31b"
-    ;;
-  *)
-    echo "error: invalid G4_MODELS='$G4_MODELS' (expected all, 26b, or 31b)" >&2
-    exit 1
-    ;;
-esac
+ENABLE_26B=OFF
+ENABLE_31B=OFF
+ENABLE_QWEN4=OFF
+IFS=',' read -r -a _g4_model_items <<< "${G4_MODELS,,}"
+for _m in "${_g4_model_items[@]}"; do
+  _m="${_m//[[:space:]]/}"
+  [[ -n "$_m" ]] || continue
+  case "$_m" in
+    all)
+      ENABLE_26B=ON
+      ENABLE_31B=ON
+      ENABLE_QWEN4=ON
+      ;;
+    26b)
+      ENABLE_26B=ON
+      ;;
+    31b)
+      ENABLE_31B=ON
+      ;;
+    qwen4)
+      ENABLE_QWEN4=ON
+      ;;
+    *)
+      echo "error: invalid G4_MODELS='$G4_MODELS' (expected all, 26b, 31b, qwen4, or comma-separated subset)" >&2
+      exit 1
+      ;;
+  esac
+done
+if [[ "$ENABLE_26B" == "OFF" && "$ENABLE_31B" == "OFF" && "$ENABLE_QWEN4" == "OFF" ]]; then
+  echo "error: G4_MODELS='$G4_MODELS' selected no model engines" >&2
+  exit 1
+fi
+if [[ "$ENABLE_26B" == "ON" && "$ENABLE_31B" == "ON" && "$ENABLE_QWEN4" == "ON" ]]; then
+  MODEL_SLUG="all"
+else
+  _slug_parts=()
+  [[ "$ENABLE_26B" == "ON" ]] && _slug_parts+=(26b)
+  [[ "$ENABLE_31B" == "ON" ]] && _slug_parts+=(31b)
+  [[ "$ENABLE_QWEN4" == "ON" ]] && _slug_parts+=(qwen4)
+  MODEL_SLUG="$(IFS='-'; echo "${_slug_parts[*]}")"
+fi
 
 # Accept single arch (gfx1100, gfx1200, gfx1201) or semicolon/comma-separated multi-arch ("gfx1100;gfx1201").
 HIP_ARCH="${HIP_ARCH:-gfx1100}"
@@ -108,6 +129,7 @@ cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_HIP_ARCHITECTURES="$HIP_ARCH" \
   -DG4_ENABLE_GEMMA4_26B="$ENABLE_26B" \
   -DG4_ENABLE_GEMMA4_31B="$ENABLE_31B" \
+  -DG4_ENABLE_QWEN4_35B="$ENABLE_QWEN4" \
   -DBUILD_TESTING=OFF \
   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
   -DCMAKE_INSTALL_RPATH='$ORIGIN/lib' \

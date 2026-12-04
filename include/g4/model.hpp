@@ -92,14 +92,17 @@ struct ModelOptions {
     // - auto_offload=true: if worst-case static VRAM exceeds available device memory,
     //   automatically offloads the minimum cold experts/layer to host RAM and logs a WARNING.
     //   If worst-case fits in VRAM, stays 100% GPU-resident with 0 overhead.
-    // - offload_experts_per_layer (0..128): explicit override (>0 forces offload).
+    // - offload_experts_per_layer (0..expert_count): explicit override (>0 forces offload).
     // - vram_budget_bytes (0 = actual free VRAM): optional cap for headroom or smaller-GPU simulation.
     // - cpu_threads (0 = auto): thread budget for CPU MoE AVX2/AVX-512 workers.
+    // - ple_cache_mib (0 = pure NVMe streaming): optional host RAM cache budget in MiB for
+    //   sparse Layer-1 PLE N-gram table streaming (configurable via --ple-cache-mib / G4_PLE_CACHE_MIB).
     bool auto_offload = true;
     bool elastic_offload = true; // Use ROCm VMM shared KV<->Expert slabs when auto_offload triggers.
     uint32_t offload_experts_per_layer = 0;
     uint64_t vram_budget_bytes = 0;
     uint32_t cpu_threads = 0;
+    uint64_t ple_cache_mib = 0;
     SamplingOptions sampling{};
     // Multi-GPU extension seam (default: ParallelMode::single, zero single-GPU overhead).
     ParallelConfig parallel{};
@@ -133,6 +136,7 @@ struct ModelInspection {
     uint32_t block_count = 30;
     uint32_t hidden_dim = 2816;
     uint32_t expert_count = 128;
+    uint32_t vocab_size = 262144;
     bool keqv_global_kv = false;
     uint64_t mtp_weight_bytes = 0;
     uint64_t mtp_scratch_bytes = 0;
@@ -151,6 +155,7 @@ struct MtpInspection {
 // Compile-time / build-time model family support queries.
 bool supports_gemma4_26b() noexcept;
 bool supports_gemma4_31b() noexcept;
+bool supports_qwen4_35b() noexcept;
 // Host-only model-agnostic MTP assistant GGUF detection and validation.
 // Dispatches to Gemma 4 26B-A4B (backbone_hidden_dim=2816) or 31B Dense (5376).
 bool is_mtp_model(const GgufReader&);
@@ -162,7 +167,8 @@ ModelInspection inspect_model(const GgufReader&, const ModelOptions& = {});
 // at sessions*context) that fits within available_bytes including reserve_bytes.
 uint32_t recommend_paged_kv_pool_tokens(const GgufReader&, const ModelOptions&, uint64_t available_bytes);
 void require_memory(const ModelInspection&, uint64_t available_bytes);
-void validate_request(uint32_t context, std::span<const uint32_t> prompt, uint32_t max_output);
+void validate_request(uint32_t context, std::span<const uint32_t> prompt, uint32_t max_output,
+                      std::size_t vocab_size = 262144);
 struct DecodeInput {
     uint32_t session, token;
 };

@@ -540,12 +540,30 @@ std::optional<CacheScope> request_cache_scope(const ServerConfig& cfg, const Htt
                       body.string_or("user"), body.string_or("prompt_cache_key")};
 }
 
+uint32_t read_model_embedding_length(const g4::GgufReader& r) {
+    if (const auto arch = r.get_string("general.architecture"); arch && !arch->empty()) {
+        if (const auto v = r.get_uint(std::string(*arch) + ".embedding_length")) {
+            return static_cast<uint32_t>(*v);
+        }
+    }
+    if (const auto v = r.get_uint("gemma4.embedding_length")) {
+        return static_cast<uint32_t>(*v);
+    }
+    return 0u;
+}
+
+g4::TokenId close_thinking_token(const g4::Tokenizer& tok) {
+    return tok.family() == g4::TokenizerFamily::qwen_bpe
+        ? tok.special_token("</think>")
+        : tok.special_token("<channel|>");
+}
+
 class EngineScheduler {
 public:
     EngineScheduler(g4::Model& model, const g4::Tokenizer& tok, const ServerConfig& cfg,
                     g4::VisionEncoder* vision = nullptr)
         : model_(model), tok_(tok), cfg_(cfg), vision_(vision),
-          id_close_channel_(tok.special_token("<channel|>")),
+          id_close_channel_(close_thinking_token(tok)),
           eos_id_(static_cast<uint32_t>(tok.eos_id())) {
         slots_.resize(cfg.model_opts.sessions);
         slot_caches_.resize(cfg.model_opts.sessions);
@@ -618,7 +636,7 @@ public:
 private:
     struct ActiveSlot {
         std::shared_ptr<InferenceJob> job;
-        std::unique_ptr<g4::Gemma4OutputParser> parser;
+        std::unique_ptr<g4::ChatOutputParser> parser;
         std::unique_ptr<StopBuffer> stop_buf;
         uint32_t next_token = 0;
         uint32_t generated = 0;
@@ -1345,7 +1363,7 @@ private:
 
                 auto& sl = slots_[sidx];
                 sl.job = job;
-                sl.parser = std::make_unique<g4::Gemma4OutputParser>(tok_, job->started_in_thinking);
+                sl.parser = std::make_unique<g4::ChatOutputParser>(tok_, job->started_in_thinking);
                 sl.stop_buf = std::make_unique<StopBuffer>(std::move(job->stop_strings));
                 sl.generated = 0;
                 sl.cached_tokens = best_hit;
@@ -1837,14 +1855,20 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         }
 
         bool preserve_thinking = false;
+        std::string reasoning_effort;
         if (const auto* kwargs = body.find("chat_template_kwargs"); kwargs && kwargs->is_object()) {
             if (const auto* et = kwargs->find("enable_thinking"); et && et->is_bool())
                 job->enable_thinking = et->as_bool();
             if (const auto* pt = kwargs->find("preserve_thinking"); pt && pt->is_bool())
                 preserve_thinking = pt->as_bool();
+            if (const auto* re = kwargs->find("reasoning_effort"); re && re->is_string())
+                reasoning_effort = re->as_string();
         }
         if (const auto* et = body.find("enable_thinking"); et && et->is_bool()) {
             job->enable_thinking = et->as_bool();
+        }
+        if (const auto* re = body.find("reasoning_effort"); re && re->is_string()) {
+            reasoning_effort = re->as_string();
         }
         if (const auto* tb = number_field("thinking_budget"); tb) {
             const int64_t v = request_integer(*tb, "thinking_budget", std::numeric_limits<int64_t>::min(), UINT32_MAX);
@@ -1866,10 +1890,14 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
             g4::ChatTemplateOptions copts;
             copts.enable_thinking = job->enable_thinking;
             copts.preserve_thinking = preserve_thinking;
+            copts.reasoning_effort = reasoning_effort;
             if (const auto* tools_val = body.find("tools"); tools_val && tools_val->is_array()) {
                 copts.tools = g4::parse_openai_tools(*tools_val);
             }
             if (allow_images) {
+                if (tok.family() != g4::TokenizerFamily::gemma4) {
+                    throw std::invalid_argument("multimodal image input is only supported for Gemma 4 checkpoints");
+                }
                 auto mm_enc = g4::encode_gemma4_chat_multimodal(tok, messages, copts);
                 encoded = std::move(mm_enc.tokens);
                 job->cached_image_spans.reserve(mm_enc.image_spans.size());
@@ -1884,13 +1912,13 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     job->pending_images.push_back(std::move(pi));
                 }
             } else {
-                encoded = g4::encode_gemma4_chat(tok, messages, copts);
+                encoded = g4::encode_chat(tok, messages, copts);
             }
-            // If prompt ends right after <|channel>thought\n (tool_response continuation with thinking),
-            // parser starts directly in Thinking state.
-            if (job->enable_thinking && !messages.empty() && messages.back().role == "tool") {
-                job->started_in_thinking = true;
-            }
+            // Start parser directly in Thinking state when the rendered generation prompt ends inside
+            // an open thinking block (Qwen4 effort != "off", or Gemma 4 tool_response with thinking).
+            job->started_in_thinking = g4::chat_starts_in_thinking(tok, copts) ||
+                (tok.family() == g4::TokenizerFamily::gemma4 && job->enable_thinking &&
+                 !messages.empty() && messages.back().role == "tool");
         } else {
             const auto* prompt_val = body.find("prompt");
             if (!prompt_val || !prompt_val->is_string()) {
@@ -2206,7 +2234,8 @@ void print_help() {
         << "  --auto-offload               Auto-enable CPU-GPU MoE offload if worst-case exceeds VRAM (default: on)\n"
         << "  --no-auto-offload            Strictly fail on VRAM OOM instead of enabling CPU-GPU offload\n"
         << "  --elastic-offload | --no-elastic-offload  Use ROCm VMM shared KV<->Expert slabs on auto-offload (default: on)\n"
-        << "  --offload-experts-per-layer N  Manually offload N/128 MoE experts per layer to pinned RAM (0..128)\n"
+        << "  --offload-experts-per-layer N  Manually offload N MoE experts per layer to pinned RAM (0..512; model-capped)\n"
+        << "  --ple-cache-mib N            Optional host RAM cache in MiB for Qwen4 Layer-1 PLE table (0=NVMe streaming; env: G4_PLE_CACHE_MIB)\n"
         << "  --vram-budget-mib N          Cap usable VRAM budget in MiB for admission & auto-offload (0=full GPU)\n"
         << "  --vram-reserve-mib N         Extra free VRAM headroom in MiB reserved for desktop/driver (default: 256)\n";
 }
@@ -2233,6 +2262,9 @@ int main(int argc, char** argv) {
         }
         if (const char* v = std::getenv("G4_FAST"); v && *v) {
             cfg.fast_mode = env_truthy(v);
+        }
+        if (const char* v = std::getenv("G4_PLE_CACHE_MIB"); v && *v) {
+            cfg.model_opts.ple_cache_mib = parse_u64(v);
         }
         cfg.model_opts.context = 32768;
         cfg.model_opts.sessions = 4;
@@ -2318,8 +2350,10 @@ int main(int argc, char** argv) {
                 cfg.model_opts.elastic_offload = false;
             } else if (a == "--offload-experts-per-layer") {
                 const uint32_t k = parse_u32(value());
-                if (k > 128u) throw std::invalid_argument("--offload-experts-per-layer must be 0..128");
+                if (k > 512u) throw std::invalid_argument("--offload-experts-per-layer must be 0..512");
                 cfg.model_opts.offload_experts_per_layer = k;
+            } else if (a == "--ple-cache-mib") {
+                cfg.model_opts.ple_cache_mib = parse_u64(value());
             } else if (a == "--vram-budget-mib") {
                 const uint64_t mib = parse_u64(value());
                 if (mib > (std::numeric_limits<uint64_t>::max() >> 20))
@@ -2438,8 +2472,7 @@ int main(int argc, char** argv) {
 
         std::cerr << "[startup] opening GGUF " << cfg.model_path << "..." << std::endl;
         auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);
-        const uint32_t target_hidden_dim =
-            static_cast<uint32_t>(reader->get_uint("gemma4.embedding_length").value_or(0u));
+        const uint32_t target_hidden_dim = read_model_embedding_length(*reader);
         if (cfg.fast_mode) {
             set_env_if_unset("G4_ULTRA_FAST", "1");
         }
@@ -2485,6 +2518,9 @@ int main(int argc, char** argv) {
         // weights + static scratch arena (and unmap mmproj immediately).
         std::unique_ptr<g4::VisionEncoder> vision;
         if (!cfg.mmproj_path.empty()) {
+            if (reader->get_string("general.architecture") == "qwen4exp") {
+                throw std::invalid_argument("vision projector (--mmproj) is not supported for Qwen4 text-only models");
+            }
             std::cerr << "[startup] loading vision projector " << cfg.mmproj_path << "..." << std::endl;
             cfg.model_opts.vision_max_tokens = cfg.vision_max_tokens;
             g4::VisionOptions vopts;
@@ -2519,11 +2555,10 @@ int main(int argc, char** argv) {
                 }
             }
             const auto vplan = g4::inspect_vision(std::filesystem::path(cfg.mmproj_path), vopts);
-            if (const auto emb_len = reader->get_uint("gemma4.embedding_length");
-                emb_len && *emb_len != vplan.projection_dim) {
+            if (target_hidden_dim != 0u && target_hidden_dim != vplan.projection_dim) {
                 throw std::invalid_argument(
                     "mmproj projection_dim (" + std::to_string(vplan.projection_dim) +
-                    ") does not match model embedding_length (" + std::to_string(*emb_len) + ")");
+                    ") does not match model embedding_length (" + std::to_string(target_hidden_dim) + ")");
             }
             vision = std::make_unique<g4::VisionEncoder>(std::filesystem::path(cfg.mmproj_path), vopts);
             if (cfg.model_opts.vram_budget_bytes > 0) {
@@ -2596,7 +2631,7 @@ int main(int argc, char** argv) {
             std::cerr << " vision=off";
         }
         if (plan.elastic_active) {
-            std::cerr << " offload=elastic_vmm(init=" << plan.offload_experts_per_layer << "/128"
+            std::cerr << " offload=elastic_vmm(init=" << plan.offload_experts_per_layer << "/" << plan.expert_count
                       << ",slabs=" << plan.elastic_total_slabs
                       << ",exp_slabs=" << plan.elastic_expert_slabs
                       << ",init_kv_pages=" << plan.elastic_initial_kv_pages
@@ -2605,13 +2640,18 @@ int main(int argc, char** argv) {
                       << " cpu_isa=" << plan.cpu_isa
                       << " cpu_threads=" << plan.cpu_threads;
         } else if (plan.offload_experts_per_layer > 0) {
-            std::cerr << " offload=" << plan.offload_experts_per_layer << "/128"
+            std::cerr << " offload=" << plan.offload_experts_per_layer << "/" << plan.expert_count
                       << " auto_offload=" << (plan.auto_offload_triggered ? "triggered" : "manual")
                       << " offload_host_mib=" << (plan.offload_host_bytes >> 20)
                       << " cpu_isa=" << plan.cpu_isa
                       << " cpu_threads=" << plan.cpu_threads;
+        } else if (plan.expert_count > 0) {
+            std::cerr << " offload=0/" << plan.expert_count << "(gpu-resident)";
         } else {
-            std::cerr << " offload=0/128(gpu-resident)";
+            std::cerr << " offload=none(dense)";
+        }
+        if (plan.architecture == "qwen4exp" || cfg.model_opts.ple_cache_mib > 0) {
+            std::cerr << " ple_cache_mib=" << cfg.model_opts.ple_cache_mib;
         }
         std::cerr << std::endl;
 
