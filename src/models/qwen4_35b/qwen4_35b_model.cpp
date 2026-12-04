@@ -903,6 +903,10 @@ public:
         uint32_t* ready_seq_ptr = nullptr;
         uint32_t* abort_flag_ptr = nullptr;
         uint32_t target_seq = 0;
+        // Optional parallel scatter for deduplicated prefill PLE directly into pinned staging.
+        const uint64_t* scatter_sorted_u64 = nullptr;
+        const uint32_t* scatter_group_off = nullptr;
+        float* scatter_f32_dst = nullptr;
     };
 
     // Launches async parallel pread + IQ4_NL dequantization (F32 and/or F16) with monotonic
@@ -998,6 +1002,18 @@ private:
                     if (local.f32_out != nullptr) {
                         qwen4::dequant_iq4_nl_row_f32(
                             raw, local.f32_out + static_cast<size_t>(job.dst_slot) * qwen4::kPleHeadDim);
+                    }
+                    if (local.scatter_f32_dst != nullptr) {
+                        float tmp[qwen4::kPleHeadDim];
+                        qwen4::dequant_iq4_nl_row_f32(raw, tmp);
+                        const uint32_t u = static_cast<uint32_t>(job.dst_slot);
+                        const uint32_t begin = local.scatter_group_off[u];
+                        const uint32_t end = local.scatter_group_off[u + 1u];
+                        for (uint32_t idx = begin; idx < end; ++idx) {
+                            const uint32_t flat_slot = static_cast<uint32_t>(local.scatter_sorted_u64[idx] & 0xFFFFFFFFull);
+                            std::memcpy(local.scatter_f32_dst + static_cast<size_t>(flat_slot) * qwen4::kPleHeadDim,
+                                        tmp, qwen4::kPleHeadDim * sizeof(float));
+                        }
                     }
                 } catch (const std::exception& ex) {
                     error_flag_.store(true, std::memory_order_release);
@@ -1257,6 +1273,7 @@ public:
           use_unified_graph_(env_flag_qwen4("G4_QWEN4_UNIFIED_GRAPH", true)),
           use_concurrent_(env_flag_qwen4("G4_QWEN4_CONCURRENT", true)),
           use_qsa_concurrent_(env_flag_qwen4("G4_QWEN4_QSA_CONCURRENT", false)),
+          use_qsa_fused_(env_flag_qwen4("G4_QWEN4_QSA_FUSED", true)),
           use_hc_1launch_(env_flag_qwen4("G4_QWEN4_HC_1LAUNCH", true)),
           use_fused_rtr_shexp_(env_flag_qwen4("G4_QWEN4_FUSED_RTR_SHEXP", true)),
           moe_down_prequant_(env_flag_qwen4("G4_QWEN4_MOE_DOWN_PREQUANT", false)),
@@ -1311,13 +1328,17 @@ public:
         ev_join_.create(hipEventDisableTiming);
         ev_l0_done_.create(hipEventDefault);
         ev_ple_h2d_done_.create(hipEventDefault);
-        ev_ple_consumed_.create(hipEventDefault);
+        ev_pf_ple_h2d_done_[0].create(hipEventDisableTiming);
+        ev_pf_ple_h2d_done_[1].create(hipEventDisableTiming);
+        ev_pf_tok_h2d_[0].create(hipEventDisableTiming);
+        ev_pf_tok_h2d_[1].create(hipEventDisableTiming);
+        ev_ple_consumed_.create(hipEventDisableTiming);
         ev_l1_start_.create(hipEventDefault);
         ev_step_start_.create(hipEventDefault);
         ev_step_end_.create(hipEventDefault);
         if (profile_.op_profile_enabled) {
-            op_ev_a_.create(hipEventDefault);
-            op_ev_b_.create(hipEventDefault);
+            pending_op_timings_.reserve(1024u);
+            op_ev_pool_.reserve(2048u);
         }
 
         // Load PLE hash configuration and stop token IDs from GGUF metadata.
@@ -2176,6 +2197,7 @@ private:
         hip_check(hipMemsetAsync(d_gdn_head_sq_, 0, B * 32u * sizeof(float), stream_.s), "zero d_gdn_head_sq");
         hip_check(hipMemsetAsync(d_gdn_head_done_, 0, B * 32u * sizeof(uint32_t), stream_.s), "zero d_gdn_head_done");
         hip_check(hipMemsetAsync(d_gdn_qk_done_, 0, B * 16u * sizeof(uint32_t), stream_.s), "zero d_gdn_qk_done");
+        qwen4::qsa_decode_workspace_init(d_qsa_ws_, qsa_decode_ws_bytes_, max_blocks_, qsa_decode_splits_, stream_.s);
 
         // Pinned host staging for decode tokens, positions, next IDs, and PLE embeddings.
         const uint64_t h_off_tok = 0;
@@ -2248,14 +2270,20 @@ private:
             pf_shexp_down_out_ = static_cast<float*>(pptr(P.po_shexp_down_out));
             pf_qsa_ws_ = pptr(P.po_qsa_ws);
 
-            // Pinned host staging for prefill PLE embeddings + MoE router host bucketing.
-            const uint64_t hp_ple = 0;
-            const uint64_t hp_ids = aligned256(uint64_t(pf_cap_) * kH * sizeof(float));
+            // Pinned host staging for double-buffered prefill tokens & PLE embeddings + MoE router host bucketing.
+            const uint64_t hp_tok0 = 0;
+            const uint64_t hp_tok1 = aligned256(uint64_t(pf_cap_) * sizeof(uint32_t));
+            const uint64_t hp_ple0 = plus64(hp_tok1, aligned256(uint64_t(pf_cap_) * sizeof(uint32_t)));
+            const uint64_t hp_ple1 = plus64(hp_ple0, aligned256(uint64_t(pf_cap_) * kH * sizeof(float)));
+            const uint64_t hp_ids = plus64(hp_ple1, aligned256(uint64_t(pf_cap_) * kH * sizeof(float)));
             const uint64_t hp_w = plus64(hp_ids, aligned256(uint64_t(pf_cap_) * kExpertsUsed * sizeof(int32_t)));
             const uint64_t hp_total = plus64(hp_w, aligned256(uint64_t(pf_cap_) * kExpertsUsed * sizeof(float)));
             prefill_pinned_ = PinnedBuffer(hp_total);
             auto* hpbase = static_cast<uint8_t*>(prefill_pinned_.p);
-            h_pf_ple_emb_ = reinterpret_cast<float*>(hpbase + hp_ple);
+            h_pf_tokens_[0] = reinterpret_cast<uint32_t*>(hpbase + hp_tok0);
+            h_pf_tokens_[1] = reinterpret_cast<uint32_t*>(hpbase + hp_tok1);
+            h_pf_ple_emb_[0] = reinterpret_cast<float*>(hpbase + hp_ple0);
+            h_pf_ple_emb_[1] = reinterpret_cast<float*>(hpbase + hp_ple1);
             h_pf_top_ids_ = reinterpret_cast<int32_t*>(hpbase + hp_ids);
             h_pf_top_weights_ = reinterpret_cast<float*>(hpbase + hp_w);
         }
@@ -2506,34 +2534,49 @@ private:
         }
     }
 
-    // Chunk-wide deduplicated async PLE fetch for prefill T tokens.
-    uint64_t start_ple_fetch_prefill(const int32_t* row_ids, int T) {
+    // Chunk-wide deduplicated async PLE fetch for prefill T tokens with parallel 8-thread scatter
+    // directly into double-buffered pinned h_pf_ple_emb_[slot].
+    uint64_t start_ple_fetch_prefill(const int32_t* row_ids, int T, int slot, bool slot_h2d_pending) {
         const size_t total = static_cast<size_t>(T) * kPleNumHeads;
-        pf_ple_sorted_.resize(total);
+        pf_ple_sorted_u64_.resize(total);
         for (size_t i = 0; i < total; ++i) {
-            pf_ple_sorted_[i] = {row_ids[i], static_cast<int32_t>(i)};
+            pf_ple_sorted_u64_[i] =
+                (static_cast<uint64_t>(static_cast<uint32_t>(row_ids[i])) << 32u) |
+                static_cast<uint64_t>(static_cast<uint32_t>(i));
         }
-        std::sort(pf_ple_sorted_.begin(), pf_ple_sorted_.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::sort(pf_ple_sorted_u64_.begin(), pf_ple_sorted_u64_.end());
 
         pf_ple_unique_ids_.clear();
         pf_ple_unique_group_off_.clear();
         for (size_t i = 0; i < total; ) {
-            const int32_t rid = pf_ple_sorted_[i].first;
+            const int32_t rid = static_cast<int32_t>(pf_ple_sorted_u64_[i] >> 32u);
             pf_ple_unique_ids_.push_back(rid);
             pf_ple_unique_group_off_.push_back(static_cast<uint32_t>(i));
-            while (i < total && pf_ple_sorted_[i].first == rid) ++i;
+            while (i < total && static_cast<int32_t>(pf_ple_sorted_u64_[i] >> 32u) == rid) ++i;
         }
         pf_ple_unique_group_off_.push_back(static_cast<uint32_t>(total));
 
+        // Ensure any H2D from 2 chunks ago reading h_pf_ple_emb_[slot] has finished before writing it.
+        if (slot_h2d_pending) {
+            hip_check(hipEventSynchronize(ev_pf_ple_h2d_done_[slot].e), "wait prev slot ple h2d");
+        }
+
+        float* dst_slot_buf = h_pf_ple_emb_[slot];
         const size_t U = pf_ple_unique_ids_.size();
-        pf_ple_unique_f32_.resize(U * qwen4::kPleHeadDim);
         ple_miss_jobs_.clear();
         if (ple_cache_.enabled()) {
             uint8_t raw72[qwen4::kPleRowBytesIq4Nl];
+            float tmp[qwen4::kPleHeadDim];
             for (size_t u = 0; u < U; ++u) {
                 if (ple_cache_.lookup(pf_ple_unique_ids_[u], raw72)) {
-                    qwen4::dequant_iq4_nl_row_f32(raw72, pf_ple_unique_f32_.data() + u * qwen4::kPleHeadDim);
+                    qwen4::dequant_iq4_nl_row_f32(raw72, tmp);
+                    const uint32_t begin = pf_ple_unique_group_off_[u];
+                    const uint32_t end = pf_ple_unique_group_off_[u + 1u];
+                    for (uint32_t idx = begin; idx < end; ++idx) {
+                        const uint32_t flat_slot = static_cast<uint32_t>(pf_ple_sorted_u64_[idx] & 0xFFFFFFFFull);
+                        std::memcpy(dst_slot_buf + static_cast<size_t>(flat_slot) * qwen4::kPleHeadDim,
+                                    tmp, qwen4::kPleHeadDim * sizeof(float));
+                    }
                 } else {
                     ple_miss_jobs_.push_back(AsyncPlePool::MissJob{pf_ple_unique_ids_[u], static_cast<int32_t>(u)});
                 }
@@ -2544,42 +2587,36 @@ private:
                 ple_miss_jobs_.push_back(AsyncPlePool::MissJob{pf_ple_unique_ids_[u], static_cast<int32_t>(u)});
             }
         }
+        if (ple_miss_jobs_.empty()) return 0;
         ple_miss_raw_.resize(ple_miss_jobs_.size() * qwen4::kPleRowBytesIq4Nl);
-        return ple_pool_->submit_async(ple_miss_jobs_.data(), ple_miss_jobs_.size(),
-                                       ple_miss_raw_.data(), pf_ple_unique_f32_.data());
+        AsyncPlePool::JobDesc desc{};
+        desc.jobs = ple_miss_jobs_.data();
+        desc.n_jobs = ple_miss_jobs_.size();
+        desc.raw_out = ple_miss_raw_.data();
+        desc.scatter_sorted_u64 = pf_ple_sorted_u64_.data();
+        desc.scatter_group_off = pf_ple_unique_group_off_.data();
+        desc.scatter_f32_dst = dst_slot_buf;
+        return ple_pool_->submit_async(desc);
     }
 
-    void finish_ple_fetch_and_h2d_prefill(uint64_t ple_gen, int T, bool prev_h2d_pending, bool prev_ple_consumed_pending) {
-        ple_pool_->wait_done(ple_gen);
-        if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
-            for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
-                ple_cache_.insert(ple_miss_jobs_[i].row_id,
-                                  ple_miss_raw_.data() + i * qwen4::kPleRowBytesIq4Nl);
-            }
-        }
-        // Ensure any previous chunk's async H2D finished reading h_pf_ple_emb_ before overwriting it.
-        if (prev_h2d_pending) {
-            hip_check(hipEventSynchronize(ev_ple_h2d_done_.e), "wait prev ple h2d");
-        }
-        const size_t U = pf_ple_unique_ids_.size();
-        for (size_t u = 0; u < U; ++u) {
-            const float* src = pf_ple_unique_f32_.data() + u * qwen4::kPleHeadDim;
-            const uint32_t begin = pf_ple_unique_group_off_[u];
-            const uint32_t end = pf_ple_unique_group_off_[u + 1];
-            for (uint32_t idx = begin; idx < end; ++idx) {
-                const int32_t flat_slot = pf_ple_sorted_[idx].second;
-                std::memcpy(h_pf_ple_emb_ + static_cast<size_t>(flat_slot) * qwen4::kPleHeadDim,
-                            src, qwen4::kPleHeadDim * sizeof(float));
+    void finish_ple_fetch_and_h2d_prefill(uint64_t ple_gen, int T, int slot, bool prev_ple_consumed_pending) {
+        if (ple_gen != 0) {
+            ple_pool_->wait_done(ple_gen);
+            if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
+                for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
+                    ple_cache_.insert(ple_miss_jobs_[i].row_id,
+                                      ple_miss_raw_.data() + i * qwen4::kPleRowBytesIq4Nl);
+                }
             }
         }
         // Ensure previous chunk's Layer-1 ple_forward on stream_.s finished reading pf_ple_emb_ before H2D overwrites it.
         if (prev_ple_consumed_pending) {
             hip_check(hipStreamWaitEvent(ple_h2d_stream_.s, ev_ple_consumed_.e, 0), "ple h2d wait consumed");
         }
-        hip_check(hipMemcpyAsync(pf_ple_emb_, h_pf_ple_emb_,
+        hip_check(hipMemcpyAsync(pf_ple_emb_, h_pf_ple_emb_[slot],
                                  static_cast<size_t>(T) * kH * sizeof(float),
                                  hipMemcpyHostToDevice, ple_h2d_stream_.s), "PLE prefill H2D");
-        hip_check(hipEventRecord(ev_ple_h2d_done_.e, ple_h2d_stream_.s), "record prefill ple_h2d_done");
+        hip_check(hipEventRecord(ev_pf_ple_h2d_done_[slot].e, ple_h2d_stream_.s), "record prefill ple_h2d_done");
     }
 
     // ========================================================================
@@ -2739,19 +2776,42 @@ private:
     // B=1 Decode Execution (2-Graph Split + L0-Overlapped PLE + Per-Op Profile)
     // ========================================================================
 
+    hipEvent_t acquire_op_event() {
+        const size_t idx = op_ev_used_++;
+        if (idx >= op_ev_pool_.size()) {
+            op_ev_pool_.emplace_back();
+            op_ev_pool_.back().create(hipEventDefault);
+        }
+        return op_ev_pool_[idx].e;
+    }
+
+    void flush_op_timings() {
+        for (const auto& rec : pending_op_timings_) {
+            float ms = 0.0f;
+            hip_check(hipEventElapsedTime(&ms, rec.ev_a, rec.ev_b), "op_ev_elapsed");
+            *rec.bucket_us += static_cast<double>(ms) * 1000.0;
+        }
+        pending_op_timings_.clear();
+        op_ev_used_ = 0u;
+    }
+
+    void discard_op_timings() noexcept {
+        pending_op_timings_.clear();
+        op_ev_used_ = 0u;
+    }
+
     template <class Fn>
     void timed_op(double& bucket_us, Fn&& fn) {
         if (!profile_.op_profile_enabled) {
             fn();
             return;
         }
-        hip_check(hipEventRecord(op_ev_a_.e, stream_.s), "op_ev_a");
+        hipEvent_t ev_a = acquire_op_event();
+        hipEvent_t ev_b = acquire_op_event();
+        hip_check(hipEventRecord(ev_a, stream_.s), "op_ev_a");
         fn();
-        hip_check(hipEventRecord(op_ev_b_.e, stream_.s), "op_ev_b");
-        hip_check(hipEventSynchronize(op_ev_b_.e), "op_ev_sync");
-        float ms = 0.0f;
-        hip_check(hipEventElapsedTime(&ms, op_ev_a_.e, op_ev_b_.e), "op_ev_elapsed");
-        bucket_us += static_cast<double>(ms) * 1000.0;
+        hip_check(hipEventRecord(ev_b, stream_.s), "op_ev_b");
+        pending_op_timings_.push_back(PendingOpTiming{&bucket_us, ev_a, ev_b});
     }
 
     void decode_linear_maybe_q8(const quant::TensorRef& w,
@@ -2828,7 +2888,22 @@ private:
                 lw.indexer_k_proj.dtype == quant::GgmlType::BF16 &&
                 lw.indexer_q_proj.cols == lw.indexer_k_proj.cols &&
                 (lw.indexer_q_proj.cols % 8) == 0;
-            if (!profile_.op_profile_enabled && use_qsa_concurrent_ && can_qsa_qkv && can_idx_bf16) {
+            const bool can_qsa_qkv_idx_fused =
+                use_qsa_fused_ && can_qsa_qkv && can_idx_bf16 &&
+                lw.attn_q.cols == lw.attn_k.cols &&
+                lw.attn_q.cols == lw.attn_v.cols &&
+                lw.attn_q.cols == lw.indexer_q_proj.cols &&
+                (lw.attn_q.cols % 32) == 0;
+            if (can_qsa_qkv_idx_fused) {
+                timed_op(profile_.sum_qsa_lin_us, [&]() {
+                    qwen4::qsa_qkv_and_idx_decode_q8_0_bf16(
+                        lw.attn_q, lw.attn_k, lw.attn_v,
+                        lw.indexer_q_proj, lw.indexer_k_proj,
+                        d_mixed_, d_mixed_q8_,
+                        d_qkvz_, d_qsa_k_, d_qsa_v_,
+                        d_qsa_idx_q_raw_, d_qsa_idx_k_raw_, 1, stream_.s);
+                });
+            } else if (!profile_.op_profile_enabled && use_qsa_concurrent_ && can_qsa_qkv && can_idx_bf16) {
                 // Multi-stream concurrency inside hipGraph: BF16 indexer QK || Q8_0 QKV!
                 hip_check(hipEventRecord(ev_fork_.e, stream_.s), "qsa fork");
                 hip_check(hipStreamWaitEvent(aux_stream_.s, ev_fork_.e, 0), "qsa aux wait");
@@ -2860,16 +2935,26 @@ private:
                 });
             }
             timed_op(profile_.sum_qsa_attn_us, [&]() {
-                qwen4::qsa_qkv_prep_and_store_decode(
-                    d_qkvz_, d_qsa_k_, d_qsa_v_, lw.attn_q_norm, lw.attn_k_norm,
-                    d_qsa_q_, d_qsa_gate_, kv_view,
-                    d_qsa_idx_q_raw_, d_qsa_idx_k_raw_, lw.indexer_q_norm, lw.indexer_k_norm,
-                    d_qsa_idx_q_, &idx_view, d_positions_, stream_.s);
-                qwen4::qsa_decode_select_and_attn(
-                    d_qsa_q_, d_qsa_gate_, d_qsa_idx_q_, kv_view, idx_view,
-                    d_positions_, max_blocks_, d_qsa_attn_out_,
-                    d_qsa_ws_, qsa_decode_ws_bytes_, qsa_decode_splits_, stream_.s,
-                    want_attn_q8 ? d_attn_out_q8_ : nullptr);
+                if (use_qsa_fused_) {
+                    qwen4::qsa_prep_select_and_attn_decode(
+                        d_qkvz_, d_qsa_k_, d_qsa_v_, lw.attn_q_norm, lw.attn_k_norm,
+                        kv_view,
+                        d_qsa_idx_q_raw_, d_qsa_idx_k_raw_, lw.indexer_q_norm, lw.indexer_k_norm,
+                        idx_view, d_positions_, max_blocks_, d_qsa_attn_out_,
+                        d_qsa_ws_, qsa_decode_ws_bytes_, qsa_decode_splits_, stream_.s,
+                        want_attn_q8 ? d_attn_out_q8_ : nullptr);
+                } else {
+                    qwen4::qsa_qkv_prep_and_store_decode(
+                        d_qkvz_, d_qsa_k_, d_qsa_v_, lw.attn_q_norm, lw.attn_k_norm,
+                        d_qsa_q_, d_qsa_gate_, kv_view,
+                        d_qsa_idx_q_raw_, d_qsa_idx_k_raw_, lw.indexer_q_norm, lw.indexer_k_norm,
+                        d_qsa_idx_q_, &idx_view, d_positions_, stream_.s);
+                    qwen4::qsa_decode_select_and_attn(
+                        d_qsa_q_, d_qsa_gate_, d_qsa_idx_q_, kv_view, idx_view,
+                        d_positions_, max_blocks_, d_qsa_attn_out_,
+                        d_qsa_ws_, qsa_decode_ws_bytes_, qsa_decode_splits_, stream_.s,
+                        want_attn_q8 ? d_attn_out_q8_ : nullptr);
+                }
             });
             timed_op(profile_.sum_qsa_lin_us, [&]() {
                 decode_linear_maybe_q8(lw.attn_output, d_qsa_attn_out_,
@@ -2936,24 +3021,34 @@ private:
             });
         }
 
-        // 5. Routed MoE Top-8 (pre-quantized gate+up+SiLU + zero-atomic weighted down)
+        // 5. Routed MoE Top-8 (pre-quantized gate+up+SiLU with fused BlockQ8_1 epilogue + zero-atomic weighted down)
         timed_op(profile_.sum_moe_us, [&]() {
-            if (use_q8 &&
+            const bool can_gate_up_q8 = use_q8 &&
                 lw.ffn_gate_exps.dtype == lw.ffn_up_exps.dtype &&
-                is_quantized_dtype(lw.ffn_gate_exps.dtype)) {
+                is_quantized_dtype(lw.ffn_gate_exps.dtype);
+            const bool can_down_q8 = use_q8 && is_quantized_dtype(lw.ffn_down_exps.dtype);
+            const bool fused_moe_q8 = moe_down_prequant_ && can_gate_up_q8 && can_down_q8 && ((kExpertFfn % 32u) == 0u);
+            if (fused_moe_q8) {
                 quant::quant_moe_gate_up_silu_q8_1(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
-                                                   d_moe_hidden_, 1, kExpertsUsed, stream_.s);
-            } else {
-                quant::quant_moe_gate_up_silu(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_, d_top_ids_,
-                                              d_moe_hidden_, 1, kExpertsUsed, stream_.s, act_mode_);
-            }
-            if (moe_down_prequant_ && use_q8 && is_quantized_dtype(lw.ffn_down_exps.dtype)) {
-                quant::quant_q8_1_vec(d_moe_hidden_, d_moe_hidden_q8_, int(kExpertsUsed), int(kExpertFfn), stream_.s);
+                                                   nullptr, 1, kExpertsUsed, stream_.s, d_moe_hidden_q8_);
                 quant::quant_moe_down_weighted_sum_q8_1(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
                                                         d_block_out_, 1, kExpertsUsed, stream_.s, false);
             } else {
-                quant::quant_moe_down_weighted_sum(lw.ffn_down_exps, d_moe_hidden_, d_top_ids_, d_top_weights_,
-                                                   d_block_out_, 1, kExpertsUsed, stream_.s, false, act_mode_);
+                if (can_gate_up_q8) {
+                    quant::quant_moe_gate_up_silu_q8_1(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
+                                                       d_moe_hidden_, 1, kExpertsUsed, stream_.s);
+                } else {
+                    quant::quant_moe_gate_up_silu(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_, d_top_ids_,
+                                                  d_moe_hidden_, 1, kExpertsUsed, stream_.s, act_mode_);
+                }
+                if (moe_down_prequant_ && can_down_q8) {
+                    quant::quant_q8_1_vec(d_moe_hidden_, d_moe_hidden_q8_, int(kExpertsUsed), int(kExpertFfn), stream_.s);
+                    quant::quant_moe_down_weighted_sum_q8_1(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
+                                                            d_block_out_, 1, kExpertsUsed, stream_.s, false);
+                } else {
+                    quant::quant_moe_down_weighted_sum(lw.ffn_down_exps, d_moe_hidden_, d_top_ids_, d_top_weights_,
+                                                       d_block_out_, 1, kExpertsUsed, stream_.s, false, act_mode_);
+                }
             }
         });
 
@@ -3256,12 +3351,15 @@ private:
                 hip_check(hipStreamSynchronize(stream_.s), "decode sync");
 
                 if (prof) {
+                    const auto wall_t1 = std::chrono::steady_clock::now();
+                    if (profile_.op_profile_enabled) {
+                        flush_op_timings();
+                    }
                     float stall_ms = 0.0f, step_ms = 0.0f;
                     if (hipEventElapsedTime(&stall_ms, ev_l0_done_.e, ev_l1_start_.e) == hipSuccess) {
                         profile_.record_ple_stall_us(std::max(0.0, static_cast<double>(stall_ms) * 1000.0));
                     }
                     if (want_logits && hipEventElapsedTime(&step_ms, ev_step_start_.e, ev_step_end_.e) == hipSuccess) {
-                        const auto wall_t1 = std::chrono::steady_clock::now();
                         profile_.decode_steps += 1u;
                         profile_.sum_step_gpu_us += static_cast<double>(step_ms) * 1000.0;
                         profile_.sum_step_wall_us +=
@@ -3286,6 +3384,7 @@ private:
             }
             return chosen_u32;
         } catch (...) {
+            discard_op_timings();
             if (run_unified && h_ple_mailbox_ != nullptr) {
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 __atomic_store_n(&h_ple_mailbox_->abort_flag, 1u, __ATOMIC_RELEASE);
@@ -3374,7 +3473,20 @@ private:
                 lw.indexer_k_proj.dtype == quant::GgmlType::BF16 &&
                 lw.indexer_q_proj.cols == lw.indexer_k_proj.cols &&
                 (lw.indexer_q_proj.cols % 8) == 0;
-            if (use_concurrent_ && can_qsa_qkv && can_idx_bf16) {
+            const bool can_qsa_qkv_idx_fused =
+                use_qsa_fused_ && can_qsa_qkv && can_idx_bf16 &&
+                lw.attn_q.cols == lw.attn_k.cols &&
+                lw.attn_q.cols == lw.attn_v.cols &&
+                lw.attn_q.cols == lw.indexer_q_proj.cols &&
+                (lw.attn_q.cols % 32) == 0;
+            if (can_qsa_qkv_idx_fused) {
+                qwen4::qsa_qkv_and_idx_decode_q8_0_bf16(
+                    lw.attn_q, lw.attn_k, lw.attn_v,
+                    lw.indexer_q_proj, lw.indexer_k_proj,
+                    d_mixed_, d_mixed_q8_,
+                    d_qkvz_, d_qsa_k_, d_qsa_v_,
+                    d_qsa_idx_q_raw_, d_qsa_idx_k_raw_, B, stream_.s);
+            } else if (use_concurrent_ && can_qsa_qkv && can_idx_bf16) {
                 hip_check(hipEventRecord(ev_fork_.e, stream_.s), "batch qsa fork");
                 hip_check(hipStreamWaitEvent(aux_stream_.s, ev_fork_.e, 0), "batch qsa aux wait");
                 qwen4::qsa_idx_qk_proj_bf16_decode(
@@ -3407,27 +3519,43 @@ private:
                 const auto kv_view = make_kv_view(s, fa);
                 const auto idx_view = make_idx_view(s, fa);
                 quant::BlockQ8_1* b_attn_q8 = want_attn_q8 ? (d_attn_out_q8_ + size_t(b) * (kQH * kHeadDim / 32u)) : nullptr;
-                qwen4::qsa_qkv_prep_and_store_decode(
-                    d_qkvz_ + size_t(b) * 8192u,
-                    d_qsa_k_ + size_t(b) * 512u,
-                    d_qsa_v_ + size_t(b) * 512u,
-                    lw.attn_q_norm, lw.attn_k_norm,
-                    d_qsa_q_ + size_t(b) * 4096u,
-                    d_qsa_gate_ + size_t(b) * 4096u,
-                    kv_view,
-                    d_qsa_idx_q_raw_ + size_t(b) * 512u,
-                    d_qsa_idx_k_raw_ + size_t(b) * 128u,
-                    lw.indexer_q_norm, lw.indexer_k_norm,
-                    d_qsa_idx_q_ + size_t(b) * 512u,
-                    &idx_view, d_positions_ + b, stream_.s);
-                qwen4::qsa_decode_select_and_attn(
-                    d_qsa_q_ + size_t(b) * 4096u,
-                    d_qsa_gate_ + size_t(b) * 4096u,
-                    d_qsa_idx_q_ + size_t(b) * 512u,
-                    kv_view, idx_view, d_positions_ + b, max_blocks_,
-                    d_qsa_attn_out_ + size_t(b) * 4096u,
-                    d_qsa_ws_, qsa_decode_ws_bytes_, qsa_decode_splits_, stream_.s,
-                    b_attn_q8);
+                if (use_qsa_fused_) {
+                    qwen4::qsa_prep_select_and_attn_decode(
+                        d_qkvz_ + size_t(b) * 8192u,
+                        d_qsa_k_ + size_t(b) * 512u,
+                        d_qsa_v_ + size_t(b) * 512u,
+                        lw.attn_q_norm, lw.attn_k_norm,
+                        kv_view,
+                        d_qsa_idx_q_raw_ + size_t(b) * 512u,
+                        d_qsa_idx_k_raw_ + size_t(b) * 128u,
+                        lw.indexer_q_norm, lw.indexer_k_norm,
+                        idx_view, d_positions_ + b, max_blocks_,
+                        d_qsa_attn_out_ + size_t(b) * 4096u,
+                        d_qsa_ws_, qsa_decode_ws_bytes_, qsa_decode_splits_, stream_.s,
+                        b_attn_q8);
+                } else {
+                    qwen4::qsa_qkv_prep_and_store_decode(
+                        d_qkvz_ + size_t(b) * 8192u,
+                        d_qsa_k_ + size_t(b) * 512u,
+                        d_qsa_v_ + size_t(b) * 512u,
+                        lw.attn_q_norm, lw.attn_k_norm,
+                        d_qsa_q_ + size_t(b) * 4096u,
+                        d_qsa_gate_ + size_t(b) * 4096u,
+                        kv_view,
+                        d_qsa_idx_q_raw_ + size_t(b) * 512u,
+                        d_qsa_idx_k_raw_ + size_t(b) * 128u,
+                        lw.indexer_q_norm, lw.indexer_k_norm,
+                        d_qsa_idx_q_ + size_t(b) * 512u,
+                        &idx_view, d_positions_ + b, stream_.s);
+                    qwen4::qsa_decode_select_and_attn(
+                        d_qsa_q_ + size_t(b) * 4096u,
+                        d_qsa_gate_ + size_t(b) * 4096u,
+                        d_qsa_idx_q_ + size_t(b) * 512u,
+                        kv_view, idx_view, d_positions_ + b, max_blocks_,
+                        d_qsa_attn_out_ + size_t(b) * 4096u,
+                        d_qsa_ws_, qsa_decode_ws_bytes_, qsa_decode_splits_, stream_.s,
+                        b_attn_q8);
+                }
             }
             decode_linear_maybe_q8(lw.attn_output, d_qsa_attn_out_,
                                    want_attn_q8 ? d_attn_out_q8_ : nullptr, d_block_out_, B);
@@ -3467,22 +3595,34 @@ private:
             quant::quant_gemv_decode(lw.ffn_gate_inp, d_mixed_, d_router_logits_, B, stream_.s, false, act_mode_);
             qwen4::moe_router_softmax_topk(d_router_logits_, d_top_ids_, d_top_weights_, B, kExperts, kExpertsUsed, stream_.s);
         }
-        if (use_q8 &&
-            lw.ffn_gate_exps.dtype == lw.ffn_up_exps.dtype &&
-            is_quantized_dtype(lw.ffn_gate_exps.dtype)) {
-            quant::quant_moe_gate_up_silu_q8_1(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
-                                               d_moe_hidden_, B, kExpertsUsed, stream_.s);
-        } else {
-            quant::quant_moe_gate_up_silu(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_, d_top_ids_,
-                                          d_moe_hidden_, B, kExpertsUsed, stream_.s, act_mode_);
-        }
-        if (moe_down_prequant_ && use_q8 && is_quantized_dtype(lw.ffn_down_exps.dtype)) {
-            quant::quant_q8_1_vec(d_moe_hidden_, d_moe_hidden_q8_, B * int(kExpertsUsed), int(kExpertFfn), stream_.s);
-            quant::quant_moe_down_weighted_sum_q8_1(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
-                                                    d_block_out_, B, kExpertsUsed, stream_.s, false);
-        } else {
-            quant::quant_moe_down_weighted_sum(lw.ffn_down_exps, d_moe_hidden_, d_top_ids_, d_top_weights_,
-                                               d_block_out_, B, kExpertsUsed, stream_.s, false, act_mode_);
+        {
+            const bool can_gate_up_q8 = use_q8 &&
+                lw.ffn_gate_exps.dtype == lw.ffn_up_exps.dtype &&
+                is_quantized_dtype(lw.ffn_gate_exps.dtype);
+            const bool can_down_q8 = use_q8 && is_quantized_dtype(lw.ffn_down_exps.dtype);
+            const bool fused_moe_q8 = moe_down_prequant_ && can_gate_up_q8 && can_down_q8 && ((kExpertFfn % 32u) == 0u);
+            if (fused_moe_q8) {
+                quant::quant_moe_gate_up_silu_q8_1(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
+                                                   nullptr, B, kExpertsUsed, stream_.s, d_moe_hidden_q8_);
+                quant::quant_moe_down_weighted_sum_q8_1(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
+                                                        d_block_out_, B, kExpertsUsed, stream_.s, false);
+            } else {
+                if (can_gate_up_q8) {
+                    quant::quant_moe_gate_up_silu_q8_1(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
+                                                       d_moe_hidden_, B, kExpertsUsed, stream_.s);
+                } else {
+                    quant::quant_moe_gate_up_silu(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_, d_top_ids_,
+                                                  d_moe_hidden_, B, kExpertsUsed, stream_.s, act_mode_);
+                }
+                if (moe_down_prequant_ && can_down_q8) {
+                    quant::quant_q8_1_vec(d_moe_hidden_, d_moe_hidden_q8_, B * int(kExpertsUsed), int(kExpertFfn), stream_.s);
+                    quant::quant_moe_down_weighted_sum_q8_1(lw.ffn_down_exps, d_moe_hidden_q8_, d_top_ids_, d_top_weights_,
+                                                            d_block_out_, B, kExpertsUsed, stream_.s, false);
+                } else {
+                    quant::quant_moe_down_weighted_sum(lw.ffn_down_exps, d_moe_hidden_, d_top_ids_, d_top_weights_,
+                                                       d_block_out_, B, kExpertsUsed, stream_.s, false, act_mode_);
+                }
+            }
         }
         if (concurrent_shexp) {
             hip_check(hipStreamWaitEvent(stream_.s, ev_join_.e, 0), "batch ffn join wait");
@@ -3844,14 +3984,37 @@ private:
         PleDrainGuard ple_guard;
         try {
             size_t cursor = 0;
-            bool prev_ple_h2d_pending = false;
+            size_t chunk_idx = 0;
+            bool slot_ple_h2d_pending[2] = {false, false};
+            bool slot_tok_h2d_pending[2] = {false, false};
             bool prev_ple_consumed_pending = false;
             while (cursor < tokens.size()) {
                 const int T = static_cast<int>(std::min<size_t>(pf_cap_, tokens.size() - cursor));
                 const uint32_t chunk_pos = start + static_cast<uint32_t>(cursor);
                 const bool is_final_chunk = (cursor + static_cast<size_t>(T) == tokens.size());
+                const int slot = static_cast<int>(chunk_idx & 1u);
 
-                // Compute PLE row IDs for this chunk and start async deduplicated 8-thread NVMe fetch.
+                // 1. Copy chunk tokens to double-buffered pinned staging and IMMEDIATELY enqueue
+                //    Embed + Layer 0 so GPU starts running while CPU hashes/sorts/fetches PLE!
+                if (slot_tok_h2d_pending[slot]) {
+                    hip_check(hipEventSynchronize(ev_pf_tok_h2d_[slot].e), "wait prev slot tok h2d");
+                }
+                std::memcpy(h_pf_tokens_[slot], tokens.data() + cursor, static_cast<size_t>(T) * sizeof(uint32_t));
+                hip_check(hipMemcpyAsync(pf_tokens_, h_pf_tokens_[slot],
+                                         static_cast<size_t>(T) * sizeof(uint32_t),
+                                         hipMemcpyHostToDevice, stream_.s), "prefill tokens H2D");
+                hip_check(hipEventRecord(ev_pf_tok_h2d_[slot].e, stream_.s), "record pf tok h2d");
+                slot_tok_h2d_pending[slot] = true;
+
+                timed_op(profile_.pf.embed_us, [&]() {
+                    quant::quant_embed_lookup(w_token_embd_, pf_tokens_, pf_embed_, T, 1.0f, stream_.s);
+                    qwen4::hc_init_from_embed(pf_embed_, pf_res_hc_, T, kHcCount, kH, stream_.s);
+                });
+                run_prefill_layer(0u, session, chunk_pos, T, /*attn_norm_ready=*/false, /*next_hc_norm_opt=*/nullptr);
+
+                // 2. While GPU executes Embed + Layer 0 (and any prior chunk's L1..39), compute PLE
+                //    row IDs, run 8-thread NVMe pread + parallel scatter directly into h_pf_ple_emb_[slot],
+                //    and enqueue async H2D on ple_h2d_stream_.
                 const auto ple_h_t0 = profile_.op_profile_enabled
                     ? std::chrono::steady_clock::now()
                     : std::chrono::steady_clock::time_point{};
@@ -3862,28 +4025,18 @@ private:
                 }
                 row_ids_buf.resize(static_cast<size_t>(T) * kPleNumHeads);
                 qwen4::compute_ple_row_ids(tok_i32_buf.data(), T, ple_hist_[session], ple_cfg_, row_ids_buf.data());
-                const uint64_t ple_gen = start_ple_fetch_prefill(row_ids_buf.data(), T);
-                ple_guard.arm(ple_pool_.get(), ple_gen);
-
-                // Upload chunk tokens and execute Embed + Layer 0 concurrently with PLE I/O!
-                hip_check(hipMemcpyAsync(pf_tokens_, tokens.data() + cursor,
-                                         static_cast<size_t>(T) * sizeof(uint32_t),
-                                         hipMemcpyHostToDevice, stream_.s), "prefill tokens H2D");
-                timed_op(profile_.pf.embed_us, [&]() {
-                    quant::quant_embed_lookup(w_token_embd_, pf_tokens_, pf_embed_, T, 1.0f, stream_.s);
-                    qwen4::hc_init_from_embed(pf_embed_, pf_res_hc_, T, kHcCount, kH, stream_.s);
-                });
-                run_prefill_layer(0u, session, chunk_pos, T, /*attn_norm_ready=*/false, /*next_hc_norm_opt=*/nullptr);
-
-                // Finish PLE fetch + async H2D + stream wait before Layer 1.
-                finish_ple_fetch_and_h2d_prefill(ple_gen, T, prev_ple_h2d_pending, prev_ple_consumed_pending);
+                const uint64_t ple_gen = start_ple_fetch_prefill(row_ids_buf.data(), T, slot, slot_ple_h2d_pending[slot]);
+                if (ple_gen != 0) {
+                    ple_guard.arm(ple_pool_.get(), ple_gen);
+                }
+                finish_ple_fetch_and_h2d_prefill(ple_gen, T, slot, prev_ple_consumed_pending);
                 ple_guard.disarm();
-                prev_ple_h2d_pending = true;
+                slot_ple_h2d_pending[slot] = true;
                 if (profile_.op_profile_enabled) {
                     const auto ple_h_t1 = std::chrono::steady_clock::now();
                     profile_.pf.ple_host_us += std::chrono::duration<double, std::micro>(ple_h_t1 - ple_h_t0).count();
                 }
-                hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "prefill wait ple");
+                hip_check(hipStreamWaitEvent(stream_.s, ev_pf_ple_h2d_done_[slot].e, 0), "prefill wait ple");
 
                 // Layer 1 PLE + Layers 1..39
                 timed_op(profile_.pf.ple_gpu_us, [&]() {
@@ -3936,17 +4089,21 @@ private:
                 }
 
                 cursor += static_cast<size_t>(T);
+                ++chunk_idx;
             }
 
             if (!raw_logits.empty()) {
                 hip_check(hipMemcpyAsync(raw_logits.data(), d_logits_, raw_logits.size_bytes(),
                                          hipMemcpyDeviceToHost, stream_.s), "prefill raw_logits D2H");
-                hip_check(hipStreamSynchronize(stream_.s), "prefill raw_logits sync");
             }
 
             const uint32_t new_pos = start + static_cast<uint32_t>(tokens.size());
-            const bool any_pen = prepare_sampling_rows(std::span<const uint32_t>(&session, 1));
-            launch_sampling(1, any_pen, session_sampling_[session].is_greedy(), nullptr, new_pos - 1u);
+            const bool greedy = session_sampling_[session].is_greedy();
+            const auto& sopt = session_sampling_[session];
+            const bool any_pen = (!greedy || (sopt.has_penalties() && sopt.repeat_last_n > 0u))
+                                     ? prepare_sampling_rows(std::span<const uint32_t>(&session, 1))
+                                     : false;
+            launch_sampling(1, any_pen, greedy, nullptr, new_pos - 1u);
             h_next_[0] = -1;
             hip_check(hipMemcpyAsync(h_next_, d_next_, sizeof(int32_t),
                                      hipMemcpyDeviceToHost, stream_.s), "prefill next D2H");
@@ -3954,6 +4111,7 @@ private:
 
             if (profile_.op_profile_enabled) {
                 const auto pf_wall_t1 = std::chrono::steady_clock::now();
+                flush_op_timings();
                 profile_.pf.wall_us = std::chrono::duration<double, std::micro>(pf_wall_t1 - pf_wall_t0).count();
                 const auto& pf = profile_.pf;
                 const double gpu_tracked = pf.hc_us + pf.gdn_lin_us + pf.gdn_rec_us +
@@ -3988,6 +4146,7 @@ private:
             batch_rows_ = 1u;
             return static_cast<uint32_t>(chosen);
         } catch (...) {
+            discard_op_timings();
             positions_[session] = saved_pos;
             ple_hist_[session] = saved_hist;
             failed_sessions_[session] = true;
@@ -4031,13 +4190,14 @@ private:
 
         if (profile_.summary_enabled) {
             std::fprintf(stderr,
-                         "[Qwen4-Profile] steps=%llu graph=%d unified=%d act=%s moe_preq=%d ple_cache_mib=%llu (hits=%llu misses=%llu)\n"
+                         "[Qwen4-Profile] steps=%llu graph=%d unified=%d act=%s moe_preq=%d qsa_fused=%d ple_cache_mib=%llu (hits=%llu misses=%llu)\n"
                          "  step_gpu=%.1f us  step_wall=%.1f us  PLE_stall_p50=%.2f us p99=%.2f us  PLE_fetch_p50=%.2f us p99=%.2f us\n",
                          static_cast<unsigned long long>(profile_.decode_steps),
                          use_graph_ ? 1 : 0,
                          (use_unified_graph_ && !profile_.op_profile_enabled) ? 1 : 0,
                          act_mode_ == quant::GemvActMode::fp32_ref ? "fp32" : "q8_1",
                          moe_down_prequant_ ? 1 : 0,
+                         use_qsa_fused_ ? 1 : 0,
                          static_cast<unsigned long long>(options_.ple_cache_mib),
                          static_cast<unsigned long long>(ple_cache_.hits()),
                          static_cast<unsigned long long>(ple_cache_.misses()),
@@ -4101,6 +4261,7 @@ private:
     bool use_unified_graph_ = true;
     bool use_concurrent_ = true;
     bool use_qsa_concurrent_ = false;
+    bool use_qsa_fused_ = true;
     bool use_hc_1launch_ = true;
     bool use_fused_rtr_shexp_ = true;
     bool moe_down_prequant_ = false;
@@ -4117,12 +4278,20 @@ private:
     HipEventGuard ev_join_;
     HipEventGuard ev_l0_done_;
     HipEventGuard ev_ple_h2d_done_;
+    std::array<HipEventGuard, 2> ev_pf_ple_h2d_done_{};
+    std::array<HipEventGuard, 2> ev_pf_tok_h2d_{};
     HipEventGuard ev_ple_consumed_;
     HipEventGuard ev_l1_start_;
     HipEventGuard ev_step_start_;
     HipEventGuard ev_step_end_;
-    HipEventGuard op_ev_a_;
-    HipEventGuard op_ev_b_;
+    struct PendingOpTiming {
+        double* bucket_us = nullptr;
+        hipEvent_t ev_a = nullptr;
+        hipEvent_t ev_b = nullptr;
+    };
+    std::vector<HipEventGuard> op_ev_pool_;
+    size_t op_ev_used_ = 0u;
+    std::vector<PendingOpTiming> pending_op_timings_;
 
     // Weights
     DevBuffer weight_arena_;
@@ -4139,10 +4308,9 @@ private:
     std::unique_ptr<AsyncPlePool> ple_pool_;
     std::vector<AsyncPlePool::MissJob> ple_miss_jobs_;
     std::vector<uint8_t> ple_miss_raw_;
-    std::vector<std::pair<int32_t, int32_t>> pf_ple_sorted_;
+    std::vector<uint64_t> pf_ple_sorted_u64_;
     std::vector<int32_t> pf_ple_unique_ids_;
     std::vector<uint32_t> pf_ple_unique_group_off_;
-    std::vector<float> pf_ple_unique_f32_;
     std::chrono::steady_clock::time_point ple_fetch_t0_{};
 
     // Per-session recurrent GDN + PLE + QSA tail state
@@ -4297,7 +4465,8 @@ private:
     float* pf_shexp_up_proj_ = nullptr;
     float* pf_shexp_down_out_ = nullptr;
     void* pf_qsa_ws_ = nullptr;
-    float* h_pf_ple_emb_ = nullptr;
+    std::array<uint32_t*, 2> h_pf_tokens_{};
+    std::array<float*, 2> h_pf_ple_emb_{};
     int32_t* h_pf_top_ids_ = nullptr;
     float* h_pf_top_weights_ = nullptr;
 

@@ -787,8 +787,9 @@ int main(int argc, char** argv) {
         const char* fast_env = std::getenv("G4_QWEN4_BLAS_FAST");
         const char* scat_env = std::getenv("G4_QWEN4_MOE_SCATTER");
         const char* preq_env = std::getenv("G4_QWEN4_MOE_DOWN_PREQUANT");
+        const char* qsa_env = std::getenv("G4_QWEN4_QSA_FUSED");
         std::printf("Device: %s (%s)\n", gpu.name, gpu.gcnArchName);
-        std::printf("Config: mode=%s prefill=%s chunk=%u kv=%s paged=%d ple_cache_mib=%llu act=%s graph=%s unified=%s blas_fast=%s moe_scatter=%s moe_preq=%s ctx=%u\n",
+        std::printf("Config: mode=%s prefill=%s chunk=%u kv=%s paged=%d ple_cache_mib=%llu act=%s graph=%s unified=%s blas_fast=%s moe_scatter=%s moe_preq=%s qsa_fused=%s ctx=%u\n",
                     a.mode.c_str(), a.prefill_backend.c_str(), a.prefill_chunk, a.kv_format.c_str(),
                     a.paged_kv ? 1 : 0, static_cast<unsigned long long>(a.ple_cache_mib),
                     (act_env && *act_env) ? act_env : "q8_1(default)",
@@ -797,6 +798,7 @@ int main(int argc, char** argv) {
                     (fast_env && *fast_env) ? fast_env : "1(default)",
                     (scat_env && *scat_env) ? scat_env : "0(default)",
                     (preq_env && *preq_env) ? preq_env : "0(default)",
+                    (qsa_env && *qsa_env) ? qsa_env : "1(default)",
                     a.context);
 
         g4::GgufReader reader(a.model_path);
