@@ -1855,10 +1855,14 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         }
 
         bool preserve_thinking = false;
+        bool explicit_enable_thinking = false;
+        bool budget_disabled_thinking = false;
         std::string reasoning_effort;
         if (const auto* kwargs = body.find("chat_template_kwargs"); kwargs && kwargs->is_object()) {
-            if (const auto* et = kwargs->find("enable_thinking"); et && et->is_bool())
+            if (const auto* et = kwargs->find("enable_thinking"); et && et->is_bool()) {
                 job->enable_thinking = et->as_bool();
+                explicit_enable_thinking = true;
+            }
             if (const auto* pt = kwargs->find("preserve_thinking"); pt && pt->is_bool())
                 preserve_thinking = pt->as_bool();
             if (const auto* re = kwargs->find("reasoning_effort"); re && re->is_string())
@@ -1866,18 +1870,31 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         }
         if (const auto* et = body.find("enable_thinking"); et && et->is_bool()) {
             job->enable_thinking = et->as_bool();
+            explicit_enable_thinking = true;
         }
         if (const auto* re = body.find("reasoning_effort"); re && re->is_string()) {
             reasoning_effort = re->as_string();
         }
         if (const auto* tb = number_field("thinking_budget"); tb) {
             const int64_t v = request_integer(*tb, "thinking_budget", std::numeric_limits<int64_t>::min(), UINT32_MAX);
-            if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; }
+            if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; budget_disabled_thinking = true; }
             else { job->enable_thinking = true; job->thinking_budget = static_cast<uint32_t>(v); }
         } else if (const auto* rb = number_field("reasoning_budget"); rb) {
             const int64_t v = request_integer(*rb, "reasoning_budget", std::numeric_limits<int64_t>::min(), UINT32_MAX);
-            if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; }
+            if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; budget_disabled_thinking = true; }
             else { job->enable_thinking = true; job->thinking_budget = static_cast<uint32_t>(v); }
+        }
+        if (budget_disabled_thinking || (explicit_enable_thinking && !job->enable_thinking)) {
+            job->enable_thinking = false;
+            job->thinking_budget = 0;
+            reasoning_effort = "off";
+        } else if (!reasoning_effort.empty()) {
+            if (reasoning_effort == "off") {
+                if (!explicit_enable_thinking) job->enable_thinking = false;
+            } else if (!explicit_enable_thinking &&
+                       (reasoning_effort == "low" || reasoning_effort == "high" || reasoning_effort == "xhigh")) {
+                job->enable_thinking = true;
+            }
         }
 
         std::vector<g4::TokenId> encoded;

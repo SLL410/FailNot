@@ -363,6 +363,28 @@ inline PleRowReadFn make_gguf_ple_reader(const g4::GgufReader& reader,
     };
 }
 
+// Host-GPU coherent pinned mailbox for Phase 5A Single-Stage Unified hipGraph B=1 decode.
+// Allocated with hipHostMallocMapped | hipHostMallocCoherent; host PLE workers write 16x128 FP16
+// rows into emb_f16 and release-store ready_seq = expected_seq (or abort_flag = 1 on error/teardown).
+// GPU spins on ready_seq >= expected_seq || abort_flag != 0 inside the unified graph right before
+// Layer-1 PLE, eliminating Graph A/B split and ple_h2d_stream_ overhead.
+struct alignas(64) PleCoherentMailbox {
+    uint16_t emb_f16[kPleEmbDim];        // 4096 B: 16 heads x 128 FP16
+    alignas(64) uint32_t ready_seq;      // Host release-stored monotonic step counter
+    uint32_t abort_flag;                 // Host release-stored safety escape hatch (non-zero => abort spin)
+    alignas(64) uint32_t expected_seq;   // Host-written target step counter for current graph launch
+    uint32_t record_stall;               // Non-zero => GPU measures wall_clock64() spin cycles
+    alignas(64) uint64_t stall_cycles;   // GPU-written wall_clock64() spin duration
+    uint32_t aborted_observed;           // GPU-written 1 if spin exited via abort_flag
+    uint32_t pad0;
+};
+
+// 1-CTA GPU spin-wait + coalesced FP16->FP32 load from coherent host-mapped mailbox into d_ple_emb_out [2048].
+// Capture-safe for hipGraph (reads expected_seq and record_stall from mailbox at execution time).
+void ple_wait_and_load_f16(PleCoherentMailbox* dev_mailbox,
+                           float* d_ple_emb_out,
+                           hipStream_t stream = nullptr);
+
 // GPU PLE fused gate + conv RMSNorm:
 //   K = grouped_rms_norm(key_proj, w_norm_key)       [T, 4, 2048]
 //   Q = grouped_rms_norm(res_hc, w_norm_query)       [T, 4, 2048]

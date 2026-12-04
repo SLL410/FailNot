@@ -1063,6 +1063,70 @@ void hc_combine_inplace_scalar_kernel(float* __restrict__ res_hc,
 // 2. Layer-1 PLE GPU Kernels
 // ============================================================================
 
+// Phase 5A: 1-CTA (256T) coherent host-mapped spin-wait + coalesced FP16->FP32 load.
+// Polls mailbox->ready_seq (wrap-safe) or mailbox->abort_flag with system-scope acquire,
+// then loads 2048 FP16 (1024 uint32_t pairs, 4 per thread) with system-scope loads into d_ple_emb_out.
+__global__ __launch_bounds__(256)
+void ple_wait_and_load_f16_kernel(PleCoherentMailbox* __restrict__ mailbox,
+                                  float* __restrict__ d_ple_emb_out) {
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ uint32_t s_aborted;
+
+    if (tid == 0) {
+        const uint32_t expected =
+            __hip_atomic_load(&mailbox->expected_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint32_t rec =
+            __hip_atomic_load(&mailbox->record_stall, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint64_t t0 = rec ? static_cast<uint64_t>(wall_clock64()) : 0ull;
+
+        uint32_t aborted = 0u;
+        while (true) {
+            const uint32_t r =
+                __hip_atomic_load(&mailbox->ready_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (static_cast<int32_t>(r - expected) >= 0) {
+                break;
+            }
+            const uint32_t ab =
+                __hip_atomic_load(&mailbox->abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (ab != 0u) {
+                aborted = 1u;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(2);
+        }
+
+        if (rec) {
+            const uint64_t t1 = static_cast<uint64_t>(wall_clock64());
+            __hip_atomic_store(&mailbox->stall_cycles, t1 - t0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        if (aborted != 0u) {
+            __hip_atomic_store(&mailbox->aborted_observed, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        s_aborted = aborted;
+    }
+    __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+    const bool aborted = (s_aborted != 0u);
+    float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!aborted) {
+        // Coalesced 128-bit load: 256 threads x 16 B = 4096 B (2048 FP16) in 1 transaction/thread.
+        // mailbox is allocated with hipHostMallocMapped | hipHostMallocCoherent (uncached system memory).
+        const uint4 packed = dev_load_u4(mailbox->emb_f16 + tid * 8);
+        o0 = make_float4(dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.x & 0xFFFFu)),
+                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.x >> 16)),
+                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.y & 0xFFFFu)),
+                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.y >> 16)));
+        o1 = make_float4(dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.z & 0xFFFFu)),
+                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.z >> 16)),
+                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.w & 0xFFFFu)),
+                         dev_fp16_bits_to_f32(static_cast<uint16_t>(packed.w >> 16)));
+    }
+    dev_store_f4(d_ple_emb_out + tid * 8, o0);
+    dev_store_f4(d_ple_emb_out + tid * 8 + 4, o1);
+}
+
 // Fused PLE gate + conv RMSNorm for d_model == 2048 (8 floats/thread in scalar regs).
 // Grid: (hc, tokens), Block: 256 (8 waves of 32).
 __global__ __launch_bounds__(256)
@@ -1962,6 +2026,17 @@ size_t gather_ple_embeddings_f16(const int32_t* row_ids,
 // ============================================================================
 // Public Layer-1 PLE GPU Launchers
 // ============================================================================
+
+void ple_wait_and_load_f16(PleCoherentMailbox* dev_mailbox,
+                           float* d_ple_emb_out,
+                           hipStream_t stream) {
+    if (dev_mailbox == nullptr || d_ple_emb_out == nullptr) {
+        throw std::invalid_argument("ple_wait_and_load_f16: null pointer");
+    }
+    hipLaunchKernelGGL(ple_wait_and_load_f16_kernel, dim3(1u), dim3(256u), 0, stream,
+                       dev_mailbox, d_ple_emb_out);
+    hip_check(hipGetLastError(), "ple_wait_and_load_f16");
+}
 
 void ple_gate_and_conv_norm(const float* key_proj,
                             const float* val_proj,

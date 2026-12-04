@@ -207,69 +207,306 @@ uint64_t recurrent_and_ple_state_bytes_per_session() {
     const uint64_t gdn_total = times64(uint64_t(kRecurrentLayers), plus64(gdn_s_layer, gdn_conv_layer));
     const uint64_t ple_history = uint64_t(kPleConvKernel - 1u) * uint64_t(kPleNgramSize); // 3 * 3 = 9
     const uint64_t ple_conv = aligned256(times64(times64(ple_history, uint64_t(kHcDim)), 4ull));
-    return plus64(gdn_total, ple_conv);
+    const uint64_t qsa_tail = times64(uint64_t(kFullAttnLayers), aligned256(qwen4::qsa_idx_tail_bytes()));
+    return plus64(plus64(gdn_total, ple_conv), qsa_tail);
 }
 
+// Compact QSA KV + pooled indexer cache bytes per 64-token physical page across all 10 full-attn layers:
+//   K page + V page + 16 pooled FP16 indexer blocks (4096 B/layer = 0.625 KiB/tok across 10 layers).
+// Raw rolling tail (3 x 128 FP32 = 1536 B/layer/session) lives in per-session state_arena_;
+// k_raw_optional is not allocated and therefore not counted.
 uint64_t full_attn_and_indexer_bytes_per_page(const ModelOptions& o) {
-    const uint64_t g_k_page = times64(uint64_t(kKvPageTokens), kv_token_bytes(o.effective_kv_k_format(), kKvH, kHeadDim));
-    const uint64_t g_v_page = times64(uint64_t(kKvPageTokens), kv_token_bytes(o.effective_kv_v_format(), kKvH, kHeadDim));
-    const uint64_t idx_raw_page = times64(uint64_t(kKvPageTokens), uint64_t(kIdxKeyDim) * 2ull);
-    const uint64_t idx_pool_page = times64(uint64_t(kKvPageTokens / kCompressRatio), uint64_t(kIdxKeyDim) * 2ull);
+    const uint64_t g_k_page = qwen4::qsa_kv_page_bytes(o.effective_kv_k_format());
+    const uint64_t g_v_page = qwen4::qsa_kv_page_bytes(o.effective_kv_v_format());
+    const uint64_t idx_pool_page = qwen4::qsa_idx_pooled_page_bytes();
     const uint64_t per_layer_page = plus64(plus64(aligned256(g_k_page), aligned256(g_v_page)),
-                                           plus64(aligned256(idx_raw_page), aligned256(idx_pool_page)));
+                                           aligned256(idx_pool_page));
     return times64(uint64_t(kFullAttnLayers), per_layer_page);
 }
 
-uint64_t sampling_workspace_bytes_qwen4() {
-    const uint64_t configs = aligned256(uint64_t(kMaxSessions) * sizeof(gpu::SampleConfig));
-    const uint64_t token_array = aligned256(uint64_t(kMaxSessions) * kMaxPenaltyTokens * sizeof(uint32_t));
-    const uint64_t lengths = aligned256(uint64_t(kMaxSessions) * sizeof(uint32_t));
-    const uint64_t penalty = aligned256(uint64_t(kMaxSessions) * sizeof(float));
-    return plus64(plus64(configs, times64(2ull, token_array)),
-                  plus64(lengths, times64(3ull, penalty)));
+// Exact physical KV page count accounting for multi-session page fragmentation:
+// - When kv_pool_tokens == 0: reserve S * ceil(L / 64) pages so all S sessions can reach L simultaneously.
+// - When kv_pool_tokens > 0:  reserve ceil(pool_tokens / 64) + (min(S, pool_tokens) - 1) pages (capped at
+//                             S * ceil(L / 64)) so any split of pool_tokens across S sessions never exhausts.
+uint64_t paged_kv_pages_for_options_qwen4(const ModelOptions& o) {
+    const uint64_t S = uint64_t(o.sessions);
+    const uint64_t per_sess_pages = uint64_t(kv_pages_for_tokens(o.context));
+    const uint64_t max_pages = times64(S, per_sess_pages);
+    const uint64_t max_pool_tokens = times64(S, uint64_t(o.context));
+    if (o.kv_pool_tokens == 0u) {
+        return max_pages;
+    }
+    const uint64_t req_tokens = uint64_t(o.kv_pool_tokens);
+    if (req_tokens > max_pool_tokens) {
+        throw std::invalid_argument("kv_pool_tokens must be in 1..sessions*context");
+    }
+    const uint64_t base_pages = (req_tokens + kKvPageMask) >> kKvPageShift;
+    const uint64_t active_sessions = std::min<uint64_t>(S, req_tokens);
+    const uint64_t frag_slack = (active_sessions > 0u) ? (active_sessions - 1u) : 0u;
+    return std::min<uint64_t>(max_pages, plus64(base_pages, frag_slack));
 }
 
-uint64_t decode_workspace_bytes_qwen4(const ModelOptions& o) {
-    const uint64_t B = o.sessions;
-    auto f32_buf = [&](uint64_t cols) { return aligned256(times64(times64(B, cols), 4ull)); };
-    uint64_t bytes = 0;
-    bytes = plus64(bytes, f32_buf(kHcDim));
-    bytes = plus64(bytes, f32_buf(kHcDim));
-    bytes = plus64(bytes, f32_buf(kH));
-    bytes = plus64(bytes, f32_buf(kH));
-    bytes = plus64(bytes, aligned256(times64(times64(B, kHcDim / 32u), sizeof(quant::BlockQ8_1))));
-    bytes = plus64(bytes, aligned256(times64(times64(B, kH / 32u), sizeof(quant::BlockQ8_1))));
-    bytes = plus64(bytes, aligned256(times64(times64(B, 2ull * (kSsmInnerSize / 32u)), sizeof(quant::BlockQ8_1))));
-    bytes = plus64(bytes, aligned256(times64(times64(B, uint64_t(kExpertsUsed) * (kExpertFfn / 32u)), sizeof(quant::BlockQ8_1))));
-    bytes = plus64(bytes, f32_buf(kHcLowRank + kHcCount));
-    bytes = plus64(bytes, f32_buf(12288ull));
-    bytes = plus64(bytes, f32_buf(4096ull));
-    bytes = plus64(bytes, f32_buf(1024ull));
-    bytes = plus64(bytes, f32_buf(kExperts));
-    bytes = plus64(bytes, f32_buf(uint64_t(kExpertsUsed) * kExpertFfn));
-    bytes = plus64(bytes, f32_buf(uint64_t(kSharedExpertFfn) * 2ull));
-    bytes = plus64(bytes, f32_buf(kVocab));
-    const uint64_t max_blocks = (uint64_t(o.context) + kCompressRatio - 1ull) / kCompressRatio;
-    bytes = plus64(bytes, f32_buf(max_blocks));
-    const uint64_t splits = uint64_t(std::max(o.global_attention_splits, 32));
-    bytes = plus64(bytes, aligned256(times64(times64(B * uint64_t(kQH), splits), (uint64_t(kHeadDim) + 2ull) * 4ull)));
-    return bytes;
+struct DecodeArenaLayout {
+    int qsa_decode_splits = 16;
+    size_t qsa_decode_ws_bytes = 0;
+    size_t sample_ws_bytes = 0;
+    uint64_t o_tokens = 0;
+    uint64_t o_positions = 0;
+    uint64_t o_next = 0;
+    uint64_t o_zero_ids = 0;
+    uint64_t o_embed = 0;
+    uint64_t o_res_hc = 0;
+    uint64_t o_hc_xn = 0;
+    uint64_t o_hc_xn_q8 = 0;
+    uint64_t o_hc_lo_inject = 0;
+    uint64_t o_hc_lo_silu = 0;
+    uint64_t o_hc_gate = 0;
+    uint64_t o_hc_inject = 0;
+    uint64_t o_hc_grid_bar = 0;
+    uint64_t o_mixed = 0;
+    uint64_t o_mixed_q8 = 0;
+    uint64_t o_block_out = 0;
+    uint64_t o_ple_emb = 0;
+    uint64_t o_ple_key = 0;
+    uint64_t o_ple_val = 0;
+    uint64_t o_ple_gated = 0;
+    uint64_t o_ple_normed = 0;
+    uint64_t o_qkvz = 0;
+    uint64_t o_ba = 0;
+    uint64_t o_gdn_q = 0;
+    uint64_t o_gdn_k = 0;
+    uint64_t o_gdn_v = 0;
+    uint64_t o_gdn_beta = 0;
+    uint64_t o_gdn_gate = 0;
+    uint64_t o_gdn_o = 0;
+    uint64_t o_gdn_out = 0;
+    uint64_t o_gdn_head_sq = 0;
+    uint64_t o_gdn_head_done = 0;
+    uint64_t o_gdn_qk_done = 0;
+    uint64_t o_gdn_out_q8 = 0;
+    uint64_t o_qsa_k = 0;
+    uint64_t o_qsa_v = 0;
+    uint64_t o_qsa_q = 0;
+    uint64_t o_qsa_gate = 0;
+    uint64_t o_qsa_idx_q_raw = 0;
+    uint64_t o_qsa_idx_k_raw = 0;
+    uint64_t o_qsa_idx_q = 0;
+    uint64_t o_qsa_attn_out = 0;
+    uint64_t o_attn_out_q8 = 0;
+    uint64_t o_qsa_ws = 0;
+    uint64_t o_router_logits = 0;
+    uint64_t o_router_done_cnt = 0;
+    uint64_t o_rtr_shexp_bar = 0;
+    uint64_t o_top_ids = 0;
+    uint64_t o_top_weights = 0;
+    uint64_t o_moe_hidden = 0;
+    uint64_t o_moe_hidden_q8 = 0;
+    uint64_t o_shexp_gate_scalar = 0;
+    uint64_t o_shexp_hidden = 0;
+    uint64_t o_shexp_gate_proj = 0;
+    uint64_t o_shexp_up_proj = 0;
+    uint64_t o_shexp_down_out = 0;
+    uint64_t o_logits = 0;
+    uint64_t o_sample_ws = 0;
+    uint64_t o_sample_cfgs = 0;
+    uint64_t o_pen_ids = 0;
+    uint64_t o_pen_counts = 0;
+    uint64_t o_pen_lens = 0;
+    uint64_t o_rep_pen = 0;
+    uint64_t o_pres_pen = 0;
+    uint64_t o_freq_pen = 0;
+    uint64_t total_bytes = 0;
+};
+
+DecodeArenaLayout compute_decode_arena_layout(const ModelOptions& o) {
+    DecodeArenaLayout L{};
+    const uint64_t B = kMaxSessions;
+    const uint32_t max_blocks = (o.context + kCompressRatio - 1u) / kCompressRatio;
+    L.qsa_decode_splits = std::min<int>(o.global_attention_splits, qwen4::kQsaMaxDecodeSplits);
+    L.qsa_decode_ws_bytes = qwen4::qsa_decode_workspace_bytes(max_blocks, L.qsa_decode_splits);
+    L.sample_ws_bytes = std::max(gpu::argmax_fast_workspace_bytes(int(kVocab), int(B)),
+                                 gpu::sample_fast_workspace_bytes(int(kVocab), int(B)));
+
+    uint64_t off = 0;
+    auto take = [&](uint64_t n) -> uint64_t {
+        const uint64_t p = off;
+        off = plus64(off, aligned256(n));
+        return p;
+    };
+    auto f32_b = [&](uint64_t cols) { return take(times64(times64(B, cols), sizeof(float))); };
+
+    L.o_tokens = take(B * sizeof(uint32_t));
+    L.o_positions = take(B * sizeof(uint32_t));
+    L.o_next = take(B * sizeof(int32_t));
+    L.o_zero_ids = take(B * sizeof(int32_t));
+    L.o_embed = f32_b(kH);
+    L.o_res_hc = f32_b(kHcDim);
+    L.o_hc_xn = f32_b(kHcDim);
+    L.o_hc_xn_q8 = take(B * (kHcDim / 32u) * sizeof(quant::BlockQ8_1));
+    L.o_hc_lo_inject = f32_b(kHcLowRank + kHcCount);
+    L.o_hc_lo_silu = f32_b(kHcLowRank);
+    L.o_hc_gate = f32_b(kHcDim);
+    L.o_hc_inject = f32_b(kHcCount);
+    L.o_hc_grid_bar = take(4u * sizeof(uint32_t));
+    L.o_mixed = f32_b(kH);
+    L.o_mixed_q8 = take(B * (kH / 32u) * sizeof(quant::BlockQ8_1));
+    L.o_block_out = f32_b(kH);
+    L.o_ple_emb = f32_b(kH);
+    L.o_ple_key = f32_b(kHcDim);
+    L.o_ple_val = f32_b(kH);
+    L.o_ple_gated = f32_b(kHcDim);
+    L.o_ple_normed = f32_b(kHcDim);
+    L.o_qkvz = f32_b(12288u);
+    L.o_ba = f32_b(64u);
+    L.o_gdn_q = f32_b(2048u);
+    L.o_gdn_k = f32_b(2048u);
+    L.o_gdn_v = f32_b(4096u);
+    L.o_gdn_beta = f32_b(32u);
+    L.o_gdn_gate = f32_b(32u);
+    L.o_gdn_o = f32_b(4096u);
+    L.o_gdn_out = f32_b(4096u);
+    L.o_gdn_head_sq = f32_b(32u);
+    L.o_gdn_head_done = take(B * 32u * sizeof(uint32_t));
+    L.o_gdn_qk_done = take(B * 16u * sizeof(uint32_t));
+    L.o_gdn_out_q8 = take(B * (kSsmInnerSize / 32u) * sizeof(quant::BlockQ8_1));
+    L.o_qsa_k = f32_b(512u);
+    L.o_qsa_v = f32_b(512u);
+    L.o_qsa_q = f32_b(4096u);
+    L.o_qsa_gate = f32_b(4096u);
+    L.o_qsa_idx_q_raw = f32_b(512u);
+    L.o_qsa_idx_k_raw = f32_b(128u);
+    L.o_qsa_idx_q = f32_b(512u);
+    L.o_qsa_attn_out = f32_b(4096u);
+    L.o_attn_out_q8 = take(B * (kQH * kHeadDim / 32u) * sizeof(quant::BlockQ8_1));
+    L.o_qsa_ws = take(L.qsa_decode_ws_bytes);
+    L.o_router_logits = f32_b(kExperts);
+    L.o_router_done_cnt = take(B * sizeof(uint32_t));
+    L.o_rtr_shexp_bar = take(4u * sizeof(uint32_t));
+    L.o_top_ids = take(B * kExpertsUsed * sizeof(int32_t));
+    L.o_top_weights = f32_b(kExpertsUsed);
+    L.o_moe_hidden = f32_b(uint64_t(kExpertsUsed) * kExpertFfn);
+    L.o_moe_hidden_q8 = take(B * uint64_t(kExpertsUsed) * (kExpertFfn / 32u) * sizeof(quant::BlockQ8_1));
+    L.o_shexp_gate_scalar = f32_b(1u);
+    L.o_shexp_hidden = f32_b(kSharedExpertFfn);
+    L.o_shexp_gate_proj = f32_b(kSharedExpertFfn);
+    L.o_shexp_up_proj = f32_b(kSharedExpertFfn);
+    L.o_shexp_down_out = f32_b(kH);
+    L.o_logits = f32_b(kVocab);
+    L.o_sample_ws = take(L.sample_ws_bytes);
+    L.o_sample_cfgs = take(B * sizeof(gpu::SampleConfig));
+    L.o_pen_ids = take(B * kMaxPenaltyTokens * sizeof(uint32_t));
+    L.o_pen_counts = take(B * kMaxPenaltyTokens * sizeof(uint32_t));
+    L.o_pen_lens = take(B * sizeof(uint32_t));
+    L.o_rep_pen = take(B * sizeof(float));
+    L.o_pres_pen = take(B * sizeof(float));
+    L.o_freq_pen = take(B * sizeof(float));
+    L.total_bytes = off;
+    return L;
 }
 
-uint64_t prefill_workspace_bytes_qwen4(const ModelOptions& o) {
-    if (o.prefill_backend == PrefillBackend::sequential) return 0ull;
-    const uint64_t T = std::min(o.prefill_chunk, o.context);
-    auto f32_buf = [&](uint64_t cols) { return aligned256(times64(times64(T, cols), 4ull)); };
-    uint64_t bytes = quant::QuantBlas::workspace_bytes;
-    bytes = plus64(bytes, f32_buf(kHcDim));
-    bytes = plus64(bytes, f32_buf(kHcDim));
-    bytes = plus64(bytes, f32_buf(12288ull));
-    bytes = plus64(bytes, f32_buf(4096ull));
-    bytes = plus64(bytes, f32_buf(uint64_t(kExpertsUsed) * kExpertFfn));
-    bytes = plus64(bytes, f32_buf(uint64_t(kExpertsUsed) * kH));
-    bytes = plus64(bytes, aligned256(times64(times64(T, kH / 32u), sizeof(quant::BlockQ8_1))));
-    bytes = plus64(bytes, aligned256(times64(times64(T, uint64_t(kExpertsUsed) * (kExpertFfn / 32u)), sizeof(quant::BlockQ8_1))));
-    return bytes;
+struct PrefillArenaLayout {
+    uint32_t pf_cap = 0;
+    size_t pf_qsa_ws_bytes = 0;
+    uint64_t po_tok = 0;
+    uint64_t po_embed = 0;
+    uint64_t po_res_hc = 0;
+    uint64_t po_hc_xn = 0;
+    uint64_t po_hc_lo_inject = 0;
+    uint64_t po_hc_lo_silu = 0;
+    uint64_t po_hc_gate = 0;
+    uint64_t po_hc_inject = 0;
+    uint64_t po_mixed = 0;
+    uint64_t po_mixed_q8 = 0;
+    uint64_t po_block_out = 0;
+    uint64_t po_ple_emb = 0;
+    uint64_t po_qkvz = 0;
+    uint64_t po_ba = 0;
+    uint64_t po_gdn_q = 0;
+    uint64_t po_gdn_k = 0;
+    uint64_t po_gdn_v = 0;
+    uint64_t po_gdn_beta = 0;
+    uint64_t po_gdn_gate = 0;
+    uint64_t po_gdn_o = 0;
+    uint64_t po_gdn_out = 0;
+    uint64_t po_router_logits = 0;
+    uint64_t po_top_ids = 0;
+    uint64_t po_top_weights = 0;
+    uint64_t po_expert_offsets = 0;
+    uint64_t po_sorted_tok = 0;
+    uint64_t po_sorted_weights = 0;
+    uint64_t po_slot_to_sorted = 0;
+    uint64_t po_moe_inter_q8 = 0;
+    uint64_t po_moe_x_or_down = 0;
+    uint64_t po_moe_gate = 0;
+    uint64_t po_moe_up = 0;
+    uint64_t po_shexp_gate_scalar = 0;
+    uint64_t po_shexp_hidden = 0;
+    uint64_t po_shexp_gate_proj = 0;
+    uint64_t po_shexp_up_proj = 0;
+    uint64_t po_shexp_down_out = 0;
+    uint64_t po_qsa_ws = 0;
+    uint64_t total_bytes = 0;
+};
+
+PrefillArenaLayout compute_prefill_arena_layout(const ModelOptions& o) {
+    PrefillArenaLayout P{};
+    if (o.prefill_backend == PrefillBackend::sequential) return P;
+    P.pf_cap = std::min(o.prefill_chunk, o.context);
+    const uint32_t max_blocks = (o.context + kCompressRatio - 1u) / kCompressRatio;
+
+    uint64_t poff = 0;
+    auto ptake = [&](uint64_t n) -> uint64_t {
+        const uint64_t p = poff;
+        poff = plus64(poff, aligned256(n));
+        return p;
+    };
+    auto pf32 = [&](uint64_t cols) { return ptake(times64(times64(uint64_t(P.pf_cap), cols), sizeof(float))); };
+
+    P.po_tok = ptake(uint64_t(P.pf_cap) * sizeof(uint32_t));
+    P.po_embed = pf32(kH);
+    P.po_res_hc = pf32(kHcDim);
+    P.po_hc_xn = pf32(kHcDim);
+    P.po_hc_lo_inject = pf32(kHcLowRank + kHcCount);
+    P.po_hc_lo_silu = pf32(kHcLowRank);
+    P.po_hc_gate = pf32(kHcDim);
+    P.po_hc_inject = pf32(kHcCount);
+    P.po_mixed = pf32(kH);
+    P.po_mixed_q8 = ptake(uint64_t(P.pf_cap) * (kH / 32u) * sizeof(quant::BlockQ8_1));
+    P.po_block_out = pf32(kH);
+    P.po_ple_emb = pf32(kH);
+    P.po_qkvz = pf32(12288u);
+    P.po_ba = pf32(64u);
+    P.po_gdn_q = pf32(2048u);
+    P.po_gdn_k = pf32(2048u);
+    P.po_gdn_v = pf32(4096u);
+    P.po_gdn_beta = pf32(32u);
+    P.po_gdn_gate = pf32(32u);
+    P.po_gdn_o = pf32(4096u);
+    P.po_gdn_out = pf32(4096u);
+    P.po_router_logits = pf32(kExperts);
+    P.po_top_ids = ptake(uint64_t(P.pf_cap) * kExpertsUsed * sizeof(int32_t));
+    P.po_top_weights = pf32(kExpertsUsed);
+    P.po_expert_offsets = ptake(uint64_t(kExperts + 1u) * sizeof(int32_t));
+    P.po_sorted_tok = ptake(uint64_t(P.pf_cap) * kExpertsUsed * sizeof(int32_t));
+    P.po_sorted_weights = pf32(kExpertsUsed);
+    P.po_slot_to_sorted = ptake(uint64_t(P.pf_cap) * kExpertsUsed * sizeof(int32_t));
+    P.po_moe_inter_q8 = ptake(uint64_t(P.pf_cap) * kExpertsUsed * (kExpertFfn / 32u) * sizeof(quant::BlockQ8_1));
+    P.po_moe_x_or_down = pf32(uint64_t(kExpertsUsed) * kH);
+    P.po_moe_gate = pf32(uint64_t(kExpertsUsed) * kExpertFfn);
+    P.po_moe_up = pf32(uint64_t(kExpertsUsed) * kExpertFfn);
+    P.po_shexp_gate_scalar = pf32(1u);
+    P.po_shexp_hidden = pf32(kSharedExpertFfn);
+    P.po_shexp_gate_proj = pf32(kSharedExpertFfn);
+    P.po_shexp_up_proj = pf32(kSharedExpertFfn);
+    P.po_shexp_down_out = pf32(kH);
+
+    // Cap QSA prefill workspace at 32 MiB (or exact need if smaller; always >= 1-token workspace).
+    const size_t full_qsa_ws = qwen4::qsa_prefill_workspace_bytes(int(P.pf_cap), max_blocks);
+    const size_t min_qsa_ws = qwen4::qsa_prefill_workspace_bytes(1, max_blocks);
+    P.pf_qsa_ws_bytes = std::max(min_qsa_ws, std::min<size_t>(full_qsa_ws, 32ull << 20));
+    P.po_qsa_ws = ptake(P.pf_qsa_ws_bytes);
+    P.total_bytes = poff;
+    return P;
 }
 
 // ============================================================================
@@ -320,6 +557,40 @@ struct PinnedBuffer {
     }
     PinnedBuffer(const PinnedBuffer&) = delete;
     PinnedBuffer& operator=(const PinnedBuffer&) = delete;
+};
+
+struct CoherentMappedBuffer {
+    void* host_ptr = nullptr;
+    void* dev_ptr = nullptr;
+    uint64_t bytes = 0;
+    CoherentMappedBuffer() = default;
+    explicit CoherentMappedBuffer(uint64_t n) : bytes(n) {
+        if (!n) return;
+        hipError_t e = hipHostMalloc(&host_ptr, n, hipHostMallocMapped | hipHostMallocCoherent);
+        if (e != hipSuccess) {
+            hip_check(hipHostMalloc(&host_ptr, n, hipHostMallocMapped), "hipHostMalloc(mapped)");
+        }
+        std::memset(host_ptr, 0, n);
+        hip_check(hipHostGetDevicePointer(&dev_ptr, host_ptr, 0), "hipHostGetDevicePointer");
+    }
+    ~CoherentMappedBuffer() {
+        if (host_ptr) (void)hipHostFree(host_ptr);
+    }
+    CoherentMappedBuffer(CoherentMappedBuffer&& o) noexcept
+        : host_ptr(std::exchange(o.host_ptr, nullptr)),
+          dev_ptr(std::exchange(o.dev_ptr, nullptr)),
+          bytes(std::exchange(o.bytes, 0)) {}
+    CoherentMappedBuffer& operator=(CoherentMappedBuffer&& o) noexcept {
+        if (this != &o) {
+            if (host_ptr) (void)hipHostFree(host_ptr);
+            host_ptr = std::exchange(o.host_ptr, nullptr);
+            dev_ptr = std::exchange(o.dev_ptr, nullptr);
+            bytes = std::exchange(o.bytes, 0);
+        }
+        return *this;
+    }
+    CoherentMappedBuffer(const CoherentMappedBuffer&) = delete;
+    CoherentMappedBuffer& operator=(const CoherentMappedBuffer&) = delete;
 };
 
 struct HipStreamGuard {
@@ -574,7 +845,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_ = true;
-            ++gen_;
+            ++submitted_gen_;
         }
         cv_work_.notify_all();
         for (auto& t : workers_) {
@@ -620,69 +891,156 @@ public:
         int32_t dst_slot = 0; // slot index in output (or unique index in prefill)
     };
 
-    // Launches async parallel pread + IQ4_NL FP32 dequantization over `jobs`.
-    // `raw_out` has size jobs.size() * 72 (for cache insertion after wait_done).
-    // `f32_out` receives dequantized 128-float rows at `f32_out + job.dst_slot * 128`.
-    void submit_async(const MissJob* jobs, size_t n_jobs, uint8_t* raw_out, float* f32_out) {
-        if (n_jobs == 0) {
-            inflight_ = false;
-            return;
-        }
+    struct JobDesc {
+        uint64_t gen = 0;
+        const MissJob* jobs = nullptr;
+        size_t n_jobs = 0;
+        uint8_t* raw_out = nullptr;
+        float* f32_out = nullptr;
+        uint16_t* f16_out = nullptr;
+        uint16_t* coherent_f16_dst = nullptr;
+        size_t coherent_f16_count = 0;
+        uint32_t* ready_seq_ptr = nullptr;
+        uint32_t* abort_flag_ptr = nullptr;
+        uint32_t target_seq = 0;
+    };
+
+    // Launches async parallel pread + IQ4_NL dequantization (F32 and/or F16) with monotonic
+    // uint64_t job-generation tracking. Returns the generation ID to pass to wait_done/drain_nothrow.
+    // Optionally publishes ready_seq_ptr = target_seq (or abort_flag_ptr = 1 on error) immediately
+    // when the final miss completes so GPU coherent spin-wait wakes without mutex contention.
+    uint64_t submit_async(const JobDesc& desc) {
+        uint64_t gen = 0;
         {
-            std::lock_guard<std::mutex> lk(mu_);
-            jobs_ = jobs;
-            n_jobs_ = n_jobs;
-            raw_out_ = raw_out;
-            f32_out_ = f32_out;
+            std::unique_lock<std::mutex> lk(mu_);
+            // Defensive: ensure any prior generation fully drained before reusing shared counters.
+            cv_done_.wait(lk, [&]() { return completed_gen_ >= submitted_gen_; });
+            gen = ++submitted_gen_;
+            cur_ = desc;
+            cur_.gen = gen;
             next_idx_.store(0, std::memory_order_relaxed);
-            remaining_.store(n_jobs, std::memory_order_relaxed);
+            remaining_.store(desc.n_jobs, std::memory_order_relaxed);
+            error_flag_.store(false, std::memory_order_relaxed);
+            active_workers_ = 0;
             had_error_ = false;
             error_msg_.clear();
-            inflight_ = true;
-            ++gen_;
+            if (desc.n_jobs == 0) {
+                if (desc.ready_seq_ptr != nullptr) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    __atomic_store_n(desc.ready_seq_ptr, desc.target_seq, __ATOMIC_RELEASE);
+                }
+                completed_gen_ = gen;
+                return gen;
+            }
         }
         cv_work_.notify_all();
+        return gen;
     }
 
-    void wait_done() {
-        if (!inflight_) return;
+    uint64_t submit_async(const MissJob* jobs, size_t n_jobs, uint8_t* raw_out, float* f32_out) {
+        JobDesc d{};
+        d.jobs = jobs;
+        d.n_jobs = n_jobs;
+        d.raw_out = raw_out;
+        d.f32_out = f32_out;
+        return submit_async(d);
+    }
+
+    void wait_done(uint64_t gen) {
+        if (gen == 0) return;
         std::unique_lock<std::mutex> lk(mu_);
-        cv_done_.wait(lk, [&]() { return remaining_.load(std::memory_order_acquire) == 0; });
-        inflight_ = false;
+        cv_done_.wait(lk, [&]() { return completed_gen_ >= gen; });
         if (had_error_) {
             const std::string msg = error_msg_;
             throw std::runtime_error(msg);
         }
     }
 
+    void drain_nothrow(uint64_t gen) noexcept {
+        if (gen == 0) return;
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return completed_gen_ >= gen; });
+    }
+
+    void drain_all_nothrow() noexcept {
+        std::unique_lock<std::mutex> lk(mu_);
+        const uint64_t target = submitted_gen_;
+        cv_done_.wait(lk, [&]() { return completed_gen_ >= target; });
+    }
+
 private:
     void worker_loop() {
         uint64_t seen_gen = 0;
         while (true) {
+            JobDesc local{};
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_work_.wait(lk, [&]() { return gen_ != seen_gen; });
+                cv_work_.wait(lk, [&]() {
+                    return stop_ || (submitted_gen_ != seen_gen && submitted_gen_ != completed_gen_);
+                });
                 if (stop_) return;
-                seen_gen = gen_;
+                seen_gen = submitted_gen_;
+                if (seen_gen == completed_gen_) continue;
+                local = cur_;
+                ++active_workers_;
             }
             while (true) {
                 const size_t i = next_idx_.fetch_add(1, std::memory_order_relaxed);
-                if (i >= n_jobs_) break;
+                if (i >= local.n_jobs) break;
                 try {
-                    const MissJob job = jobs_[i];
-                    uint8_t* raw = raw_out_ + i * static_cast<size_t>(qwen4::kPleRowBytesIq4Nl);
+                    const MissJob job = local.jobs[i];
+                    uint8_t* raw = local.raw_out + i * static_cast<size_t>(qwen4::kPleRowBytesIq4Nl);
                     read_row_sync(job.row_id, raw);
-                    qwen4::dequant_iq4_nl_row_f32(raw, f32_out_ + static_cast<size_t>(job.dst_slot) * qwen4::kPleHeadDim);
+                    if (local.f16_out != nullptr) {
+                        qwen4::dequant_iq4_nl_row_f16(
+                            raw, local.f16_out + static_cast<size_t>(job.dst_slot) * qwen4::kPleHeadDim);
+                    }
+                    if (local.f32_out != nullptr) {
+                        qwen4::dequant_iq4_nl_row_f32(
+                            raw, local.f32_out + static_cast<size_t>(job.dst_slot) * qwen4::kPleHeadDim);
+                    }
                 } catch (const std::exception& ex) {
+                    error_flag_.store(true, std::memory_order_release);
                     std::lock_guard<std::mutex> lk(mu_);
                     if (!had_error_) {
                         had_error_ = true;
                         error_msg_ = ex.what();
                     }
+                } catch (...) {
+                    error_flag_.store(true, std::memory_order_release);
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (!had_error_) {
+                        had_error_ = true;
+                        error_msg_ = "unknown PLE worker exception";
+                    }
                 }
                 if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    cv_done_.notify_one();
+                    if (local.ready_seq_ptr != nullptr) {
+                        if (error_flag_.load(std::memory_order_acquire)) {
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            if (local.abort_flag_ptr != nullptr) {
+                                __atomic_store_n(local.abort_flag_ptr, 1u, __ATOMIC_RELEASE);
+                            }
+                        } else {
+                            if (local.coherent_f16_dst != nullptr && local.f16_out != nullptr &&
+                                local.coherent_f16_count > 0) {
+                                std::memcpy(local.coherent_f16_dst, local.f16_out,
+                                            local.coherent_f16_count * sizeof(uint16_t));
+                            }
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            __atomic_store_n(local.ready_seq_ptr, local.target_seq, __ATOMIC_RELEASE);
+                        }
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                --active_workers_;
+                if (remaining_.load(std::memory_order_acquire) == 0 && active_workers_ == 0) {
+                    if (completed_gen_ < local.gen) {
+                        completed_gen_ = local.gen;
+                        cv_done_.notify_all();
+                    }
                 }
             }
         }
@@ -700,16 +1058,41 @@ private:
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;
     bool stop_ = false;
-    bool inflight_ = false;
-    uint64_t gen_ = 0;
-    const MissJob* jobs_ = nullptr;
-    size_t n_jobs_ = 0;
-    uint8_t* raw_out_ = nullptr;
-    float* f32_out_ = nullptr;
+    uint64_t submitted_gen_ = 0;
+    uint64_t completed_gen_ = 0;
+    uint32_t active_workers_ = 0;
+    JobDesc cur_{};
     std::atomic<size_t> next_idx_{0};
     std::atomic<size_t> remaining_{0};
+    std::atomic<bool> error_flag_{false};
     bool had_error_ = false;
     std::string error_msg_;
+};
+
+// RAII scope guard guaranteeing any in-flight PLE worker job is drained (and GPU coherent spin
+// unblocked via abort_flag) even if a HIP call or host exception unwinds the stack.
+struct PleDrainGuard {
+    AsyncPlePool* pool = nullptr;
+    uint64_t gen = 0;
+    uint32_t* abort_flag = nullptr;
+    bool armed = false;
+
+    void arm(AsyncPlePool* p, uint64_t g, uint32_t* af = nullptr) noexcept {
+        pool = p;
+        gen = g;
+        abort_flag = af;
+        armed = (p != nullptr && g != 0);
+    }
+    void disarm() noexcept { armed = false; }
+    ~PleDrainGuard() {
+        if (armed && pool != nullptr) {
+            if (abort_flag != nullptr) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                __atomic_store_n(abort_flag, 1u, __ATOMIC_RELEASE);
+            }
+            pool->drain_nothrow(gen);
+        }
+    }
 };
 
 // ============================================================================
@@ -790,9 +1173,15 @@ struct PrefillProfileStats {
 };
 
 struct Qwen4ProfileStats {
+    static constexpr size_t kMaxProfileSamples = 65536;
+
     bool op_profile_enabled = false;
     bool summary_enabled = false;
     std::string json_path;
+
+    bool any_enabled() const noexcept {
+        return op_profile_enabled || summary_enabled || !json_path.empty();
+    }
 
     uint64_t decode_steps = 0;
     double sum_hc_us = 0.0;
@@ -812,8 +1201,29 @@ struct Qwen4ProfileStats {
 
     PrefillProfileStats pf{};
 
-    std::vector<double> ple_stall_wait_us; // GPU-side ev_l0_done -> ev_l1_start
-    std::vector<double> ple_host_fetch_us; // Host hash + pread + dequant wall time
+    std::vector<double> ple_stall_wait_us; // GPU-side Layer-1 PLE wait (ring-buffered, only when profiling ON)
+    std::vector<double> ple_host_fetch_us; // Host hash + pread + dequant wall time (ring-buffered)
+    size_t ple_stall_cursor = 0;
+    size_t ple_fetch_cursor = 0;
+
+    void record_ple_stall_us(double us) {
+        if (!any_enabled()) return;
+        push_ring(ple_stall_wait_us, ple_stall_cursor, us);
+    }
+
+    void record_ple_fetch_us(double us) {
+        if (!any_enabled()) return;
+        push_ring(ple_host_fetch_us, ple_fetch_cursor, us);
+    }
+
+    static void push_ring(std::vector<double>& buf, size_t& cursor, double v) {
+        if (buf.size() < kMaxProfileSamples) {
+            buf.push_back(v);
+        } else {
+            buf[cursor] = v;
+            cursor = (cursor + 1u) % kMaxProfileSamples;
+        }
+    }
 
     static double percentile(std::vector<double> v, double p) {
         if (v.empty()) return 0.0;
@@ -844,6 +1254,7 @@ public:
           inspection_(inspect_qwen4_35b(r, options_)),
           act_mode_(resolve_act_mode_qwen4()),
           use_graph_(env_flag_qwen4("G4_QWEN4_GRAPH", true)),
+          use_unified_graph_(env_flag_qwen4("G4_QWEN4_UNIFIED_GRAPH", true)),
           use_concurrent_(env_flag_qwen4("G4_QWEN4_CONCURRENT", true)),
           use_qsa_concurrent_(env_flag_qwen4("G4_QWEN4_QSA_CONCURRENT", false)),
           use_hc_1launch_(env_flag_qwen4("G4_QWEN4_HC_1LAUNCH", true)),
@@ -866,6 +1277,21 @@ public:
             // Per-op HIP event profiling runs eagerly so each component can be timed cleanly.
             use_graph_ = false;
         }
+
+        // Query GPU constant wall-clock rate for wall_clock64() PLE stall instrumentation.
+        {
+            int dev = 0;
+            int wclk_khz = 0;
+            if (hipGetDevice(&dev) == hipSuccess &&
+                hipDeviceGetAttribute(&wclk_khz, hipDeviceAttributeWallClockRate, dev) == hipSuccess &&
+                wclk_khz > 0) {
+                wall_clock_khz_ = static_cast<double>(wclk_khz);
+            }
+        }
+
+        // Pre-reserve decode PLE miss buffers so steady-state decode allocates 0 host bytes per token.
+        ple_miss_jobs_.reserve(size_t(kMaxSessions) * kPleNumHeads);
+        ple_miss_raw_.reserve(size_t(kMaxSessions) * kPleNumHeads * qwen4::kPleRowBytesIq4Nl);
 
         // Check device memory headroom before allocating.
         size_t free_bytes = 0, total_bytes = 0;
@@ -914,6 +1340,7 @@ public:
         failed_sessions_.assign(options_.sessions, false);
         session_sampling_.assign(options_.sessions, options_.sampling);
         recent_tokens_.resize(options_.sessions);
+        for (auto& rt : recent_tokens_) rt.reserve(2048u);
         ple_hist_.resize(options_.sessions);
         for (uint32_t s = 0; s < options_.sessions; ++s) {
             reset_session_buffers(s);
@@ -924,6 +1351,11 @@ public:
 
     ~Qwen4_35B_Engine() override {
         healthy_.store(false, std::memory_order_release);
+        if (h_ple_mailbox_ != nullptr) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            __atomic_store_n(&h_ple_mailbox_->abort_flag, 1u, __ATOMIC_RELEASE);
+        }
+        if (ple_pool_) ple_pool_->drain_all_nothrow();
         if (stream_.s) (void)hipStreamSynchronize(stream_.s);
         if (aux_stream_.s) (void)hipStreamSynchronize(aux_stream_.s);
         if (ple_h2d_stream_.s) (void)hipStreamSynchronize(ple_h2d_stream_.s);
@@ -1068,8 +1500,10 @@ public:
 
         valid_logits_ = false;
         batch_rows_ = 0u;
+        PleDrainGuard ple_guard;
         try {
-            start_ple_fetch_decode(row_ids.data(), B, h_ple_emb_);
+            const uint64_t ple_gen = start_ple_fetch_decode(row_ids.data(), B, h_ple_emb_);
+            ple_guard.arm(ple_pool_.get(), ple_gen);
             hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, size_t(B) * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_.s), "batch tokens H2D");
             hip_check(hipMemcpyAsync(d_positions_, h_positions_, size_t(B) * sizeof(uint32_t),
@@ -1081,7 +1515,8 @@ public:
             run_decode_layer_batch(0u, sess_ids.data(), B, /*attn_norm_ready=*/false, /*next_hc_norm_opt=*/nullptr);
 
             // Finish PLE fetch + async H2D + stream wait
-            finish_ple_fetch_and_h2d_decode(B, h_ple_emb_, d_ple_emb_);
+            finish_ple_fetch_and_h2d_decode(ple_gen, B, h_ple_emb_, d_ple_emb_);
+            ple_guard.disarm();
             hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "wait ple h2d");
 
             // Layers 1..39
@@ -1659,155 +2094,80 @@ private:
 
     void allocate_workspaces() {
         const uint64_t B = kMaxSessions;
-        qsa_decode_splits_ = std::min<int>(options_.global_attention_splits, qwen4::kQsaMaxDecodeSplits);
-        qsa_decode_ws_bytes_ = qwen4::qsa_decode_workspace_bytes(max_blocks_, qsa_decode_splits_);
-        sample_ws_bytes_ = std::max(gpu::argmax_fast_workspace_bytes(int(kVocab), int(B)),
-                                    gpu::sample_fast_workspace_bytes(int(kVocab), int(B)));
+        const DecodeArenaLayout L = compute_decode_arena_layout(options_);
+        qsa_decode_splits_ = L.qsa_decode_splits;
+        qsa_decode_ws_bytes_ = L.qsa_decode_ws_bytes;
+        sample_ws_bytes_ = L.sample_ws_bytes;
 
-        uint64_t off = 0;
-        auto take = [&](uint64_t n) -> uint64_t {
-            const uint64_t p = off;
-            off = plus64(off, aligned256(n));
-            return p;
-        };
-        auto f32_b = [&](uint64_t cols) { return take(B * cols * sizeof(float)); };
-
-        const uint64_t o_tokens = take(B * sizeof(uint32_t));
-        const uint64_t o_positions = take(B * sizeof(uint32_t));
-        const uint64_t o_next = take(B * sizeof(int32_t));
-        const uint64_t o_zero_ids = take(B * sizeof(int32_t));
-        const uint64_t o_embed = f32_b(kH);
-        const uint64_t o_res_hc = f32_b(kHcDim);
-        const uint64_t o_hc_xn = f32_b(kHcDim);
-        const uint64_t o_hc_xn_q8 = take(B * (kHcDim / 32u) * sizeof(quant::BlockQ8_1));
-        const uint64_t o_hc_lo_inject = f32_b(kHcLowRank + kHcCount);
-        const uint64_t o_hc_lo_silu = f32_b(kHcLowRank);
-        const uint64_t o_hc_gate = f32_b(kHcDim);
-        const uint64_t o_hc_inject = f32_b(kHcCount);
-        const uint64_t o_hc_grid_bar = take(4u * sizeof(uint32_t));
-        const uint64_t o_mixed = f32_b(kH);
-        const uint64_t o_mixed_q8 = take(B * (kH / 32u) * sizeof(quant::BlockQ8_1));
-        const uint64_t o_block_out = f32_b(kH);
-        const uint64_t o_ple_emb = f32_b(kH);
-        const uint64_t o_ple_key = f32_b(kHcDim);
-        const uint64_t o_ple_val = f32_b(kH);
-        const uint64_t o_ple_gated = f32_b(kHcDim);
-        const uint64_t o_ple_normed = f32_b(kHcDim);
-        const uint64_t o_qkvz = f32_b(12288u);
-        const uint64_t o_ba = f32_b(64u);
-        const uint64_t o_gdn_q = f32_b(2048u);
-        const uint64_t o_gdn_k = f32_b(2048u);
-        const uint64_t o_gdn_v = f32_b(4096u);
-        const uint64_t o_gdn_beta = f32_b(32u);
-        const uint64_t o_gdn_gate = f32_b(32u);
-        const uint64_t o_gdn_o = f32_b(4096u);
-        const uint64_t o_gdn_out = f32_b(4096u);
-        const uint64_t o_gdn_head_sq = f32_b(32u);
-        const uint64_t o_gdn_head_done = take(B * 32u * sizeof(uint32_t));
-        const uint64_t o_gdn_qk_done = take(B * 16u * sizeof(uint32_t));
-        const uint64_t o_gdn_out_q8 = take(B * (kSsmInnerSize / 32u) * sizeof(quant::BlockQ8_1));
-        const uint64_t o_qsa_k = f32_b(512u);
-        const uint64_t o_qsa_v = f32_b(512u);
-        const uint64_t o_qsa_q = f32_b(4096u);
-        const uint64_t o_qsa_gate = f32_b(4096u);
-        const uint64_t o_qsa_idx_q_raw = f32_b(512u);
-        const uint64_t o_qsa_idx_k_raw = f32_b(128u);
-        const uint64_t o_qsa_idx_q = f32_b(512u);
-        const uint64_t o_qsa_attn_out = f32_b(4096u);
-        const uint64_t o_attn_out_q8 = take(B * (kQH * kHeadDim / 32u) * sizeof(quant::BlockQ8_1));
-        const uint64_t o_qsa_ws = take(qsa_decode_ws_bytes_);
-        const uint64_t o_router_logits = f32_b(kExperts);
-        const uint64_t o_router_done_cnt = take(B * sizeof(uint32_t));
-        const uint64_t o_rtr_shexp_bar = take(4u * sizeof(uint32_t));
-        const uint64_t o_top_ids = take(B * kExpertsUsed * sizeof(int32_t));
-        const uint64_t o_top_weights = f32_b(kExpertsUsed);
-        const uint64_t o_moe_hidden = f32_b(uint64_t(kExpertsUsed) * kExpertFfn);
-        const uint64_t o_moe_hidden_q8 = take(B * uint64_t(kExpertsUsed) * (kExpertFfn / 32u) * sizeof(quant::BlockQ8_1));
-        const uint64_t o_shexp_gate_scalar = f32_b(1u);
-        const uint64_t o_shexp_hidden = f32_b(kSharedExpertFfn);
-        const uint64_t o_shexp_gate_proj = f32_b(kSharedExpertFfn);
-        const uint64_t o_shexp_up_proj = f32_b(kSharedExpertFfn);
-        const uint64_t o_shexp_down_out = f32_b(kH);
-        const uint64_t o_logits = f32_b(kVocab);
-        const uint64_t o_sample_ws = take(sample_ws_bytes_);
-        // Sampling metadata buffers
-        const uint64_t o_sample_cfgs = take(B * sizeof(gpu::SampleConfig));
-        const uint64_t o_pen_ids = take(B * kMaxPenaltyTokens * sizeof(uint32_t));
-        const uint64_t o_pen_counts = take(B * kMaxPenaltyTokens * sizeof(uint32_t));
-        const uint64_t o_pen_lens = take(B * sizeof(uint32_t));
-        const uint64_t o_rep_pen = take(B * sizeof(float));
-        const uint64_t o_pres_pen = take(B * sizeof(float));
-        const uint64_t o_freq_pen = take(B * sizeof(float));
-
-        decode_arena_ = DevBuffer(off);
+        decode_arena_ = DevBuffer(L.total_bytes);
         auto* base = static_cast<uint8_t*>(decode_arena_.p);
         auto ptr_at = [&](uint64_t o) -> void* { return base + o; };
 
-        d_tokens_ = static_cast<uint32_t*>(ptr_at(o_tokens));
-        d_positions_ = static_cast<uint32_t*>(ptr_at(o_positions));
-        d_next_ = static_cast<int32_t*>(ptr_at(o_next));
-        d_zero_ids_ = static_cast<int32_t*>(ptr_at(o_zero_ids));
-        d_embed_ = static_cast<float*>(ptr_at(o_embed));
-        d_res_hc_ = static_cast<float*>(ptr_at(o_res_hc));
-        d_hc_xn_ = static_cast<float*>(ptr_at(o_hc_xn));
-        d_hc_xn_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(o_hc_xn_q8));
-        d_hc_lo_inject_ = static_cast<float*>(ptr_at(o_hc_lo_inject));
-        d_hc_lo_silu_ = static_cast<float*>(ptr_at(o_hc_lo_silu));
-        d_hc_gate_ = static_cast<float*>(ptr_at(o_hc_gate));
-        d_hc_inject_ = static_cast<float*>(ptr_at(o_hc_inject));
-        d_hc_grid_bar_ = static_cast<uint32_t*>(ptr_at(o_hc_grid_bar));
-        d_mixed_ = static_cast<float*>(ptr_at(o_mixed));
-        d_mixed_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(o_mixed_q8));
-        d_block_out_ = static_cast<float*>(ptr_at(o_block_out));
-        d_ple_emb_ = static_cast<float*>(ptr_at(o_ple_emb));
-        d_ple_key_ = static_cast<float*>(ptr_at(o_ple_key));
-        d_ple_val_ = static_cast<float*>(ptr_at(o_ple_val));
-        d_ple_gated_ = static_cast<float*>(ptr_at(o_ple_gated));
-        d_ple_normed_ = static_cast<float*>(ptr_at(o_ple_normed));
-        d_qkvz_ = static_cast<float*>(ptr_at(o_qkvz));
-        d_ba_ = static_cast<float*>(ptr_at(o_ba));
-        d_gdn_q_ = static_cast<float*>(ptr_at(o_gdn_q));
-        d_gdn_k_ = static_cast<float*>(ptr_at(o_gdn_k));
-        d_gdn_v_ = static_cast<float*>(ptr_at(o_gdn_v));
-        d_gdn_beta_ = static_cast<float*>(ptr_at(o_gdn_beta));
-        d_gdn_gate_ = static_cast<float*>(ptr_at(o_gdn_gate));
-        d_gdn_o_ = static_cast<float*>(ptr_at(o_gdn_o));
-        d_gdn_out_ = static_cast<float*>(ptr_at(o_gdn_out));
-        d_gdn_head_sq_ = static_cast<float*>(ptr_at(o_gdn_head_sq));
-        d_gdn_head_done_ = static_cast<uint32_t*>(ptr_at(o_gdn_head_done));
-        d_gdn_qk_done_ = static_cast<uint32_t*>(ptr_at(o_gdn_qk_done));
-        d_gdn_out_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(o_gdn_out_q8));
-        d_qsa_k_ = static_cast<float*>(ptr_at(o_qsa_k));
-        d_qsa_v_ = static_cast<float*>(ptr_at(o_qsa_v));
-        d_qsa_q_ = static_cast<float*>(ptr_at(o_qsa_q));
-        d_qsa_gate_ = static_cast<float*>(ptr_at(o_qsa_gate));
-        d_qsa_idx_q_raw_ = static_cast<float*>(ptr_at(o_qsa_idx_q_raw));
-        d_qsa_idx_k_raw_ = static_cast<float*>(ptr_at(o_qsa_idx_k_raw));
-        d_qsa_idx_q_ = static_cast<float*>(ptr_at(o_qsa_idx_q));
-        d_qsa_attn_out_ = static_cast<float*>(ptr_at(o_qsa_attn_out));
-        d_attn_out_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(o_attn_out_q8));
-        d_qsa_ws_ = ptr_at(o_qsa_ws);
-        d_router_logits_ = static_cast<float*>(ptr_at(o_router_logits));
-        d_router_done_cnt_ = static_cast<uint32_t*>(ptr_at(o_router_done_cnt));
-        d_rtr_shexp_bar_ = static_cast<uint32_t*>(ptr_at(o_rtr_shexp_bar));
-        d_top_ids_ = static_cast<int32_t*>(ptr_at(o_top_ids));
-        d_top_weights_ = static_cast<float*>(ptr_at(o_top_weights));
-        d_moe_hidden_ = static_cast<float*>(ptr_at(o_moe_hidden));
-        d_moe_hidden_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(o_moe_hidden_q8));
-        d_shexp_gate_scalar_ = static_cast<float*>(ptr_at(o_shexp_gate_scalar));
-        d_shexp_hidden_ = static_cast<float*>(ptr_at(o_shexp_hidden));
-        d_shexp_gate_proj_ = static_cast<float*>(ptr_at(o_shexp_gate_proj));
-        d_shexp_up_proj_ = static_cast<float*>(ptr_at(o_shexp_up_proj));
-        d_shexp_down_out_ = static_cast<float*>(ptr_at(o_shexp_down_out));
-        d_logits_ = static_cast<float*>(ptr_at(o_logits));
-        d_sample_ws_ = ptr_at(o_sample_ws);
-        d_sample_cfgs_ = static_cast<gpu::SampleConfig*>(ptr_at(o_sample_cfgs));
-        d_pen_ids_ = static_cast<uint32_t*>(ptr_at(o_pen_ids));
-        d_pen_counts_ = static_cast<uint32_t*>(ptr_at(o_pen_counts));
-        d_pen_lens_ = static_cast<uint32_t*>(ptr_at(o_pen_lens));
-        d_rep_pen_ = static_cast<float*>(ptr_at(o_rep_pen));
-        d_pres_pen_ = static_cast<float*>(ptr_at(o_pres_pen));
-        d_freq_pen_ = static_cast<float*>(ptr_at(o_freq_pen));
+        d_tokens_ = static_cast<uint32_t*>(ptr_at(L.o_tokens));
+        d_positions_ = static_cast<uint32_t*>(ptr_at(L.o_positions));
+        d_next_ = static_cast<int32_t*>(ptr_at(L.o_next));
+        d_zero_ids_ = static_cast<int32_t*>(ptr_at(L.o_zero_ids));
+        d_embed_ = static_cast<float*>(ptr_at(L.o_embed));
+        d_res_hc_ = static_cast<float*>(ptr_at(L.o_res_hc));
+        d_hc_xn_ = static_cast<float*>(ptr_at(L.o_hc_xn));
+        d_hc_xn_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_hc_xn_q8));
+        d_hc_lo_inject_ = static_cast<float*>(ptr_at(L.o_hc_lo_inject));
+        d_hc_lo_silu_ = static_cast<float*>(ptr_at(L.o_hc_lo_silu));
+        d_hc_gate_ = static_cast<float*>(ptr_at(L.o_hc_gate));
+        d_hc_inject_ = static_cast<float*>(ptr_at(L.o_hc_inject));
+        d_hc_grid_bar_ = static_cast<uint32_t*>(ptr_at(L.o_hc_grid_bar));
+        d_mixed_ = static_cast<float*>(ptr_at(L.o_mixed));
+        d_mixed_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_mixed_q8));
+        d_block_out_ = static_cast<float*>(ptr_at(L.o_block_out));
+        d_ple_emb_ = static_cast<float*>(ptr_at(L.o_ple_emb));
+        d_ple_key_ = static_cast<float*>(ptr_at(L.o_ple_key));
+        d_ple_val_ = static_cast<float*>(ptr_at(L.o_ple_val));
+        d_ple_gated_ = static_cast<float*>(ptr_at(L.o_ple_gated));
+        d_ple_normed_ = static_cast<float*>(ptr_at(L.o_ple_normed));
+        d_qkvz_ = static_cast<float*>(ptr_at(L.o_qkvz));
+        d_ba_ = static_cast<float*>(ptr_at(L.o_ba));
+        d_gdn_q_ = static_cast<float*>(ptr_at(L.o_gdn_q));
+        d_gdn_k_ = static_cast<float*>(ptr_at(L.o_gdn_k));
+        d_gdn_v_ = static_cast<float*>(ptr_at(L.o_gdn_v));
+        d_gdn_beta_ = static_cast<float*>(ptr_at(L.o_gdn_beta));
+        d_gdn_gate_ = static_cast<float*>(ptr_at(L.o_gdn_gate));
+        d_gdn_o_ = static_cast<float*>(ptr_at(L.o_gdn_o));
+        d_gdn_out_ = static_cast<float*>(ptr_at(L.o_gdn_out));
+        d_gdn_head_sq_ = static_cast<float*>(ptr_at(L.o_gdn_head_sq));
+        d_gdn_head_done_ = static_cast<uint32_t*>(ptr_at(L.o_gdn_head_done));
+        d_gdn_qk_done_ = static_cast<uint32_t*>(ptr_at(L.o_gdn_qk_done));
+        d_gdn_out_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_gdn_out_q8));
+        d_qsa_k_ = static_cast<float*>(ptr_at(L.o_qsa_k));
+        d_qsa_v_ = static_cast<float*>(ptr_at(L.o_qsa_v));
+        d_qsa_q_ = static_cast<float*>(ptr_at(L.o_qsa_q));
+        d_qsa_gate_ = static_cast<float*>(ptr_at(L.o_qsa_gate));
+        d_qsa_idx_q_raw_ = static_cast<float*>(ptr_at(L.o_qsa_idx_q_raw));
+        d_qsa_idx_k_raw_ = static_cast<float*>(ptr_at(L.o_qsa_idx_k_raw));
+        d_qsa_idx_q_ = static_cast<float*>(ptr_at(L.o_qsa_idx_q));
+        d_qsa_attn_out_ = static_cast<float*>(ptr_at(L.o_qsa_attn_out));
+        d_attn_out_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_attn_out_q8));
+        d_qsa_ws_ = ptr_at(L.o_qsa_ws);
+        d_router_logits_ = static_cast<float*>(ptr_at(L.o_router_logits));
+        d_router_done_cnt_ = static_cast<uint32_t*>(ptr_at(L.o_router_done_cnt));
+        d_rtr_shexp_bar_ = static_cast<uint32_t*>(ptr_at(L.o_rtr_shexp_bar));
+        d_top_ids_ = static_cast<int32_t*>(ptr_at(L.o_top_ids));
+        d_top_weights_ = static_cast<float*>(ptr_at(L.o_top_weights));
+        d_moe_hidden_ = static_cast<float*>(ptr_at(L.o_moe_hidden));
+        d_moe_hidden_q8_ = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_moe_hidden_q8));
+        d_shexp_gate_scalar_ = static_cast<float*>(ptr_at(L.o_shexp_gate_scalar));
+        d_shexp_hidden_ = static_cast<float*>(ptr_at(L.o_shexp_hidden));
+        d_shexp_gate_proj_ = static_cast<float*>(ptr_at(L.o_shexp_gate_proj));
+        d_shexp_up_proj_ = static_cast<float*>(ptr_at(L.o_shexp_up_proj));
+        d_shexp_down_out_ = static_cast<float*>(ptr_at(L.o_shexp_down_out));
+        d_logits_ = static_cast<float*>(ptr_at(L.o_logits));
+        d_sample_ws_ = ptr_at(L.o_sample_ws);
+        d_sample_cfgs_ = static_cast<gpu::SampleConfig*>(ptr_at(L.o_sample_cfgs));
+        d_pen_ids_ = static_cast<uint32_t*>(ptr_at(L.o_pen_ids));
+        d_pen_counts_ = static_cast<uint32_t*>(ptr_at(L.o_pen_counts));
+        d_pen_lens_ = static_cast<uint32_t*>(ptr_at(L.o_pen_lens));
+        d_rep_pen_ = static_cast<float*>(ptr_at(L.o_rep_pen));
+        d_pres_pen_ = static_cast<float*>(ptr_at(L.o_pres_pen));
+        d_freq_pen_ = static_cast<float*>(ptr_at(L.o_freq_pen));
 
         hip_check(hipMemsetAsync(d_zero_ids_, 0, B * sizeof(int32_t), stream_.s), "zero d_zero_ids");
         hip_check(hipMemsetAsync(d_hc_grid_bar_, 0, 4u * sizeof(uint32_t), stream_.s), "zero d_hc_grid_bar");
@@ -1830,108 +2190,63 @@ private:
         h_next_ = reinterpret_cast<int32_t*>(hbase + h_off_next);
         h_ple_emb_ = reinterpret_cast<float*>(hbase + h_off_ple);
 
+        // Coherent host-mapped pinned mailbox for Phase 5A Single-Stage Unified hipGraph B=1 decode.
+        ple_mailbox_buf_ = CoherentMappedBuffer(sizeof(qwen4::PleCoherentMailbox));
+        h_ple_mailbox_ = static_cast<qwen4::PleCoherentMailbox*>(ple_mailbox_buf_.host_ptr);
+        d_ple_mailbox_ = static_cast<qwen4::PleCoherentMailbox*>(ple_mailbox_buf_.dev_ptr);
+
         // Prefill workspace + QuantBlas (when prefill_backend != sequential).
         if (options_.prefill_backend != PrefillBackend::sequential) {
-            pf_cap_ = std::min(options_.prefill_chunk, options_.context);
+            const PrefillArenaLayout P = compute_prefill_arena_layout(options_);
+            pf_cap_ = P.pf_cap;
+            pf_qsa_ws_bytes_ = P.pf_qsa_ws_bytes;
             quant_blas_ = std::make_unique<quant::QuantBlas>();
             if (env_flag_qwen4("G4_QWEN4_BLAS_FAST", true)) {
                 quant_blas_->set_fast_mode(true);
             }
 
-            uint64_t poff = 0;
-            auto ptake = [&](uint64_t n) -> uint64_t {
-                const uint64_t p = poff;
-                poff = plus64(poff, aligned256(n));
-                return p;
-            };
-            auto pf32 = [&](uint64_t cols) { return ptake(uint64_t(pf_cap_) * cols * sizeof(float)); };
-
-            const uint64_t po_tok = ptake(uint64_t(pf_cap_) * sizeof(uint32_t));
-            const uint64_t po_embed = pf32(kH);
-            const uint64_t po_res_hc = pf32(kHcDim);
-            const uint64_t po_hc_xn = pf32(kHcDim);
-            const uint64_t po_hc_lo_inject = pf32(kHcLowRank + kHcCount);
-            const uint64_t po_hc_lo_silu = pf32(kHcLowRank);
-            const uint64_t po_hc_gate = pf32(kHcDim);
-            const uint64_t po_hc_inject = pf32(kHcCount);
-            const uint64_t po_mixed = pf32(kH);
-            const uint64_t po_mixed_q8 = ptake(uint64_t(pf_cap_) * (kH / 32u) * sizeof(quant::BlockQ8_1));
-            const uint64_t po_block_out = pf32(kH);
-            const uint64_t po_ple_emb = pf32(kH);
-            const uint64_t po_qkvz = pf32(12288u);
-            const uint64_t po_ba = pf32(64u);
-            const uint64_t po_gdn_q = pf32(2048u);
-            const uint64_t po_gdn_k = pf32(2048u);
-            const uint64_t po_gdn_v = pf32(4096u);
-            const uint64_t po_gdn_beta = pf32(32u);
-            const uint64_t po_gdn_gate = pf32(32u);
-            const uint64_t po_gdn_o = pf32(4096u);
-            const uint64_t po_gdn_out = pf32(4096u);
-            const uint64_t po_router_logits = pf32(kExperts);
-            const uint64_t po_top_ids = ptake(uint64_t(pf_cap_) * kExpertsUsed * sizeof(int32_t));
-            const uint64_t po_top_weights = pf32(kExpertsUsed);
-            const uint64_t po_expert_offsets = ptake(uint64_t(kExperts + 1u) * sizeof(int32_t));
-            const uint64_t po_sorted_tok = ptake(uint64_t(pf_cap_) * kExpertsUsed * sizeof(int32_t));
-            const uint64_t po_sorted_weights = pf32(kExpertsUsed);
-            const uint64_t po_slot_to_sorted = ptake(uint64_t(pf_cap_) * kExpertsUsed * sizeof(int32_t));
-            const uint64_t po_moe_inter_q8 = ptake(uint64_t(pf_cap_) * kExpertsUsed * (kExpertFfn / 32u) * sizeof(quant::BlockQ8_1));
-            const uint64_t po_moe_x_or_down = pf32(uint64_t(kExpertsUsed) * kH);
-            const uint64_t po_moe_gate = pf32(uint64_t(kExpertsUsed) * kExpertFfn);
-            const uint64_t po_moe_up = pf32(uint64_t(kExpertsUsed) * kExpertFfn);
-            const uint64_t po_shexp_gate_scalar = pf32(1u);
-            const uint64_t po_shexp_hidden = pf32(kSharedExpertFfn);
-            const uint64_t po_shexp_gate_proj = pf32(kSharedExpertFfn);
-            const uint64_t po_shexp_up_proj = pf32(kSharedExpertFfn);
-            const uint64_t po_shexp_down_out = pf32(kH);
-
-            // Cap QSA prefill workspace at 32 MiB (or exact need if smaller; always >= 1-token workspace).
-            const size_t full_qsa_ws = qwen4::qsa_prefill_workspace_bytes(int(pf_cap_), max_blocks_);
-            const size_t min_qsa_ws = qwen4::qsa_prefill_workspace_bytes(1, max_blocks_);
-            pf_qsa_ws_bytes_ = std::max(min_qsa_ws, std::min<size_t>(full_qsa_ws, 32ull << 20));
-            const uint64_t po_qsa_ws = ptake(pf_qsa_ws_bytes_);
-
-            prefill_arena_ = DevBuffer(poff);
+            prefill_arena_ = DevBuffer(P.total_bytes);
             auto* pbase = static_cast<uint8_t*>(prefill_arena_.p);
             auto pptr = [&](uint64_t o) -> void* { return pbase + o; };
 
-            pf_tokens_ = static_cast<uint32_t*>(pptr(po_tok));
-            pf_embed_ = static_cast<float*>(pptr(po_embed));
-            pf_res_hc_ = static_cast<float*>(pptr(po_res_hc));
-            pf_hc_xn_ = static_cast<float*>(pptr(po_hc_xn));
-            pf_hc_lo_inject_ = static_cast<float*>(pptr(po_hc_lo_inject));
-            pf_hc_lo_silu_ = static_cast<float*>(pptr(po_hc_lo_silu));
-            pf_hc_gate_ = static_cast<float*>(pptr(po_hc_gate));
-            pf_hc_inject_ = static_cast<float*>(pptr(po_hc_inject));
-            pf_mixed_ = static_cast<float*>(pptr(po_mixed));
-            pf_mixed_q8_ = static_cast<quant::BlockQ8_1*>(pptr(po_mixed_q8));
-            pf_block_out_ = static_cast<float*>(pptr(po_block_out));
-            pf_ple_emb_ = static_cast<float*>(pptr(po_ple_emb));
-            pf_qkvz_ = static_cast<float*>(pptr(po_qkvz));
-            pf_ba_ = static_cast<float*>(pptr(po_ba));
-            pf_gdn_q_ = static_cast<float*>(pptr(po_gdn_q));
-            pf_gdn_k_ = static_cast<float*>(pptr(po_gdn_k));
-            pf_gdn_v_ = static_cast<float*>(pptr(po_gdn_v));
-            pf_gdn_beta_ = static_cast<float*>(pptr(po_gdn_beta));
-            pf_gdn_gate_ = static_cast<float*>(pptr(po_gdn_gate));
-            pf_gdn_o_ = static_cast<float*>(pptr(po_gdn_o));
-            pf_gdn_out_ = static_cast<float*>(pptr(po_gdn_out));
-            pf_router_logits_ = static_cast<float*>(pptr(po_router_logits));
-            pf_top_ids_ = static_cast<int32_t*>(pptr(po_top_ids));
-            pf_top_weights_ = static_cast<float*>(pptr(po_top_weights));
-            pf_expert_offsets_ = static_cast<int32_t*>(pptr(po_expert_offsets));
-            pf_sorted_tok_ = static_cast<int32_t*>(pptr(po_sorted_tok));
-            pf_sorted_weights_ = static_cast<float*>(pptr(po_sorted_weights));
-            pf_slot_to_sorted_ = static_cast<int32_t*>(pptr(po_slot_to_sorted));
-            pf_moe_inter_q8_ = static_cast<quant::BlockQ8_1*>(pptr(po_moe_inter_q8));
-            pf_moe_x_or_down_ = static_cast<float*>(pptr(po_moe_x_or_down));
-            pf_moe_gate_ = static_cast<float*>(pptr(po_moe_gate));
-            pf_moe_up_ = static_cast<float*>(pptr(po_moe_up));
-            pf_shexp_gate_scalar_ = static_cast<float*>(pptr(po_shexp_gate_scalar));
-            pf_shexp_hidden_ = static_cast<float*>(pptr(po_shexp_hidden));
-            pf_shexp_gate_proj_ = static_cast<float*>(pptr(po_shexp_gate_proj));
-            pf_shexp_up_proj_ = static_cast<float*>(pptr(po_shexp_up_proj));
-            pf_shexp_down_out_ = static_cast<float*>(pptr(po_shexp_down_out));
-            pf_qsa_ws_ = pptr(po_qsa_ws);
+            pf_tokens_ = static_cast<uint32_t*>(pptr(P.po_tok));
+            pf_embed_ = static_cast<float*>(pptr(P.po_embed));
+            pf_res_hc_ = static_cast<float*>(pptr(P.po_res_hc));
+            pf_hc_xn_ = static_cast<float*>(pptr(P.po_hc_xn));
+            pf_hc_lo_inject_ = static_cast<float*>(pptr(P.po_hc_lo_inject));
+            pf_hc_lo_silu_ = static_cast<float*>(pptr(P.po_hc_lo_silu));
+            pf_hc_gate_ = static_cast<float*>(pptr(P.po_hc_gate));
+            pf_hc_inject_ = static_cast<float*>(pptr(P.po_hc_inject));
+            pf_mixed_ = static_cast<float*>(pptr(P.po_mixed));
+            pf_mixed_q8_ = static_cast<quant::BlockQ8_1*>(pptr(P.po_mixed_q8));
+            pf_block_out_ = static_cast<float*>(pptr(P.po_block_out));
+            pf_ple_emb_ = static_cast<float*>(pptr(P.po_ple_emb));
+            pf_qkvz_ = static_cast<float*>(pptr(P.po_qkvz));
+            pf_ba_ = static_cast<float*>(pptr(P.po_ba));
+            pf_gdn_q_ = static_cast<float*>(pptr(P.po_gdn_q));
+            pf_gdn_k_ = static_cast<float*>(pptr(P.po_gdn_k));
+            pf_gdn_v_ = static_cast<float*>(pptr(P.po_gdn_v));
+            pf_gdn_beta_ = static_cast<float*>(pptr(P.po_gdn_beta));
+            pf_gdn_gate_ = static_cast<float*>(pptr(P.po_gdn_gate));
+            pf_gdn_o_ = static_cast<float*>(pptr(P.po_gdn_o));
+            pf_gdn_out_ = static_cast<float*>(pptr(P.po_gdn_out));
+            pf_router_logits_ = static_cast<float*>(pptr(P.po_router_logits));
+            pf_top_ids_ = static_cast<int32_t*>(pptr(P.po_top_ids));
+            pf_top_weights_ = static_cast<float*>(pptr(P.po_top_weights));
+            pf_expert_offsets_ = static_cast<int32_t*>(pptr(P.po_expert_offsets));
+            pf_sorted_tok_ = static_cast<int32_t*>(pptr(P.po_sorted_tok));
+            pf_sorted_weights_ = static_cast<float*>(pptr(P.po_sorted_weights));
+            pf_slot_to_sorted_ = static_cast<int32_t*>(pptr(P.po_slot_to_sorted));
+            pf_moe_inter_q8_ = static_cast<quant::BlockQ8_1*>(pptr(P.po_moe_inter_q8));
+            pf_moe_x_or_down_ = static_cast<float*>(pptr(P.po_moe_x_or_down));
+            pf_moe_gate_ = static_cast<float*>(pptr(P.po_moe_gate));
+            pf_moe_up_ = static_cast<float*>(pptr(P.po_moe_up));
+            pf_shexp_gate_scalar_ = static_cast<float*>(pptr(P.po_shexp_gate_scalar));
+            pf_shexp_hidden_ = static_cast<float*>(pptr(P.po_shexp_hidden));
+            pf_shexp_gate_proj_ = static_cast<float*>(pptr(P.po_shexp_gate_proj));
+            pf_shexp_up_proj_ = static_cast<float*>(pptr(P.po_shexp_up_proj));
+            pf_shexp_down_out_ = static_cast<float*>(pptr(P.po_shexp_down_out));
+            pf_qsa_ws_ = pptr(P.po_qsa_ws);
 
             // Pinned host staging for prefill PLE embeddings + MoE router host bucketing.
             const uint64_t hp_ple = 0;
@@ -2074,11 +2389,12 @@ private:
     // PLE Async Fetch (Decode & Prefill Chunk-Wide Deduplication)
     // ========================================================================
 
-    void start_ple_fetch_decode(const int32_t* row_ids, int B, float* h_ple_out) {
-        ple_fetch_t0_ = std::chrono::steady_clock::now();
+    uint64_t start_ple_fetch_decode(const int32_t* row_ids, int B, float* h_ple_out) {
+        if (profile_.any_enabled()) {
+            ple_fetch_t0_ = std::chrono::steady_clock::now();
+        }
         const int total_rows = B * int(kPleNumHeads);
         ple_miss_jobs_.clear();
-        ple_miss_raw_.clear();
         if (ple_cache_.enabled()) {
             uint8_t raw72[qwen4::kPleRowBytesIq4Nl];
             for (int i = 0; i < total_rows; ++i) {
@@ -2089,27 +2405,26 @@ private:
                 }
             }
         } else {
-            ple_miss_jobs_.reserve(static_cast<size_t>(total_rows));
             for (int i = 0; i < total_rows; ++i) {
                 ple_miss_jobs_.push_back(AsyncPlePool::MissJob{row_ids[i], i});
             }
         }
         ple_miss_raw_.resize(ple_miss_jobs_.size() * qwen4::kPleRowBytesIq4Nl);
-        ple_pool_->submit_async(ple_miss_jobs_.data(), ple_miss_jobs_.size(),
-                                ple_miss_raw_.data(), h_ple_out);
+        return ple_pool_->submit_async(ple_miss_jobs_.data(), ple_miss_jobs_.size(),
+                                       ple_miss_raw_.data(), h_ple_out);
     }
 
-    void finish_ple_fetch_and_h2d_decode(int B, const float* h_ple_out, float* d_ple_out) {
-        ple_pool_->wait_done();
+    void finish_ple_fetch_and_h2d_decode(uint64_t ple_gen, int B, const float* h_ple_out, float* d_ple_out) {
+        ple_pool_->wait_done(ple_gen);
         if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
             for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
                 ple_cache_.insert(ple_miss_jobs_[i].row_id,
                                   ple_miss_raw_.data() + i * qwen4::kPleRowBytesIq4Nl);
             }
         }
-        const auto t1 = std::chrono::steady_clock::now();
-        if (B == 1) {
-            profile_.ple_host_fetch_us.push_back(
+        if (B == 1 && profile_.any_enabled()) {
+            const auto t1 = std::chrono::steady_clock::now();
+            profile_.record_ple_fetch_us(
                 std::chrono::duration<double, std::micro>(t1 - ple_fetch_t0_).count());
         }
         hip_check(hipMemcpyAsync(d_ple_out, h_ple_out, size_t(B) * kH * sizeof(float),
@@ -2117,8 +2432,82 @@ private:
         hip_check(hipEventRecord(ev_ple_h2d_done_.e, ple_h2d_stream_.s), "record ple_h2d_done");
     }
 
+    // Phase 5A coherent host-mapped PLE fetch for B=1 Unified Single-Stage hipGraph.
+    // Writes 16x128 FP16 rows into h_ple_mailbox_->emb_f16 and publishes ready_seq = step_seq
+    // (or abort_flag = 1 on I/O error) with system-visible release semantics.
+    uint64_t start_ple_fetch_decode_coherent(const int32_t* row_ids, uint32_t step_seq) {
+        const bool prof = profile_.any_enabled();
+        if (prof) {
+            ple_fetch_t0_ = std::chrono::steady_clock::now();
+        }
+        __atomic_store_n(&h_ple_mailbox_->abort_flag, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&h_ple_mailbox_->aborted_observed, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&h_ple_mailbox_->stall_cycles, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&h_ple_mailbox_->record_stall, prof ? 1u : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&h_ple_mailbox_->expected_seq, step_seq, __ATOMIC_RELEASE);
+
+        ple_miss_jobs_.clear();
+        if (ple_cache_.enabled()) {
+            uint8_t raw72[qwen4::kPleRowBytesIq4Nl];
+            for (int i = 0; i < int(kPleNumHeads); ++i) {
+                if (ple_cache_.lookup(row_ids[i], raw72)) {
+                    qwen4::dequant_iq4_nl_row_f16(
+                        raw72, h_ple_f16_staging_.data() + size_t(i) * qwen4::kPleHeadDim);
+                } else {
+                    ple_miss_jobs_.push_back(AsyncPlePool::MissJob{row_ids[i], i});
+                }
+            }
+        } else {
+            for (int i = 0; i < int(kPleNumHeads); ++i) {
+                ple_miss_jobs_.push_back(AsyncPlePool::MissJob{row_ids[i], i});
+            }
+        }
+
+        if (ple_miss_jobs_.empty()) {
+            std::memcpy(h_ple_mailbox_->emb_f16, h_ple_f16_staging_.data(),
+                        h_ple_f16_staging_.size() * sizeof(uint16_t));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            __atomic_store_n(&h_ple_mailbox_->ready_seq, step_seq, __ATOMIC_RELEASE);
+            if (prof) {
+                const auto t1 = std::chrono::steady_clock::now();
+                profile_.record_ple_fetch_us(
+                    std::chrono::duration<double, std::micro>(t1 - ple_fetch_t0_).count());
+            }
+            return 0;
+        }
+
+        ple_miss_raw_.resize(ple_miss_jobs_.size() * qwen4::kPleRowBytesIq4Nl);
+        AsyncPlePool::JobDesc desc{};
+        desc.jobs = ple_miss_jobs_.data();
+        desc.n_jobs = ple_miss_jobs_.size();
+        desc.raw_out = ple_miss_raw_.data();
+        desc.f16_out = h_ple_f16_staging_.data();
+        desc.coherent_f16_dst = h_ple_mailbox_->emb_f16;
+        desc.coherent_f16_count = h_ple_f16_staging_.size();
+        desc.ready_seq_ptr = &h_ple_mailbox_->ready_seq;
+        desc.abort_flag_ptr = &h_ple_mailbox_->abort_flag;
+        desc.target_seq = step_seq;
+        return ple_pool_->submit_async(desc);
+    }
+
+    void finish_ple_fetch_decode_coherent(uint64_t ple_gen) {
+        if (ple_gen == 0) return;
+        ple_pool_->wait_done(ple_gen);
+        if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
+            for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
+                ple_cache_.insert(ple_miss_jobs_[i].row_id,
+                                  ple_miss_raw_.data() + i * qwen4::kPleRowBytesIq4Nl);
+            }
+        }
+        if (profile_.any_enabled()) {
+            const auto t1 = std::chrono::steady_clock::now();
+            profile_.record_ple_fetch_us(
+                std::chrono::duration<double, std::micro>(t1 - ple_fetch_t0_).count());
+        }
+    }
+
     // Chunk-wide deduplicated async PLE fetch for prefill T tokens.
-    void start_ple_fetch_prefill(const int32_t* row_ids, int T) {
+    uint64_t start_ple_fetch_prefill(const int32_t* row_ids, int T) {
         const size_t total = static_cast<size_t>(T) * kPleNumHeads;
         pf_ple_sorted_.resize(total);
         for (size_t i = 0; i < total; ++i) {
@@ -2156,12 +2545,12 @@ private:
             }
         }
         ple_miss_raw_.resize(ple_miss_jobs_.size() * qwen4::kPleRowBytesIq4Nl);
-        ple_pool_->submit_async(ple_miss_jobs_.data(), ple_miss_jobs_.size(),
-                                ple_miss_raw_.data(), pf_ple_unique_f32_.data());
+        return ple_pool_->submit_async(ple_miss_jobs_.data(), ple_miss_jobs_.size(),
+                                       ple_miss_raw_.data(), pf_ple_unique_f32_.data());
     }
 
-    void finish_ple_fetch_and_h2d_prefill(int T, bool prev_h2d_pending, bool prev_ple_consumed_pending) {
-        ple_pool_->wait_done();
+    void finish_ple_fetch_and_h2d_prefill(uint64_t ple_gen, int T, bool prev_h2d_pending, bool prev_ple_consumed_pending) {
+        ple_pool_->wait_done(ple_gen);
         if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
             for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
                 ple_cache_.insert(ple_miss_jobs_[i].row_id,
@@ -2653,6 +3042,7 @@ private:
     void invalidate_graphs() {
         for (auto& g : graph_a_) g.reset();
         graph_b_.clear();
+        graph_unified_.clear();
     }
 
     static uint32_t make_graph_b_key(uint32_t session, bool want_logits, bool want_sample,
@@ -2662,6 +3052,35 @@ private:
                (want_sample ? 4u : 0u) |
                (any_pen ? 2u : 0u) |
                (greedy ? 1u : 0u);
+    }
+
+    void emit_decode_unified(uint32_t session, bool want_logits, bool want_sample,
+                             bool any_pen, bool greedy) {
+        emit_decode_part_a(session);
+        qwen4::ple_wait_and_load_f16(d_ple_mailbox_, d_ple_emb_, stream_.s);
+        emit_decode_part_b(session, want_logits, want_sample, any_pen, greedy);
+    }
+
+    void launch_or_capture_unified(uint32_t session, bool want_logits, bool want_sample,
+                                   bool any_pen, bool greedy) {
+        if (!use_graph_) {
+            emit_decode_unified(session, want_logits, want_sample, any_pen, greedy);
+            return;
+        }
+        const uint32_t key = make_graph_b_key(session, want_logits, want_sample, any_pen, greedy);
+        auto& g = graph_unified_[key];
+        if (!g.exec) {
+            hipGraph_t raw = nullptr;
+            hip_check(hipStreamBeginCapture(stream_.s, hipStreamCaptureModeThreadLocal), "begin capture unified");
+            emit_decode_unified(session, want_logits, want_sample, any_pen, greedy);
+            hip_check(hipStreamEndCapture(stream_.s, &raw), "end capture unified");
+            hipGraphExec_t exec = nullptr;
+            const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(raw);
+            hip_check(inst_err, "instantiate unified graph");
+            g.exec = exec;
+        }
+        hip_check(hipGraphLaunch(g.exec, stream_.s), "launch unified graph");
     }
 
     void launch_or_capture_part_a(uint32_t session) {
@@ -2724,62 +3143,134 @@ private:
 
         valid_logits_ = false;
         batch_rows_ = 0u;
-        const auto wall_t0 = std::chrono::steady_clock::now();
+        const bool prof = profile_.any_enabled();
+        const auto wall_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool run_unified = use_unified_graph_ && !profile_.op_profile_enabled && (h_ple_mailbox_ != nullptr);
+        PleDrainGuard ple_guard;
         try {
-            // 1. Kick off async 8-thread NVMe PLE fetch immediately.
-            start_ple_fetch_decode(row_ids, 1, h_ple_emb_);
-
-            // 2. Upload token + position and launch Part A (Embed + Layer 0) on GPU concurrently!
-            h_tokens_[0] = token;
-            h_positions_[0] = positions_[session];
-            hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, sizeof(uint32_t),
-                                     hipMemcpyHostToDevice, stream_.s), "decode tok H2D");
-            hip_check(hipMemcpyAsync(d_positions_, h_positions_, sizeof(uint32_t),
-                                     hipMemcpyHostToDevice, stream_.s), "decode pos H2D");
-
             const bool greedy = session_sampling_[session].is_greedy();
             bool any_pen = false;
             if (want_logits && want_sample) {
                 record_recent_token(session, token);
-                any_pen = prepare_sampling_rows(std::span<const uint32_t>(&session, 1));
+                const auto& sopt = session_sampling_[session];
+                if (!greedy || (sopt.has_penalties() && sopt.repeat_last_n > 0u)) {
+                    any_pen = prepare_sampling_rows(std::span<const uint32_t>(&session, 1));
+                }
             } else {
                 record_recent_token(session, token);
             }
 
-            hip_check(hipEventRecord(ev_step_start_.e, stream_.s), "ev_step_start");
-            launch_or_capture_part_a(session);
-            hip_check(hipEventRecord(ev_l0_done_.e, stream_.s), "ev_l0_done");
+            h_tokens_[0] = token;
+            h_positions_[0] = positions_[session];
 
-            // 3. Complete PLE fetch on host and DMA 8 KiB to device on dedicated H2D stream.
-            finish_ple_fetch_and_h2d_decode(1, h_ple_emb_, d_ple_emb_);
-            hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "wait ple_h2d_done");
-            hip_check(hipEventRecord(ev_l1_start_.e, stream_.s), "ev_l1_start");
+            if (run_unified) {
+                // Phase 5A Single-Stage Unified hipGraph + Coherent Pinned Poll PLE:
+                // 1. Kick off async 8-thread NVMe PLE fetch into coherent pinned FP16 mailbox.
+                const uint32_t step_seq = ++ple_step_seq_;
+                const uint64_t ple_gen = start_ple_fetch_decode_coherent(row_ids, step_seq);
+                if (ple_gen != 0) {
+                    ple_guard.arm(ple_pool_.get(), ple_gen, &h_ple_mailbox_->abort_flag);
+                }
 
-            // 4. Launch Part B (Layer 1 PLE + L1..L39 + optional Output HC + LM Head + Sample).
-            launch_or_capture_part_b(session, want_logits, want_sample, any_pen, greedy);
-            hip_check(hipEventRecord(ev_step_end_.e, stream_.s), "ev_step_end");
+                // 2. Upload token + position and launch ONE unified graph (Embed -> L0 -> PLE poll -> L1..L39 -> Sample).
+                hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, sizeof(uint32_t),
+                                         hipMemcpyHostToDevice, stream_.s), "decode tok H2D");
+                hip_check(hipMemcpyAsync(d_positions_, h_positions_, sizeof(uint32_t),
+                                         hipMemcpyHostToDevice, stream_.s), "decode pos H2D");
+                if (prof) {
+                    hip_check(hipEventRecord(ev_step_start_.e, stream_.s), "ev_step_start");
+                }
+                launch_or_capture_unified(session, want_logits, want_sample, any_pen, greedy);
+                if (prof) {
+                    hip_check(hipEventRecord(ev_step_end_.e, stream_.s), "ev_step_end");
+                }
+                if (want_logits && want_sample) {
+                    h_next_[0] = -1;
+                    hip_check(hipMemcpyAsync(h_next_, d_next_, sizeof(int32_t),
+                                             hipMemcpyDeviceToHost, stream_.s), "decode next D2H");
+                }
+
+                // 3. Complete PLE worker join + optional cache insertion in parallel with GPU L0..L39!
+                if (ple_gen != 0) {
+                    finish_ple_fetch_decode_coherent(ple_gen);
+                    ple_guard.disarm();
+                }
+
+                // 4. Wait for the single unified graph + next-token D2H to finish.
+                hip_check(hipStreamSynchronize(stream_.s), "decode unified sync");
+
+                if (__atomic_load_n(&h_ple_mailbox_->aborted_observed, __ATOMIC_ACQUIRE) != 0u) {
+                    throw std::runtime_error("Qwen4-35B PLE coherent poll aborted");
+                }
+
+                if (prof) {
+                    const uint64_t stall_cyc =
+                        __atomic_load_n(&h_ple_mailbox_->stall_cycles, __ATOMIC_ACQUIRE);
+                    const double stall_us =
+                        (wall_clock_khz_ > 0.0) ? (static_cast<double>(stall_cyc) * 1000.0 / wall_clock_khz_) : 0.0;
+                    profile_.record_ple_stall_us(stall_us);
+                    float step_ms = 0.0f;
+                    if (want_logits && hipEventElapsedTime(&step_ms, ev_step_start_.e, ev_step_end_.e) == hipSuccess) {
+                        const auto wall_t1 = std::chrono::steady_clock::now();
+                        profile_.decode_steps += 1u;
+                        profile_.sum_step_gpu_us += static_cast<double>(step_ms) * 1000.0;
+                        profile_.sum_step_wall_us +=
+                            std::chrono::duration<double, std::micro>(wall_t1 - wall_t0).count();
+                    }
+                }
+            } else {
+                // Fallback 2-Stage Graph A/B + ple_h2d_stream_ (G4_QWEN4_UNIFIED_GRAPH=0 or op_profile_enabled).
+                const uint64_t ple_gen = start_ple_fetch_decode(row_ids, 1, h_ple_emb_);
+                ple_guard.arm(ple_pool_.get(), ple_gen);
+
+                hip_check(hipMemcpyAsync(d_tokens_, h_tokens_, sizeof(uint32_t),
+                                         hipMemcpyHostToDevice, stream_.s), "decode tok H2D");
+                hip_check(hipMemcpyAsync(d_positions_, h_positions_, sizeof(uint32_t),
+                                         hipMemcpyHostToDevice, stream_.s), "decode pos H2D");
+
+                if (prof) {
+                    hip_check(hipEventRecord(ev_step_start_.e, stream_.s), "ev_step_start");
+                }
+                launch_or_capture_part_a(session);
+                if (prof) {
+                    hip_check(hipEventRecord(ev_l0_done_.e, stream_.s), "ev_l0_done");
+                }
+
+                finish_ple_fetch_and_h2d_decode(ple_gen, 1, h_ple_emb_, d_ple_emb_);
+                ple_guard.disarm();
+                hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "wait ple_h2d_done");
+                if (prof) {
+                    hip_check(hipEventRecord(ev_l1_start_.e, stream_.s), "ev_l1_start");
+                }
+
+                launch_or_capture_part_b(session, want_logits, want_sample, any_pen, greedy);
+                if (prof) {
+                    hip_check(hipEventRecord(ev_step_end_.e, stream_.s), "ev_step_end");
+                }
+
+                if (want_logits && want_sample) {
+                    h_next_[0] = -1;
+                    hip_check(hipMemcpyAsync(h_next_, d_next_, sizeof(int32_t),
+                                             hipMemcpyDeviceToHost, stream_.s), "decode next D2H");
+                }
+                hip_check(hipStreamSynchronize(stream_.s), "decode sync");
+
+                if (prof) {
+                    float stall_ms = 0.0f, step_ms = 0.0f;
+                    if (hipEventElapsedTime(&stall_ms, ev_l0_done_.e, ev_l1_start_.e) == hipSuccess) {
+                        profile_.record_ple_stall_us(std::max(0.0, static_cast<double>(stall_ms) * 1000.0));
+                    }
+                    if (want_logits && hipEventElapsedTime(&step_ms, ev_step_start_.e, ev_step_end_.e) == hipSuccess) {
+                        const auto wall_t1 = std::chrono::steady_clock::now();
+                        profile_.decode_steps += 1u;
+                        profile_.sum_step_gpu_us += static_cast<double>(step_ms) * 1000.0;
+                        profile_.sum_step_wall_us +=
+                            std::chrono::duration<double, std::micro>(wall_t1 - wall_t0).count();
+                    }
+                }
+            }
 
             uint32_t chosen_u32 = 0u;
-            if (want_logits && want_sample) {
-                h_next_[0] = -1;
-                hip_check(hipMemcpyAsync(h_next_, d_next_, sizeof(int32_t),
-                                         hipMemcpyDeviceToHost, stream_.s), "decode next D2H");
-            }
-            hip_check(hipStreamSynchronize(stream_.s), "decode sync");
-
-            // Measure exact Layer-1 PLE stall wait + total GPU step time.
-            float stall_ms = 0.0f, step_ms = 0.0f;
-            if (hipEventElapsedTime(&stall_ms, ev_l0_done_.e, ev_l1_start_.e) == hipSuccess) {
-                profile_.ple_stall_wait_us.push_back(std::max(0.0, static_cast<double>(stall_ms) * 1000.0));
-            }
-            if (want_logits && hipEventElapsedTime(&step_ms, ev_step_start_.e, ev_step_end_.e) == hipSuccess) {
-                const auto wall_t1 = std::chrono::steady_clock::now();
-                profile_.decode_steps += 1u;
-                profile_.sum_step_gpu_us += static_cast<double>(step_ms) * 1000.0;
-                profile_.sum_step_wall_us +=
-                    std::chrono::duration<double, std::micro>(wall_t1 - wall_t0).count();
-            }
-
             if (want_logits && want_sample) {
                 const int32_t chosen = h_next_[0];
                 if (chosen < 0 || chosen >= int32_t(kVocab)) {
@@ -2795,6 +3286,10 @@ private:
             }
             return chosen_u32;
         } catch (...) {
+            if (run_unified && h_ple_mailbox_ != nullptr) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                __atomic_store_n(&h_ple_mailbox_->abort_flag, 1u, __ATOMIC_RELEASE);
+            }
             ple_hist_[session] = saved_hist;
             failed_sessions_[session] = true;
             (void)hipStreamSynchronize(stream_.s);
@@ -3346,6 +3841,7 @@ private:
         }
         const auto pf_wall_t0 = std::chrono::steady_clock::now();
 
+        PleDrainGuard ple_guard;
         try {
             size_t cursor = 0;
             bool prev_ple_h2d_pending = false;
@@ -3356,7 +3852,9 @@ private:
                 const bool is_final_chunk = (cursor + static_cast<size_t>(T) == tokens.size());
 
                 // Compute PLE row IDs for this chunk and start async deduplicated 8-thread NVMe fetch.
-                const auto ple_h_t0 = std::chrono::steady_clock::now();
+                const auto ple_h_t0 = profile_.op_profile_enabled
+                    ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{};
                 tok_i32_buf.resize(static_cast<size_t>(T));
                 for (int i = 0; i < T; ++i) {
                     tok_i32_buf[i] = static_cast<int32_t>(tokens[cursor + static_cast<size_t>(i)]);
@@ -3364,7 +3862,8 @@ private:
                 }
                 row_ids_buf.resize(static_cast<size_t>(T) * kPleNumHeads);
                 qwen4::compute_ple_row_ids(tok_i32_buf.data(), T, ple_hist_[session], ple_cfg_, row_ids_buf.data());
-                start_ple_fetch_prefill(row_ids_buf.data(), T);
+                const uint64_t ple_gen = start_ple_fetch_prefill(row_ids_buf.data(), T);
+                ple_guard.arm(ple_pool_.get(), ple_gen);
 
                 // Upload chunk tokens and execute Embed + Layer 0 concurrently with PLE I/O!
                 hip_check(hipMemcpyAsync(pf_tokens_, tokens.data() + cursor,
@@ -3377,10 +3876,11 @@ private:
                 run_prefill_layer(0u, session, chunk_pos, T, /*attn_norm_ready=*/false, /*next_hc_norm_opt=*/nullptr);
 
                 // Finish PLE fetch + async H2D + stream wait before Layer 1.
-                finish_ple_fetch_and_h2d_prefill(T, prev_ple_h2d_pending, prev_ple_consumed_pending);
+                finish_ple_fetch_and_h2d_prefill(ple_gen, T, prev_ple_h2d_pending, prev_ple_consumed_pending);
+                ple_guard.disarm();
                 prev_ple_h2d_pending = true;
-                const auto ple_h_t1 = std::chrono::steady_clock::now();
                 if (profile_.op_profile_enabled) {
+                    const auto ple_h_t1 = std::chrono::steady_clock::now();
                     profile_.pf.ple_host_us += std::chrono::duration<double, std::micro>(ple_h_t1 - ple_h_t0).count();
                 }
                 hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "prefill wait ple");
@@ -3531,10 +4031,11 @@ private:
 
         if (profile_.summary_enabled) {
             std::fprintf(stderr,
-                         "[Qwen4-Profile] steps=%llu graph=%d act=%s moe_preq=%d ple_cache_mib=%llu (hits=%llu misses=%llu)\n"
+                         "[Qwen4-Profile] steps=%llu graph=%d unified=%d act=%s moe_preq=%d ple_cache_mib=%llu (hits=%llu misses=%llu)\n"
                          "  step_gpu=%.1f us  step_wall=%.1f us  PLE_stall_p50=%.2f us p99=%.2f us  PLE_fetch_p50=%.2f us p99=%.2f us\n",
                          static_cast<unsigned long long>(profile_.decode_steps),
                          use_graph_ ? 1 : 0,
+                         (use_unified_graph_ && !profile_.op_profile_enabled) ? 1 : 0,
                          act_mode_ == quant::GemvActMode::fp32_ref ? "fp32" : "q8_1",
                          moe_down_prequant_ ? 1 : 0,
                          static_cast<unsigned long long>(options_.ple_cache_mib),
@@ -3597,6 +4098,7 @@ private:
     ModelInspection inspection_{};
     quant::GemvActMode act_mode_ = quant::GemvActMode::q8_1_dp4a;
     bool use_graph_ = true;
+    bool use_unified_graph_ = true;
     bool use_concurrent_ = true;
     bool use_qsa_concurrent_ = false;
     bool use_hc_1launch_ = true;
@@ -3604,6 +4106,8 @@ private:
     bool moe_down_prequant_ = false;
     bool moe_prefill_scatter_ = true;
     bool moe_gpu_bucket_ = true;
+    double wall_clock_khz_ = 100000.0;
+    uint32_t ple_step_seq_ = 0u;
     std::atomic<bool> healthy_{false};
 
     HipStreamGuard stream_;
@@ -3744,6 +4248,10 @@ private:
     uint32_t* h_positions_ = nullptr;
     int32_t* h_next_ = nullptr;
     float* h_ple_emb_ = nullptr;
+    CoherentMappedBuffer ple_mailbox_buf_;
+    qwen4::PleCoherentMailbox* h_ple_mailbox_ = nullptr;
+    qwen4::PleCoherentMailbox* d_ple_mailbox_ = nullptr;
+    std::array<uint16_t, kH> h_ple_f16_staging_{};
 
     // Prefill workspace
     uint32_t pf_cap_ = 0;
@@ -3793,9 +4301,10 @@ private:
     int32_t* h_pf_top_ids_ = nullptr;
     float* h_pf_top_weights_ = nullptr;
 
-    // Captured B=1 HIP Graphs (Part A: Embed+L0, Part B: L1 PLE + L1..L39 + Head)
+    // Captured B=1 HIP Graphs (Unified single-stage OR fallback Part A + Part B)
     std::array<HipGraphExecGuard, kMaxSessions> graph_a_{};
     std::unordered_map<uint32_t, HipGraphExecGuard> graph_b_{};
+    std::unordered_map<uint32_t, HipGraphExecGuard> graph_unified_{};
 
     // Session state
     std::vector<uint32_t> positions_;
@@ -4123,34 +4632,36 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
 
     const uint64_t recurrent_ple_total = times64(uint64_t(o.sessions), recurrent_and_ple_state_bytes_per_session());
     if (o.effective_paged_kv()) {
-        const uint64_t max_pool_tokens = times64(uint64_t(o.sessions), uint64_t(o.context));
-        const uint64_t req_tokens = o.kv_pool_tokens ? uint64_t(o.kv_pool_tokens) : max_pool_tokens;
-        if (req_tokens == 0 || req_tokens > max_pool_tokens) {
-            throw std::invalid_argument("kv_pool_tokens must be in 1..sessions*context");
-        }
-        const uint64_t pages = (req_tokens + kKvPageMask) >> kKvPageShift;
+        const uint64_t pages = paged_kv_pages_for_options_qwen4(o);
         if (pages > std::numeric_limits<uint32_t>::max()) {
             throw std::overflow_error("Qwen4-35B global KV page count overflow");
         }
         out.global_kv_pages = static_cast<uint32_t>(pages);
-        const uint64_t global_total = times64(pages, full_attn_and_indexer_bytes_per_page(o));
+        const uint64_t k_layer_bytes = aligned256(times64(pages, qwen4::qsa_kv_page_bytes(kv_k_fmt)));
+        const uint64_t v_layer_bytes = aligned256(times64(pages, qwen4::qsa_kv_page_bytes(kv_v_fmt)));
+        const uint64_t idx_layer_bytes = aligned256(times64(pages, qwen4::qsa_idx_pooled_page_bytes()));
+        const uint64_t global_total = times64(
+            uint64_t(kFullAttnLayers), plus64(plus64(k_layer_bytes, v_layer_bytes), idx_layer_bytes));
         const uint64_t pt_bytes = aligned256(times64(
             times64(uint64_t(o.sessions), uint64_t(kv_pages_for_tokens(o.context))), sizeof(int32_t)));
         out.kv_bytes = plus64(plus64(recurrent_ple_total, global_total), pt_bytes);
     } else {
         const uint64_t g_k_layer = aligned256(times64(uint64_t(o.context), kv_token_bytes(kv_k_fmt, kKvH, kHeadDim)));
         const uint64_t g_v_layer = aligned256(times64(uint64_t(o.context), kv_token_bytes(kv_v_fmt, kKvH, kHeadDim)));
-        const uint64_t idx_raw_layer = aligned256(times64(uint64_t(o.context), uint64_t(kIdxKeyDim) * 2ull));
         const uint64_t ctx_blocks = (uint64_t(o.context) + kCompressRatio - 1ull) / kCompressRatio;
-        const uint64_t idx_pool_layer = aligned256(times64(ctx_blocks, uint64_t(kIdxKeyDim) * 2ull));
+        const uint64_t idx_pool_layer = aligned256(times64(ctx_blocks, uint64_t(kIdxKeyDim) * sizeof(uint16_t)));
         const uint64_t per_sess_global = times64(
-            uint64_t(kFullAttnLayers),
-            plus64(plus64(g_k_layer, g_v_layer), plus64(idx_raw_layer, idx_pool_layer)));
+            uint64_t(kFullAttnLayers), plus64(plus64(g_k_layer, g_v_layer), idx_pool_layer));
         out.kv_bytes = plus64(recurrent_ple_total, times64(uint64_t(o.sessions), per_sess_global));
     }
 
-    out.workspace_bytes = plus64(decode_workspace_bytes_qwen4(o), sampling_workspace_bytes_qwen4());
-    out.workspace_bytes = plus64(out.workspace_bytes, prefill_workspace_bytes_qwen4(o));
+    const DecodeArenaLayout dec_layout = compute_decode_arena_layout(o);
+    const PrefillArenaLayout pf_layout = compute_prefill_arena_layout(o);
+    out.workspace_bytes = dec_layout.total_bytes;
+    if (o.prefill_backend != PrefillBackend::sequential) {
+        out.workspace_bytes = plus64(out.workspace_bytes, pf_layout.total_bytes);
+        out.workspace_bytes = plus64(out.workspace_bytes, quant::QuantBlas::workspace_bytes);
+    }
     (void)out.total_bytes();
     return out;
 }
@@ -4158,20 +4669,30 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
 uint32_t recommend_paged_kv_pool_tokens_qwen4(const GgufReader& r,
                                               const ModelOptions& o,
                                               uint64_t available_bytes) {
-    const uint64_t max_tokens = times64(uint64_t(o.sessions), uint64_t(o.context));
+    const uint64_t S = uint64_t(o.sessions);
+    const uint64_t max_tokens = times64(S, uint64_t(o.context));
+    const uint64_t max_pages = times64(S, uint64_t(kv_pages_for_tokens(o.context)));
+
     ModelOptions probe = o;
     probe.paged_kv = true;
-    probe.kv_pool_tokens = static_cast<uint32_t>(std::min<uint64_t>(max_tokens, uint64_t(kKvPageTokens)));
+    probe.kv_pool_tokens = 1u; // Guaranteed global_kv_pages == 1
     const auto base = inspect_qwen4_35b(r, probe);
     const uint64_t per_page_bytes = full_attn_and_indexer_bytes_per_page(probe);
     const uint64_t fixed_bytes = base.total_bytes() - per_page_bytes;
     if (available_bytes <= fixed_bytes || available_bytes - fixed_bytes < per_page_bytes) {
         throw std::runtime_error("insufficient device memory for even 1 paged Qwen4-35B full-attention KV page");
     }
-    const uint64_t max_pages = (max_tokens + kKvPageMask) >> kKvPageShift;
     const uint64_t fit_pages = std::min(max_pages, (available_bytes - fixed_bytes) / per_page_bytes);
-    const uint64_t fit_tokens = std::min(max_tokens, times64(fit_pages, uint64_t(kKvPageTokens)));
-    return static_cast<uint32_t>(fit_tokens);
+    if (fit_pages >= max_pages) {
+        return static_cast<uint32_t>(max_tokens);
+    }
+    if (fit_pages >= S) {
+        const uint64_t base_pages = fit_pages - (S - 1u);
+        const uint64_t fit_tokens = std::min(max_tokens, times64(base_pages, uint64_t(kKvPageTokens)));
+        return static_cast<uint32_t>(fit_tokens);
+    }
+    // Very tight VRAM (< S pages total): 1..S-1 tokens reserves exact fit_pages pages.
+    return static_cast<uint32_t>(std::min(max_tokens, fit_pages));
 }
 
 std::unique_ptr<IModelEngine> make_qwen4_35b_engine(const GgufReader& r, ModelOptions o) {
