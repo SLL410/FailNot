@@ -1049,6 +1049,15 @@ public:
         return append_text(session, tokens, true, raw_logits);
     }
 
+    uint32_t prefill_with_logits(uint32_t session, std::span<const uint32_t> tokens,
+                                 const PrefillLogitSink& sink) override {
+        if (!sink || options_.prefill_backend != PrefillBackend::wmma || !use_prefill_wmma_ ||
+            tokens.size() > pf_layout_.row_capacity || !options_.dump_dir.empty() || mtp_) {
+            throw std::invalid_argument("all-token logits require a sink and one WMMA text chunk without layer dumps or MTP");
+        }
+        return append_text(session, tokens, true, {}, sink);
+    }
+
     uint32_t prefill_multimodal(uint32_t session,
                                 std::span<const uint32_t> tokens,
                                 std::span<const ImageEmbeddingSpan> image_spans,
@@ -2688,7 +2697,8 @@ private:
                                   std::span<const ImageEmbeddingSpan> spans,
                                   uint32_t spans_base_offset,
                                   bool compute_logits,
-                                  std::span<float> raw_logits) {
+                                  std::span<float> raw_logits,
+                                  const PrefillLogitSink& logit_sink = {}) {
         const int N = int(tokens.size());
         const bool pure_img = (spans.size() == 1 &&
                                spans[0].token_offset == spans_base_offset &&
@@ -2738,7 +2748,7 @@ private:
             // Non-final chunks only populate kv_[session][59] (needed by future chunks & MTP).
             // Final chunk populates kv_[session][59] for all N rows, then runs Q/Attn/O/FFN
             // ONLY on the final row N-1 (B=1).
-            if (l + 1u == kLayers && options_.dump_dir.empty()) {
+            if (l + 1u == kLayers && options_.dump_dir.empty() && !logit_sink) {
                 pf_gemm(lw.attn_k, pf_norm_, pf_k_, kv_cols, int(kH));
                 gpu::KvStore31BParams kp{};
                 kp.batch = N;
@@ -2898,12 +2908,25 @@ private:
         }
 
         if (compute_logits) {
+            if (logit_sink) {
+                std::vector<float> row_logits(kVocab);
+                for (int row = 0; row < N; ++row) {
+                    const float* hidden = pf_norm_ + size_t(row) * kH;
+                    gpu::m31b::q4_gemv_b1_31b(embedding_, hidden, d_logit_, int(kVocab), int(kH), stream_);
+                    hip_check(hipMemcpyAsync(row_logits.data(), d_logit_, kVocab * sizeof(float),
+                                             hipMemcpyDeviceToHost, stream_));
+                    hip_check(hipStreamSynchronize(stream_));
+                    logit_sink(row_logits);
+                }
+            }
             if (!last_row_in_d_norm) {
                 const float* h_last = pf_norm_ + size_t(N - 1) * kH;
                 hip_check(hipMemcpyAsync(d_norm_, h_last, kH * sizeof(float), hipMemcpyDeviceToDevice, stream_));
             }
             save_pending_hidden_from_row(session, d_norm_);
-            gpu::m31b::q4_gemv_b1_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), stream_);
+            if (!logit_sink) {
+                gpu::m31b::q4_gemv_b1_31b(embedding_, d_norm_, d_logit_, int(kVocab), int(kH), stream_);
+            }
             const uint32_t last_pos = abs_start + uint32_t(N - 1);
             if (!options_.dump_dir.empty()) {
                 dump_tensor(last_pos, "final_hidden.f32", d_norm_, kH);
@@ -3262,7 +3285,8 @@ private:
                                   std::span<const uint32_t> tokens,
                                   const uint32_t* host_positions,
                                   bool compute_final_logits,
-                                  std::span<float> raw_logits) {
+                                  std::span<float> raw_logits,
+                                  const PrefillLogitSink& logit_sink = {}) {
         if (pf_layout_.row_capacity > 0) {
             const size_t tile = pf_layout_.row_capacity;
             for (size_t off = 0; off < tokens.size(); off += tile) {
@@ -3272,7 +3296,7 @@ private:
                 // Q4Blas31B full-weight FP16 dequant traffic (~14x faster on short prompts).
                 // Reads directly from caller-retained tokens/host_positions so back-to-back
                 // short segments in prefill_multimodal never overwrite in-flight H2D buffers.
-                if (count <= kMaxBatch && options_.dump_dir.empty()) {
+                if (count <= kMaxBatch && options_.dump_dir.empty() && !logit_sink) {
                     const uint32_t sub_start = start_pos + uint32_t(off);
                     hip_check(hipMemcpyAsync(d_tokens_, tokens.data() + off,
                                              count * sizeof(uint32_t), hipMemcpyHostToDevice, stream_));
@@ -3298,7 +3322,7 @@ private:
                 } else {
                     run_chunked_prefill_tile(session, start_pos + uint32_t(off),
                                              tokens.subspan(off, count), {}, 0u, want,
-                                             want ? raw_logits : std::span<float>{});
+                                             want ? raw_logits : std::span<float>{}, logit_sink);
                 }
             }
         } else {
@@ -3328,7 +3352,8 @@ private:
     }
 
     uint32_t append_text(uint32_t session, std::span<const uint32_t> tokens,
-                         bool use_prefill, std::span<float> raw_logits) {
+                         bool use_prefill, std::span<float> raw_logits,
+                         const PrefillLogitSink& logit_sink = {}) {
         require_healthy();
         if (!raw_logits.empty() && raw_logits.size() != kVocab) {
             throw std::invalid_argument("prefill logits must match vocabulary size");
@@ -3361,7 +3386,7 @@ private:
             if (pf_layout_.row_capacity > 0 && pf_status_) {
                 hip_check(hipMemsetAsync(pf_status_, 0, sizeof(uint32_t), stream_));
             }
-            run_text_tokens_internal(session, start, tokens, host_starts.data(), true, raw_logits);
+            run_text_tokens_internal(session, start, tokens, host_starts.data(), true, raw_logits, logit_sink);
 
             *h_chosen_ = -1;
             *h_status_ = 0u;

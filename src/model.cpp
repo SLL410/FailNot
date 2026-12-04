@@ -2954,7 +2954,8 @@ struct Gemma4_26B_Impl {
     }
     template<bool Batched,bool Prefill=false>
     void run_model_plan(std::span<const DecodeInput> inputs,uint32_t serial_pos,bool compute_logits,uint32_t graph_bucket=0,int first_layer=0,int last_layer=30,bool signal_kv=false,
-                        std::span<float> raw_logits={},std::span<const ImageEmbeddingSpan> chunk_images={}){
+                        std::span<float> raw_logits={},std::span<const ImageEmbeddingSpan> chunk_images={},
+                        const PrefillLogitSink& logit_sink={}){
         int n=int(inputs.size());
         const auto kv_k_fmt=options.effective_kv_k_format();
         const auto kv_v_fmt=options.effective_kv_v_format();
@@ -3557,9 +3558,9 @@ struct Gemma4_26B_Impl {
                 dump(pos+row,"attention_layer_"+std::to_string(l)+".f32",att+row*16*dim,16*dim);
             const float* attention_output=att;
             if constexpr(Prefill){
-                // All rows have populated KV. Only the requested last row feeds the
-                // language-model head; keep its attention and residual paired.
-                if(l==29 && compute_logits && n>1 && options.dump_dir.empty()
+                // When only the last row feeds the language-model head, keep
+                // its attention and residual paired and skip the other rows.
+                if(l==29 && compute_logits && !logit_sink && n>1 && options.dump_dir.empty()
                    && (options.prefill_backend==PrefillBackend::ggml ||
                        options.prefill_backend==PrefillBackend::wmma)){
                     const size_t last_row=n-1;
@@ -3942,13 +3943,22 @@ struct Gemma4_26B_Impl {
         }
         if(!compute_logits || last_layer<30)return;
         if constexpr(Prefill){
-            // Only the last token needs a vocabulary projection. Copy its hidden
-            // state into ordinary diagnostic storage after all chunk kernels.
-            if(ordered)normalize(x+(n-1)*H,output_norm,this->norm,1);
-            else if(options.dump_dir.empty())check(hipMemcpyAsync(this->norm,norm+(n-1)*H,H*4,hipMemcpyDeviceToDevice,execution_stream));
-            else norm_to(x+(n-1)*H,output_norm,this->norm);
-            if(ordered)gpu::reference_fp16::project(embedding,this->norm,logit,V,H,1,execution_stream);
-            else gpu::q4_matvec(embedding,this->norm,logit,V,H,execution_stream);
+            auto project_row=[&](int row){
+                if(ordered)normalize(x+row*H,output_norm,this->norm,1);
+                else if(options.dump_dir.empty())check(hipMemcpyAsync(this->norm,norm+row*H,H*4,hipMemcpyDeviceToDevice,execution_stream));
+                else norm_to(x+row*H,output_norm,this->norm);
+                if(ordered)gpu::reference_fp16::project(embedding,this->norm,logit,V,H,1,execution_stream);
+                else gpu::q4_matvec(embedding,this->norm,logit,V,H,execution_stream);
+            };
+            if(logit_sink){
+                std::vector<float> row_logits(V);
+                for(int row=0;row<n;++row){
+                    project_row(row);
+                    check(hipMemcpyAsync(row_logits.data(),logit,V*sizeof(float),hipMemcpyDeviceToHost,execution_stream));
+                    check(hipStreamSynchronize(execution_stream));
+                    logit_sink(row_logits);
+                }
+            }else project_row(n-1);
             const auto last=pos+uint32_t(inputs.size())-1;
             dump_output_logits(last,this->norm);
             select_logits(1,nullptr,last,raw_logits);
@@ -4149,7 +4159,7 @@ struct Gemma4_26B_Impl {
         return i;
     }
     uint32_t append(uint32_t session,std::span<const uint32_t> tokens,bool use_prefill=false,
-                    std::span<float> raw_logits={}){
+                    std::span<float> raw_logits={},const PrefillLogitSink& logit_sink={}){
         require_model_healthy();
         if(!raw_logits.empty() && raw_logits.size()!=V)throw std::invalid_argument("prefill logits must match vocabulary size");
         if((options.decode_graph || options.fast_attention) && !use_prefill && tokens.size()==1){
@@ -4195,7 +4205,8 @@ struct Gemma4_26B_Impl {
                     check(hipMemcpyAsync(pf.positions,starts.data()+i,count*4,hipMemcpyHostToDevice,execution_stream));
                     std::array<DecodeInput,1024> inputs{};
                     for(size_t row=0;row<count;++row)inputs[row]={session,tokens[i+row]};
-                    run_model_plan<true,true>(std::span(inputs).first(count),start+uint32_t(i),i+count==tokens.size(),0,0,30,false,raw_logits);
+                    run_model_plan<true,true>(std::span(inputs).first(count),start+uint32_t(i),i+count==tokens.size(),
+                                              0,0,30,false,raw_logits,{},logit_sink);
                     i+=count;
                 }
             }else for(size_t i=0;i<tokens.size();++i)
@@ -6156,6 +6167,13 @@ public:
         if(s<mtp_queue_.size())flush_mtp_lookahead(s);
         return impl_.append(s,tokens,true,raw_logits);
     }
+    uint32_t prefill_with_logits(uint32_t s,std::span<const uint32_t> tokens,
+                                 const PrefillLogitSink& sink) override{
+        if(!sink || impl_.options.prefill_backend!=PrefillBackend::wmma ||
+           tokens.size()>impl_.options.prefill_chunk || !impl_.options.dump_dir.empty() || mtp_)
+            throw std::invalid_argument("all-token logits require a sink and one WMMA text chunk without layer dumps or MTP");
+        return impl_.append(s,tokens,true,{},sink);
+    }
     uint32_t prefill_multimodal(uint32_t s,std::span<const uint32_t> tokens,
                                 std::span<const ImageEmbeddingSpan> image_spans,
                                 std::span<float> raw_logits={}) override{
@@ -6656,6 +6674,10 @@ std::vector<uint32_t> Model::decode_fixed(uint32_t session,uint32_t token,uint32
 std::vector<float> Model::batch_logits() const{return impl_->engine->batch_logits();}
 uint32_t Model::prefill(uint32_t s,std::span<const uint32_t> tokens,std::span<float> raw_logits){
     return impl_->engine->prefill(s,tokens,raw_logits);
+}
+uint32_t Model::prefill_with_logits(uint32_t s,std::span<const uint32_t> tokens,
+                                    const PrefillLogitSink& sink){
+    return impl_->engine->prefill_with_logits(s,tokens,sink);
 }
 uint32_t Model::prefill_multimodal(uint32_t s,std::span<const uint32_t> tokens,
                                    std::span<const ImageEmbeddingSpan> image_spans,

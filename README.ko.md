@@ -27,7 +27,7 @@
 
 > **상세 문서**
 > - 전체 CLI 플래그·옵션 및 `G4_*` 환경변수 레퍼런스: **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**
-> - RX 7900 XTX 전체 실측 벤치마크 (GPU 상주, Elastic VMM, CPU-GPU 오프로드, 비전): **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
+> - RX 7900 XTX 전체 속도·정밀도 벤치마크 (FP32 및 llama.cpp 대비 KLD / PPL, 26B-A4B, 31B, MTP, Elastic VMM, 오프로드, 비전): **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 
 ---
 
@@ -130,7 +130,7 @@ ctest --test-dir build --output-on-failure
 | **통합 고속 / MTP 모드** | 전체 | `--fast` (선택: `--mtp-model auto`) 추가 | 모델별 최적 프로파일 적용, MTP 미지정 시 `+0 B` VRAM |
 | **1.5배 고속 프리필** | 전체 | `G4_ULTRA_FAST=1` 환경변수 지정 | 저바이트 WMMA 보정 패스 생략 (`skip3`) |
 
-전체 플래그 및 `G4_*` 환경변수는 **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**, 상세 실측 수치는 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** 를 참고하세요.
+전체 플래그 및 `G4_*` 환경변수는 **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**, 상세 속도·정밀도(KLD / PPL / logit 오차) 실측 수치는 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** 를 참고하세요.
 
 ---
 

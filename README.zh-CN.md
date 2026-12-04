@@ -27,7 +27,7 @@
 
 > **完整文档**
 > - 全部 CLI 启动参数与 `G4_*` 环境变量参考：**[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**
-> - RX 7900 XTX 完整基准测试（纯 GPU、Elastic VMM、混合卸载、视觉）：**[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
+> - RX 7900 XTX 完整速度与精度基准测试（对比 FP32 与 llama.cpp 的 KLD / PPL、26B-A4B、31B、MTP、Elastic VMM、混合卸载、视觉）：**[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 
 ---
 
@@ -130,7 +130,7 @@ ctest --test-dir build --output-on-failure
 | **统一高速 / MTP 模式** | 任意 | 附加 `--fast`（可选 `--mtp-model auto`） | 按模型选择最优加速配置；省略 MTP 时 `+0 B` 显存 |
 | **1.5× 高速 Prefill** | 任意 | 启动时设置 `G4_ULTRA_FAST=1` | 跳过低字节 WMMA 校正遍 (`skip3`) |
 
-全部启动参数与 `G4_*` 环境变量见 **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**，详细实测数据见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。
+全部启动参数与 `G4_*` 环境变量见 **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**，详细速度与精度（KLD / PPL / Logit 误差）实测数据见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。
 
 ---
 

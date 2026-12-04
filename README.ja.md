@@ -27,7 +27,7 @@
 
 > **詳細ドキュメント**
 > - 全 CLI フラグ・`G4_*` 環境変数リファレンス: **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**
-> - RX 7900 XTX 詳細ベンチマーク（GPU 常駐、Elastic VMM、CPU-GPU オフロード、Vision）: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
+> - RX 7900 XTX 詳細速度・精度ベンチマーク（FP32・llama.cpp 比較 KLD / PPL、26B-A4B、31B、MTP、Elastic VMM、オフロード、Vision）: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 
 ---
 
@@ -130,7 +130,7 @@ ctest --test-dir build --output-on-failure
 | **統合高速 / MTP モード** | 任意 | `--fast`（任意: `--mtp-model auto`）を追加 | モデル別最適プロファイル、MTP 省略時は `+0 B` VRAM |
 | **1.5 倍高速プリフィル** | 任意 | `G4_ULTRA_FAST=1` を指定 | 下位バイト WMMA 補正パス省略 (`skip3`) |
 
-全 CLI オプション・`G4_*` 環境変数は **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**、詳細な実測ベンチマークは **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** をご覧ください。
+全 CLI オプション・`G4_*` 環境変数は **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**、詳細な速度・精度（KLD / PPL / ロジット誤差）ベンチマークは **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** をご覧ください。
 
 ---
 

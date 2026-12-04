@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -15,6 +16,7 @@
 namespace g4 {
 // Explicit experimental prefill; sequential remains the release default.
 enum class PrefillBackend { sequential, rocblas, wmma, ggml };
+using PrefillLogitSink = std::function<void(std::span<const float>)>;
 struct SamplingOptions {
     bool greedy = true; // C++ API default stays greedy; CLI defaults to non-greedy with --greedy opt-in.
     float temperature = 0.3f;
@@ -292,6 +294,11 @@ public:
     // It receives the final logits before softcap and sampling penalties.
     uint32_t prefill(uint32_t session, std::span<const uint32_t> tokens,
                      std::span<float> raw_logits = {});
+    // Diagnostic for a single WMMA text chunk. Emits one raw vocabulary row
+    // per input token in order, before softcap and sampling. The row is borrowed
+    // for the duration of the callback. A callback failure requires session reset.
+    uint32_t prefill_with_logits(uint32_t session, std::span<const uint32_t> tokens,
+                                 const PrefillLogitSink& sink);
     // Appends a nonempty prompt containing zero or more projected image spans.
     // Each image must fit within vision_max_tokens.
     // When image_spans is empty, delegates directly to prefill() (zero overhead,

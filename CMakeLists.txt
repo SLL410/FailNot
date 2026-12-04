@@ -290,6 +290,8 @@ if(G4_ENABLE_HIP)
   endif()
   add_executable(g4_engine_bench tools/engine_bench.cpp)
   target_link_libraries(g4_engine_bench PRIVATE g4_model g4_tokenizer)
+  add_executable(g4_precision_probe EXCLUDE_FROM_ALL tools/precision_failnot_probe.cpp)
+  target_link_libraries(g4_precision_probe PRIVATE g4_model g4_tokenizer)
   execute_process(COMMAND git rev-parse --verify HEAD WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     OUTPUT_VARIABLE G4_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
   if(NOT G4_COMMIT)

@@ -27,7 +27,7 @@
 
 > **Documentation**
 > - Full CLI flag & `G4_*` environment variable reference: **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)**
-> - Full RX 7900 XTX benchmark tables (GPU-resident, Elastic VMM, CPU-GPU offload, Vision): **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
+> - Full RX 7900 XTX speed & precision benchmarks (KLD / PPL vs FP32 & llama.cpp, 26B-A4B, 31B, MTP, Elastic VMM, Offload, Vision): **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 
 ---
 
@@ -131,7 +131,7 @@ ctest --test-dir build --output-on-failure
 | **Unified Fast / MTP Mode** | Any | Add `--fast` (and optional `--mtp-model auto`) | Fastest measured profile per model; MTP stays opt-in (`+0 B` VRAM when omitted) |
 | **1.5× Faster Prefill** | Any | Set `G4_ULTRA_FAST=1` | Skips low-byte WMMA correction passes (`skip3`) |
 
-See **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)** for every CLI flag and `G4_*` variable, and **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for measured throughput and parity numbers.
+See **[docs/CLI_OPTIONS.md](docs/CLI_OPTIONS.md)** for every CLI flag and `G4_*` variable, and **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for measured speed, parity, and precision (KLD / PPL / logit error) tables.
 
 ---
 

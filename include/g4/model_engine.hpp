@@ -52,6 +52,8 @@ public:
 
     virtual uint32_t prefill(uint32_t session, std::span<const uint32_t> tokens,
                              std::span<float> raw_logits = {}) = 0;
+    virtual uint32_t prefill_with_logits(uint32_t session, std::span<const uint32_t> tokens,
+                                         const PrefillLogitSink& sink) = 0;
     virtual uint32_t prefill_multimodal(uint32_t session,
                                         std::span<const uint32_t> tokens,
                                         std::span<const ImageEmbeddingSpan> image_spans,
