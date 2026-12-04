@@ -1,4 +1,5 @@
 #include "g4/model_registry.hpp"
+#include "g4/gguf.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -6,6 +7,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -114,14 +116,49 @@ std::filesystem::path resolve_default_dir(
     return cwd_candidate;
 }
 
+struct SplitShardFilename {
+    std::string prefix;
+    uint32_t shard_no = 0;    // 1-based XXXXX
+    uint32_t shard_count = 0; // YYYYY (>= 2)
+};
+
+bool parse_5digits_ascii(std::string_view s, uint32_t& out) {
+    if (s.size() != 5u) return false;
+    uint32_t v = 0;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+        v = v * 10u + static_cast<uint32_t>(ch - '0');
+    }
+    out = v;
+    return true;
+}
+
+std::optional<SplitShardFilename> parse_split_shard_filename(std::string_view filename) {
+    constexpr size_t kSuffixLen = 20u; // "-XXXXX-of-YYYYY.gguf"
+    if (filename.size() <= kSuffixLen || !ends_with_ci(filename, ".gguf")) return std::nullopt;
+    const size_t base = filename.size() - kSuffixLen;
+    if (filename[base] != '-') return std::nullopt;
+    if (filename.substr(base + 6u, 4u) != "-of-") return std::nullopt;
+    uint32_t no = 0;
+    uint32_t count = 0;
+    if (!parse_5digits_ascii(filename.substr(base + 1u, 5u), no)) return std::nullopt;
+    if (!parse_5digits_ascii(filename.substr(base + 10u, 5u), count)) return std::nullopt;
+    if (count < 2u || no == 0u || no > count) return std::nullopt;
+    SplitShardFilename res;
+    res.prefix = std::string(filename.substr(0u, base));
+    res.shard_no = no;
+    res.shard_count = count;
+    return res;
+}
+
 std::vector<ModelEntry> discover_gguf_entries(const std::filesystem::path& dir) {
-    std::vector<ModelEntry> entries;
+    std::vector<ModelEntry> raw_entries;
     if (dir.empty() || !is_directory_noexcept(dir)) {
-        return entries;
+        return raw_entries;
     }
     std::error_code ec;
     std::filesystem::directory_iterator it(dir, ec);
-    if (ec) return entries;
+    if (ec) return raw_entries;
     for (const std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
         if (ec) break;
         const std::filesystem::path p = it->path();
@@ -135,8 +172,57 @@ std::vector<ModelEntry> discover_gguf_entries(const std::filesystem::path& dir) 
         entry.stem = strip_gguf_extension(filename);
         entry.path = p.lexically_normal();
         entry.size_bytes = sz_ec ? 0u : sz;
-        entries.push_back(std::move(entry));
+        raw_entries.push_back(std::move(entry));
     }
+    std::sort(raw_entries.begin(), raw_entries.end(), [](const ModelEntry& a, const ModelEntry& b) {
+        const std::string la = to_lower_ascii(a.name);
+        const std::string lb = to_lower_ascii(b.name);
+        if (la != lb) return la < lb;
+        return a.name < b.name;
+    });
+
+    // Collapse split GGUF shard groups (*-XXXXX-of-YYYYY.gguf) under shard 00001
+    // (or lowest present shard if 00001 is missing), summing size_bytes across all
+    // present shards and hiding shards 00002..YYYYY from candidate ambiguity.
+    struct SplitGroup {
+        ModelEntry primary;
+        uint32_t primary_shard_no = std::numeric_limits<uint32_t>::max();
+        uint64_t total_size_bytes = 0;
+    };
+    using GroupKey = std::pair<std::string, uint32_t>;
+    std::map<GroupKey, SplitGroup> split_groups;
+    std::vector<ModelEntry> entries;
+    entries.reserve(raw_entries.size());
+
+    for (auto& entry : raw_entries) {
+        const auto split = parse_split_shard_filename(entry.name);
+        if (!split.has_value()) {
+            entries.push_back(std::move(entry));
+            continue;
+        }
+#ifdef _WIN32
+        const std::string prefix_key = to_lower_ascii(split->prefix);
+#else
+        const std::string prefix_key = split->prefix;
+#endif
+        auto& group = split_groups[GroupKey{prefix_key, split->shard_count}];
+        if (entry.size_bytes > std::numeric_limits<uint64_t>::max() - group.total_size_bytes) {
+            group.total_size_bytes = std::numeric_limits<uint64_t>::max();
+        } else {
+            group.total_size_bytes += entry.size_bytes;
+        }
+        if (split->shard_no < group.primary_shard_no) {
+            group.primary_shard_no = split->shard_no;
+            group.primary = std::move(entry);
+        }
+    }
+
+    for (auto& [key, group] : split_groups) {
+        (void)key;
+        group.primary.size_bytes = group.total_size_bytes;
+        entries.push_back(std::move(group.primary));
+    }
+
     std::sort(entries.begin(), entries.end(), [](const ModelEntry& a, const ModelEntry& b) {
         const std::string la = to_lower_ascii(a.name);
         const std::string lb = to_lower_ascii(b.name);
@@ -341,23 +427,18 @@ bool skip_gguf_value(std::ifstream& in, uint32_t vtype, uint64_t file_size) {
 
 bool gguf_tensor_byte_size_if_known(uint32_t dtype, uint64_t dim0, uint64_t elem_count,
                                     uint64_t& byte_size, bool& known_dtype) noexcept {
-    uint64_t block_elems = 0;
-    uint64_t block_bytes = 0;
-    switch (dtype) {
-        case 0u:  block_elems = 1u;  block_bytes = 4u;  break; // F32
-        case 1u:  block_elems = 1u;  block_bytes = 2u;  break; // F16
-        case 2u:  block_elems = 32u; block_bytes = 18u; break; // Q4_0
-        case 8u:  block_elems = 32u; block_bytes = 34u; break; // Q8_0
-        case 30u: block_elems = 1u;  block_bytes = 2u;  break; // BF16
-        default:
-            known_dtype = false;
-            return true;
+    TypeLayout layout{};
+    try {
+        layout = ggml_type_layout(dtype);
+    } catch (...) {
+        known_dtype = false;
+        return true;
     }
     known_dtype = true;
-    if ((dim0 % block_elems) != 0u) return false;
-    const uint64_t n_blocks = elem_count / block_elems;
-    if (n_blocks > std::numeric_limits<uint64_t>::max() / block_bytes) return false;
-    byte_size = n_blocks * block_bytes;
+    if (layout.block_elements == 0u || (dim0 % layout.block_elements) != 0u) return false;
+    const uint64_t n_blocks = elem_count / layout.block_elements;
+    if (n_blocks > std::numeric_limits<uint64_t>::max() / layout.block_bytes) return false;
+    byte_size = n_blocks * layout.block_bytes;
     return true;
 }
 

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,9 +35,14 @@ struct TensorInfo {
     // GGML order: dimensions[0] is contiguous and must contain whole blocks.
     std::vector<std::uint64_t> dimensions;
     std::uint32_t dtype;
-    std::uint64_t offset; // Relative to the aligned tensor data section.
+    // Virtual offset relative to shard 0 data_offset() so data_offset() + offset
+    // stays valid with read_at()/drop_cache() across single- and multi-shard GGUF files.
+    // For single-shard files (shard_count() == 1), offset == shard_offset.
+    std::uint64_t offset;
     std::uint64_t byte_size;
     std::uint64_t element_count;
+    std::uint32_t shard_index = 0;  // 0-based shard index owning this tensor.
+    std::uint64_t shard_offset = 0; // Relative to the owning shard's aligned data section.
 };
 struct TypeLayout {
     std::string_view name;
@@ -46,8 +52,9 @@ struct TypeLayout {
 // Throws std::runtime_error for unsupported layouts, including removed types.
 TypeLayout ggml_type_layout(std::uint32_t dtype);
 
-// Linux/POSIX read-only mapping. The source file must remain unchanged while open.
-// All returned views expire with the reader (or its move-assignment/destruction).
+// Cross-platform (Linux/POSIX and Windows) read-only GGUF v3 reader with automatic
+// multi-shard split GGUF discovery (*-XXXXX-of-YYYYY.gguf). Source files must remain
+// unchanged while open. All returned views expire with the reader.
 // Only descriptor tables and decoded metadata scalars are allocated on the heap.
 class GgufReader {
 public:
@@ -59,20 +66,28 @@ public:
     GgufReader& operator=(const GgufReader&) = delete;
 
     const std::filesystem::path& source_path() const;
-    std::uint64_t file_byte_size() const;
-    std::uint64_t tensor_byte_size() const; // Sum of payloads, excluding padding.
-    std::uint64_t data_offset() const;
+    std::size_t shard_count() const;
+    const std::vector<std::filesystem::path>& shard_paths() const;
+    std::uint64_t file_byte_size() const;   // Sum of physical byte sizes across all shards.
+    std::uint64_t tensor_byte_size() const; // Sum of payloads across all shards, excluding padding.
+    std::uint64_t data_offset() const;      // Aligned data offset of shard 0.
     std::uint32_t alignment() const;
     const Metadata& metadata() const;
     std::span<const TensorInfo> tensors() const;
     const TensorInfo* find_tensor(std::string_view name) const;
     std::span<const std::byte> tensor_data(std::string_view name) const;
-    // Streamed access for low-RAM hosts: pread into a caller-owned buffer without
+    // Streamed access for low-RAM hosts: pread/ReadFile into a caller-owned buffer without
     // faulting tensor payloads through the mapping (mmap stays for header/metadata).
+    // Returns virtual file offset equal to data_offset() + find_tensor(name)->offset.
     std::uint64_t tensor_file_offset(std::string_view name) const;
     void read_at(std::uint64_t file_offset, void* dst, std::size_t n) const;
     // Best-effort hint for the OS to drop page cache for a payload range we will not re-read.
     void drop_cache(std::uint64_t file_offset, std::size_t n) const;
+    // Direct tensor-scoped streamed read/cache-drop via pread/ReadFile without touching mmap.
+    void read_tensor_at(const TensorInfo& t, std::uint64_t byte_offset, void* dst, std::size_t n) const;
+    void drop_tensor_cache(const TensorInfo& t,
+                           std::uint64_t byte_offset = 0,
+                           std::size_t n = std::numeric_limits<std::size_t>::max()) const;
     // Missing keys return nullopt; present keys of incompatible type throw.
     // get_uint also accepts nonnegative signed integers; get_float accepts f32/f64.
     std::optional<std::uint64_t> get_uint(std::string_view key) const;
