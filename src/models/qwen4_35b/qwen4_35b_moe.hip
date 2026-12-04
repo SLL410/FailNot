@@ -400,9 +400,10 @@ __device__ __forceinline__ void wave32_softmax_top8_renorm(const float* __restri
     }
 }
 
-// Grid: (64 CTAs = 4 experts/CTA, tokens), Block: 256 (8 waves = 2 waves/expert -> 512 waves).
-// Loads x[2048] ONCE per 4 experts (4x X reuse) and reduces atomic completion to 64 CTAs!
-__global__ __launch_bounds__(256)
+// Grid: (256 experts, tokens), Block: 128 (4 waves/expert -> 1,024 waves saturating all 96 CUs!).
+// 1 expert/CTA with 4x-unrolled float4 loads + wave0-only self-resetting last-CTA softmax+top-8+renorm
+// (waves 1..3 exit immediately with zero second __syncthreads()!).
+__global__ __launch_bounds__(128)
 void moe_router_f32_fused_256_kernel(const float* __restrict__ w_router_f32,
                                      const float* __restrict__ x,
                                      float* __restrict__ logits_scratch,
@@ -410,73 +411,63 @@ void moe_router_f32_fused_256_kernel(const float* __restrict__ w_router_f32,
                                      float* __restrict__ top_weights,
                                      uint32_t* __restrict__ done_counter,
                                      int d_vec4) {
-    const int e_base = static_cast<int>(blockIdx.x) * 4; // 0, 4, ..., 252
-    const int t      = static_cast<int>(blockIdx.y);
-    const int tid    = static_cast<int>(threadIdx.x);
-    const int wave   = tid >> 5; // 0..7
-    const int lane   = tid & 31;
+    const int e    = static_cast<int>(blockIdx.x); // 0..255
+    const int t    = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5; // 0..3
+    const int lane = tid & 31;
 
-    const float4* w4_0 = reinterpret_cast<const float4*>(w_router_f32) +
-                         static_cast<size_t>(e_base + 0) * static_cast<size_t>(d_vec4);
-    const float4* w4_1 = w4_0 + static_cast<size_t>(d_vec4);
-    const float4* w4_2 = w4_1 + static_cast<size_t>(d_vec4);
-    const float4* w4_3 = w4_2 + static_cast<size_t>(d_vec4);
-    const float4* x4   = reinterpret_cast<const float4*>(x) +
-                         static_cast<size_t>(t) * static_cast<size_t>(d_vec4);
+    const float4* wr = reinterpret_cast<const float4*>(w_router_f32) +
+                       static_cast<size_t>(e) * static_cast<size_t>(d_vec4);
+    const float4* x4 = reinterpret_cast<const float4*>(x) +
+                       static_cast<size_t>(t) * static_cast<size_t>(d_vec4);
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int i = tid; i < d_vec4; i += 256) {
-        const float4 xv = x4[i];
-        const float4 v0 = w4_0[i];
-        const float4 v1 = w4_1[i];
-        const float4 v2 = w4_2[i];
-        const float4 v3 = w4_3[i];
-        a0 = __builtin_fmaf(v0.x, xv.x, __builtin_fmaf(v0.y, xv.y, __builtin_fmaf(v0.z, xv.z, __builtin_fmaf(v0.w, xv.w, a0))));
-        a1 = __builtin_fmaf(v1.x, xv.x, __builtin_fmaf(v1.y, xv.y, __builtin_fmaf(v1.z, xv.z, __builtin_fmaf(v1.w, xv.w, a1))));
-        a2 = __builtin_fmaf(v2.x, xv.x, __builtin_fmaf(v2.y, xv.y, __builtin_fmaf(v2.z, xv.z, __builtin_fmaf(v2.w, xv.w, a2))));
-        a3 = __builtin_fmaf(v3.x, xv.x, __builtin_fmaf(v3.y, xv.y, __builtin_fmaf(v3.z, xv.z, __builtin_fmaf(v3.w, xv.w, a3))));
+    float acc = 0.0f;
+    if (d_vec4 == 512) {
+        // Fast 4x-unrolled path for d_model == 2048 (issues 4 float4s upfront for 4x MLP!).
+        const float4 xv0 = x4[tid];       const float4 vv0 = wr[tid];
+        const float4 xv1 = x4[tid + 128]; const float4 vv1 = wr[tid + 128];
+        const float4 xv2 = x4[tid + 256]; const float4 vv2 = wr[tid + 256];
+        const float4 xv3 = x4[tid + 384]; const float4 vv3 = wr[tid + 384];
+        const float p0 = __builtin_fmaf(vv0.x, xv0.x, __builtin_fmaf(vv0.y, xv0.y, __builtin_fmaf(vv0.z, xv0.z, vv0.w * xv0.w)));
+        const float p1 = __builtin_fmaf(vv1.x, xv1.x, __builtin_fmaf(vv1.y, xv1.y, __builtin_fmaf(vv1.z, xv1.z, vv1.w * xv1.w)));
+        const float p2 = __builtin_fmaf(vv2.x, xv2.x, __builtin_fmaf(vv2.y, xv2.y, __builtin_fmaf(vv2.z, xv2.z, vv2.w * xv2.w)));
+        const float p3 = __builtin_fmaf(vv3.x, xv3.x, __builtin_fmaf(vv3.y, xv3.y, __builtin_fmaf(vv3.z, xv3.z, vv3.w * xv3.w)));
+        acc = (p0 + p1) + (p2 + p3);
+    } else {
+        for (int i = tid; i < d_vec4; i += 128) {
+            const float4 xv = x4[i];
+            const float4 vv = wr[i];
+            acc = __builtin_fmaf(vv.x, xv.x, __builtin_fmaf(vv.y, xv.y, __builtin_fmaf(vv.z, xv.z, __builtin_fmaf(vv.w, xv.w, acc))));
+        }
     }
 
-    a0 = subwarp_reduce_sum<32>(a0);
-    a1 = subwarp_reduce_sum<32>(a1);
-    a2 = subwarp_reduce_sum<32>(a2);
-    a3 = subwarp_reduce_sum<32>(a3);
-
-    __shared__ float s_wave[4][8];
-    if (lane == 0) {
-        s_wave[0][wave] = a0;
-        s_wave[1][wave] = a1;
-        s_wave[2][wave] = a2;
-        s_wave[3][wave] = a3;
-    }
+    acc = subwarp_reduce_sum<32>(acc);
+    __shared__ float s_wave[4];
+    if (lane == 0) s_wave[wave] = acc;
     __syncthreads();
 
-    __shared__ int s_is_last;
-    if (wave == 0 && lane < 4) {
-        const float sum = ((s_wave[lane][0] + s_wave[lane][1]) + (s_wave[lane][2] + s_wave[lane][3])) +
-                          ((s_wave[lane][4] + s_wave[lane][5]) + (s_wave[lane][6] + s_wave[lane][7]));
-        logits_scratch[static_cast<size_t>(t) * 256u + static_cast<size_t>(e_base + lane)] = sum;
-    }
-    __syncthreads();
-    if (tid == 0) {
+    if (wave == 0) {
         int last = 0;
-        if (done_counter != nullptr) {
-            __threadfence();
-            const uint32_t prev = atomicAdd(&done_counter[t], 1u);
-            if (prev == 63u) {
-                done_counter[t] = 0u;
-                last = 1;
+        if (lane == 0) {
+            const float sum = (s_wave[0] + s_wave[1]) + (s_wave[2] + s_wave[3]);
+            logits_scratch[static_cast<size_t>(t) * 256u + static_cast<size_t>(e)] = sum;
+            if (done_counter != nullptr) {
+                __threadfence();
+                const uint32_t prev = atomicAdd(&done_counter[t], 1u);
+                if (prev == 255u) {
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    done_counter[t] = 0u;
+                    last = 1;
+                }
             }
         }
-        s_is_last = last;
-    }
-    __syncthreads();
-
-    if (s_is_last != 0 && wave == 0) {
-        wave32_softmax_top8_renorm(logits_scratch + static_cast<size_t>(t) * 256u,
-                                   top_ids + static_cast<size_t>(t) * 8u,
-                                   top_weights + static_cast<size_t>(t) * 8u,
-                                   lane);
+        if (__shfl(last, 0, 32) != 0) {
+            wave32_softmax_top8_renorm(logits_scratch + static_cast<size_t>(t) * 256u,
+                                       top_ids + static_cast<size_t>(t) * 8u,
+                                       top_weights + static_cast<size_t>(t) * 8u,
+                                       lane);
+        }
     }
 }
 
@@ -616,8 +607,9 @@ void shexp_gate_up_silu_q8_0_kernel(const uint8_t* __restrict__ w_gate_q8_0,
     }
 }
 
-// Kernel 2c: Fused Q8_0 down_shexp [2048, 512] * gate_scalar + residual add into moe_out_inplace.
-// Grid: ((d_model + 7) / 8, tokens), Block: 128 (4 waves; each wave owns 2 rows, 100% coalesced).
+// Kernel 2c: Fused Q8_0 down_shexp [2048, 512] * gate_scalar (+ optional residual add into out).
+// Grid: ((d_model + 7) / 8, tokens), Block: 128 (4 waves; each wave owns 2 rows with 2x MLP!).
+template <bool AddResidual>
 __global__ __launch_bounds__(128)
 void shexp_down_add_q8_0_kernel(const uint8_t* __restrict__ w_down_q8_0,
                                 const float* __restrict__ hidden,
@@ -655,10 +647,15 @@ void shexp_down_add_q8_0_kernel(const uint8_t* __restrict__ w_down_q8_0,
     const size_t row_bytes = static_cast<size_t>(num_blocks) * sizeof(g4::quant::BlockQ8_0);
     const size_t boff = static_cast<size_t>(blk) * sizeof(g4::quant::BlockQ8_0);
 
-    auto dot_row = [&](int r) -> float {
-        const uint8_t* wb = w_down_q8_0 + static_cast<size_t>(r) * row_bytes + boff;
-        const float wd = dev_fp16_bits_to_f32(dev_load_u16(wb));
-        const uint4 w4 = dev_load_u4(wb + 2 + sub2 * 16);
+    // Preload both rows r0 and r1 upfront (2x MLP!).
+    const uint8_t* wb0 = w_down_q8_0 + static_cast<size_t>(r0) * row_bytes + boff;
+    const uint8_t* wb1 = (r1 < d_model) ? (wb0 + row_bytes) : wb0;
+    const float wd0 = dev_fp16_bits_to_f32(dev_load_u16(wb0));
+    const uint4 w40 = dev_load_u4(wb0 + 2 + sub2 * 16);
+    const float wd1 = dev_fp16_bits_to_f32(dev_load_u16(wb1));
+    const uint4 w41 = dev_load_u4(wb1 + 2 + sub2 * 16);
+
+    auto dot_w = [&](uint4 w4, float wd) -> float {
         int32_t idot = dev_dp4a_s8(static_cast<int32_t>(w4.x), static_cast<int32_t>(x4.x), 0);
         idot = dev_dp4a_s8(static_cast<int32_t>(w4.y), static_cast<int32_t>(x4.y), idot);
         idot = dev_dp4a_s8(static_cast<int32_t>(w4.z), static_cast<int32_t>(x4.z), idot);
@@ -666,17 +663,236 @@ void shexp_down_add_q8_0_kernel(const uint8_t* __restrict__ w_down_q8_0,
         return (wd * xd) * static_cast<float>(idot);
     };
 
-    const float p0 = subwarp_reduce_sum<32>(dot_row(r0));
-    const float p1 = (r1 < d_model) ? subwarp_reduce_sum<32>(dot_row(r1)) : 0.0f;
+    const float p0 = subwarp_reduce_sum<32>(dot_w(w40, wd0));
+    const float p1 = (r1 < d_model) ? subwarp_reduce_sum<32>(dot_w(w41, wd1)) : 0.0f;
 
     if (lane == 0) {
         const float g_sc = gate_scalar[t];
         float* out_t = moe_out_inplace + static_cast<size_t>(t) * static_cast<size_t>(d_model);
-        out_t[r0] = __builtin_fmaf(g_sc, p0, out_t[r0]);
-        if (r1 < d_model) {
-            out_t[r1] = __builtin_fmaf(g_sc, p1, out_t[r1]);
+        if constexpr (AddResidual) {
+            out_t[r0] = __builtin_fmaf(g_sc, p0, out_t[r0]);
+            if (r1 < d_model) {
+                out_t[r1] = __builtin_fmaf(g_sc, p1, out_t[r1]);
+            }
+        } else {
+            out_t[r0] = g_sc * p0;
+            if (r1 < d_model) {
+                out_t[r1] = g_sc * p1;
+            }
         }
     }
+}
+
+// Phase 4C 1-Launch Super-Fused B=1 Decode Router + Shared Expert (128 CTAs x 256T):
+//   Phase 0: F32 Router GEMV (2 experts/CTA) + Q8_0 SharedExp gate+up+SiLU (4 rows/CTA)
+//            + CTA 32 (underloaded 2-CTA WGP on 48-WGP gfx1100) SharedExp gate_scalar.
+//   Barrier: self-resetting 2-word L2 grid barrier (grid_bar[0..1]).
+//   Phase 1: Q8_0 SharedExp down * gate_scalar (16 rows/CTA -> shexp_out)
+//            + CTA 33 wave 0 (underloaded 2-CTA WGP) Router softmax+top-8+renorm overlapped!
+// Eliminates 2 full kernel launches per layer (80 launches/tok) and hides 100% of Router softmax tail.
+__global__ __launch_bounds__(256)
+void moe_router_and_shexp_128x256_q8_0_kernel(const float* __restrict__ w_router_f32,
+                                              const float* __restrict__ w_gate_inp_shexp,
+                                              const uint8_t* __restrict__ w_gate_q8_0,
+                                              const uint8_t* __restrict__ w_up_q8_0,
+                                              const uint8_t* __restrict__ w_down_q8_0,
+                                              const float* __restrict__ x_f32,
+                                              const g4::quant::BlockQ8_1* __restrict__ x_q8,
+                                              float* __restrict__ rtr_logits,
+                                              int32_t* __restrict__ top_ids,
+                                              float* __restrict__ top_weights,
+                                              float* __restrict__ shexp_hidden,
+                                              float* __restrict__ shexp_gate_scalar,
+                                              float* __restrict__ shexp_out,
+                                              uint32_t* __restrict__ grid_bar) {
+    const int bid  = static_cast<int>(blockIdx.x); // 0..127
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;                     // 0..7
+    const int lane = tid & 31;
+    const int sub2 = lane & 1;
+
+    uint32_t kgen = 0u;
+    if (tid == 0) {
+        kgen = __atomic_load_n(&grid_bar[1], __ATOMIC_ACQUIRE);
+    }
+
+    // Phase 0A: F32 Router GEMV (2 experts/CTA, 2 float4s/thread = 2048 floats!)
+    const float4* xf = reinterpret_cast<const float4*>(x_f32);
+    const float4 x0  = xf[tid];
+    const float4 x1  = xf[tid + 256];
+    const float4* wp0 = reinterpret_cast<const float4*>(w_router_f32 + static_cast<size_t>(bid * 2) * 2048u);
+    const float4* wp1 = wp0 + 512;
+    const float4 a0 = wp0[tid], a1 = wp0[tid + 256];
+    const float4 b0 = wp1[tid], b1 = wp1[tid + 256];
+
+    float d0 = a0.x * x0.x + a0.y * x0.y + a0.z * x0.z + a0.w * x0.w
+             + a1.x * x1.x + a1.y * x1.y + a1.z * x1.z + a1.w * x1.w;
+    float d1 = b0.x * x0.x + b0.y * x0.y + b0.z * x0.z + b0.w * x0.w
+             + b1.x * x1.x + b1.y * x1.y + b1.z * x1.z + b1.w * x1.w;
+    d0 = subwarp_reduce_sum<32>(d0);
+    d1 = subwarp_reduce_sum<32>(d1);
+
+    __shared__ float s_w[4][8];
+    if (lane == 0) {
+        s_w[0][wave] = d0;
+        s_w[1][wave] = d1;
+    }
+    __syncthreads();
+    if (wave < 2) {
+        float s = (lane < 8) ? s_w[wave][lane] : 0.0f;
+        s = subwarp_reduce_sum<8>(s);
+        if (lane == 0) {
+            rtr_logits[bid * 2 + wave] = s;
+        }
+    }
+
+    // Phase 0B: Q8_0 SharedExp gate + up + SiLU (4 rows/CTA = 2 groups of 4 waves x 2 rows/group!)
+    const int grp   = tid >> 7;   // 0 or 1
+    const int ltid  = tid & 127;  // 0..127
+    const int lwave = ltid >> 5;  // 0..3
+    const int blk   = lwave * 16 + (lane >> 1); // 0..63
+    const float xd  = dev_fp16_bits_to_f32(x_q8[blk].d);
+    const uint4 x4  = dev_load_u4(x_q8[blk].qs + sub2 * 16);
+
+    constexpr size_t kRowBytes64 = 64u * sizeof(g4::quant::BlockQ8_0);
+    const size_t boff = static_cast<size_t>(blk) * sizeof(g4::quant::BlockQ8_0);
+    const int sr0 = bid * 4 + grp * 2;
+    const uint8_t* g0p = w_gate_q8_0 + static_cast<size_t>(sr0) * kRowBytes64 + boff;
+    const uint8_t* u0p = w_up_q8_0   + static_cast<size_t>(sr0) * kRowBytes64 + boff;
+    const uint8_t* g1p = g0p + kRowBytes64;
+    const uint8_t* u1p = u0p + kRowBytes64;
+
+    const float gd0 = dev_fp16_bits_to_f32(dev_load_u16(g0p)); const uint4 gw0 = dev_load_u4(g0p + 2 + sub2 * 16);
+    const float ud0 = dev_fp16_bits_to_f32(dev_load_u16(u0p)); const uint4 uw0 = dev_load_u4(u0p + 2 + sub2 * 16);
+    const float gd1 = dev_fp16_bits_to_f32(dev_load_u16(g1p)); const uint4 gw1 = dev_load_u4(g1p + 2 + sub2 * 16);
+    const float ud1 = dev_fp16_bits_to_f32(dev_load_u16(u1p)); const uint4 uw1 = dev_load_u4(u1p + 2 + sub2 * 16);
+
+    auto dot_q8 = [&](uint4 wv, float wd) -> float {
+        int32_t id = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(x4.x), 0);
+        id = dev_dp4a_s8(static_cast<int32_t>(wv.y), static_cast<int32_t>(x4.y), id);
+        id = dev_dp4a_s8(static_cast<int32_t>(wv.z), static_cast<int32_t>(x4.z), id);
+        id = dev_dp4a_s8(static_cast<int32_t>(wv.w), static_cast<int32_t>(x4.w), id);
+        return subwarp_reduce_sum<32>((wd * xd) * static_cast<float>(id));
+    };
+
+    const float pg0 = dot_q8(gw0, gd0);
+    const float pu0 = dot_q8(uw0, ud0);
+    const float pg1 = dot_q8(gw1, gd1);
+    const float pu1 = dot_q8(uw1, ud1);
+
+    __syncthreads();
+    if (lane == 0) {
+        s_w[0][wave] = pg0;
+        s_w[1][wave] = pu0;
+        s_w[2][wave] = pg1;
+        s_w[3][wave] = pu1;
+    }
+    __syncthreads();
+    if (ltid == 0) {
+        const int base = grp * 4;
+        const float gv = (s_w[0][base] + s_w[0][base + 1]) + (s_w[0][base + 2] + s_w[0][base + 3]);
+        const float uv = (s_w[1][base] + s_w[1][base + 1]) + (s_w[1][base + 2] + s_w[1][base + 3]);
+        shexp_hidden[sr0] = dev_silu(gv) * uv;
+    } else if (ltid == 1) {
+        const int base = grp * 4;
+        const float gv = (s_w[2][base] + s_w[2][base + 1]) + (s_w[2][base + 2] + s_w[2][base + 3]);
+        const float uv = (s_w[3][base] + s_w[3][base + 1]) + (s_w[3][base + 2] + s_w[3][base + 3]);
+        shexp_hidden[sr0 + 1] = dev_silu(gv) * uv;
+    }
+
+    // CTA 32 (underloaded 2-CTA WGP on 48-WGP gfx1100) computes SharedExp scalar sigmoid gate.
+    if (bid == 32) {
+        const float4* wg = reinterpret_cast<const float4*>(w_gate_inp_shexp);
+        const float4 g0 = wg[tid], g1 = wg[tid + 256];
+        float sg = g0.x * x0.x + g0.y * x0.y + g0.z * x0.z + g0.w * x0.w
+                 + g1.x * x1.x + g1.y * x1.y + g1.z * x1.z + g1.w * x1.w;
+        sg = subwarp_reduce_sum<32>(sg);
+        __syncthreads();
+        if (lane == 0) s_w[0][wave] = sg;
+        __syncthreads();
+        if (wave == 0) {
+            float tot = (lane < 8) ? s_w[0][lane] : 0.0f;
+            tot = subwarp_reduce_sum<8>(tot);
+            if (lane == 0) shexp_gate_scalar[0] = dev_sigmoid(tot);
+        }
+    }
+
+    // Resident 128-CTA L2 grid barrier (guarantees rtr_logits, shexp_hidden, shexp_gate_scalar visible).
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const uint32_t arr = atomicAdd(&grid_bar[0], 1u) + 1u;
+        if (arr == 128u) {
+            __atomic_store_n(&grid_bar[0], 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&grid_bar[1], kgen + 1u, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&grid_bar[1], __ATOMIC_ACQUIRE) == kgen) {
+                __builtin_amdgcn_s_sleep(0);
+            }
+        }
+    }
+    __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+    // Phase 1: Q8_0 SharedExp down (16 rows/CTA = 8 waves x 2 rows/wave) -> shexp_out[2048].
+    __shared__ g4::quant::LdsQ8_1 s_h[16];
+    if (tid < 128) {
+        const int hgrp = tid >> 3; // 0..15
+        const int sub8 = tid & 7;  // 0..7
+        quant_sub8_f4_to_lds_q8_1(dev_load_f4(shexp_hidden + hgrp * 32 + sub8 * 4), sub8, &s_h[hgrp]);
+    }
+    __syncthreads();
+
+    const int dr0  = bid * 16 + wave * 2;
+    const int dblk = lane >> 1; // 0..15
+    const float dxd = s_h[dblk].d;
+    const uint4 dx4 = dev_load_u4(s_h[dblk].qs + sub2 * 16);
+    constexpr size_t kRowBytes16 = 16u * sizeof(g4::quant::BlockQ8_0);
+    const uint8_t* dp0 = w_down_q8_0 + static_cast<size_t>(dr0) * kRowBytes16 +
+                         static_cast<size_t>(dblk) * sizeof(g4::quant::BlockQ8_0);
+    const uint8_t* dp1 = dp0 + kRowBytes16;
+    const float dwd0 = dev_fp16_bits_to_f32(dev_load_u16(dp0)); const uint4 dw0 = dev_load_u4(dp0 + 2 + sub2 * 16);
+    const float dwd1 = dev_fp16_bits_to_f32(dev_load_u16(dp1)); const uint4 dw1 = dev_load_u4(dp1 + 2 + sub2 * 16);
+
+    auto dot_down = [&](uint4 wv, float wd) -> float {
+        int32_t id = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(dx4.x), 0);
+        id = dev_dp4a_s8(static_cast<int32_t>(wv.y), static_cast<int32_t>(dx4.y), id);
+        id = dev_dp4a_s8(static_cast<int32_t>(wv.z), static_cast<int32_t>(dx4.z), id);
+        id = dev_dp4a_s8(static_cast<int32_t>(wv.w), static_cast<int32_t>(dx4.w), id);
+        return subwarp_reduce_sum<32>((wd * dxd) * static_cast<float>(id));
+    };
+    const float p0 = dot_down(dw0, dwd0);
+    const float p1 = dot_down(dw1, dwd1);
+    if (lane == 0) {
+        const float gs = shexp_gate_scalar[0];
+        shexp_out[dr0]     = gs * p0;
+        shexp_out[dr0 + 1] = gs * p1;
+    }
+
+    // CTA 33 wave 0 (underloaded 2-CTA WGP) computes Router softmax+top-8+renorm concurrently with
+    // the 3-CTA WGPs' shexp_down!
+    if (bid == 33 && wave == 0) {
+        wave32_softmax_top8_renorm(rtr_logits, top_ids, top_weights, lane);
+    }
+}
+
+bool can_launch_rtr_shexp_128x256_resident() {
+    static int cached_dev = -1;
+    static bool cached_ok = false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (dev == cached_dev) return cached_ok;
+    int mps = 0;
+    int max_blks = 0;
+    if (hipDeviceGetAttribute(&mps, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blks, moe_router_and_shexp_128x256_q8_0_kernel, 256, 0) != hipSuccess) {
+        cached_dev = dev;
+        cached_ok = false;
+        return false;
+    }
+    cached_dev = dev;
+    cached_ok = (mps > 0 && max_blks > 0 && (mps * max_blks) >= 128);
+    return cached_ok;
 }
 
 // ============================================================================
@@ -975,8 +1191,8 @@ void moe_router_f32_fused_decode(const float* w_router_f32,
     if (tokens <= 0) return;
     if (num_experts == 256 && top_k == 8 && (d_model & 3) == 0 && logits_scratch != nullptr) {
         hipLaunchKernelGGL(moe_router_f32_fused_256_kernel,
-                           dim3(64u, static_cast<unsigned>(tokens)),
-                           dim3(256u), 0, stream,
+                           dim3(256u, static_cast<unsigned>(tokens)),
+                           dim3(128u), 0, stream,
                            w_router_f32, x, logits_scratch, top_ids, top_weights,
                            done_counter, d_model >> 2);
         hip_check(hipGetLastError(), "moe_router_f32_fused_256");
@@ -1003,7 +1219,8 @@ void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
                                      float* scratch_gate_scalar,
                                      float* scratch_hidden,
                                      int tokens,
-                                     hipStream_t stream) {
+                                     hipStream_t stream,
+                                     bool add_residual) {
     if (tokens <= 0) return;
     const int d_model = w_gate_shexp.cols;
     const int d_ff    = w_gate_shexp.rows;
@@ -1033,12 +1250,68 @@ void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
     }
 
     const int blocks_k2 = (d_model + 7) / 8;
-    hipLaunchKernelGGL(shexp_down_add_q8_0_kernel,
-                       dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
-                       dim3(128u), 0, stream,
-                       w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
-                       moe_out_inplace, d_model, d_ff / 32);
+    if (add_residual) {
+        hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<true>),
+                           dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
+                           dim3(128u), 0, stream,
+                           w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
+                           moe_out_inplace, d_model, d_ff / 32);
+    } else {
+        hipLaunchKernelGGL((shexp_down_add_q8_0_kernel<false>),
+                           dim3(static_cast<unsigned>(blocks_k2), static_cast<unsigned>(tokens)),
+                           dim3(128u), 0, stream,
+                           w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
+                           moe_out_inplace, d_model, d_ff / 32);
+    }
     hip_check(hipGetLastError(), "shexp_down_add_q8_0");
+}
+
+void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
+                                      const g4::quant::TensorRef& w_gate_shexp,
+                                      const g4::quant::TensorRef& w_up_shexp,
+                                      const g4::quant::TensorRef& w_down_shexp,
+                                      const float* w_gate_inp_shexp,
+                                      const float* x,
+                                      const g4::quant::BlockQ8_1* x_q8,
+                                      float* scratch_router_logits,
+                                      int32_t* top_ids,
+                                      float* top_weights,
+                                      float* scratch_gate_scalar,
+                                      float* scratch_hidden,
+                                      float* shexp_out,
+                                      uint32_t* grid_bar,
+                                      uint32_t* fallback_router_done,
+                                      hipStream_t stream) {
+    if (!w_router_f32 || !w_gate_inp_shexp || !x || !scratch_router_logits ||
+        !top_ids || !top_weights || !scratch_gate_scalar || !scratch_hidden || !shexp_out) {
+        throw std::invalid_argument("moe_router_and_shexp_decode_q8_0: null pointer");
+    }
+    if (x_q8 != nullptr && grid_bar != nullptr &&
+        w_gate_shexp.dtype == g4::quant::GgmlType::Q8_0 &&
+        w_up_shexp.dtype == g4::quant::GgmlType::Q8_0 &&
+        w_down_shexp.dtype == g4::quant::GgmlType::Q8_0 &&
+        w_gate_shexp.rows == 512 && w_gate_shexp.cols == 2048 &&
+        w_up_shexp.rows == 512 && w_up_shexp.cols == 2048 &&
+        w_down_shexp.rows == 2048 && w_down_shexp.cols == 512 &&
+        (reinterpret_cast<uintptr_t>(w_router_f32) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(w_gate_inp_shexp) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
+        can_launch_rtr_shexp_128x256_resident()) {
+        hipLaunchKernelGGL(moe_router_and_shexp_128x256_q8_0_kernel,
+                           dim3(128u), dim3(256u), 0, stream,
+                           w_router_f32, w_gate_inp_shexp,
+                           w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0), w_down_shexp.expert_ptr(0),
+                           x, x_q8, scratch_router_logits, top_ids, top_weights,
+                           scratch_hidden, scratch_gate_scalar, shexp_out, grid_bar);
+        hip_check(hipGetLastError(), "moe_router_and_shexp_128x256_q8_0");
+        return;
+    }
+    // Safe fallback when co-residency or shape prerequisites are not met.
+    moe_router_f32_fused_decode(w_router_f32, x, top_ids, top_weights, scratch_router_logits,
+                                1, kMoeNumExperts, kHidden, kMoeTopK, stream, fallback_router_done);
+    shared_expert_decode_fused_q8_0(w_gate_shexp, w_up_shexp, w_down_shexp,
+                                    w_gate_inp_shexp, x, x_q8, shexp_out,
+                                    scratch_gate_scalar, scratch_hidden, 1, stream, /*add_residual=*/false);
 }
 
 void shared_expert_gate_scalar(const float* w_gate_inp_shexp,

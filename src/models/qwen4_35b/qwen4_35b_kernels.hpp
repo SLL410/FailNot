@@ -184,20 +184,22 @@ void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
                               g4::quant::BlockQ8_1* mixed_q8_out = nullptr);
 
 // In-place Hyper-Connection residual scatter-add:
-//   res_hc[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c]))
+//   res_hc[t, c, d] += (block_out[t, d] + block_out2_opt[t, d]) * (2.0f * sigmoid(inject[t, c]))
 void hc_combine_inplace(float* res_hc,
                         const float* block_out,
                         const float* inject,
                         int tokens,
                         int hc = kHcCount,
                         int d_model = kHidden,
-                        hipStream_t stream = nullptr);
+                        hipStream_t stream = nullptr,
+                        const float* block_out2_opt = nullptr);
 
 // Fused Hyper-Connection residual scatter-add + next block's grouped RMSNorm (+ optional Q8_1 quant):
-//   res_hc[t, c, d]      += block_out[t, d] * (2.0f * sigmoid(inject[t, c]))
+//   res_hc[t, c, d]      += (block_out[t, d] + block_out2_opt[t, d]) * (2.0f * sigmoid(inject[t, c]))
 //   next_xn_out[t, c, d]  = rms_norm_d(res_hc[t, c, :], eps) * next_w_norm[c, d]
 //   next_xn_q8_out        = quant_q8_1(next_xn_out)  (if non-null)
-// Eliminates 1 launch and 1 global R+W pass over res_hc per layer block.
+// Eliminates 1 launch and 1 global R+W pass over res_hc per layer block, and optionally fuses
+// the join of parallel MoE-8 + SharedExp outputs (block_out + block_out2_opt) with zero extra add kernel.
 void hc_combine_and_norm_q8_1(float* res_hc_inplace,
                               const float* block_out,
                               const float* inject,
@@ -208,7 +210,40 @@ void hc_combine_and_norm_q8_1(float* res_hc_inplace,
                               int hc = kHcCount,
                               int d_model = kHidden,
                               float eps = kRmsEps,
-                              hipStream_t stream = nullptr);
+                              hipStream_t stream = nullptr,
+                              const float* block_out2_opt = nullptr);
+
+// Phase 4C 1-launch fused B=1 decode HC:
+//   [Optional Combine: res_hc += (block_out + block_out2_opt) * 2*sigmoid(inject_inout)]
+//   -> Grouped RMSNorm (+ xn_q8) -> Q8_0 hc_down (+ inject split) -> Q8_0 hc_up + sigmoid mix (+ bit-exact mixed_q8_out).
+// Eliminates 2 full kernel launch boundaries per HC block (162 launches/token across 81 HC blocks).
+//   block_out_opt:  if non-null, runs fused combine using current inject_inout before RMSNorm.
+//   block_out2_opt: optional second residual (e.g. parallel SharedExp output) summed with block_out_opt.
+//   inject_inout:   input inject for combine (if block_out_opt != nullptr) AND output inject for next block
+//                   (pass nullptr for output_hc_mix with block_out_opt == nullptr; for L39->output_hc combine,
+//                   pass inject_in_opt = prev inject and inject_out = nullptr).
+//   grid_bar:       device uint32_t[4] (>= 3 uint32_t) zero-initialized once at engine init (self-resetting for hipGraph).
+// Falls back transparently to multi-launch path if shapes/dtypes/co-residency don't match Q8_0 B=1 fast path.
+void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
+                                     const float* block_out_opt,
+                                     const float* block_out2_opt,
+                                     const float* inject_in_opt,
+                                     const float* w_norm,
+                                     const g4::quant::TensorRef& w_down_or_down_inject,
+                                     const g4::quant::TensorRef& w_up,
+                                     float* mixed_out,
+                                     float* inject_out, // nullptr for output_hc_mix
+                                     const HcMixScratch& scratch,
+                                     uint32_t* grid_bar,
+                                     int tokens,
+                                     int hc = kHcCount,
+                                     int d_model = kHidden,
+                                     int low_rank = kHcLowRank,
+                                     float eps = kRmsEps,
+                                     hipStream_t stream = nullptr,
+                                     g4::quant::QuantBlas* blas = nullptr,
+                                     g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
+                                     g4::quant::BlockQ8_1* mixed_q8_out = nullptr);
 
 // ============================================================================
 // 2. Layer-1 PLE: Host Hasher, IQ4_NL Dequantizer, Row Cache & GPU Forward
@@ -480,10 +515,11 @@ void gdn_gated_rmsnorm(const float* o,
 //   beta:      total * 32 floats
 //   gate:      total * 32 floats
 //   o:         total * 32 * 128 floats
-// Optional Phase 4A fused decode fields (default nullptr keeps full compatibility):
-//   head_sq:   n_seqs * 32 floats   (zeroed inside Kernel A; enables 2-kernel fused decode!)
-//   head_done: n_seqs * 32 uint32_t (zeroed inside Kernel A; enables 2-kernel fused decode!)
+// Optional Phase 4A/4C fused decode fields (default nullptr keeps full compatibility):
+//   head_sq:   n_seqs * 32 floats   (zero-initialized once; self-resets in 1-launch decode!)
+//   head_done: n_seqs * 32 uint32_t (zero-initialized once; self-resets in 1-launch decode!)
 //   out_q8:    total * 128 BlockQ8_1 (optional pre-quantized output for ssm_out GEMV!)
+//   qk_done:   n_seqs * 16 uint32_t (zero-initialized once; enables 1-launch fused GDN decode!)
 struct GdnStepScratch {
     float* q    = nullptr;
     float* k    = nullptr;
@@ -494,6 +530,7 @@ struct GdnStepScratch {
     float* head_sq = nullptr;
     uint32_t* head_done = nullptr;
     g4::quant::BlockQ8_1* out_q8 = nullptr;
+    uint32_t* qk_done = nullptr;
 };
 
 // Complete post-projection GDN step: prep (conv1d+SiLU+L2norm+beta/gate) -> recurrence -> gated RMSNorm.
@@ -549,8 +586,11 @@ void moe_router_f32_fused_decode(const float* w_router_f32,
                                  hipStream_t stream = nullptr,
                                  uint32_t* done_counter = nullptr);
 
-// High-BW 2-launch fused Q8_0 Shared Expert decode + gated residual add into moe_out_inplace:
-//   moe_out_inplace += sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate_shexp(x)) * up_shexp(x))
+// High-BW 2-launch fused Q8_0 Shared Expert decode + optional gated residual add into out:
+//   if add_residual == true:  out += sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate(x)) * up(x))
+//   if add_residual == false: out  = sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate(x)) * up(x))
+// Setting add_residual=false with a dedicated output buffer enables 100% race-free multi-stream
+// concurrency alongside Router + MoE-8 inside hipGraph!
 // Supports optional pre-quantized BlockQ8_1* x_q8 (e.g. from hc_mix_forward mixed_q8_out) to skip
 // activation quantization. Requires scratch_gate_scalar[tokens] and scratch_hidden[tokens * d_ff].
 void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
@@ -563,7 +603,33 @@ void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
                                      float* scratch_gate_scalar,
                                      float* scratch_hidden,
                                      int tokens,
-                                     hipStream_t stream = nullptr);
+                                     hipStream_t stream = nullptr,
+                                     bool add_residual = true);
+
+// Phase 4C 1-Launch Super-Fused B=1 Decode Router + Shared Expert (128 CTAs x 256T):
+//   Phase 0: F32 Router GEMV [256, 2048] + Q8_0 SharedExp gate/up+SiLU [512, 2048] + gate_scalar
+//   Barrier: self-resetting 2-word L2 grid barrier (grid_bar[0..1], zero-initialized once)
+//   Phase 1: Q8_0 SharedExp down * gate_scalar -> shexp_out [2048] AND Router softmax+top-8+renorm
+//            overlapped on an underloaded WGP (zero serial softmax tail, eliminates 2 launches/layer!).
+// Writes shexp_out directly (add_residual=false) for zero-overhead dual-residual HC combine.
+// Falls back automatically to separate router + shared_expert_decode_fused_q8_0 if grid_bar is null
+// or the device cannot co-reside 128 x 256T CTAs.
+void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
+                                      const g4::quant::TensorRef& w_gate_shexp,
+                                      const g4::quant::TensorRef& w_up_shexp,
+                                      const g4::quant::TensorRef& w_down_shexp,
+                                      const float* w_gate_inp_shexp,
+                                      const float* x,
+                                      const g4::quant::BlockQ8_1* x_q8,
+                                      float* scratch_router_logits,
+                                      int32_t* top_ids,
+                                      float* top_weights,
+                                      float* scratch_gate_scalar,
+                                      float* scratch_hidden,
+                                      float* shexp_out,
+                                      uint32_t* grid_bar,
+                                      uint32_t* fallback_router_done,
+                                      hipStream_t stream = nullptr);
 
 // Computes per-token shared expert sigmoid scalar gate:
 //   shared_gate_out[t] = sigmoid(dot(w_gate_inp_shexp, x[t]))

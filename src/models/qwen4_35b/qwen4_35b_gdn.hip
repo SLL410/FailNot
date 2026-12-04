@@ -425,6 +425,226 @@ void gdn_recurrence_128_kernel(const float* __restrict__ q,
 }
 
 // ============================================================================
+// Kernel 2b-1L: Phase 4C Single-Launch Fused GDN Decode (T == 1)
+// Fuses conv1d(k=4)+SiLU+L2-norm(q/k)+beta/gate directly into the recurrence prologue,
+// eliminating 30 kernel launches/token + all global q/k/v/beta/gate R+W!
+// Overlap: issues S[32,128,128] float4 loads before conv1d prologue.
+// WAR-race-free conv_state update:
+//   - Last V-tile (head_done == 7) runs gated RMSNorm + optional out_q8 + shifts V conv_state
+//   - Last QK-tile (qk_done == 15 across h_qk and h_qk+16) shifts Q and K conv_state
+// All counters (head_sq, head_done, qk_done) self-reset to 0 for hipGraph replay!
+// Grid: (32 V-heads, n_seqs, 8 col_tiles) = 256 CTAs x 128T (1,024 waves, 1 KiB LDS, 0 spills).
+// ============================================================================
+__global__ __launch_bounds__(128, 2)
+void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
+                                          int qkv_row_stride,
+                                          const float* __restrict__ ba_raw,
+                                          const float* __restrict__ ssm_conv1d,
+                                          const float* __restrict__ ssm_a,
+                                          const float* __restrict__ ssm_dt_bias,
+                                          const float* __restrict__ ssm_norm,
+                                          float* __restrict__ conv_state,
+                                          float* __restrict__ ssm_state,
+                                          float* __restrict__ o_scratch,
+                                          float* __restrict__ head_sq,
+                                          uint32_t* __restrict__ head_done,
+                                          uint32_t* __restrict__ qk_done,
+                                          float* __restrict__ out,
+                                          g4::quant::BlockQ8_1* __restrict__ out_q8,
+                                          float eps) {
+    constexpr int kColsPerWarp = 4;
+    constexpr int kLanesPerCol = 8;
+    constexpr int kColsPerCta  = 16;
+    constexpr float kAttnScale = 0.08838834764831845f; // 1.0f / sqrtf(128.0f)
+
+    const int h_v  = static_cast<int>(blockIdx.x); // 0..31
+    const int seq  = static_cast<int>(blockIdx.y);
+    const int tile = static_cast<int>(blockIdx.z); // 0..7
+    const int h_qk = h_v & 15;                     // exact modulo sharing h_v % 16
+
+    const int lane        = static_cast<int>(threadIdx.x); // 0..31
+    const int warp        = static_cast<int>(threadIdx.y); // 0..3
+    const int tid         = warp * 32 + lane;              // 0..127
+    const int col_in_warp = lane >> 3;                     // 0..3
+    const int lane_in_col = lane & 7;                      // 0..7
+    const int j           = tile * kColsPerCta + warp * kColsPerWarp + col_in_warp;
+
+    // Issue S state float4 loads early so HBM latency overlaps with conv1d prologue!
+    const size_t state_head_off =
+        (static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v)) *
+        (kGdnHeadDim * kGdnHeadDim);
+    float4* s_row4 = reinterpret_cast<float4*>(
+        ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim);
+    float4 s0 = s_row4[lane_in_col + 0];
+    float4 s1 = s_row4[lane_in_col + 8];
+    float4 s2 = s_row4[lane_in_col + 16];
+    float4 s3 = s_row4[lane_in_col + 24];
+
+    // Prologue: compute conv1d+SiLU+L2norm for q[h_qk, 0..127] and k[h_qk, 0..127] into 1 KiB LDS.
+    const float* cs   = conv_state + static_cast<size_t>(seq) * (3u * kGdnConvChannels);
+    const float* xqkv = qkvz + static_cast<size_t>(seq) * static_cast<size_t>(qkv_row_stride);
+    const int q_ch = h_qk * kGdnHeadDim + tid;
+    const int k_ch = (kGdnNumKHeads + h_qk) * kGdnHeadDim + tid;
+
+    auto conv_silu_ch = [&](int ch) -> float {
+        const float4 w = reinterpret_cast<const float4*>(ssm_conv1d)[ch];
+        const float c0 = cs[0u * kGdnConvChannels + ch];
+        const float c1 = cs[1u * kGdnConvChannels + ch];
+        const float c2 = cs[2u * kGdnConvChannels + ch];
+        const float xc = xqkv[ch];
+        return dev_silu(w.x * c0 + w.y * c1 + w.z * c2 + w.w * xc);
+    };
+
+    const float q_raw = conv_silu_ch(q_ch);
+    const float k_raw = conv_silu_ch(k_ch);
+    const float q_sq_w = subwarp_reduce_sum<32>(q_raw * q_raw);
+    const float k_sq_w = subwarp_reduce_sum<32>(k_raw * k_raw);
+
+    __shared__ alignas(16) float s_q[kGdnHeadDim];
+    __shared__ alignas(16) float s_k[kGdnHeadDim];
+    __shared__ float s_wsq[8]; // [0..3]=q wave sums (reused for o^2 epilogue), [4..7]=k wave sums
+    if (lane == 0) {
+        s_wsq[warp]     = q_sq_w;
+        s_wsq[4 + warp] = k_sq_w;
+    }
+    __syncthreads();
+
+    const float q_inv = rsqrtf((s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3]) + eps);
+    const float k_inv = rsqrtf((s_wsq[4] + s_wsq[5]) + (s_wsq[6] + s_wsq[7]) + eps);
+    s_q[tid] = q_raw * q_inv;
+    s_k[tid] = k_raw * k_inv;
+
+    // Compute conv1d+SiLU for this tile's 16 V elements (only lane_in_col == 0 computes, broadcast to col).
+    const int v_ch = (2 * kGdnNumKHeads + h_v) * kGdnHeadDim + j;
+    float v_val = 0.0f;
+    if (lane_in_col == 0) {
+        v_val = conv_silu_ch(v_ch);
+    }
+    v_val = __shfl(v_val, col_in_warp * 8, 32);
+
+    const float* ba_row = ba_raw + static_cast<size_t>(seq) * (2u * kGdnNumVHeads);
+    const float beta_val = dev_sigmoid(ba_row[h_v]);
+    const float g_val    = expf(dev_softplus(ba_row[kGdnNumVHeads + h_v] + ssm_dt_bias[h_v]) * ssm_a[h_v]);
+
+    __syncthreads();
+
+    const float4* k4 = reinterpret_cast<const float4*>(s_k);
+    const float4* q4 = reinterpret_cast<const float4*>(s_q);
+
+    const float4 k0 = k4[lane_in_col + 0];
+    const float4 k1 = k4[lane_in_col + 8];
+    const float4 k2 = k4[lane_in_col + 16];
+    const float4 k3 = k4[lane_in_col + 24];
+
+    const float kv_part   = dot4(s0, k0) + dot4(s1, k1) + dot4(s2, k2) + dot4(s3, k3);
+    const float kv_col    = subwarp_reduce_sum<kLanesPerCol>(kv_part);
+    const float delta_col = (v_val - g_val * kv_col) * beta_val;
+
+    float attn_part = 0.0f;
+    {
+        const float4 q0 = q4[lane_in_col + 0];
+        s0.x = g_val * s0.x + k0.x * delta_col;
+        s0.y = g_val * s0.y + k0.y * delta_col;
+        s0.z = g_val * s0.z + k0.z * delta_col;
+        s0.w = g_val * s0.w + k0.w * delta_col;
+        attn_part += dot4(s0, q0);
+
+        const float4 q1 = q4[lane_in_col + 8];
+        s1.x = g_val * s1.x + k1.x * delta_col;
+        s1.y = g_val * s1.y + k1.y * delta_col;
+        s1.z = g_val * s1.z + k1.z * delta_col;
+        s1.w = g_val * s1.w + k1.w * delta_col;
+        attn_part += dot4(s1, q1);
+
+        const float4 q2 = q4[lane_in_col + 16];
+        s2.x = g_val * s2.x + k2.x * delta_col;
+        s2.y = g_val * s2.y + k2.y * delta_col;
+        s2.z = g_val * s2.z + k2.z * delta_col;
+        s2.w = g_val * s2.w + k2.w * delta_col;
+        attn_part += dot4(s2, q2);
+
+        const float4 q3 = q4[lane_in_col + 24];
+        s3.x = g_val * s3.x + k3.x * delta_col;
+        s3.y = g_val * s3.y + k3.y * delta_col;
+        s3.z = g_val * s3.z + k3.z * delta_col;
+        s3.w = g_val * s3.w + k3.w * delta_col;
+        attn_part += dot4(s3, q3);
+    }
+
+    s_row4[lane_in_col + 0]  = s0;
+    s_row4[lane_in_col + 8]  = s1;
+    s_row4[lane_in_col + 16] = s2;
+    s_row4[lane_in_col + 24] = s3;
+
+    const size_t bg_off = static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v);
+    const size_t v_off  = bg_off * kGdnHeadDim;
+    const float attn_col = subwarp_reduce_sum<kLanesPerCol>(attn_part) * kAttnScale;
+    float col_sq = 0.0f;
+    if (lane_in_col == 0) {
+        o_scratch[v_off + j] = attn_col;
+        col_sq = attn_col * attn_col;
+    }
+
+    col_sq += __shfl_xor(col_sq, 8, 32);
+    col_sq += __shfl_xor(col_sq, 16, 32);
+    if (lane == 0) s_wsq[warp] = col_sq;
+    __syncthreads();
+
+    __shared__ int   s_flags;
+    __shared__ float s_total_sq;
+    if (tid == 0) {
+        const float cta_sq = (s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3]);
+        atomicAdd(&head_sq[bg_off], cta_sq);
+        __threadfence();
+        const uint32_t prev_v = atomicAdd(&head_done[bg_off], 1u);
+        const size_t qk_idx   = static_cast<size_t>(seq) * kGdnNumKHeads + static_cast<size_t>(h_qk);
+        const uint32_t prev_qk = atomicAdd(&qk_done[qk_idx], 1u);
+        int fl = 0;
+        if (prev_v == 7u) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            s_total_sq        = head_sq[bg_off];
+            head_sq[bg_off]   = 0.0f;
+            head_done[bg_off] = 0u;
+            fl |= 1;
+        }
+        if (prev_qk == 15u) {
+            qk_done[qk_idx] = 0u;
+            fl |= 2;
+        }
+        s_flags = fl;
+    }
+    __syncthreads();
+
+    float* cs_mut = conv_state + static_cast<size_t>(seq) * (3u * kGdnConvChannels);
+    if ((s_flags & 1) != 0) {
+        const float inv_rms = rsqrtf(s_total_sq * (1.0f / 128.0f) + eps);
+        const float o_val   = o_scratch[v_off + tid];
+        const float z_val   = xqkv[kGdnConvChannels + h_v * kGdnHeadDim + tid];
+        const float out_val = (o_val * inv_rms) * ssm_norm[tid] * dev_sigmoid(z_val);
+        out[v_off + tid]    = out_val;
+        if (out_q8 != nullptr) {
+            quant_wave32_to_q8_1(out_val, lane, out_q8 + bg_off * 4u + static_cast<size_t>(warp));
+        }
+
+        // Shift conv_state for V head h_v (safe: all 8 tiles of h_v finished reading conv_state).
+        const int vch = (2 * kGdnNumKHeads + h_v) * kGdnHeadDim + tid;
+        cs_mut[0u * kGdnConvChannels + vch] = cs_mut[1u * kGdnConvChannels + vch];
+        cs_mut[1u * kGdnConvChannels + vch] = cs_mut[2u * kGdnConvChannels + vch];
+        cs_mut[2u * kGdnConvChannels + vch] = xqkv[vch];
+    }
+    if ((s_flags & 2) != 0) {
+        // Shift conv_state for Q and K head h_qk (safe: all 16 tiles across h_qk and h_qk+16 finished reading).
+        cs_mut[0u * kGdnConvChannels + q_ch] = cs_mut[1u * kGdnConvChannels + q_ch];
+        cs_mut[1u * kGdnConvChannels + q_ch] = cs_mut[2u * kGdnConvChannels + q_ch];
+        cs_mut[2u * kGdnConvChannels + q_ch] = xqkv[q_ch];
+
+        cs_mut[0u * kGdnConvChannels + k_ch] = cs_mut[1u * kGdnConvChannels + k_ch];
+        cs_mut[1u * kGdnConvChannels + k_ch] = cs_mut[2u * kGdnConvChannels + k_ch];
+        cs_mut[2u * kGdnConvChannels + k_ch] = xqkv[k_ch];
+    }
+}
+
+// ============================================================================
 // Kernel 2b: Fused Decode Recurrence + Sigmoid(z) Gated RMSNorm + Optional BlockQ8_1 (T == 1)
 // Eliminates gdn_gated_rmsnorm launch AND optional quant_q8_1_vec launch for ssm_out!
 // Grid: (32 V-heads, n_seqs, 8 col_tiles) = 256 CTAs x 128T (1,024 waves).
@@ -1162,6 +1382,25 @@ void gdn_step_forward(const float* qkvz,
                       float eps,
                       hipStream_t stream) {
     if (n_seqs <= 0 || tokens <= 0) return;
+
+    // Phase 4C 1-launch fused decode fast path (T == 1 with head_sq + head_done + qk_done scratch):
+    //   Single kernel launch performs conv1d+SiLU+L2norm+beta/gate + single-pass S[32,128,128]
+    //   recurrence + sigmoid(z) gated RMSNorm + optional BlockQ8_1 + WAR-free conv_state shift!
+    if (tokens == 1 && scratch.head_sq != nullptr && scratch.head_done != nullptr &&
+        scratch.qk_done != nullptr) {
+        hipLaunchKernelGGL(gdn_step_fused_1launch_decode_kernel,
+                           dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                static_cast<unsigned>(n_seqs),
+                                8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           qkvz, kGdnQkvzDim, ba_raw,
+                           ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
+                           conv_state_inplace, ssm_state_inplace,
+                           scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
+                           out, scratch.out_q8, eps);
+        hip_check(hipGetLastError(), "gdn_step_fused_1launch_decode");
+        return;
+    }
 
     // 2-kernel fused decode fast path (T == 1 with head_sq/head_done sync scratch):
     //   Kernel A: zero-LDS float4 conv1d + SiLU + Q/K L2 norm + beta/gate + sync zeroing

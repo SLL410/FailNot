@@ -741,6 +741,90 @@ void test_hyper_connections() {
         throw std::runtime_error("hc_mix mixed_q8_out mismatch vs quant_q8_1_vec");
     }
 
+    // 7. Phase 4C: Dual-residual hc_combine_and_norm_q8_1 + 1-launch hc_combine_norm_mix_decode_q8_0
+    {
+        std::vector<float> h_bo2(kHidden);
+        for (auto& v : h_bo2) v = dist(rng) * 0.5f;
+        DevBuf<float> d_bo2(kHidden); d_bo2.upload(h_bo2.data());
+        DevBuf<uint32_t> d_bar(4); d_bar.zero();
+
+        // Exact CPU ref for dual-residual combine -> RMSNorm -> hc_mix (B=1)
+        std::vector<float> ref_res2(kHcHidden);
+        const float w_inj0[4] = {
+            2.0f * cpu_sigmoid(ref_inj_t0[0]), 2.0f * cpu_sigmoid(ref_inj_t0[1]),
+            2.0f * cpu_sigmoid(ref_inj_t0[2]), 2.0f * cpu_sigmoid(ref_inj_t0[3]),
+        };
+        for (int c = 0; c < kHcCount; ++c) {
+            for (int d = 0; d < kHidden; ++d) {
+                ref_res2[c * kHidden + d] = h_res_hc[c * kHidden + d] + (h_block_out[d] + h_bo2[d]) * w_inj0[c];
+            }
+        }
+        std::vector<float> ref_xn2(kHcHidden);
+        for (int c = 0; c < kHcCount; ++c) {
+            cpu_rmsnorm(ref_res2.data() + c * kHidden, h_w_norm.data() + c * kHidden,
+                        ref_xn2.data() + c * kHidden, kHidden, kRmsEps);
+        }
+        std::vector<float> ref_li2, ref_g2;
+        cpu_matmul(ref_xn2, deq_down, ref_li2, 1, kHcDownInjectRows, kHcHidden);
+        std::vector<float> ref_ls2(kHcLowRank), ref_i2(kHcCount);
+        for (int r = 0; r < kHcLowRank; ++r) ref_ls2[r] = cpu_silu(0.25f * ref_li2[r]);
+        for (int c = 0; c < kHcCount; ++c)   ref_i2[c]  = 0.25f * ref_li2[kHcLowRank + c];
+        cpu_matmul(ref_ls2, deq_up, ref_g2, 1, kHcHidden, kHcLowRank);
+        std::vector<float> ref_m2(kHidden, 0.0f);
+        for (int d = 0; d < kHidden; ++d) {
+            float s = 0.0f;
+            for (int c = 0; c < kHcCount; ++c) s += ref_xn2[c * kHidden + d] * cpu_sigmoid(ref_g2[c * kHidden + d]);
+            ref_m2[d] = 0.25f * s;
+        }
+
+        // Run 3 times in a row to verify self-resetting grid_bar!
+        for (int rep = 0; rep < 3; ++rep) {
+            d_res.upload(h_res_hc.data(), kHcHidden);
+            d_inject.upload(ref_inj_t0.data(), kHcCount);
+            hc_combine_norm_mix_decode_q8_0(
+                d_res.ptr, d_blk.ptr, d_bo2.ptr, d_inject.ptr,
+                d_wn.ptr, down_ref, up_ref, d_mixed.ptr, d_inject.ptr,
+                sc, d_bar.ptr, 1, kHcCount, kHidden, kHcLowRank, kRmsEps,
+                nullptr, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8.ptr);
+        }
+        quant_q8_1_vec(d_mixed.ptr, d_mixed_q8_ref.ptr, 1, kHidden);
+        hip_check(hipDeviceSynchronize(), "hc 1-launch dual-res sync");
+
+        std::vector<float> got_res2(kHcHidden), got_m2(kHidden), got_i2(kHcCount);
+        d_res.download(got_res2.data(), kHcHidden);
+        d_mixed.download(got_m2.data(), kHidden);
+        d_inject.download(got_i2.data(), kHcCount);
+        d_mixed_q8.download(h_mq8.data());
+        d_mixed_q8_ref.download(h_mq8_ref.data());
+
+        const auto e_r2 = compare_vecs(ref_res2, got_res2);
+        const auto e_m2 = compare_vecs(ref_m2, got_m2);
+        const auto e_i2 = compare_vecs(ref_i2, got_i2);
+        if (e_r2.max_abs > 1e-5f || e_m2.rel_l2 > 5e-3f || e_i2.max_abs > 5e-2f) {
+            throw std::runtime_error("1-launch dual-res HC parity tolerance exceeded");
+        }
+        if (std::memcmp(h_mq8.data(), h_mq8_ref.data(), h_mq8.size() * sizeof(BlockQ8_1)) != 0) {
+            throw std::runtime_error("1-launch HC mixed_q8_out mismatch vs quant_q8_1_vec");
+        }
+
+        // Also test L39->output_hc_mix (HasCombine=true, HasBlockOut2=true, HasInject=false)!
+        d_res.upload(h_res_hc.data(), kHcHidden);
+        d_inject.upload(ref_inj_t0.data(), kHcCount);
+        hc_combine_norm_mix_decode_q8_0(
+            d_res.ptr, d_blk.ptr, d_bo2.ptr, d_inject.ptr,
+            d_wn.ptr, down_head_ref, up_ref, d_mixed.ptr, nullptr,
+            sc, d_bar.ptr, 1, kHcCount, kHidden, kHcLowRank, kRmsEps,
+            nullptr, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8.ptr);
+        hip_check(hipDeviceSynchronize(), "hc 1-launch output_hc sync");
+        d_mixed.download(got_m2.data(), kHidden);
+        const auto e_m2_head = compare_vecs(ref_m2, got_m2);
+        if (e_m2_head.rel_l2 > 5e-3f) {
+            throw std::runtime_error("1-launch output_hc_mix parity tolerance exceeded");
+        }
+        std::printf("  [Test B2] 1-launch dual-res HC (3x replay + output_hc): res=%.2e m_rel=%.2e i_max=%.2e mixed_q8=BIT_EXACT\n",
+                    e_r2.max_abs, e_m2.rel_l2, e_i2.max_abs);
+    }
+
     std::printf("  PASS (fused_q8: m_rel=%.2e i_max=%.2e | 1pass_q8: m_rel=%.2e i_max=%.2e | fp32_ref: m_max=%.2e | output_hc: m_rel=%.2e | prefill_T8: m_rel=%.2e | combine+norm: r=%.2e xn=%.2e | mixed_q8=BIT_EXACT)\n",
                 err_dec_m.rel_l2, err_dec_i.max_abs,
                 err_1p_m.rel_l2, err_1p_i.max_abs,
@@ -959,17 +1043,20 @@ void test_gated_deltanet() {
         throw std::runtime_error("Gated DeltaNet failed to distinguish sigmoid(z) from silu(z)");
     }
 
-    // Test C2: Fused 2-kernel decode (head_sq + head_done + out_q8) vs CPU ref & quant_q8_1_vec!
-    {
-        std::printf("[Test C2] GDN fused 2-kernel decode + out_q8 (n_seqs=2, 32 steps) vs CPU ref...\n");
+    // Test C2: Fused 1-launch & 2-kernel decode (head_sq + head_done + qk_done + out_q8) vs CPU ref & quant_q8_1_vec!
+    for (int use_1launch : {0, 1}) {
+        std::printf("[Test C2-%s] GDN fused %s decode + out_q8 (n_seqs=2, 32 steps) vs CPU ref...\n",
+                    use_1launch ? "1L" : "2K", use_1launch ? "1-launch" : "2-kernel");
         DevBuf<float> d_cs_f(h_conv_state_init.size()); d_cs_f.upload(h_conv_state_init.data());
         DevBuf<float> d_ss_f(h_ssm_state_init.size());  d_ss_f.upload(h_ssm_state_init.data());
-        DevBuf<float> d_head_sq(static_cast<size_t>(n_seqs) * kGdnNumVHeads);
-        DevBuf<uint32_t> d_head_done(static_cast<size_t>(n_seqs) * kGdnNumVHeads);
+        DevBuf<float> d_head_sq(static_cast<size_t>(n_seqs) * kGdnNumVHeads); d_head_sq.zero();
+        DevBuf<uint32_t> d_head_done(static_cast<size_t>(n_seqs) * kGdnNumVHeads); d_head_done.zero();
+        DevBuf<uint32_t> d_qk_done(static_cast<size_t>(n_seqs) * kGdnNumKHeads); d_qk_done.zero();
         DevBuf<BlockQ8_1> d_out_q8(static_cast<size_t>(n_seqs) * (kGdnInnerSize / 32));
         DevBuf<BlockQ8_1> d_out_q8_ref(static_cast<size_t>(n_seqs) * (kGdnInnerSize / 32));
         GdnStepScratch sc_f{d_sc_q.ptr, d_sc_k.ptr, d_sc_v.ptr, d_sc_beta.ptr, d_sc_gate.ptr, d_sc_o.ptr,
-                            d_head_sq.ptr, d_head_done.ptr, d_out_q8.ptr};
+                            d_head_sq.ptr, d_head_done.ptr, d_out_q8.ptr,
+                            use_1launch ? d_qk_done.ptr : nullptr};
         std::vector<float> got_out_fused(ref_out.size());
         for (int t = 0; t < T; ++t) {
             for (int s = 0; s < n_seqs; ++s) {
@@ -995,8 +1082,9 @@ void test_gated_deltanet() {
                             kGdnInnerSize * sizeof(float));
             }
         }
-        std::vector<float> got_ss_f(ref_ssm_state.size());
+        std::vector<float> got_ss_f(ref_ssm_state.size()), got_cs_f(ref_conv_state.size());
         d_ss_f.download(got_ss_f.data());
+        d_cs_f.download(got_cs_f.data());
         std::vector<BlockQ8_1> h_oq8(d_out_q8.count), h_oq8_ref(d_out_q8_ref.count);
         d_out_q8.download(h_oq8.data());
         d_out_q8_ref.download(h_oq8_ref.data());
@@ -1005,9 +1093,10 @@ void test_gated_deltanet() {
         }
         const auto err_f_ref = compare_vecs(ref_out, got_out_fused);
         const auto err_f_ss  = compare_vecs(ref_ssm_state, got_ss_f);
-        std::printf("  PASS (fused_decode vs ref: max=%.2e rel=%.2e | state_max=%.2e | out_q8=BIT_EXACT)\n",
-                    err_f_ref.max_abs, err_f_ref.rel_l2, err_f_ss.max_abs);
-        if (err_f_ref.max_abs > 1e-4f || err_f_ss.max_abs > 1e-4f) {
+        const auto err_f_cs  = compare_vecs(ref_conv_state, got_cs_f);
+        std::printf("  PASS (fused_decode vs ref: max=%.2e rel=%.2e | state_max=%.2e | conv_max=%.2e | out_q8=BIT_EXACT)\n",
+                    err_f_ref.max_abs, err_f_ref.rel_l2, err_f_ss.max_abs, err_f_cs.max_abs);
+        if (err_f_ref.max_abs > 1e-4f || err_f_ss.max_abs > 1e-4f || err_f_cs.max_abs > 1e-6f) {
             throw std::runtime_error("GDN fused decode parity tolerance exceeded");
         }
     }
@@ -1314,6 +1403,59 @@ void test_moe_router_shared_and_buckets() {
         throw std::runtime_error("Shared expert pre-quantized B=4 parity tolerance exceeded");
     }
 
+    // Also verify add_residual=false mode (for race-free parallel aux_stream execution)!
+    DevBuf<float> d_shexp_only(4 * kHidden);
+    d_shexp_only.zero();
+    shared_expert_decode_fused_q8_0(wg_ref, wu_ref, wd_ref, d_w_ginp.ptr, d_x.ptr, d_x_q8.ptr,
+                                    d_shexp_only.ptr, d_sg.ptr, d_hid.ptr, 4, nullptr, /*add_residual=*/false);
+    hip_check(hipDeviceSynchronize(), "shared expert add_residual=false sync");
+    std::vector<float> got_shexp_only(4 * kHidden);
+    d_shexp_only.download(got_shexp_only.data());
+    std::vector<float> ref_shexp_only(4 * kHidden);
+    for (int i = 0; i < 4 * kHidden; ++i) ref_shexp_only[i] = ref_sh_out[i] - h_moe_in[i];
+    const auto err_sh_nores = compare_vecs(ref_shexp_only, got_shexp_only);
+    if (err_sh_nores.rel_l2 > 1.5e-2f) {
+        throw std::runtime_error("Shared expert add_residual=false parity tolerance exceeded");
+    }
+
+    // Phase 4C: Verify 1-launch super-fused Router + SharedExp (3x replay self-resetting grid_bar!)
+    {
+        std::vector<float> h_wr_f(kMoeNumExperts * kHidden);
+        for (auto& v : h_wr_f) v = dist(rng) * 0.05f;
+        DevBuf<float> d_wr_f(h_wr_f.size()); d_wr_f.upload(h_wr_f.data());
+        DevBuf<float> d_rlog(kMoeNumExperts), d_tw_ref(kMoeTopK), d_tw_f(kMoeTopK), d_sh_f(kHidden);
+        DevBuf<int32_t> d_ti_ref(kMoeTopK), d_ti_f(kMoeTopK);
+        DevBuf<uint32_t> d_rdone(1), d_rbar(4);
+        d_rdone.zero(); d_rbar.zero();
+
+        moe_router_f32_fused_decode(d_wr_f.ptr, d_x.ptr, d_ti_ref.ptr, d_tw_ref.ptr, d_rlog.ptr,
+                                    1, kMoeNumExperts, kHidden, kMoeTopK, nullptr, d_rdone.ptr);
+        for (int rep = 0; rep < 3; ++rep) {
+            moe_router_and_shexp_decode_q8_0(
+                d_wr_f.ptr, wg_ref, wu_ref, wd_ref, d_w_ginp.ptr, d_x.ptr, d_x_q8.ptr,
+                d_rlog.ptr, d_ti_f.ptr, d_tw_f.ptr, d_sg.ptr, d_hid.ptr, d_sh_f.ptr,
+                d_rbar.ptr, d_rdone.ptr, nullptr);
+        }
+        hip_check(hipDeviceSynchronize(), "router+shexp 1L sync");
+        std::vector<int32_t> ti_r(kMoeTopK), ti_f(kMoeTopK);
+        std::vector<float> tw_r(kMoeTopK), tw_f(kMoeTopK), sh_f(kHidden);
+        d_ti_ref.download(ti_r.data()); d_ti_f.download(ti_f.data());
+        d_tw_ref.download(tw_r.data()); d_tw_f.download(tw_f.data());
+        d_sh_f.download(sh_f.data());
+        for (int k = 0; k < kMoeTopK; ++k) {
+            if (ti_r[k] != ti_f[k] || std::fabs(tw_r[k] - tw_f[k]) > 1e-5f) {
+                throw std::runtime_error("moe_router_and_shexp_decode_q8_0 router parity mismatch");
+            }
+        }
+        std::vector<float> sh_ref_t0(got_shexp_only.begin(), got_shexp_only.begin() + kHidden);
+        const auto err_rsh = compare_vecs(sh_ref_t0, sh_f);
+        if (err_rsh.max_abs > 1e-5f) {
+            throw std::runtime_error("moe_router_and_shexp_decode_q8_0 shexp parity mismatch");
+        }
+        std::printf("  [Test D2b] 1-launch Router+SharedExp (3x replay): exact IDs, shexp_max_diff=%.2e\n",
+                    err_rsh.max_abs);
+    }
+
     // Decode B=1 (exact fp32_ref path — verifies zero math/wiring error)
     d_moe_dec.upload(h_moe_in.data(), kHidden);
     shared_expert_gate_swiglu_add(wg_ref, wu_ref, wd_ref, d_w_ginp.ptr, d_x.ptr, d_moe_dec.ptr,
@@ -1533,6 +1675,17 @@ void bench_b1_decode_micro() {
         }, kColdLayers);
     };
     const float us_hc_cold_q8 = bench_hc_cold(d_mixed_q8_bench.ptr);
+    DevBuf<uint32_t> d_hc_bar_bench(4); d_hc_bar_bench.zero();
+    int hc1_idx = 0;
+    const float us_hc_1l_cold = time_graphed_5trials([&](hipStream_t st) {
+        const int l = (hc1_idx++) % kColdLayers;
+        TensorRef dr{d_down_ring.ptr + size_t(l) * raw_down.size(), GgmlType::Q8_0, kHcDownInjectRows, kHcHidden, 1};
+        TensorRef ur{d_up_ring.ptr + size_t(l) * raw_up.size(), GgmlType::Q8_0, kHcHidden, kHcLowRank, 1};
+        hc_combine_norm_mix_decode_q8_0(
+            d_res.ptr, d_blk_out.ptr, nullptr, d_inj.ptr, d_wn.ptr, dr, ur,
+            d_mixed.ptr, d_inj.ptr, hc_sc, d_hc_bar_bench.ptr, 1, kHcCount, kHidden, kHcLowRank,
+            kRmsEps, st, nullptr, GemvActMode::q8_1_dp4a, d_mixed_q8_bench.ptr);
+    }, kColdLayers);
 
     const float us_router_old = time_graphed_5trials([&](hipStream_t st) {
         quant_gemv_decode(router_ref, d_x.ptr, d_logits.ptr, 1, st, false, GemvActMode::q8_1_dp4a);
@@ -1579,11 +1732,26 @@ void bench_b1_decode_micro() {
         shared_expert_decode_fused_q8_0(gr, ur, dr, d_w_ginp.ptr, d_x.ptr,
                                         d_mixed_q8_bench.ptr, d_moe_out.ptr, d_sg_sc.ptr, d_sh_hid.ptr, 1, st);
     }, kShexpCold);
+    DevBuf<uint32_t> d_rsh_bar(4); d_rsh_bar.zero();
+    int rs_idx = 0;
+    const float us_rtr_shexp_1l_cold = time_graphed_5trials([&](hipStream_t st) {
+        const int lr = (rs_idx) % kRouterCold;
+        const int ls = (rs_idx++) % kShexpCold;
+        TensorRef gr{d_wsg_ring.ptr + size_t(ls) * raw_sg.size(), GgmlType::Q8_0, kSharedIntermediate, kHidden, 1};
+        TensorRef ur{d_wsu_ring.ptr + size_t(ls) * raw_su.size(), GgmlType::Q8_0, kSharedIntermediate, kHidden, 1};
+        TensorRef dr{d_wsd_ring.ptr + size_t(ls) * raw_sd.size(), GgmlType::Q8_0, kHidden, kSharedIntermediate, 1};
+        moe_router_and_shexp_decode_q8_0(
+            d_wr_ring.ptr + size_t(lr) * 256 * kHidden,
+            gr, ur, dr, d_w_ginp.ptr, d_x.ptr, d_mixed_q8_bench.ptr,
+            d_logits.ptr, d_ti.ptr, d_tw.ptr, d_sg_sc.ptr, d_sh_hid.ptr,
+            d_moe_out.ptr, d_rsh_bar.ptr, d_router_cnt.ptr, st);
+    }, kShexpCold);
     DevBuf<float> d_gdn_hsq(32); d_gdn_hsq.zero();
     DevBuf<uint32_t> d_gdn_hdn(32); d_gdn_hdn.zero();
+    DevBuf<uint32_t> d_gdn_qkdn(16); d_gdn_qkdn.zero();
     DevBuf<BlockQ8_1> d_gdn_oq8(kGdnInnerSize / 32);
     GdnStepScratch gdn_sc_fused{d_q.ptr, d_k.ptr, d_v.ptr, d_b.ptr, d_g.ptr, d_o.ptr,
-                                d_gdn_hsq.ptr, d_gdn_hdn.ptr, d_gdn_oq8.ptr};
+                                d_gdn_hsq.ptr, d_gdn_hdn.ptr, d_gdn_oq8.ptr, d_gdn_qkdn.ptr};
 
     const float us_gdn_rec = time_graphed_5trials([&](hipStream_t st) {
         gdn_recurrence(d_q.ptr, d_k.ptr, d_v.ptr, d_b.ptr, d_g.ptr, d_ss.ptr, d_o.ptr, 1, 1, st);
@@ -1628,13 +1796,14 @@ void bench_b1_decode_micro() {
     const auto [us_gdn_rec_2048, us_gdn_full_2048] = bench_gdn_prefill(2048);
 
     std::printf("  [Graphed 5-trial median, locked peak clocks]\n");
-    std::printf("    hc_mix=%.2f us | hc_comb+norm: old=%.2f -> fused=%.2f us | hc_cycle(comb+norm+mix+q8): warm=%.2f, cold=%.2f us\n",
-                us_hc_mix, us_hc_comb_norm_old, us_hc_comb_norm_fused, us_hc_full_cycle, us_hc_cold_q8);
+    std::printf("    hc_mix=%.2f us | hc_comb+norm: old=%.2f -> fused=%.2f us | hc_cycle(3L): warm=%.2f, cold=%.2f us -> 1L_cold=%.2f us (81x=%.0f us)\n",
+                us_hc_mix, us_hc_comb_norm_old, us_hc_comb_norm_fused, us_hc_full_cycle, us_hc_cold_q8, us_hc_1l_cold, us_hc_1l_cold * 81.0f);
     std::printf("    router: old=%.2f -> fused_2l=%.2f, fused_1l=%.2f us (cold=%.2f us, 40x=%.0f us)\n",
                 us_router_old, us_router_2l, us_router_1l, us_router_cold, us_router_cold * 40.0f);
-    std::printf("    shexp: otf=%.2f, preq=%.2f us (cold=%.2f us, 40x=%.0f us)\n",
-                us_shexp_otf, us_shexp_preq, us_shexp_cold, us_shexp_cold * 40.0f);
-    std::printf("    gdn_rec=%.2f us | gdn_step_3k=%.2f us -> gdn_decode_fused_2k+q8: warm=%.2f us, cold=%.2f us (30L=%.0f us)\n",
+    std::printf("    shexp: otf=%.2f, preq=%.2f us (cold=%.2f us, 40x=%.0f us) | rtr+shexp_1L_cold=%.2f us (40x=%.0f us)\n",
+                us_shexp_otf, us_shexp_preq, us_shexp_cold, us_shexp_cold * 40.0f,
+                us_rtr_shexp_1l_cold, us_rtr_shexp_1l_cold * 40.0f);
+    std::printf("    gdn_rec=%.2f us | gdn_step_3k=%.2f us -> gdn_decode_1L+q8: warm=%.2f us, cold=%.2f us (30L=%.0f us)\n",
                 us_gdn_rec, us_gdn_full, us_gdn_fused, us_gdn_fused_cold, us_gdn_fused_cold * 30.0f);
     std::printf("    gdn_prefill T=512: rec=%.1f us, full=%.1f us (30L=%.2f ms) | T=2048: rec=%.1f us, full=%.1f us (30L=%.2f ms)\n",
                 us_gdn_rec_512, us_gdn_full_512, us_gdn_full_512 * 30.0f / 1000.0f,
