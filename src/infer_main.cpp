@@ -123,6 +123,11 @@ int main(int argc, char** argv) {
         if (const char* v = std::getenv("G4_PLE_CACHE_MIB"); v && *v) {
             options.ple_cache_mib = number64(v);
         }
+        if (const char* v = std::getenv("G4_KV_TRANSFORM"); v && *v) {
+            if (!g4::parse_kv_transform(v, options.kv_transform)) {
+                throw std::invalid_argument(std::string("unsupported G4_KV_TRANSFORM: ") + v);
+            }
+        }
         std::vector<uint32_t> tokens;
         uint32_t output = 16;
         bool inspect = false, prefill_chunk_given = false;
@@ -227,6 +232,10 @@ int main(int argc, char** argv) {
                 if (!g4::parse_kv_format(format, fmt))
                     throw std::invalid_argument("unsupported V KV format: " + format);
                 options.kv_v_format = fmt;
+            } else if (a == "--kv-transform") {
+                auto xform = value();
+                if (!g4::parse_kv_transform(xform, options.kv_transform))
+                    throw std::invalid_argument("unsupported KV transform: " + xform);
             } else if (a == "--paged-kv") {
                 options.paged_kv = true;
             } else if (a == "--kv-pool-tokens") {
@@ -289,7 +298,7 @@ int main(int argc, char** argv) {
                           << "[--thinking | --no-thinking] [--thinking-budget N] [--tools-json PATH] [--stop STR]\n"
                           << "[--temp 0.3] [--top-k 64] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--presence-penalty 0.0] [--frequency-penalty 0.0] [--repeat-last-n 64] [--seed 42] [--greedy]\n"
                           << "[--context N --diagnostic NAME] [--sessions 1..4] [--dump-dir DIR | --dump-prefix PATH]\n"
-                          << "[--kv-format f16|q8_0|q4_0|f32] [--kv-k-format FMT] [--kv-v-format FMT] [--paged-kv] [--kv-pool-tokens N|auto] [--backend reference|wave32|packed4]\n"
+                          << "[--kv-format f16|q8_0|q4_0|f32] [--kv-k-format FMT] [--kv-v-format FMT] [--kv-transform none|hadamard|bms|hadamard_bms] [--paged-kv] [--kv-pool-tokens N|auto] [--backend reference|wave32|packed4]\n"
                           << "[--prefill-backend sequential|rocblas|wmma|ggml] [--prefill-chunk N] [--prefill-passes 1..3]\n"
                           << "[--decode-graph] [--fast-attention] [--tiled-prefill-attention] [--local-attention-splits 2..128] [--global-attention-splits 2..128]\n";
                 return 0;
@@ -493,6 +502,7 @@ int main(int argc, char** argv) {
             std::cout << ",\"context\":" << options.context
                       << ",\"sessions\":" << options.sessions << ",\"kv_format\":" << json_string(kv_format)
                       << ",\"kv_k_format\":" << json_string(kv_k_fmt) << ",\"kv_v_format\":" << json_string(kv_v_fmt)
+                      << ",\"kv_transform\":" << json_string(g4::kv_transform_name(options.kv_transform))
                       << ",\"paged_kv\":" << (options.effective_paged_kv() ? "true" : "false")
                       << ",\"global_kv_pages\":" << plan.global_kv_pages
                       << ",\"diagnostic\":" << json_string(options.diagnostic_name) << "}\n";

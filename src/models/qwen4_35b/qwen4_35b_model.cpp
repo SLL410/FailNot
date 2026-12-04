@@ -9,6 +9,7 @@
 #include "g4/quant/types.hpp"
 #include "qwen4_35b_attn.hpp"
 #include "qwen4_35b_kernels.hpp"
+#include "qwen4_35b_kv_transform.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -226,8 +227,13 @@ uint64_t full_attn_and_indexer_bytes_per_page(const ModelOptions& o) {
     const uint64_t g_k_page = qwen4::qsa_kv_page_bytes(o.effective_kv_k_format());
     const uint64_t g_v_page = qwen4::qsa_kv_page_bytes(o.effective_kv_v_format());
     const uint64_t idx_pool_page = qwen4::qsa_idx_pooled_page_bytes();
-    const uint64_t per_layer_page = plus64(plus64(aligned256(g_k_page), aligned256(g_v_page)),
-                                           aligned256(idx_pool_page));
+    uint64_t per_layer_page = plus64(plus64(aligned256(g_k_page), aligned256(g_v_page)),
+                                     aligned256(idx_pool_page));
+    if (kv_transform_has_bms(o.kv_transform)) {
+        const uint64_t mu_page = aligned256(qwen4::kv_bms_page_meta_mu_bytes(1u));
+        const uint64_t seal_page = aligned256(qwen4::kv_bms_page_meta_sealed_bytes(1u));
+        per_layer_page = plus64(per_layer_page, plus64(times64(2u, mu_page), seal_page));
+    }
     return times64(uint64_t(kFullAttnLayers), per_layer_page);
 }
 
@@ -763,35 +769,50 @@ uint64_t parse_gguf_shard_data_start(const std::filesystem::path& shard_path) {
 
 class BoundedPleRowCache {
 public:
-    explicit BoundedPleRowCache(size_t cache_mib) {
-        if (cache_mib == 0) return;
+    BoundedPleRowCache() = default;
+    explicit BoundedPleRowCache(size_t cache_mib, size_t row_bytes = qwen4::kPleRowBytesIq4Nl) {
+        init(cache_mib, row_bytes);
+    }
+
+    void init(size_t cache_mib, size_t row_bytes) {
+        num_sets_ = 0;
+        set_mask_ = 0;
+        clock_ = 0;
+        row_bytes_ = row_bytes;
+        meta_.clear();
+        raw_data_.clear();
+        hits_ = 0;
+        misses_ = 0;
+        if (cache_mib == 0 || row_bytes == 0) return;
         const size_t budget_bytes = cache_mib * (1024ull * 1024ull);
-        const size_t set_bytes = kWays * sizeof(Slot);
+        const size_t set_bytes = kWays * (sizeof(Meta) + row_bytes_);
         size_t max_sets = budget_bytes / set_bytes;
         if (max_sets < 1) max_sets = 1;
         size_t pow2_sets = 1;
         while ((pow2_sets << 1) <= max_sets) pow2_sets <<= 1;
         num_sets_ = pow2_sets;
         set_mask_ = pow2_sets - 1;
-        slots_.resize(num_sets_ * kWays);
+        meta_.resize(num_sets_ * kWays);
+        raw_data_.resize(num_sets_ * kWays * row_bytes_);
     }
 
     bool enabled() const noexcept { return num_sets_ > 0; }
     uint64_t hits() const noexcept { return hits_; }
     uint64_t misses() const noexcept { return misses_; }
-    size_t memory_bytes() const noexcept { return slots_.size() * sizeof(Slot); }
+    size_t memory_bytes() const noexcept { return meta_.size() * sizeof(Meta) + raw_data_.size(); }
 
-    bool lookup(int32_t row_id, uint8_t* dst72) noexcept {
+    bool lookup(int32_t key_id, uint8_t* dst) noexcept {
         if (num_sets_ == 0) {
             ++misses_;
             return false;
         }
-        const size_t set = set_index(row_id);
-        Slot* base = slots_.data() + set * kWays;
+        const size_t set = set_index(key_id);
+        const size_t base_idx = set * kWays;
+        Meta* base = meta_.data() + base_idx;
         for (size_t w = 0; w < kWays; ++w) {
-            if (base[w].row_id == row_id) {
+            if (base[w].row_id == key_id) {
                 base[w].stamp = ++clock_;
-                std::memcpy(dst72, base[w].raw, qwen4::kPleRowBytesIq4Nl);
+                std::memcpy(dst, raw_data_.data() + (base_idx + w) * row_bytes_, row_bytes_);
                 ++hits_;
                 return true;
             }
@@ -800,14 +821,15 @@ public:
         return false;
     }
 
-    void insert(int32_t row_id, const uint8_t* src72) noexcept {
+    void insert(int32_t key_id, const uint8_t* src) noexcept {
         if (num_sets_ == 0) return;
-        const size_t set = set_index(row_id);
-        Slot* base = slots_.data() + set * kWays;
+        const size_t set = set_index(key_id);
+        const size_t base_idx = set * kWays;
+        Meta* base = meta_.data() + base_idx;
         size_t victim = 0;
         uint32_t oldest = std::numeric_limits<uint32_t>::max();
         for (size_t w = 0; w < kWays; ++w) {
-            if (base[w].row_id == row_id) {
+            if (base[w].row_id == key_id) {
                 base[w].stamp = ++clock_;
                 return;
             }
@@ -820,20 +842,19 @@ public:
                 victim = w;
             }
         }
-        base[victim].row_id = row_id;
+        base[victim].row_id = key_id;
         base[victim].stamp = ++clock_;
-        std::memcpy(base[victim].raw, src72, qwen4::kPleRowBytesIq4Nl);
+        std::memcpy(raw_data_.data() + (base_idx + victim) * row_bytes_, src, row_bytes_);
     }
 
 private:
     static constexpr size_t kWays = 4;
-    struct Slot {
+    struct Meta {
         int32_t row_id = -1;
         uint32_t stamp = 0;
-        uint8_t raw[qwen4::kPleRowBytesIq4Nl] = {};
     };
-    size_t set_index(int32_t row_id) const noexcept {
-        uint32_t h = static_cast<uint32_t>(row_id);
+    size_t set_index(int32_t key_id) const noexcept {
+        uint32_t h = static_cast<uint32_t>(key_id);
         h ^= h >> 16;
         h *= 0x7feb352du;
         h ^= h >> 15;
@@ -843,16 +864,28 @@ private:
     }
     size_t num_sets_ = 0;
     size_t set_mask_ = 0;
+    size_t row_bytes_ = qwen4::kPleRowBytesIq4Nl;
     uint32_t clock_ = 0;
-    std::vector<Slot> slots_;
+    std::vector<Meta> meta_;
+    std::vector<uint8_t> raw_data_;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
 };
 
 class AsyncPlePool {
 public:
-    AsyncPlePool(const std::filesystem::path& shard_path, uint64_t ple_file_offset, uint64_t ple_byte_size)
-        : ple_file_offset_(ple_file_offset), ple_byte_size_(ple_byte_size) {
+    AsyncPlePool(const std::filesystem::path& shard_path,
+                 uint64_t ple_file_offset,
+                 uint64_t ple_byte_size,
+                 quant::GgmlType ple_dtype)
+        : ple_file_offset_(ple_file_offset),
+          ple_byte_size_(ple_byte_size),
+          ple_dtype_(ple_dtype),
+          read_bytes_(qwen4::ple_row_read_bytes(ple_dtype)) {
+        if (read_bytes_ == 0 || read_bytes_ > qwen4::kPleMaxReadBytes) {
+            throw std::runtime_error("unsupported PLE tensor dtype: " +
+                                     std::string(quant::ggml_type_name(ple_dtype)));
+        }
 #if defined(__linux__) || defined(__unix__)
         fd_ = ::open(shard_path.c_str(), O_RDONLY);
         if (fd_ < 0) {
@@ -885,16 +918,19 @@ public:
     AsyncPlePool(const AsyncPlePool&) = delete;
     AsyncPlePool& operator=(const AsyncPlePool&) = delete;
 
-    void read_row_sync(int32_t row_id, uint8_t* dst72) const {
-        const uint64_t rel = static_cast<uint64_t>(row_id) * static_cast<uint64_t>(qwen4::kPleRowBytesIq4Nl);
-        if (row_id < 0 || rel + qwen4::kPleRowBytesIq4Nl > ple_byte_size_) {
+    quant::GgmlType dtype() const noexcept { return ple_dtype_; }
+    size_t read_bytes() const noexcept { return read_bytes_; }
+
+    void read_row_sync(int32_t row_id, uint8_t* dst) const {
+        const uint64_t rel = qwen4::ple_row_byte_offset(ple_dtype_, row_id);
+        if (row_id < 0 || rel + read_bytes_ > ple_byte_size_) {
             throw std::out_of_range("PLE row_id out of bounds: " + std::to_string(row_id));
         }
         const uint64_t off = ple_file_offset_ + rel;
 #if defined(__linux__) || defined(__unix__)
         size_t done = 0;
-        while (done < qwen4::kPleRowBytesIq4Nl) {
-            const ssize_t n = ::pread(fd_, dst72 + done, qwen4::kPleRowBytesIq4Nl - done,
+        while (done < read_bytes_) {
+            const ssize_t n = ::pread(fd_, dst + done, read_bytes_ - done,
                                       static_cast<off_t>(off + done));
             if (n < 0) {
                 if (errno == EINTR) continue;
@@ -906,7 +942,7 @@ public:
 #else
         std::ifstream f(shard_path_, std::ios::binary);
         f.seekg(static_cast<std::streamoff>(off));
-        if (!f.read(reinterpret_cast<char*>(dst72), qwen4::kPleRowBytesIq4Nl)) {
+        if (!f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(read_bytes_))) {
             throw std::runtime_error("PLE read failed");
         }
 #endif
@@ -1019,19 +1055,21 @@ private:
                 if (i >= local.n_jobs) break;
                 try {
                     const MissJob job = local.jobs[i];
-                    uint8_t* raw = local.raw_out + i * static_cast<size_t>(qwen4::kPleRowBytesIq4Nl);
+                    uint8_t* raw = local.raw_out + i * read_bytes_;
                     read_row_sync(job.row_id, raw);
                     if (local.f16_out != nullptr) {
-                        qwen4::dequant_iq4_nl_row_f16(
-                            raw, local.f16_out + static_cast<size_t>(job.dst_slot) * qwen4::kPleHeadDim);
+                        qwen4::dequant_ple_row_f16(
+                            ple_dtype_, raw, job.row_id,
+                            local.f16_out + static_cast<size_t>(job.dst_slot) * qwen4::kPleHeadDim);
                     }
                     if (local.f32_out != nullptr) {
-                        qwen4::dequant_iq4_nl_row_f32(
-                            raw, local.f32_out + static_cast<size_t>(job.dst_slot) * qwen4::kPleHeadDim);
+                        qwen4::dequant_ple_row_f32(
+                            ple_dtype_, raw, job.row_id,
+                            local.f32_out + static_cast<size_t>(job.dst_slot) * qwen4::kPleHeadDim);
                     }
                     if (local.scatter_f32_dst != nullptr) {
                         float tmp[qwen4::kPleHeadDim];
-                        qwen4::dequant_iq4_nl_row_f32(raw, tmp);
+                        qwen4::dequant_ple_row_f32(ple_dtype_, raw, job.row_id, tmp);
                         const uint32_t u = static_cast<uint32_t>(job.dst_slot);
                         const uint32_t begin = local.scatter_group_off[u];
                         const uint32_t end = local.scatter_group_off[u + 1u];
@@ -1090,6 +1128,8 @@ private:
 
     uint64_t ple_file_offset_ = 0;
     uint64_t ple_byte_size_ = 0;
+    quant::GgmlType ple_dtype_ = quant::GgmlType::IQ4_NL;
+    size_t read_bytes_ = qwen4::kPleRowBytesIq4Nl;
 #if defined(__linux__) || defined(__unix__)
     int fd_ = -1;
 #else
@@ -1319,8 +1359,7 @@ public:
           // 181.76 tok/s ctx=2052) and passes all WMMA Gate 3 modes (c=512/1024/2048, ctx=200k),
           // but kept default OFF (=0) because sequential c=128 Case1 KLD is bimodal (0.052..0.159 > 0.10).
           use_hc_epilogue_(env_flag_qwen4("G4_QWEN4_HC_EPILOGUE", false)),
-          use_gdn_state_bf16_(resolve_gdn_state_bf16_qwen4()),
-          ple_cache_(static_cast<size_t>(options_.ple_cache_mib)) {
+          use_gdn_state_bf16_(resolve_gdn_state_bf16_qwen4()) {
         if (options_.offload_experts_per_layer > 0) {
             throw std::runtime_error(
                 "Qwen4-35B-A3B CPU expert offload is not yet implemented; run with --offload-experts-per-layer 0");
@@ -1349,7 +1388,7 @@ public:
 
         // Pre-reserve decode PLE miss buffers so steady-state decode allocates 0 host bytes per token.
         ple_miss_jobs_.reserve(size_t(kMaxSessions) * kPleNumHeads);
-        ple_miss_raw_.reserve(size_t(kMaxSessions) * kPleNumHeads * qwen4::kPleRowBytesIq4Nl);
+        ple_miss_raw_.reserve(size_t(kMaxSessions) * kPleNumHeads * qwen4::kPleMaxReadBytes);
 
         // Check device memory headroom before allocating.
         size_t free_bytes = 0, total_bytes = 0;
@@ -1911,26 +1950,35 @@ private:
         if (!ple_t) {
             throw std::runtime_error("missing per_layer_token_embd.weight in Qwen4-35B GGUF");
         }
-        if (ple_t->dtype != static_cast<uint32_t>(quant::GgmlType::IQ4_NL)) {
-            throw std::runtime_error("unsupported per_layer_token_embd.weight dtype (expected IQ4_NL)");
+        if (!quant::is_supported_ggml_type(ple_t->dtype)) {
+            throw std::runtime_error("unsupported per_layer_token_embd.weight dtype id: " +
+                                     std::to_string(ple_t->dtype));
         }
         if (ple_t->shard_index >= r.shard_paths().size()) {
             throw std::runtime_error("invalid shard index for per_layer_token_embd.weight");
         }
+        ple_dtype_ = quant::ggml_type_from_u32(ple_t->dtype);
+        ple_read_bytes_ = qwen4::ple_row_read_bytes(ple_dtype_);
+        ple_blk_elems_ = quant::ggml_block_elements(ple_dtype_);
+        if (ple_read_bytes_ == 0 || ple_read_bytes_ > qwen4::kPleMaxReadBytes) {
+            throw std::runtime_error("unsupported per_layer_token_embd.weight read size");
+        }
+        ple_cache_.init(static_cast<size_t>(options_.ple_cache_mib), ple_read_bytes_);
+
         const auto& shard_path = r.shard_paths()[ple_t->shard_index];
         const uint64_t shard_data_start = (ple_t->shard_index == 0u)
             ? r.data_offset()
             : parse_gguf_shard_data_start(shard_path);
         const uint64_t ple_file_off = plus64(shard_data_start, ple_t->shard_offset);
 
-        ple_pool_ = std::make_unique<AsyncPlePool>(shard_path, ple_file_off, ple_t->byte_size);
+        ple_pool_ = std::make_unique<AsyncPlePool>(shard_path, ple_file_off, ple_t->byte_size, ple_dtype_);
 
         // Fail-closed verification: row 0 via our independent pread FD must match GgufReader::read_tensor_at byte-for-byte.
-        uint8_t probe_a[qwen4::kPleRowBytesIq4Nl]{};
-        uint8_t probe_b[qwen4::kPleRowBytesIq4Nl]{};
+        uint8_t probe_a[qwen4::kPleMaxReadBytes]{};
+        uint8_t probe_b[qwen4::kPleMaxReadBytes]{};
         ple_pool_->read_row_sync(0, probe_a);
-        r.read_tensor_at(*ple_t, 0, probe_b, qwen4::kPleRowBytesIq4Nl);
-        if (std::memcmp(probe_a, probe_b, qwen4::kPleRowBytesIq4Nl) != 0) {
+        r.read_tensor_at(*ple_t, 0, probe_b, ple_read_bytes_);
+        if (std::memcmp(probe_a, probe_b, ple_read_bytes_) != 0) {
             throw std::runtime_error("PLE Shard 2 file offset verification mismatch");
         }
     }
@@ -1968,8 +2016,11 @@ private:
             uint32_t blk_idx = 0;
             std::string_view tail;
             if (parse_block_tensor(t.name, blk_idx, tail) && blk_idx >= kTrunkLayers) continue;
+            const uint64_t dev_bytes = (blk_idx == kPleLayer && tail == "ple_conv1d.weight")
+                ? times64(t.element_count, sizeof(uint16_t))
+                : t.byte_size;
             uploads.push_back(PendingUpload{&t, total_bytes});
-            total_bytes = plus64(total_bytes, aligned256(t.byte_size));
+            total_bytes = plus64(total_bytes, aligned256(dev_bytes));
         }
 
         weight_arena_ = DevBuffer(total_bytes);
@@ -2037,6 +2088,27 @@ private:
                 }
                 uploaded_soa = true;
                 if (is_output) w_output_is_soa_ = true;
+            } else if (t.name == "blk.1.ple_conv1d.weight" &&
+                       t.dtype != static_cast<uint32_t>(quant::GgmlType::F16)) {
+                // Auto-convert blk.1.ple_conv1d.weight (F32/BF16/etc.) -> F16 into VRAM on load.
+                if (!quant::is_supported_ggml_type(t.dtype)) {
+                    throw std::runtime_error("unsupported ple_conv1d.weight dtype id: " + std::to_string(t.dtype));
+                }
+                std::vector<uint8_t> raw(static_cast<size_t>(t.byte_size));
+                r.read_tensor_at(t, 0, raw.data(), raw.size());
+                r.drop_tensor_cache(t, 0, raw.size());
+                std::vector<float> tmp_f32(static_cast<size_t>(t.element_count));
+                qwen4::dequant_ggml_row_f32(
+                    quant::ggml_type_from_u32(t.dtype), raw.data(), tmp_f32.data(),
+                    static_cast<int>(t.element_count));
+                auto* dst_f16 = static_cast<uint16_t*>(staging.p);
+                for (size_t i = 0; i < tmp_f32.size(); ++i) {
+                    dst_f16[i] = qwen4::kv_host_f32_to_fp16(tmp_f32[i]);
+                }
+                const size_t f16_bytes = tmp_f32.size() * sizeof(uint16_t);
+                hip_check(hipMemcpyAsync(dst, dst_f16, f16_bytes, hipMemcpyHostToDevice, stream_.s),
+                          "ple_conv1d f16 convert H2D");
+                hip_check(hipStreamSynchronize(stream_.s), "ple_conv1d f16 sync");
             } else {
                 uint64_t off = 0;
                 while (off < t.byte_size) {
@@ -2059,13 +2131,6 @@ private:
             throw std::runtime_error("expected F32 tensor for " + std::string(t.name));
         }
         return static_cast<const float*>(dev_ptr);
-    }
-
-    static const uint16_t* require_f16_ptr(const TensorInfo& t, const void* dev_ptr) {
-        if (t.dtype != static_cast<uint32_t>(quant::GgmlType::F16)) {
-            throw std::runtime_error("expected F16 tensor for " + std::string(t.name));
-        }
-        return static_cast<const uint16_t*>(dev_ptr);
     }
 
     void bind_weight_tensor(const TensorInfo& t, const void* dev_ptr, bool is_soa = false) {
@@ -2110,7 +2175,7 @@ private:
         else if (tail == "ple_norm_key.weight") lw.ple_norm_key = require_f32_ptr(t, dev_ptr);
         else if (tail == "ple_norm_query.weight") lw.ple_norm_query = require_f32_ptr(t, dev_ptr);
         else if (tail == "ple_norm_conv.weight") lw.ple_norm_conv = require_f32_ptr(t, dev_ptr);
-        else if (tail == "ple_conv1d.weight") lw.ple_conv1d_f16 = require_f16_ptr(t, dev_ptr);
+        else if (tail == "ple_conv1d.weight") lw.ple_conv1d_f16 = static_cast<const uint16_t*>(dev_ptr);
         else if (tail == "attn_qkv_gate.weight") lw.attn_qkv_gate = make_tensor_ref(dev_ptr, t, is_soa);
         else if (tail == "ssm_beta_alpha.weight") lw.ssm_beta_alpha = make_tensor_ref(dev_ptr, t, is_soa);
         else if (tail == "ssm_conv1d.weight") lw.ssm_conv1d = require_f32_ptr(t, dev_ptr);
@@ -2156,11 +2221,12 @@ private:
             times64(kFullAttnLayers, qsa_tail_layer_bytes_));
         state_arena_ = DevBuffer(times64(options_.sessions, session_state_stride_));
 
-        // 2. Full-attention KV + compact QSA pooled indexer cache.
+        // 2. Full-attention KV + compact QSA pooled indexer cache (+ optional opt-in BMS metadata).
         kv_k_fmt_ = options_.effective_kv_k_format();
         kv_v_fmt_ = options_.effective_kv_v_format();
         paged_kv_ = options_.effective_paged_kv();
         max_blocks_ = (options_.context + kCompressRatio - 1u) / kCompressRatio;
+        const bool has_bms = kv_transform_has_bms(options_.kv_transform);
 
         if (paged_kv_) {
             total_kv_pages_ = inspection_.global_kv_pages;
@@ -2168,11 +2234,19 @@ private:
             const uint64_t k_layer_bytes = aligned256(times64(total_kv_pages_, qwen4::qsa_kv_page_bytes(kv_k_fmt_)));
             const uint64_t v_layer_bytes = aligned256(times64(total_kv_pages_, qwen4::qsa_kv_page_bytes(kv_v_fmt_)));
             const uint64_t idx_layer_bytes = aligned256(times64(total_kv_pages_, qwen4::qsa_idx_pooled_page_bytes()));
+            const uint64_t bms_mu_bytes = has_bms
+                ? aligned256(qwen4::kv_bms_page_meta_mu_bytes(total_kv_pages_))
+                : 0ull;
+            const uint64_t bms_seal_bytes = has_bms
+                ? aligned256(qwen4::kv_bms_page_meta_sealed_bytes(total_kv_pages_))
+                : 0ull;
+            bms_sealed_layer_bytes_ = bms_seal_bytes;
+            const uint64_t per_layer_bytes = plus64(
+                plus64(plus64(k_layer_bytes, v_layer_bytes), idx_layer_bytes),
+                plus64(times64(2u, bms_mu_bytes), bms_seal_bytes));
             const uint64_t pt_bytes = aligned256(
                 times64(times64(options_.sessions, page_table_stride_), sizeof(int32_t)));
-            const uint64_t kv_total = plus64(
-                times64(kFullAttnLayers, plus64(plus64(k_layer_bytes, v_layer_bytes), idx_layer_bytes)),
-                pt_bytes);
+            const uint64_t kv_total = plus64(times64(kFullAttnLayers, per_layer_bytes), pt_bytes);
             kv_arena_ = DevBuffer(kv_total);
             uint8_t* ptr = static_cast<uint8_t*>(kv_arena_.p);
             for (uint32_t fa = 0; fa < kFullAttnLayers; ++fa) {
@@ -2182,6 +2256,16 @@ private:
                 ptr += v_layer_bytes;
                 paged_idx_layers_[fa] = reinterpret_cast<uint16_t*>(ptr);
                 ptr += idx_layer_bytes;
+                if (has_bms) {
+                    paged_bms_mu_k_[fa] = reinterpret_cast<uint16_t*>(ptr);
+                    ptr += bms_mu_bytes;
+                    paged_bms_mu_v_[fa] = reinterpret_cast<uint16_t*>(ptr);
+                    ptr += bms_mu_bytes;
+                    paged_bms_sealed_[fa] = ptr;
+                    ptr += bms_seal_bytes;
+                    hip_check(hipMemsetAsync(paged_bms_sealed_[fa], 0, bms_seal_bytes, stream_.s),
+                              "zero paged bms_sealed");
+                }
             }
             d_page_table_ = reinterpret_cast<int32_t*>(ptr);
             h_page_table_.assign(size_t(options_.sessions) * page_table_stride_, -1);
@@ -2200,7 +2284,17 @@ private:
                 times64(options_.context, kv_token_bytes(kv_v_fmt_, kKvH, kHeadDim)));
             const uint64_t idx_layer_bytes = aligned256(
                 times64(max_blocks_, uint64_t(kIdxKeyDim) * sizeof(uint16_t)));
-            const uint64_t per_sess_layer = plus64(plus64(k_layer_bytes, v_layer_bytes), idx_layer_bytes);
+            const uint32_t ctx_pages = kv_pages_for_tokens(options_.context);
+            const uint64_t bms_mu_bytes = has_bms
+                ? aligned256(qwen4::kv_bms_page_meta_mu_bytes(ctx_pages))
+                : 0ull;
+            const uint64_t bms_seal_bytes = has_bms
+                ? aligned256(qwen4::kv_bms_page_meta_sealed_bytes(ctx_pages))
+                : 0ull;
+            bms_sealed_layer_bytes_ = bms_seal_bytes;
+            const uint64_t per_sess_layer = plus64(
+                plus64(plus64(k_layer_bytes, v_layer_bytes), idx_layer_bytes),
+                plus64(times64(2u, bms_mu_bytes), bms_seal_bytes));
             const uint64_t kv_total = times64(options_.sessions, times64(kFullAttnLayers, per_sess_layer));
             kv_arena_ = DevBuffer(kv_total);
             uint8_t* ptr = static_cast<uint8_t*>(kv_arena_.p);
@@ -2212,6 +2306,16 @@ private:
                     ptr += v_layer_bytes;
                     linear_idx_layers_[s][fa] = reinterpret_cast<uint16_t*>(ptr);
                     ptr += idx_layer_bytes;
+                    if (has_bms) {
+                        linear_bms_mu_k_[s][fa] = reinterpret_cast<uint16_t*>(ptr);
+                        ptr += bms_mu_bytes;
+                        linear_bms_mu_v_[s][fa] = reinterpret_cast<uint16_t*>(ptr);
+                        ptr += bms_mu_bytes;
+                        linear_bms_sealed_[s][fa] = ptr;
+                        ptr += bms_seal_bytes;
+                        hip_check(hipMemsetAsync(linear_bms_sealed_[s][fa], 0, bms_seal_bytes, stream_.s),
+                                  "zero linear bms_sealed");
+                    }
                 }
             }
         }
@@ -2446,12 +2550,20 @@ private:
     void reset_session_buffers(uint32_t session) {
         hip_check(hipMemsetAsync(session_state_base(session), 0, session_state_stride_, stream_.s),
                   "zero session state");
+        if (!paged_kv_ && kv_transform_has_bms(options_.kv_transform) && bms_sealed_layer_bytes_ > 0) {
+            for (uint32_t fa = 0; fa < kFullAttnLayers; ++fa) {
+                hip_check(hipMemsetAsync(linear_bms_sealed_[session][fa], 0, bms_sealed_layer_bytes_, stream_.s),
+                          "zero linear bms_sealed");
+            }
+        }
     }
 
     qwen4::QsaKvCacheView make_kv_view(uint32_t session, uint32_t fa_idx) const noexcept {
         qwen4::QsaKvCacheView v{};
         v.k_fmt = kv_k_fmt_;
         v.v_fmt = kv_v_fmt_;
+        v.kv_transform = options_.kv_transform;
+        const bool has_bms = kv_transform_has_bms(options_.kv_transform);
         if (paged_kv_) {
             v.cache_k = paged_k_layers_[fa_idx];
             v.cache_v = paged_v_layers_[fa_idx];
@@ -2459,6 +2571,11 @@ private:
             v.page_table_stride = page_table_stride_;
             v.session_id = session;
             v.capacity_tokens = options_.context;
+            if (has_bms) {
+                v.bms_mu_k = paged_bms_mu_k_[fa_idx];
+                v.bms_mu_v = paged_bms_mu_v_[fa_idx];
+                v.bms_sealed = paged_bms_sealed_[fa_idx];
+            }
         } else {
             v.cache_k = linear_k_layers_[session][fa_idx];
             v.cache_v = linear_v_layers_[session][fa_idx];
@@ -2466,6 +2583,11 @@ private:
             v.page_table_stride = 0;
             v.session_id = 0;
             v.capacity_tokens = options_.context;
+            if (has_bms) {
+                v.bms_mu_k = linear_bms_mu_k_[session][fa_idx];
+                v.bms_mu_v = linear_bms_mu_v_[session][fa_idx];
+                v.bms_sealed = linear_bms_sealed_[session][fa_idx];
+            }
         }
         return v;
     }
@@ -2494,6 +2616,13 @@ private:
         if (!paged_kv_) return;
         auto& pages = session_pages_[session];
         if (pages.empty()) return;
+        if (kv_transform_has_bms(options_.kv_transform)) {
+            const int32_t* dev_row = d_page_table_ + size_t(session) * page_table_stride_;
+            const uint32_t n_lp = static_cast<uint32_t>(pages.size());
+            for (uint32_t fa = 0; fa < kFullAttnLayers; ++fa) {
+                qwen4::qsa_bms_clear_session_sealed(paged_bms_sealed_[fa], dev_row, n_lp, stream_.s);
+            }
+        }
         for (int32_t phys : pages) {
             free_kv_pages_.push_back(phys);
         }
@@ -2542,6 +2671,10 @@ private:
     // PLE Async Fetch (Decode & Prefill Chunk-Wide Deduplication)
     // ========================================================================
 
+    int32_t ple_cache_key(int32_t row_id) const noexcept {
+        return (ple_blk_elems_ > qwen4::kPleHeadDim) ? (row_id >> 1) : row_id;
+    }
+
     uint64_t start_ple_fetch_decode(const int32_t* row_ids, int B, float* h_ple_out) {
         if (profile_.any_enabled()) {
             ple_fetch_t0_ = std::chrono::steady_clock::now();
@@ -2549,10 +2682,11 @@ private:
         const int total_rows = B * int(kPleNumHeads);
         ple_miss_jobs_.clear();
         if (ple_cache_.enabled()) {
-            uint8_t raw72[qwen4::kPleRowBytesIq4Nl];
+            uint8_t raw[qwen4::kPleMaxReadBytes];
             for (int i = 0; i < total_rows; ++i) {
-                if (ple_cache_.lookup(row_ids[i], raw72)) {
-                    qwen4::dequant_iq4_nl_row_f32(raw72, h_ple_out + size_t(i) * qwen4::kPleHeadDim);
+                if (ple_cache_.lookup(ple_cache_key(row_ids[i]), raw)) {
+                    qwen4::dequant_ple_row_f32(
+                        ple_dtype_, raw, row_ids[i], h_ple_out + size_t(i) * qwen4::kPleHeadDim);
                 } else {
                     ple_miss_jobs_.push_back(AsyncPlePool::MissJob{row_ids[i], i});
                 }
@@ -2562,7 +2696,7 @@ private:
                 ple_miss_jobs_.push_back(AsyncPlePool::MissJob{row_ids[i], i});
             }
         }
-        ple_miss_raw_.resize(ple_miss_jobs_.size() * qwen4::kPleRowBytesIq4Nl);
+        ple_miss_raw_.resize(ple_miss_jobs_.size() * ple_read_bytes_);
         return ple_pool_->submit_async(ple_miss_jobs_.data(), ple_miss_jobs_.size(),
                                        ple_miss_raw_.data(), h_ple_out);
     }
@@ -2571,8 +2705,8 @@ private:
         ple_pool_->wait_done(ple_gen);
         if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
             for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
-                ple_cache_.insert(ple_miss_jobs_[i].row_id,
-                                  ple_miss_raw_.data() + i * qwen4::kPleRowBytesIq4Nl);
+                ple_cache_.insert(ple_cache_key(ple_miss_jobs_[i].row_id),
+                                  ple_miss_raw_.data() + i * ple_read_bytes_);
             }
         }
         if (B == 1 && profile_.any_enabled()) {
@@ -2601,11 +2735,12 @@ private:
 
         ple_miss_jobs_.clear();
         if (ple_cache_.enabled()) {
-            uint8_t raw72[qwen4::kPleRowBytesIq4Nl];
+            uint8_t raw[qwen4::kPleMaxReadBytes];
             for (int i = 0; i < int(kPleNumHeads); ++i) {
-                if (ple_cache_.lookup(row_ids[i], raw72)) {
-                    qwen4::dequant_iq4_nl_row_f16(
-                        raw72, h_ple_f16_staging_.data() + size_t(i) * qwen4::kPleHeadDim);
+                if (ple_cache_.lookup(ple_cache_key(row_ids[i]), raw)) {
+                    qwen4::dequant_ple_row_f16(
+                        ple_dtype_, raw, row_ids[i],
+                        h_ple_f16_staging_.data() + size_t(i) * qwen4::kPleHeadDim);
                 } else {
                     ple_miss_jobs_.push_back(AsyncPlePool::MissJob{row_ids[i], i});
                 }
@@ -2629,7 +2764,7 @@ private:
             return 0;
         }
 
-        ple_miss_raw_.resize(ple_miss_jobs_.size() * qwen4::kPleRowBytesIq4Nl);
+        ple_miss_raw_.resize(ple_miss_jobs_.size() * ple_read_bytes_);
         AsyncPlePool::JobDesc desc{};
         desc.jobs = ple_miss_jobs_.data();
         desc.n_jobs = ple_miss_jobs_.size();
@@ -2648,8 +2783,8 @@ private:
         ple_pool_->wait_done(ple_gen);
         if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
             for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
-                ple_cache_.insert(ple_miss_jobs_[i].row_id,
-                                  ple_miss_raw_.data() + i * qwen4::kPleRowBytesIq4Nl);
+                ple_cache_.insert(ple_cache_key(ple_miss_jobs_[i].row_id),
+                                  ple_miss_raw_.data() + i * ple_read_bytes_);
             }
         }
         if (profile_.any_enabled()) {
@@ -2690,11 +2825,12 @@ private:
         const size_t U = pf_ple_unique_ids_.size();
         ple_miss_jobs_.clear();
         if (ple_cache_.enabled()) {
-            uint8_t raw72[qwen4::kPleRowBytesIq4Nl];
+            uint8_t raw[qwen4::kPleMaxReadBytes];
             float tmp[qwen4::kPleHeadDim];
             for (size_t u = 0; u < U; ++u) {
-                if (ple_cache_.lookup(pf_ple_unique_ids_[u], raw72)) {
-                    qwen4::dequant_iq4_nl_row_f32(raw72, tmp);
+                const int32_t rid = pf_ple_unique_ids_[u];
+                if (ple_cache_.lookup(ple_cache_key(rid), raw)) {
+                    qwen4::dequant_ple_row_f32(ple_dtype_, raw, rid, tmp);
                     const uint32_t begin = pf_ple_unique_group_off_[u];
                     const uint32_t end = pf_ple_unique_group_off_[u + 1u];
                     for (uint32_t idx = begin; idx < end; ++idx) {
@@ -2703,7 +2839,7 @@ private:
                                     tmp, qwen4::kPleHeadDim * sizeof(float));
                     }
                 } else {
-                    ple_miss_jobs_.push_back(AsyncPlePool::MissJob{pf_ple_unique_ids_[u], static_cast<int32_t>(u)});
+                    ple_miss_jobs_.push_back(AsyncPlePool::MissJob{rid, static_cast<int32_t>(u)});
                 }
             }
         } else {
@@ -2713,7 +2849,7 @@ private:
             }
         }
         if (ple_miss_jobs_.empty()) return 0;
-        ple_miss_raw_.resize(ple_miss_jobs_.size() * qwen4::kPleRowBytesIq4Nl);
+        ple_miss_raw_.resize(ple_miss_jobs_.size() * ple_read_bytes_);
         AsyncPlePool::JobDesc desc{};
         desc.jobs = ple_miss_jobs_.data();
         desc.n_jobs = ple_miss_jobs_.size();
@@ -2729,8 +2865,8 @@ private:
             ple_pool_->wait_done(ple_gen);
             if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
                 for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
-                    ple_cache_.insert(ple_miss_jobs_[i].row_id,
-                                      ple_miss_raw_.data() + i * qwen4::kPleRowBytesIq4Nl);
+                    ple_cache_.insert(ple_cache_key(ple_miss_jobs_[i].row_id),
+                                      ple_miss_raw_.data() + i * ple_read_bytes_);
                 }
             }
         }
@@ -3079,7 +3215,11 @@ private:
             const bool can_qsa_qkv = use_q8 &&
                 lw.attn_q.dtype == quant::GgmlType::Q8_0 &&
                 lw.attn_k.dtype == quant::GgmlType::Q8_0 &&
-                lw.attn_v.dtype == quant::GgmlType::Q8_0;
+                lw.attn_v.dtype == quant::GgmlType::Q8_0 &&
+                lw.attn_q.is_soa == lw.attn_k.is_soa &&
+                lw.attn_q.is_soa == lw.attn_v.is_soa &&
+                lw.attn_q.cols == lw.attn_k.cols &&
+                lw.attn_q.cols == lw.attn_v.cols;
             const bool can_idx_bf16 =
                 lw.indexer_q_proj.dtype == quant::GgmlType::BF16 &&
                 lw.indexer_k_proj.dtype == quant::GgmlType::BF16 &&
@@ -3192,7 +3332,9 @@ private:
         const bool can_shexp_q8 = use_q8 &&
             lw.ffn_gate_shexp.dtype == quant::GgmlType::Q8_0 &&
             lw.ffn_up_shexp.dtype == quant::GgmlType::Q8_0 &&
-            lw.ffn_down_shexp.dtype == quant::GgmlType::Q8_0;
+            lw.ffn_down_shexp.dtype == quant::GgmlType::Q8_0 &&
+            lw.ffn_gate_shexp.is_soa == lw.ffn_up_shexp.is_soa &&
+            lw.ffn_gate_shexp.is_soa == lw.ffn_down_shexp.is_soa;
         const bool can_rtr_f32 =
             lw.ffn_gate_inp.dtype == quant::GgmlType::F32 &&
             lw.ffn_gate_inp.rows == int(kExperts) &&
@@ -3709,7 +3851,8 @@ private:
             const bool want_gdn_q8 = use_q8 && is_quantized_dtype(lw.ssm_out.dtype);
             if (use_q8 &&
                 lw.attn_qkv_gate.dtype == quant::GgmlType::Q6_K &&
-                lw.ssm_beta_alpha.dtype == quant::GgmlType::Q8_0) {
+                lw.ssm_beta_alpha.dtype == quant::GgmlType::Q8_0 &&
+                (lw.attn_qkv_gate.is_soa == lw.ssm_beta_alpha.is_soa)) {
                 quant::quant_gemv_decode_q6_K_q8_0_pair_q8_1(
                     lw.attn_qkv_gate, lw.ssm_beta_alpha, d_mixed_q8_, d_qkvz_, d_ba_, B, stream_.s, false);
             } else {
@@ -3736,7 +3879,11 @@ private:
             const bool can_qsa_qkv = use_q8 &&
                 lw.attn_q.dtype == quant::GgmlType::Q8_0 &&
                 lw.attn_k.dtype == quant::GgmlType::Q8_0 &&
-                lw.attn_v.dtype == quant::GgmlType::Q8_0;
+                lw.attn_v.dtype == quant::GgmlType::Q8_0 &&
+                lw.attn_q.is_soa == lw.attn_k.is_soa &&
+                lw.attn_q.is_soa == lw.attn_v.is_soa &&
+                lw.attn_q.cols == lw.attn_k.cols &&
+                lw.attn_q.cols == lw.attn_v.cols;
             const bool can_idx_bf16 =
                 lw.indexer_q_proj.dtype == quant::GgmlType::BF16 &&
                 lw.indexer_k_proj.dtype == quant::GgmlType::BF16 &&
@@ -3840,7 +3987,9 @@ private:
         const bool can_shexp_q8 = use_q8 &&
             lw.ffn_gate_shexp.dtype == quant::GgmlType::Q8_0 &&
             lw.ffn_up_shexp.dtype == quant::GgmlType::Q8_0 &&
-            lw.ffn_down_shexp.dtype == quant::GgmlType::Q8_0;
+            lw.ffn_down_shexp.dtype == quant::GgmlType::Q8_0 &&
+            lw.ffn_gate_shexp.is_soa == lw.ffn_up_shexp.is_soa &&
+            lw.ffn_gate_shexp.is_soa == lw.ffn_down_shexp.is_soa;
         const bool concurrent_shexp = (use_concurrent_ && can_shexp_q8);
         const float* ffn_bo2_opt = nullptr;
         if (concurrent_shexp) {
@@ -4784,6 +4933,9 @@ private:
 
     // PLE Host Streaming & Optional Bounded Cache
     qwen4::PleHashConfig ple_cfg_{};
+    quant::GgmlType ple_dtype_ = quant::GgmlType::IQ4_NL;
+    size_t ple_read_bytes_ = qwen4::kPleRowBytesIq4Nl;
+    int ple_blk_elems_ = 32;
     BoundedPleRowCache ple_cache_;
     std::unique_ptr<AsyncPlePool> ple_pool_;
     std::vector<AsyncPlePool::MissJob> ple_miss_jobs_;
@@ -4816,9 +4968,16 @@ private:
     std::array<void*, kFullAttnLayers> paged_k_layers_{};
     std::array<void*, kFullAttnLayers> paged_v_layers_{};
     std::array<uint16_t*, kFullAttnLayers> paged_idx_layers_{};
+    std::array<uint16_t*, kFullAttnLayers> paged_bms_mu_k_{};
+    std::array<uint16_t*, kFullAttnLayers> paged_bms_mu_v_{};
+    std::array<uint8_t*, kFullAttnLayers> paged_bms_sealed_{};
     std::array<std::array<void*, kFullAttnLayers>, kMaxSessions> linear_k_layers_{};
     std::array<std::array<void*, kFullAttnLayers>, kMaxSessions> linear_v_layers_{};
     std::array<std::array<uint16_t*, kFullAttnLayers>, kMaxSessions> linear_idx_layers_{};
+    std::array<std::array<uint16_t*, kFullAttnLayers>, kMaxSessions> linear_bms_mu_k_{};
+    std::array<std::array<uint16_t*, kFullAttnLayers>, kMaxSessions> linear_bms_mu_v_{};
+    std::array<std::array<uint8_t*, kFullAttnLayers>, kMaxSessions> linear_bms_sealed_{};
+    uint64_t bms_sealed_layer_bytes_ = 0;
 
     // Decode workspace
     DevBuffer decode_arena_;
@@ -5248,6 +5407,10 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
             if (t.dimensions.size() != 2u || t.dimensions[0] != kPleDim || t.dimensions[1] == 0u) {
                 throw std::runtime_error("unsupported Qwen4-35B per_layer_token_embd.weight dimensions");
             }
+            if (!quant::is_supported_ggml_type(t.dtype)) {
+                throw std::runtime_error("unsupported Qwen4-35B per_layer_token_embd.weight dtype id: " +
+                                         std::to_string(t.dtype));
+            }
             saw_ple_table = true;
             continue;
         }
@@ -5275,7 +5438,10 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
             if (gpu_b > 0) out.weight_bytes = plus64(out.weight_bytes, aligned256(gpu_b));
             out.offload_host_bytes = plus64(out.offload_host_bytes, host_b);
         } else {
-            out.weight_bytes = plus64(out.weight_bytes, aligned256(t.byte_size));
+            const uint64_t dev_b = (t.name == "blk.1.ple_conv1d.weight")
+                ? times64(t.element_count, sizeof(uint16_t))
+                : t.byte_size;
+            out.weight_bytes = plus64(out.weight_bytes, aligned256(dev_b));
         }
     }
 
@@ -5290,6 +5456,7 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
 
     out.offload_experts_per_layer = k_off;
 
+    const bool has_bms = kv_transform_has_bms(o.kv_transform);
     const uint64_t recurrent_ple_total = times64(
         uint64_t(o.sessions), recurrent_and_ple_state_bytes_per_session(resolve_gdn_state_bf16_qwen4()));
     if (o.effective_paged_kv()) {
@@ -5301,8 +5468,16 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
         const uint64_t k_layer_bytes = aligned256(times64(pages, qwen4::qsa_kv_page_bytes(kv_k_fmt)));
         const uint64_t v_layer_bytes = aligned256(times64(pages, qwen4::qsa_kv_page_bytes(kv_v_fmt)));
         const uint64_t idx_layer_bytes = aligned256(times64(pages, qwen4::qsa_idx_pooled_page_bytes()));
-        const uint64_t global_total = times64(
-            uint64_t(kFullAttnLayers), plus64(plus64(k_layer_bytes, v_layer_bytes), idx_layer_bytes));
+        const uint64_t bms_mu_bytes = has_bms
+            ? aligned256(qwen4::kv_bms_page_meta_mu_bytes(static_cast<uint32_t>(pages)))
+            : 0ull;
+        const uint64_t bms_seal_bytes = has_bms
+            ? aligned256(qwen4::kv_bms_page_meta_sealed_bytes(static_cast<uint32_t>(pages)))
+            : 0ull;
+        const uint64_t per_layer = plus64(
+            plus64(plus64(k_layer_bytes, v_layer_bytes), idx_layer_bytes),
+            plus64(times64(2u, bms_mu_bytes), bms_seal_bytes));
+        const uint64_t global_total = times64(uint64_t(kFullAttnLayers), per_layer);
         const uint64_t pt_bytes = aligned256(times64(
             times64(uint64_t(o.sessions), uint64_t(kv_pages_for_tokens(o.context))), sizeof(int32_t)));
         out.kv_bytes = plus64(plus64(recurrent_ple_total, global_total), pt_bytes);
@@ -5311,8 +5486,17 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
         const uint64_t g_v_layer = aligned256(times64(uint64_t(o.context), kv_token_bytes(kv_v_fmt, kKvH, kHeadDim)));
         const uint64_t ctx_blocks = (uint64_t(o.context) + kCompressRatio - 1ull) / kCompressRatio;
         const uint64_t idx_pool_layer = aligned256(times64(ctx_blocks, uint64_t(kIdxKeyDim) * sizeof(uint16_t)));
-        const uint64_t per_sess_global = times64(
-            uint64_t(kFullAttnLayers), plus64(plus64(g_k_layer, g_v_layer), idx_pool_layer));
+        const uint32_t ctx_pages = kv_pages_for_tokens(o.context);
+        const uint64_t bms_mu_bytes = has_bms
+            ? aligned256(qwen4::kv_bms_page_meta_mu_bytes(ctx_pages))
+            : 0ull;
+        const uint64_t bms_seal_bytes = has_bms
+            ? aligned256(qwen4::kv_bms_page_meta_sealed_bytes(ctx_pages))
+            : 0ull;
+        const uint64_t per_layer = plus64(
+            plus64(plus64(g_k_layer, g_v_layer), idx_pool_layer),
+            plus64(times64(2u, bms_mu_bytes), bms_seal_bytes));
+        const uint64_t per_sess_global = times64(uint64_t(kFullAttnLayers), per_layer);
         out.kv_bytes = plus64(recurrent_ple_total, times64(uint64_t(o.sessions), per_sess_global));
     }
 

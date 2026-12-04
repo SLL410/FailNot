@@ -44,6 +44,9 @@ struct ProbeArgs {
     std::string prefill_backend = "wmma"; // wmma | sequential | rocblas
     uint32_t prefill_chunk = 1024;
     std::string kv_format = "f16";
+    std::string kv_k_format;
+    std::string kv_v_format;
+    std::string kv_transform = "none";
     uint64_t ple_cache_mib = 0;
     bool paged_kv = true;
     uint32_t context = 8192;
@@ -57,12 +60,20 @@ struct ProbeArgs {
     std::vector<int> bench_prefill_lens = {2052, 4096};
 };
 
-g4::KvFormat parse_kv_format(std::string_view s) {
-    if (s == "f16") return g4::KvFormat::f16;
-    if (s == "q8_0") return g4::KvFormat::q8_0;
-    if (s == "q4_0") return g4::KvFormat::q4_0;
-    if (s == "f32") return g4::KvFormat::f32;
-    throw std::invalid_argument("unsupported kv format: " + std::string(s));
+g4::KvFormat parse_kv_format_arg(std::string_view s) {
+    g4::KvFormat fmt{};
+    if (!g4::parse_kv_format(s, fmt)) {
+        throw std::invalid_argument("unsupported kv format: " + std::string(s));
+    }
+    return fmt;
+}
+
+g4::KvTransform parse_kv_transform_arg(std::string_view s) {
+    g4::KvTransform t{};
+    if (!g4::parse_kv_transform(s, t)) {
+        throw std::invalid_argument("unsupported kv transform: " + std::string(s));
+    }
+    return t;
 }
 
 g4::PrefillBackend parse_prefill_backend(std::string_view s) {
@@ -84,6 +95,10 @@ std::vector<int> parse_csv_ints(const std::string& s) {
 
 ProbeArgs parse_args(int argc, char** argv) {
     ProbeArgs a;
+    if (const char* env_xform = std::getenv("G4_KV_TRANSFORM"); env_xform && *env_xform) {
+        (void)parse_kv_transform_arg(env_xform);
+        a.kv_transform = env_xform;
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string_view k = argv[i];
         auto need = [&]() -> std::string {
@@ -96,6 +111,9 @@ ProbeArgs parse_args(int argc, char** argv) {
         else if (k == "--prefill-backend") a.prefill_backend = need();
         else if (k == "--prefill-chunk") a.prefill_chunk = static_cast<uint32_t>(std::stoul(need()));
         else if (k == "--kv-format") a.kv_format = need();
+        else if (k == "--kv-k-format") a.kv_k_format = need();
+        else if (k == "--kv-v-format") a.kv_v_format = need();
+        else if (k == "--kv-transform") a.kv_transform = need();
         else if (k == "--ple-cache-mib") a.ple_cache_mib = std::stoull(need());
         else if (k == "--paged-kv") a.paged_kv = (std::stoi(need()) != 0);
         else if (k == "--context") a.context = static_cast<uint32_t>(std::stoul(need()));
@@ -118,6 +136,9 @@ ProbeArgs parse_args(int argc, char** argv) {
                 << "  --prefill-backend wmma|sequential|rocblas (default: wmma)\n"
                 << "  --prefill-chunk <N>         Prefill chunk size (default: 1024, max 2048)\n"
                 << "  --kv-format f16|q8_0|q4_0   KV format (default: f16)\n"
+                << "  --kv-k-format f16|q8_0|q4_0 Independent Key KV format (overrides --kv-format)\n"
+                << "  --kv-v-format f16|q8_0|q4_0 Independent Value KV format (overrides --kv-format)\n"
+                << "  --kv-transform none|hadamard|bms|hadamard_bms  Opt-in KV transform (default: none; env: G4_KV_TRANSFORM)\n"
                 << "  --ple-cache-mib <N>         PLE hot-row cache MiB (default: 0 = pure NVMe)\n"
                 << "  --paged-kv 0|1              Enable paged KV (default: 1)\n"
                 << "  --context <N>               Context size (default: 8192)\n"
@@ -793,9 +814,16 @@ int main(int argc, char** argv) {
         const char* out_soa_env = std::getenv("G4_QWEN4_OUTPUT_SOA");
         const char* dense_soa_env = std::getenv("G4_QWEN4_DENSE_SOA");
         const char* mall_nt_env = std::getenv("G4_QWEN4_MALL_NT");
+        const g4::KvFormat eff_k = a.kv_k_format.empty() ? parse_kv_format_arg(a.kv_format) : parse_kv_format_arg(a.kv_k_format);
+        const g4::KvFormat eff_v = a.kv_v_format.empty() ? parse_kv_format_arg(a.kv_format) : parse_kv_format_arg(a.kv_v_format);
+        const g4::KvTransform eff_xform = parse_kv_transform_arg(a.kv_transform);
+        const std::string kv_label = (eff_k == eff_v)
+            ? std::string(g4::kv_format_name(eff_k))
+            : (std::string(g4::kv_format_name(eff_k)) + "/" + g4::kv_format_name(eff_v));
         std::printf("Device: %s (%s)\n", gpu.name, gpu.gcnArchName);
-        std::printf("Config: mode=%s prefill=%s chunk=%u kv=%s paged=%d ple_cache_mib=%llu act=%s graph=%s unified=%s blas_fast=%s gdn_fast=%s moe_f16=%s moe_scatter=%s moe_preq=%s qsa_fused=%s out_soa=%s dense_soa=%s mall_nt=%s ctx=%u\n",
-                    a.mode.c_str(), a.prefill_backend.c_str(), a.prefill_chunk, a.kv_format.c_str(),
+        std::printf("Config: mode=%s prefill=%s chunk=%u kv=%s kv_transform=%s paged=%d ple_cache_mib=%llu act=%s graph=%s unified=%s blas_fast=%s gdn_fast=%s moe_f16=%s moe_scatter=%s moe_preq=%s qsa_fused=%s out_soa=%s dense_soa=%s mall_nt=%s ctx=%u\n",
+                    a.mode.c_str(), a.prefill_backend.c_str(), a.prefill_chunk, kv_label.c_str(),
+                    g4::kv_transform_name(eff_xform),
                     a.paged_kv ? 1 : 0, static_cast<unsigned long long>(a.ple_cache_mib),
                     (act_env && *act_env) ? act_env : "q8_1(default)",
                     (graph_env && *graph_env) ? graph_env : "1(default)",
@@ -826,7 +854,10 @@ int main(int argc, char** argv) {
         opt.context = a.context;
         opt.sessions = 1;
         opt.diagnostic_name = "qwen4_gate3_probe";
-        opt.kv_format = parse_kv_format(a.kv_format);
+        opt.kv_format = parse_kv_format_arg(a.kv_format);
+        if (!a.kv_k_format.empty()) opt.kv_k_format = parse_kv_format_arg(a.kv_k_format);
+        if (!a.kv_v_format.empty()) opt.kv_v_format = parse_kv_format_arg(a.kv_v_format);
+        opt.kv_transform = eff_xform;
         opt.paged_kv = a.paged_kv;
         opt.prefill_backend = parse_prefill_backend(a.prefill_backend);
         opt.prefill_chunk = a.prefill_chunk;

@@ -728,6 +728,8 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
     auto valid_kv=[](KvFormat f){return f==KvFormat::f16 || f==KvFormat::f32 || f==KvFormat::q8_0 || f==KvFormat::q4_0;};
     if(!valid_kv(kv_k_fmt) || !valid_kv(kv_v_fmt))
         throw std::invalid_argument("unsupported KV format");
+    if(o.kv_transform!=KvTransform::none)
+        throw std::invalid_argument("kv_transform is only supported on Qwen4-35B-A3B");
     validate_sampling_options(o.sampling);
     if((kv_k_fmt==KvFormat::f32 || kv_v_fmt==KvFormat::f32) && o.diagnostic_name.empty())
         throw std::invalid_argument("FP32 KV requires a named diagnostic");

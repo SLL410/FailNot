@@ -109,6 +109,30 @@ inline uint16_t host_f32_to_fp16_bits(float f) noexcept {
     return static_cast<uint16_t>(sign | (hexp << 10) | hmant);
 }
 
+inline float host_bf16_bits_to_f32(uint16_t bits) noexcept {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16;
+    float out;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+inline float host_e8m0_to_f32_half(uint8_t e) noexcept {
+    const uint32_t bits = (e < 2u) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1u) << 23);
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline void host_get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) noexcept {
+    if (j < 4) {
+        *d = static_cast<uint8_t>(q[j] & 63u);
+        *m = static_cast<uint8_t>(q[j + 4] & 63u);
+    } else {
+        *d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        *m = static_cast<uint8_t>((q[j + 4] >> 4)    | ((q[j]     >> 6) << 4));
+    }
+}
+
 // ============================================================================
 // Device Math & Wave32 Primitives (gfx1100 + gfx1201)
 // ============================================================================
@@ -2797,6 +2821,508 @@ void dequant_iq4_nl_row_f32(const uint8_t* src72, float* dst128) noexcept {
 void dequant_iq4_nl_row_f16(const uint8_t* src72, uint16_t* dst128) noexcept {
     float tmp[kPleHeadDim];
     dequant_iq4_nl_row_f32(src72, tmp);
+    for (int i = 0; i < kPleHeadDim; ++i) {
+        dst128[i] = host_f32_to_fp16_bits(tmp[i]);
+    }
+}
+
+void dequant_ggml_row_f32(g4::quant::GgmlType dtype,
+                          const uint8_t* src,
+                          float* dst,
+                          int cols) noexcept {
+    using namespace g4::quant;
+    switch (dtype) {
+        case GgmlType::F32:
+            std::memcpy(dst, src, static_cast<size_t>(cols) * sizeof(float));
+            return;
+        case GgmlType::F16: {
+            for (int i = 0; i < cols; ++i) {
+                uint16_t bits;
+                std::memcpy(&bits, src + static_cast<size_t>(i) * 2u, 2u);
+                dst[i] = host_fp16_bits_to_f32(bits);
+            }
+            return;
+        }
+        case GgmlType::BF16: {
+            for (int i = 0; i < cols; ++i) {
+                uint16_t bits;
+                std::memcpy(&bits, src + static_cast<size_t>(i) * 2u, 2u);
+                dst[i] = host_bf16_bits_to_f32(bits);
+            }
+            return;
+        }
+        case GgmlType::Q4_0: {
+            const int nb = cols / 32;
+            for (int i = 0; i < nb; ++i) {
+                BlockQ4_0 b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ4_0), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                for (int j = 0; j < 16; ++j) {
+                    dst[i * 32 + j]      = static_cast<float>(static_cast<int>(b.qs[j] & 0x0Fu) - 8) * d;
+                    dst[i * 32 + j + 16] = static_cast<float>(static_cast<int>(b.qs[j] >>   4) - 8) * d;
+                }
+            }
+            return;
+        }
+        case GgmlType::Q4_1: {
+            const int nb = cols / 32;
+            for (int i = 0; i < nb; ++i) {
+                BlockQ4_1 b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ4_1), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                const float m = host_fp16_bits_to_f32(b.m);
+                for (int j = 0; j < 16; ++j) {
+                    dst[i * 32 + j]      = static_cast<float>(b.qs[j] & 0x0Fu) * d + m;
+                    dst[i * 32 + j + 16] = static_cast<float>(b.qs[j] >>   4) * d + m;
+                }
+            }
+            return;
+        }
+        case GgmlType::Q5_0: {
+            const int nb = cols / 32;
+            for (int i = 0; i < nb; ++i) {
+                BlockQ5_0 b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ5_0), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                uint32_t qh;
+                std::memcpy(&qh, b.qh, 4u);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t xh0 = static_cast<uint8_t>(((qh >> (j +  0)) << 4) & 0x10u);
+                    const uint8_t xh1 = static_cast<uint8_t>(((qh >> (j + 12))     ) & 0x10u);
+                    const int32_t x0 = static_cast<int32_t>((b.qs[j] & 0x0Fu) | xh0) - 16;
+                    const int32_t x1 = static_cast<int32_t>((b.qs[j] >>   4) | xh1) - 16;
+                    dst[i * 32 + j]      = static_cast<float>(x0) * d;
+                    dst[i * 32 + j + 16] = static_cast<float>(x1) * d;
+                }
+            }
+            return;
+        }
+        case GgmlType::Q5_1: {
+            const int nb = cols / 32;
+            for (int i = 0; i < nb; ++i) {
+                BlockQ5_1 b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ5_1), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                const float m = host_fp16_bits_to_f32(b.m);
+                uint32_t qh;
+                std::memcpy(&qh, b.qh, 4u);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t xh0 = static_cast<uint8_t>(((qh >> (j +  0)) << 4) & 0x10u);
+                    const uint8_t xh1 = static_cast<uint8_t>(((qh >> (j + 12))     ) & 0x10u);
+                    const int x0 = static_cast<int>((b.qs[j] & 0x0Fu) | xh0);
+                    const int x1 = static_cast<int>((b.qs[j] >>   4) | xh1);
+                    dst[i * 32 + j]      = static_cast<float>(x0) * d + m;
+                    dst[i * 32 + j + 16] = static_cast<float>(x1) * d + m;
+                }
+            }
+            return;
+        }
+        case GgmlType::Q8_0: {
+            const int nb = cols / 32;
+            for (int i = 0; i < nb; ++i) {
+                BlockQ8_0 b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ8_0), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                for (int j = 0; j < 32; ++j) {
+                    dst[i * 32 + j] = static_cast<float>(b.qs[j]) * d;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ4_NL: {
+            const int nb = cols / 32;
+            const int8_t* kv = host_kvalues_iq4nl();
+            for (int i = 0; i < nb; ++i) {
+                BlockIQ4_NL b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockIQ4_NL), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                for (int j = 0; j < 16; ++j) {
+                    dst[i * 32 + j]      = d * static_cast<float>(kv[b.qs[j] & 0x0Fu]);
+                    dst[i * 32 + j + 16] = d * static_cast<float>(kv[b.qs[j] >>   4]);
+                }
+            }
+            return;
+        }
+        case GgmlType::MXFP4: {
+            const int nb = cols / 32;
+            const int8_t* kv = host_kvalues_mxfp4();
+            for (int i = 0; i < nb; ++i) {
+                BlockMXFP4 b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockMXFP4), sizeof(b));
+                const float d = host_e8m0_to_f32_half(b.e);
+                for (int j = 0; j < 16; ++j) {
+                    dst[i * 32 + j]      = d * static_cast<float>(kv[b.qs[j] & 0x0Fu]);
+                    dst[i * 32 + j + 16] = d * static_cast<float>(kv[b.qs[j] >>   4]);
+                }
+            }
+            return;
+        }
+        case GgmlType::Q2_K: {
+            const int nb = cols / 256;
+            float* y = dst;
+            for (int i = 0; i < nb; ++i) {
+                BlockQ2_K b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ2_K), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                const float mn = host_fp16_bits_to_f32(b.dmin);
+                const uint8_t* q = b.qs;
+                int is = 0;
+                for (int n = 0; n < 256; n += 128) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t sc = b.scales[is++];
+                        float dl = d * static_cast<float>(sc & 0xFu);
+                        float ml = mn * static_cast<float>(sc >> 4);
+                        for (int l = 0; l < 16; ++l) {
+                            *y++ = dl * static_cast<float>(static_cast<int8_t>((q[l] >> shift) & 3)) - ml;
+                        }
+                        sc = b.scales[is++];
+                        dl = d * static_cast<float>(sc & 0xFu);
+                        ml = mn * static_cast<float>(sc >> 4);
+                        for (int l = 0; l < 16; ++l) {
+                            *y++ = dl * static_cast<float>(static_cast<int8_t>((q[l + 16] >> shift) & 3)) - ml;
+                        }
+                        shift += 2;
+                    }
+                    q += 32;
+                }
+            }
+            return;
+        }
+        case GgmlType::Q3_K: {
+            const int nb = cols / 256;
+            float* y = dst;
+            const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+            uint32_t aux[4];
+            const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
+            for (int i = 0; i < nb; ++i) {
+                BlockQ3_K b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ3_K), sizeof(b));
+                const float d_all = host_fp16_bits_to_f32(b.d);
+                const uint8_t* q = b.qs;
+                const uint8_t* hm = b.hmask;
+                uint8_t m = 1;
+                std::memcpy(aux, b.scales, 12u);
+                const uint32_t tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+                aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+                aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+                aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+                int is = 0;
+                for (int n = 0; n < 256; n += 128) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        float dl = d_all * static_cast<float>(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l) {
+                            *y++ = dl * static_cast<float>(static_cast<int8_t>((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
+                        }
+                        dl = d_all * static_cast<float>(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l) {
+                            *y++ = dl * static_cast<float>(static_cast<int8_t>((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
+                        }
+                        shift += 2;
+                        m <<= 1;
+                    }
+                    q += 32;
+                }
+            }
+            return;
+        }
+        case GgmlType::Q4_K: {
+            const int nb = cols / 256;
+            float* y = dst;
+            for (int i = 0; i < nb; ++i) {
+                BlockQ4_K b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ4_K), sizeof(b));
+                const uint8_t* q = b.qs;
+                const float d = host_fp16_bits_to_f32(b.d);
+                const float mn = host_fp16_bits_to_f32(b.dmin);
+                int is = 0;
+                uint8_t sc, m;
+                for (int j = 0; j < 256; j += 64) {
+                    host_get_scale_min_k4(is + 0, b.scales, &sc, &m);
+                    const float d1 = d * static_cast<float>(sc), m1 = mn * static_cast<float>(m);
+                    host_get_scale_min_k4(is + 1, b.scales, &sc, &m);
+                    const float d2 = d * static_cast<float>(sc), m2 = mn * static_cast<float>(m);
+                    for (int l = 0; l < 32; ++l) *y++ = d1 * static_cast<float>(q[l] & 0xFu) - m1;
+                    for (int l = 0; l < 32; ++l) *y++ = d2 * static_cast<float>(q[l] >> 4)  - m2;
+                    q += 32; is += 2;
+                }
+            }
+            return;
+        }
+        case GgmlType::Q5_K: {
+            const int nb = cols / 256;
+            float* y = dst;
+            for (int i = 0; i < nb; ++i) {
+                BlockQ5_K b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ5_K), sizeof(b));
+                const uint8_t* ql = b.qs;
+                const uint8_t* qh = b.qh;
+                const float d = host_fp16_bits_to_f32(b.d);
+                const float mn = host_fp16_bits_to_f32(b.dmin);
+                int is = 0;
+                uint8_t sc, m;
+                uint8_t u1 = 1, u2 = 2;
+                for (int j = 0; j < 256; j += 64) {
+                    host_get_scale_min_k4(is + 0, b.scales, &sc, &m);
+                    const float d1 = d * static_cast<float>(sc), m1 = mn * static_cast<float>(m);
+                    host_get_scale_min_k4(is + 1, b.scales, &sc, &m);
+                    const float d2 = d * static_cast<float>(sc), m2 = mn * static_cast<float>(m);
+                    for (int l = 0; l < 32; ++l) {
+                        *y++ = d1 * static_cast<float>((ql[l] & 0xFu) + ((qh[l] & u1) ? 16 : 0)) - m1;
+                    }
+                    for (int l = 0; l < 32; ++l) {
+                        *y++ = d2 * static_cast<float>((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+                    }
+                    ql += 32; is += 2; u1 <<= 2; u2 <<= 2;
+                }
+            }
+            return;
+        }
+        case GgmlType::Q6_K: {
+            const int nb = cols / 256;
+            float* y = dst;
+            for (int i = 0; i < nb; ++i) {
+                BlockQ6_K b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockQ6_K), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                const uint8_t* ql = b.ql;
+                const uint8_t* qh = b.qh;
+                const int8_t* sc = b.scales;
+                for (int n = 0; n < 256; n += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        const int8_t q1 = static_cast<int8_t>((ql[l +  0] & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                        const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                        const int8_t q3 = static_cast<int8_t>((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                        const int8_t q4 = static_cast<int8_t>((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                        y[l +  0] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+                        y[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+                        y[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+                        y[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+                    }
+                    y += 128; ql += 64; qh += 32; sc += 8;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ2_XXS: {
+            const int nb = cols / 256;
+            const uint64_t* grid_tbl = host_iq2xxs_grid();
+            const uint8_t* ksigns = host_ksigns_iq2xs();
+            const uint8_t* kmask = host_kmask_iq2xs();
+            float* y = dst;
+            uint32_t aux32[2];
+            const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
+            for (int i = 0; i < nb; ++i) {
+                BlockIQ2_XXS b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockIQ2_XXS), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    std::memcpy(aux32, b.qs + 4 * ib32, 8u);
+                    const float db = d * (0.5f + static_cast<float>(aux32[1] >> 28)) * 0.25f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* grid = reinterpret_cast<const uint8_t*>(grid_tbl + aux8[l]);
+                        const uint8_t signs = ksigns[(aux32[1] >> (7 * l)) & 127u];
+                        for (int j = 0; j < 8; ++j) {
+                            y[j] = db * static_cast<float>(grid[j]) * ((signs & kmask[j]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ2_XS: {
+            const int nb = cols / 256;
+            const uint64_t* grid_tbl = host_iq2xs_grid();
+            const uint8_t* ksigns = host_ksigns_iq2xs();
+            const uint8_t* kmask = host_kmask_iq2xs();
+            float* y = dst;
+            for (int i = 0; i < nb; ++i) {
+                BlockIQ2_XS b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockIQ2_XS), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    const float db[2] = {
+                        d * (0.5f + static_cast<float>(b.scales[ib32] & 0xFu)) * 0.25f,
+                        d * (0.5f + static_cast<float>(b.scales[ib32] >>   4)) * 0.25f,
+                    };
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* grid = reinterpret_cast<const uint8_t*>(grid_tbl + (b.qs[4 * ib32 + l] & 511u));
+                        const uint8_t signs = ksigns[b.qs[4 * ib32 + l] >> 9];
+                        for (int j = 0; j < 8; ++j) {
+                            y[j] = db[l / 2] * static_cast<float>(grid[j]) * ((signs & kmask[j]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ2_S: {
+            const int nb = cols / 256;
+            const uint64_t* grid_tbl = host_iq2s_grid();
+            const uint8_t* kmask = host_kmask_iq2xs();
+            float* y = dst;
+            for (int i = 0; i < nb; ++i) {
+                BlockIQ2_S b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockIQ2_S), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                const uint8_t* qs = b.qs;
+                const uint8_t* qh = b.qh;
+                const uint8_t* signs = qs + 32;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    const float db[2] = {
+                        d * (0.5f + static_cast<float>(b.scales[ib32] & 0xFu)) * 0.25f,
+                        d * (0.5f + static_cast<float>(b.scales[ib32] >>   4)) * 0.25f,
+                    };
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* grid = reinterpret_cast<const uint8_t*>(
+                            grid_tbl + (qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300u)));
+                        for (int j = 0; j < 8; ++j) {
+                            y[j] = db[l / 2] * static_cast<float>(grid[j]) * ((signs[l] & kmask[j]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qs += 4; signs += 4;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ3_XXS: {
+            const int nb = cols / 256;
+            const uint32_t* grid_tbl = host_iq3xxs_grid();
+            const uint8_t* ksigns = host_ksigns_iq2xs();
+            const uint8_t* kmask = host_kmask_iq2xs();
+            float* y = dst;
+            for (int i = 0; i < nb; ++i) {
+                BlockIQ3_XXS b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockIQ3_XXS), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                const uint8_t* qs = b.qs;
+                const uint8_t* ss = qs + 64;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    uint32_t aux32;
+                    std::memcpy(&aux32, ss + 4 * ib32, 4u);
+                    const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t signs = ksigns[(aux32 >> (7 * l)) & 127u];
+                        const uint8_t* g1 = reinterpret_cast<const uint8_t*>(grid_tbl + qs[2 * l + 0]);
+                        const uint8_t* g2 = reinterpret_cast<const uint8_t*>(grid_tbl + qs[2 * l + 1]);
+                        for (int j = 0; j < 4; ++j) {
+                            y[j + 0] = db * static_cast<float>(g1[j]) * ((signs & kmask[j + 0]) ? -1.0f : 1.0f);
+                            y[j + 4] = db * static_cast<float>(g2[j]) * ((signs & kmask[j + 4]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qs += 8;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ3_S: {
+            const int nb = cols / 256;
+            const uint32_t* grid_tbl = host_iq3s_grid();
+            const uint8_t* kmask = host_kmask_iq2xs();
+            float* y = dst;
+            for (int i = 0; i < nb; ++i) {
+                BlockIQ3_S b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockIQ3_S), sizeof(b));
+                const float d = host_fp16_bits_to_f32(b.d);
+                const uint8_t* qs = b.qs;
+                const uint8_t* qh = b.qh;
+                const uint8_t* signs = b.signs;
+                for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+                    const float db1 = d * static_cast<float>(1 + 2 * (b.scales[ib32 / 2] & 0xFu));
+                    const float db2 = d * static_cast<float>(1 + 2 * (b.scales[ib32 / 2] >>   4));
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* g1 = reinterpret_cast<const uint8_t*>(
+                            grid_tbl + (qs[2 * l + 0] | ((qh[0] << (8 - 2 * l)) & 256u)));
+                        const uint8_t* g2 = reinterpret_cast<const uint8_t*>(
+                            grid_tbl + (qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256u)));
+                        for (int j = 0; j < 4; ++j) {
+                            y[j + 0] = db1 * static_cast<float>(g1[j]) * ((signs[l] & kmask[j + 0]) ? -1.0f : 1.0f);
+                            y[j + 4] = db1 * static_cast<float>(g2[j]) * ((signs[l] & kmask[j + 4]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qs += 8; signs += 4;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* g1 = reinterpret_cast<const uint8_t*>(
+                            grid_tbl + (qs[2 * l + 0] | ((qh[1] << (8 - 2 * l)) & 256u)));
+                        const uint8_t* g2 = reinterpret_cast<const uint8_t*>(
+                            grid_tbl + (qs[2 * l + 1] | ((qh[1] << (7 - 2 * l)) & 256u)));
+                        for (int j = 0; j < 4; ++j) {
+                            y[j + 0] = db2 * static_cast<float>(g1[j]) * ((signs[l] & kmask[j + 0]) ? -1.0f : 1.0f);
+                            y[j + 4] = db2 * static_cast<float>(g2[j]) * ((signs[l] & kmask[j + 4]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qh += 2; qs += 8; signs += 4;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ4_XS: {
+            const int nb = cols / 256;
+            const int8_t* kv = host_kvalues_iq4nl();
+            float* y = dst;
+            for (int i = 0; i < nb; ++i) {
+                BlockIQ4_XS b;
+                std::memcpy(&b, src + static_cast<size_t>(i) * sizeof(BlockIQ4_XS), sizeof(b));
+                const uint8_t* qs = b.qs;
+                const float d = host_fp16_bits_to_f32(b.d);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = ((b.scales_l[ib / 2] >> (4 * (ib % 2))) & 0xFu) |
+                                   (((b.scales_h >> (2 * ib)) & 3u) << 4);
+                    const float dl = d * static_cast<float>(ls - 32);
+                    for (int j = 0; j < 16; ++j) {
+                        y[j +  0] = dl * static_cast<float>(kv[qs[j] & 0xFu]);
+                        y[j + 16] = dl * static_cast<float>(kv[qs[j] >>   4]);
+                    }
+                    y += 32; qs += 16;
+                }
+            }
+            return;
+        }
+    }
+}
+
+void dequant_ple_row_f32(g4::quant::GgmlType dtype,
+                         const uint8_t* raw_unit,
+                         int32_t row_id,
+                         float* dst128) noexcept {
+    if (dtype == g4::quant::GgmlType::IQ4_NL) {
+        dequant_iq4_nl_row_f32(raw_unit, dst128);
+        return;
+    }
+    const int blk_elems = g4::quant::ggml_block_elements(dtype);
+    if (blk_elems <= kPleHeadDim) {
+        dequant_ggml_row_f32(dtype, raw_unit, dst128, kPleHeadDim);
+    } else {
+        float tmp256[256];
+        dequant_ggml_row_f32(dtype, raw_unit, tmp256, 256);
+        const int half_off = (row_id & 1) ? kPleHeadDim : 0;
+        std::memcpy(dst128, tmp256 + half_off, static_cast<size_t>(kPleHeadDim) * sizeof(float));
+    }
+}
+
+void dequant_ple_row_f16(g4::quant::GgmlType dtype,
+                         const uint8_t* raw_unit,
+                         int32_t row_id,
+                         uint16_t* dst128) noexcept {
+    if (dtype == g4::quant::GgmlType::IQ4_NL) {
+        dequant_iq4_nl_row_f16(raw_unit, dst128);
+        return;
+    }
+    if (dtype == g4::quant::GgmlType::F16) {
+        std::memcpy(dst128, raw_unit, static_cast<size_t>(kPleHeadDim) * sizeof(uint16_t));
+        return;
+    }
+    float tmp[kPleHeadDim];
+    dequant_ple_row_f32(dtype, raw_unit, row_id, tmp);
     for (int i = 0; i < kPleHeadDim; ++i) {
         dst128[i] = host_f32_to_fp16_bits(tmp[i]);
     }

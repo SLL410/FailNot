@@ -64,4 +64,42 @@ inline bool parse_kv_format(std::string_view s, KvFormat& out) {
     return false;
 }
 
+// Opt-in KV cache transform (Hadamard FWHT rotation and/or 64-token paged BMS).
+// Strictly off (KvTransform::none) by default with zero runtime/memory overhead.
+enum class KvTransform : uint8_t {
+    none = 0,
+    hadamard = 1,
+    bms = 2,
+    hadamard_bms = 3,
+};
+
+constexpr bool kv_transform_has_hadamard(KvTransform t) noexcept {
+    return (static_cast<uint8_t>(t) & 1u) != 0u;
+}
+
+constexpr bool kv_transform_has_bms(KvTransform t) noexcept {
+    return (static_cast<uint8_t>(t) & 2u) != 0u;
+}
+
+inline const char* kv_transform_name(KvTransform t) noexcept {
+    switch (t) {
+        case KvTransform::none:         return "none";
+        case KvTransform::hadamard:     return "hadamard";
+        case KvTransform::bms:          return "bms";
+        case KvTransform::hadamard_bms: return "hadamard_bms";
+    }
+    return "none";
+}
+
+inline bool parse_kv_transform(std::string_view s, KvTransform& out) noexcept {
+    if (s == "none" || s == "off") { out = KvTransform::none; return true; }
+    if (s == "hadamard" || s == "fwht") { out = KvTransform::hadamard; return true; }
+    if (s == "bms") { out = KvTransform::bms; return true; }
+    if (s == "hadamard_bms" || s == "hadamard+bms" || s == "fwht_bms" || s == "all") {
+        out = KvTransform::hadamard_bms;
+        return true;
+    }
+    return false;
+}
+
 } // namespace g4

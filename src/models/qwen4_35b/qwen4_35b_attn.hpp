@@ -144,7 +144,20 @@ struct QsaKvCacheView {
     uint32_t       page_table_stride = 0;       // logical pages per session in page_table
     uint32_t       session_id        = 0;
     uint32_t       capacity_tokens   = 0;       // linear token capacity (when page_table == nullptr)
+    // Opt-in KV transform & 64-token paged BMS metadata (default none/nullptr => zero overhead).
+    KvTransform    kv_transform      = KvTransform::none;
+    uint16_t*      bms_mu_k          = nullptr; // FP16 [max_physical_pages, 2, 256]
+    uint16_t*      bms_mu_v          = nullptr; // FP16 [max_physical_pages, 2, 256]
+    uint8_t*       bms_sealed        = nullptr; // U8   [max_physical_pages, 2]
 };
+
+// Clear BMS sealed flags for every physical page currently mapped in a session's page table row.
+// No-op when bms_sealed == nullptr or num_logical_pages == 0.
+void qsa_bms_clear_session_sealed(
+    uint8_t* bms_sealed,
+    const int32_t* page_table_row,
+    uint32_t num_logical_pages,
+    hipStream_t stream = nullptr);
 
 // View of one QSA layer's compact Lightning Indexer cache.
 // Stores k_pooled ([128] FP16) ONLY ONCE per completed 4-token block, indexed by the SAME

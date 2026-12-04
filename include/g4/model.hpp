@@ -62,6 +62,7 @@ struct ModelOptions {
     std::optional<KvFormat> kv_v_format; // Optional independent Value KV format; defaults to kv_format.
     KvFormat effective_kv_k_format() const { return kv_k_format.value_or(kv_format); }
     KvFormat effective_kv_v_format() const { return kv_v_format.value_or(kv_format); }
+    KvTransform kv_transform = KvTransform::none; // Opt-in Hadamard/BMS KV transform (strictly off by default).
     // Optional shared 64-token paged global KV cache across sessions (layers l%6==5).
     // Local 1024-token sliding-window layers remain fixed per-session rings.
     // kv_pool_tokens==0 defaults to sessions*context; >0 implies paged_kv=true.

@@ -391,6 +391,46 @@ void compute_ple_row_ids(const int32_t* tokens,
 void dequant_iq4_nl_row_f32(const uint8_t* src72, float* dst128) noexcept;
 void dequant_iq4_nl_row_f16(const uint8_t* src72, uint16_t* dst128) noexcept;
 
+// Multi-quant host-side GGML row dequantizers (all 21 supported GGML types).
+// Supports both <=128-element block types (F32, F16, BF16, Q4_0..Q8_0, IQ4_NL, MXFP4)
+// and 256-element superblock types (Q2_K..Q6_K, IQ2_*, IQ3_*, IQ4_XS), where one
+// 256-element superblock spans two adjacent 128-dim PLE rows (even -> [0..127], odd -> [128..255]).
+constexpr size_t kPleMaxReadBytes = static_cast<size_t>(kPleHeadDim) * sizeof(float); // 512 B (F32)
+
+constexpr size_t ple_row_read_bytes(g4::quant::GgmlType dtype) noexcept {
+    const auto tr = g4::quant::ggml_type_traits(dtype);
+    if (tr.block_elements <= 0 || tr.block_bytes <= 0) return 0;
+    if (tr.block_elements <= kPleHeadDim) {
+        return static_cast<size_t>(kPleHeadDim / tr.block_elements) *
+               static_cast<size_t>(tr.block_bytes);
+    }
+    return static_cast<size_t>(tr.block_bytes); // 256-elem superblock spanning 2 rows
+}
+
+constexpr uint64_t ple_row_byte_offset(g4::quant::GgmlType dtype, int32_t row_id) noexcept {
+    const auto tr = g4::quant::ggml_type_traits(dtype);
+    if (tr.block_elements <= 0 || tr.block_bytes <= 0) return 0;
+    if (tr.block_elements <= kPleHeadDim) {
+        return static_cast<uint64_t>(row_id) * static_cast<uint64_t>(ple_row_read_bytes(dtype));
+    }
+    return static_cast<uint64_t>(row_id >> 1) * static_cast<uint64_t>(tr.block_bytes);
+}
+
+void dequant_ggml_row_f32(g4::quant::GgmlType dtype,
+                          const uint8_t* src,
+                          float* dst,
+                          int cols) noexcept;
+
+void dequant_ple_row_f32(g4::quant::GgmlType dtype,
+                         const uint8_t* raw_unit,
+                         int32_t row_id,
+                         float* dst128) noexcept;
+
+void dequant_ple_row_f16(g4::quant::GgmlType dtype,
+                         const uint8_t* raw_unit,
+                         int32_t row_id,
+                         uint16_t* dst128) noexcept;
+
 // Callback reading one 72-byte IQ4_NL row from Shard 2 (or an in-memory test buffer).
 using PleRowReadFn = std::function<void(int32_t row_id, uint8_t* dst72)>;
 

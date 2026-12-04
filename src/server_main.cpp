@@ -2222,6 +2222,7 @@ void print_help() {
         << "  --kv-format FMT              K & V KV format: f16|q8_0|q4_0|f32 (default: f16)\n"
         << "  --kv-k-format FMT            Independent Key KV format\n"
         << "  --kv-v-format FMT            Independent Value KV format\n"
+        << "  --kv-transform MODE          Opt-in Qwen4 KV transform: none|hadamard|bms|hadamard_bms (default: none; env: G4_KV_TRANSFORM)\n"
         << "  --paged-kv                   Enable 64-token shared paged global KV pool\n"
         << "  --kv-pool-tokens N|auto      Shared global KV pool size (implies --paged-kv)\n"
         << "  --no-keqv-kv                 Disable single-tensor k_eq_v global KV sharing (dual K/V fallback)\n"
@@ -2282,6 +2283,11 @@ int main(int argc, char** argv) {
         }
         if (const char* v = std::getenv("G4_PLE_CACHE_MIB"); v && *v) {
             cfg.model_opts.ple_cache_mib = parse_u64(v);
+        }
+        if (const char* v = std::getenv("G4_KV_TRANSFORM"); v && *v) {
+            if (!g4::parse_kv_transform(v, cfg.model_opts.kv_transform)) {
+                throw std::invalid_argument(std::string("unsupported G4_KV_TRANSFORM: ") + v);
+            }
         }
         cfg.model_opts.context = 32768;
         cfg.model_opts.sessions = 4;
@@ -2403,6 +2409,10 @@ int main(int argc, char** argv) {
                 g4::KvFormat fmt{};
                 if (!g4::parse_kv_format(f, fmt)) throw std::invalid_argument("unsupported V KV format: " + f);
                 cfg.model_opts.kv_v_format = fmt;
+            } else if (a == "--kv-transform") {
+                auto xform = value();
+                if (!g4::parse_kv_transform(xform, cfg.model_opts.kv_transform))
+                    throw std::invalid_argument("unsupported KV transform: " + xform);
             } else if (a == "--paged-kv") {
                 cfg.model_opts.paged_kv = true;
             } else if (a == "--kv-pool-tokens") {
@@ -2620,6 +2630,7 @@ int main(int argc, char** argv) {
                   << " context=" << cfg.model_opts.context
                   << " kv=" << g4::kv_format_name(cfg.model_opts.effective_kv_k_format())
                   << "/" << g4::kv_format_name(cfg.model_opts.effective_kv_v_format())
+                  << " kv_transform=" << g4::kv_transform_name(cfg.model_opts.kv_transform)
                   << " keqv_kv=" << (plan.keqv_global_kv ? "on" : "off")
                   << " paged_kv=" << (kv_stats.enabled ? "true" : "false")
                   << " pages=" << kv_stats.total_pages
