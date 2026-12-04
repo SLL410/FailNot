@@ -1,5 +1,8 @@
 // Tier 1 reusable K/M-tiled hipBLASLt FP16->FP32 GEMM across all 21 GGML types.
 // Modeled directly on src/models/gemma4_31b/gemma4_31b_blas.cpp (64 MiB arena).
+// Phase 4A: dynamic large-N (up to 2048) & full-K tiling to eliminate redundant
+// weight dequantization during prefill, plus per-shape O(1) plan cache with
+// capture-safe one-shot algorithm timing and zero per-call descriptor churn.
 
 #include "g4/quant/quant_blas.hpp"
 #include "g4/quant/dequant_fp16.hpp"
@@ -11,11 +14,10 @@
 #include <array>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <tuple>
+#include <unordered_map>
 #include <utility>
 
 namespace g4::quant {
@@ -39,6 +41,14 @@ void lt_check(hipblasStatus_t s, const char* ctx) {
 
 void require(bool ok, const char* msg) {
     if (!ok) throw std::invalid_argument(msg);
+}
+
+bool stream_is_capturing(hipStream_t stream) noexcept {
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &status) != hipSuccess) {
+        return false;
+    }
+    return status != hipStreamCaptureStatusNone;
 }
 
 struct PrefGuard {
@@ -74,6 +84,29 @@ struct LtPlan {
     }
     LtPlan(const LtPlan&) = delete;
     LtPlan& operator=(const LtPlan&) = delete;
+};
+
+struct GemmKey {
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    int ldc = 0;
+    bool fast_1pass = false;
+
+    bool operator==(const GemmKey& o) const noexcept {
+        return m == o.m && n == o.n && k == o.k && ldc == o.ldc && fast_1pass == o.fast_1pass;
+    }
+};
+
+struct GemmKeyHash {
+    size_t operator()(const GemmKey& key) const noexcept {
+        size_t h = static_cast<size_t>(key.m) * 2654435761ull;
+        h ^= static_cast<size_t>(key.n) * 2246822519ull + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(key.k) * 3266489917ull + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(key.ldc) * 668265263ull + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(key.fast_1pass ? 1u : 0u);
+        return h;
+    }
 };
 
 bool algo_supports_scalars(hipblasLtHandle_t handle, const LtPlan& plan,
@@ -123,7 +156,9 @@ std::unique_ptr<LtPlan> build_gemm_plan(hipblasLtHandle_t handle,
     lt_check(hipblasLtMatrixLayoutCreate(&plan->b, HIP_R_16F, uint64_t(k), uint64_t(n), ldb), ctx);
     lt_check(hipblasLtMatrixLayoutCreate(&plan->c, HIP_R_32F, uint64_t(m), uint64_t(n), ldc), ctx);
 
-    if (preferred_algo) {
+    const bool do_bench = (bench_a != nullptr && bench_b != nullptr && bench_c != nullptr);
+
+    if (!do_bench && preferred_algo) {
         size_t req = 0;
         if (algo_supports_scalars(handle, *plan, *preferred_algo, max_ws_bytes, need_corr, req)) {
             plan->algo = *preferred_algo;
@@ -145,7 +180,7 @@ std::unique_ptr<LtPlan> build_gemm_plan(hipblasLtHandle_t handle,
         pref.p, kMaxCand, cands, &count), ctx);
 
     bool found = false;
-    if (bench_a && bench_b && bench_c && count > 1) {
+    if (do_bench && count > 1) {
         EventGuard ev0, ev1;
         hip_check(hipEventCreate(&ev0.e), ctx);
         hip_check(hipEventCreate(&ev1.e), ctx);
@@ -183,6 +218,14 @@ std::unique_ptr<LtPlan> build_gemm_plan(hipblasLtHandle_t handle,
             }
         }
     }
+    if (!found && preferred_algo) {
+        size_t req = 0;
+        if (algo_supports_scalars(handle, *plan, *preferred_algo, max_ws_bytes, need_corr, req)) {
+            plan->algo = *preferred_algo;
+            plan->workspace = req;
+            found = true;
+        }
+    }
     if (!found) {
         for (int i = 0; i < count; ++i) {
             if (cands[i].state != HIPBLAS_STATUS_SUCCESS) continue;
@@ -210,14 +253,14 @@ struct QuantBlas::Impl {
     void* scratch = nullptr;
     bool owns_scratch = false;
     bool skip_lo = false;
-    bool fast_algo_probed = false;
-    bool has_fast_algo = false;
-    hipblasLtMatmulAlgo_t fast_algo{};
+    bool fast_algo_probed[2] = {false, false};
+    bool has_fast_algo[2] = {false, false};
+    hipblasLtMatmulAlgo_t fast_algo[2]{};
 
-    using GemmKey = std::tuple<int, int, int, int>; // (m_tile, n_cur, k_tile, ldc)
-    std::map<GemmKey, std::unique_ptr<LtPlan>> plans;
+    std::unordered_map<GemmKey, std::unique_ptr<LtPlan>, GemmKeyHash> plans;
 
     Impl(void* ext_ws, size_t ext_ws_bytes, void* shared_lt_handle) {
+        plans.reserve(64);
         if (shared_lt_handle) {
             handle = static_cast<hipblasLtHandle_t>(shared_lt_handle);
             owns_handle = false;
@@ -248,10 +291,12 @@ struct QuantBlas::Impl {
         if (owns_handle && handle) (void)hipblasLtDestroy(handle);
     }
 
-    void discover_fast_algo(hipStream_t stream) {
-        if (fast_algo_probed) return;
-        fast_algo_probed = true;
-        // One-shot candidate timing on a representative Qwen4 TN FP16->FP32 shape inside the 64 MiB arena.
+    void discover_fast_algo(bool fast_1pass, hipStream_t stream) {
+        const int idx = fast_1pass ? 1 : 0;
+        if (fast_algo_probed[idx]) return;
+        if (stream_is_capturing(stream)) return;
+        fast_algo_probed[idx] = true;
+        // One-shot fallback candidate timing on a representative TN FP16->FP32 shape inside the 64 MiB arena.
         constexpr int probe_m = 4096;
         constexpr int probe_n = 512;
         constexpr int probe_k = 2048;
@@ -265,36 +310,79 @@ struct QuantBlas::Impl {
         try {
             auto probe = build_gemm_plan(handle, probe_m, probe_n, probe_k,
                                          probe_k, probe_k, probe_m,
-                                         QuantBlas::blas_bytes, true, "QuantBlas probe",
+                                         QuantBlas::blas_bytes, !fast_1pass, "QuantBlas probe",
                                          nullptr,
                                          base + a_off, base + b_off, base + c_off,
                                          base + QuantBlas::tile_bytes, stream);
-            fast_algo = probe->algo;
-            has_fast_algo = true;
+            fast_algo[idx] = probe->algo;
+            has_fast_algo[idx] = true;
         } catch (...) {
-            has_fast_algo = false;
+            has_fast_algo[idx] = false;
         }
     }
 
-    LtPlan& get_plan(int m, int n, int k, int ldc) {
-        const GemmKey key{m, n, k, ldc};
+    LtPlan& get_plan(int m, int n, int k, int ldc, bool fast_1pass,
+                     const void* bench_a = nullptr,
+                     const void* bench_b = nullptr,
+                     void* bench_c = nullptr,
+                     void* bench_ws = nullptr,
+                     hipStream_t bench_stream = nullptr) {
+        const GemmKey key{m, n, k, ldc, fast_1pass};
         auto it = plans.find(key);
         if (it != plans.end()) return *it->second;
+
+        const int idx = fast_1pass ? 1 : 0;
+        const bool can_bench = (bench_a != nullptr && bench_b != nullptr && bench_c != nullptr &&
+                                n >= 64 && !stream_is_capturing(bench_stream));
         auto plan = build_gemm_plan(handle, m, n, k, k, k, ldc,
-                                    QuantBlas::blas_bytes, true, "QuantBlas",
-                                    has_fast_algo ? &fast_algo : nullptr);
+                                    QuantBlas::blas_bytes, !fast_1pass, "QuantBlas",
+                                    has_fast_algo[idx] ? &fast_algo[idx] : nullptr,
+                                    can_bench ? bench_a : nullptr,
+                                    can_bench ? bench_b : nullptr,
+                                    can_bench ? bench_c : nullptr,
+                                    can_bench ? bench_ws : nullptr,
+                                    bench_stream);
         auto* raw = plan.get();
         plans.emplace(key, std::move(plan));
         return *raw;
     }
 
-    size_t choose_k_tile(size_t K, size_t block_elems) const noexcept {
-        const size_t align = std::max<size_t>(block_elems, 256u);
-        const size_t target = skip_lo ? 4096u : 2048u;
-        if (K <= target) return K;
-        size_t step = (target / align) * align;
-        if (step == 0) step = block_elems;
-        return step;
+    void choose_nk_tile(size_t N, size_t M, size_t K, size_t block_elems,
+                        bool fast_1pass, size_t& n_step_out, size_t& k_step_out) const noexcept {
+        const size_t x_passes = fast_1pass ? 1ull : 2ull;
+        const size_t k_align = std::max<size_t>(block_elems, 256u);
+
+        // Prefer large N (up to 2048) and full K whenever X + a healthy W tile fit in the 48 MiB arena.
+        // This eliminates redundant weight dequantization passes across T=512..2048 prefill chunks.
+        size_t n_step = std::min<size_t>(N, 2048u);
+        const size_t min_m_tile = std::min<size_t>(M, 512u);
+        const size_t x_full_bytes = x_passes * align256(n_step * K * sizeof(__half));
+        const size_t w_min_bytes = min_m_tile * K * sizeof(__half);
+
+        if (x_full_bytes + w_min_bytes <= QuantBlas::tile_bytes &&
+            x_full_bytes <= (QuantBlas::tile_bytes * 3ull) / 4ull) {
+            n_step_out = n_step;
+            k_step_out = K;
+            return;
+        }
+
+        // Otherwise choose a large K tile first, then fit the largest N tile within half the tile arena.
+        const size_t k_target = fast_1pass ? 4096u : 2048u;
+        size_t k_step = K;
+        if (K > k_target) {
+            k_step = (k_target / k_align) * k_align;
+            if (k_step == 0) k_step = block_elems;
+        }
+        const size_t max_x_bytes = QuantBlas::tile_bytes / 2ull;
+        const size_t max_n_for_k = max_x_bytes / (x_passes * k_step * sizeof(__half));
+        if (max_n_for_k >= 64u) {
+            const size_t n_cap = (max_n_for_k >= 2048u) ? 2048u : (max_n_for_k & ~size_t(63));
+            n_step = std::min<size_t>(N, std::max<size_t>(64u, n_cap));
+        } else {
+            n_step = std::min<size_t>(N, std::max<size_t>(1u, max_n_for_k));
+        }
+        n_step_out = n_step;
+        k_step_out = k_step;
     }
 };
 
@@ -336,16 +424,18 @@ void QuantBlas::enqueue(const TensorRef& w,
     auto* base = static_cast<unsigned char*>(impl_->scratch);
     void* blas_ws = base + tile_bytes;
 
-    constexpr size_t kMaxN = 512;
-    const size_t k_step = impl_->choose_k_tile(K, blk);
     const bool fast_1pass = impl_->skip_lo;
+    size_t n_step = 512;
+    size_t k_step = K;
+    impl_->choose_nk_tile(N, M, K, blk, fast_1pass, n_step, k_step);
 
-    if (!impl_->fast_algo_probed && N >= 64) {
-        impl_->discover_fast_algo(stream);
+    // Fallback probe only needed when callers arrive with beta != 0 on first call.
+    if (beta != 0.0f && N >= 64) {
+        impl_->discover_fast_algo(fast_1pass, stream);
     }
 
-    for (size_t n0 = 0; n0 < N; n0 += kMaxN) {
-        const size_t n_cur = std::min(kMaxN, N - n0);
+    for (size_t n0 = 0; n0 < N; n0 += n_step) {
+        const size_t n_cur = std::min(n_step, N - n0);
         const float* x_chunk = x + n0 * K;
         float* y_chunk = y + n0 * M;
 
@@ -385,11 +475,17 @@ void QuantBlas::enqueue(const TensorRef& w,
             const float beta_hi = (k0 == 0) ? beta : 1.0f;
             const float alpha_lo = 1.0f / 256.0f;
             const float beta_lo = 1.0f;
+            const bool y_write_only = (beta_hi == 0.0f);
 
             // Zero-copy shortcut when weights are already contiguous FP16 and full K fits.
             if (w.dtype == GgmlType::F16 && k0 == 0 && k_cur == K) {
                 const auto* w_f16 = reinterpret_cast<const __half*>(w.expert_ptr(expert_idx));
-                LtPlan& plan = impl_->get_plan(int(M), int(n_cur), int(K), int(M));
+                LtPlan& plan = impl_->get_plan(
+                    int(M), int(n_cur), int(K), int(M), fast_1pass,
+                    y_write_only ? static_cast<const void*>(w_f16) : nullptr,
+                    y_write_only ? static_cast<const void*>(x_hi) : nullptr,
+                    y_write_only ? static_cast<void*>(y_chunk) : nullptr,
+                    blas_ws, stream);
                 lt_check(hipblasLtMatmul(impl_->handle, plan.op, &alpha_hi,
                                          w_f16, plan.a, x_hi, plan.b,
                                          &beta_hi, y_chunk, plan.c, y_chunk, plan.c,
@@ -411,8 +507,13 @@ void QuantBlas::enqueue(const TensorRef& w,
                                      int(m0), int(m_cur), int(k0), int(k_cur),
                                      stream, expert_idx);
 
-                LtPlan& plan = impl_->get_plan(int(m_cur), int(n_cur), int(k_cur), int(M));
                 float* y_tile = y_chunk + m0;
+                LtPlan& plan = impl_->get_plan(
+                    int(m_cur), int(n_cur), int(k_cur), int(M), fast_1pass,
+                    y_write_only ? static_cast<const void*>(w_tile) : nullptr,
+                    y_write_only ? static_cast<const void*>(x_hi) : nullptr,
+                    y_write_only ? static_cast<void*>(y_tile) : nullptr,
+                    blas_ws, stream);
 
                 lt_check(hipblasLtMatmul(impl_->handle, plan.op, &alpha_hi,
                                          w_tile, plan.a, x_hi, plan.b,

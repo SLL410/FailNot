@@ -817,6 +817,83 @@ bool run_parity_suite() {
         hip_check(hipMemcpy(got_moe_q8.data(), d_moe_out, got_moe_q8.size() * sizeof(float), hipMemcpyDeviceToHost), "cpy moe q8");
         const auto moe_q8_err = compare_vecs(cpu_moe_out, got_moe_q8);
 
+        // GPU MoE pre-quantized q8_1 parity (all 18 quantized types)
+        if (dtype != GgmlType::F32 && dtype != GgmlType::F16 && dtype != GgmlType::BF16) {
+            BlockQ8_1* d_hid_q8 = nullptr;
+            hip_check(hipMalloc(&d_hid_q8, static_cast<size_t>(B) * TOP_K * (moe_dff / 32) * sizeof(BlockQ8_1)), "malloc hid_q8");
+            quant_moe_gate_up_silu_q8_1(wg_ref, wu_ref, d_xq8, d_moe_ids, d_hid_local, B, TOP_K, nullptr);
+            quant_q8_1_vec(d_hid_local, d_hid_q8, B * TOP_K, moe_dff, nullptr);
+            quant_moe_down_weighted_sum_q8_1(wd_ref, d_hid_q8, d_moe_ids, d_moe_wts, d_moe_out, B, TOP_K, nullptr, false);
+            hip_check(hipDeviceSynchronize(), "sync moe preq8");
+            std::vector<float> got_moe_preq8(B * D_MODEL);
+            hip_check(hipMemcpy(got_moe_preq8.data(), d_moe_out, got_moe_preq8.size() * sizeof(float), hipMemcpyDeviceToHost), "cpy moe preq8");
+            const auto moe_preq8_err = compare_vecs(cpu_moe_out, got_moe_preq8);
+            if (moe_preq8_err.l2_rel > 0.025) all_pass = false;
+            (void)hipFree(d_hid_q8);
+        }
+
+        // GPU Single-Launch Fused Batched-MoE Prefill parity (ALL 21 types!)
+        {
+            const int total_assign = B * TOP_K;
+            std::vector<int32_t> h_off(E + 1, 0), h_counts(E, 0);
+            for (int i = 0; i < total_assign; ++i) ++h_counts[h_moe_ids[i]];
+            for (int e = 0; e < E; ++e) h_off[e + 1] = h_off[e] + h_counts[e];
+            std::vector<int32_t> h_pos(h_off.begin(), h_off.begin() + E);
+            std::vector<int32_t> h_btok(total_assign);
+            std::vector<float> h_bwt(total_assign);
+            for (int b = 0; b < B; ++b) {
+                for (int k = 0; k < TOP_K; ++k) {
+                    const int e = h_moe_ids[b * TOP_K + k];
+                    const int dst = h_pos[e]++;
+                    h_btok[dst] = b;
+                    h_bwt[dst] = h_moe_wts[b * TOP_K + k];
+                }
+            }
+            int32_t *d_off = nullptr, *d_btok = nullptr;
+            float *d_bwt = nullptr, *d_binter = nullptr, *d_bout = nullptr;
+            BlockQ8_1* d_binter_q8 = nullptr;
+            hip_check(hipMalloc(&d_off, h_off.size() * sizeof(int32_t)), "pf off");
+            hip_check(hipMalloc(&d_btok, h_btok.size() * sizeof(int32_t)), "pf btok");
+            hip_check(hipMalloc(&d_bwt, h_bwt.size() * sizeof(float)), "pf bwt");
+            hip_check(hipMalloc(&d_binter, static_cast<size_t>(total_assign) * moe_dff * sizeof(float)), "pf binter");
+            hip_check(hipMalloc(&d_binter_q8, static_cast<size_t>(total_assign) * (moe_dff / 32) * sizeof(BlockQ8_1)), "pf binter_q8");
+            hip_check(hipMalloc(&d_bout, static_cast<size_t>(total_assign) * D_MODEL * sizeof(float)), "pf bout");
+            hip_check(hipMemcpy(d_off, h_off.data(), h_off.size() * sizeof(int32_t), hipMemcpyHostToDevice), "pf cpy off");
+            hip_check(hipMemcpy(d_btok, h_btok.data(), h_btok.size() * sizeof(int32_t), hipMemcpyHostToDevice), "pf cpy btok");
+            hip_check(hipMemcpy(d_bwt, h_bwt.data(), h_bwt.size() * sizeof(float), hipMemcpyHostToDevice), "pf cpy bwt");
+
+            quant_moe_prefill_gate_up_silu(wg_ref, wu_ref, d_xq8, d_off, d_btok, d_binter, d_binter_q8, B, total_assign, nullptr);
+            // Check 1: deterministic bucket_out mode
+            quant_moe_prefill_down(wd_ref, d_binter_q8, d_off, d_bout, total_assign, nullptr);
+            hip_check(hipDeviceSynchronize(), "pf down bucket sync");
+            std::vector<float> h_bout(static_cast<size_t>(total_assign) * D_MODEL);
+            hip_check(hipMemcpy(h_bout.data(), d_bout, h_bout.size() * sizeof(float), hipMemcpyDeviceToHost), "pf cpy bout");
+            std::vector<float> got_pf_bucket(B * D_MODEL, 0.0f);
+            for (int s = 0; s < total_assign; ++s) {
+                const int b = h_btok[s];
+                const float wt = h_bwt[s];
+                for (int c = 0; c < D_MODEL; ++c) got_pf_bucket[b * D_MODEL + c] += wt * h_bout[static_cast<size_t>(s) * D_MODEL + c];
+            }
+            const auto pf_bucket_err = compare_vecs(cpu_moe_out, got_pf_bucket);
+            if (pf_bucket_err.l2_rel > 0.025) {
+                std::fprintf(stderr, "FAIL pf_bucket %s: l2_rel=%.3e\n", ggml_type_name(dtype), pf_bucket_err.l2_rel);
+                all_pass = false;
+            }
+            // Check 2: fused weighted scatter-add mode
+            quant_moe_prefill_down(wd_ref, d_binter_q8, d_off, d_moe_out, total_assign, nullptr, d_btok, d_bwt, B, true);
+            hip_check(hipDeviceSynchronize(), "pf down scatter sync");
+            std::vector<float> got_pf_scatter(B * D_MODEL);
+            hip_check(hipMemcpy(got_pf_scatter.data(), d_moe_out, got_pf_scatter.size() * sizeof(float), hipMemcpyDeviceToHost), "pf cpy scatter");
+            const auto pf_scatter_err = compare_vecs(cpu_moe_out, got_pf_scatter);
+            if (pf_scatter_err.l2_rel > 0.025) {
+                std::fprintf(stderr, "FAIL pf_scatter %s: l2_rel=%.3e\n", ggml_type_name(dtype), pf_scatter_err.l2_rel);
+                all_pass = false;
+            }
+
+            (void)hipFree(d_off); (void)hipFree(d_btok); (void)hipFree(d_bwt);
+            (void)hipFree(d_binter); (void)hipFree(d_binter_q8); (void)hipFree(d_bout);
+        }
+
         const bool pass = (deq_max_abs <= 1e-4) &&
                           (emb_err.max_abs <= 1e-5) &&
                           (gemv_fp32_err.l2_rel <= 1e-4) &&
@@ -840,6 +917,212 @@ bool run_parity_suite() {
         (void)hipFree(d_wu);
         (void)hipFree(d_wd);
         (void)hipFree(d_hid_local);
+    }
+
+    // 5b. Fused Q8_0 QKV & Fused Q6_K+Q8_0 Pair parity checks
+    std::printf("\n--- Phase 4A Fused Decode GEMV Parity (Q8_0 QKV + Q6_K/Q8_0 Pair + Split-K) ---\n");
+    {
+        constexpr int FK = 2048, MQ = 256, MK = 64, MV = 64, MQ6 = 256, MQ8 = 64, FB = 2;
+        std::vector<float> hx(FB * FK);
+        for (auto& v : hx) v = xdist(rng);
+        auto hwq = make_random_quant_tensor(GgmlType::Q8_0, 1, MQ, FK, 5101);
+        auto hwk = make_random_quant_tensor(GgmlType::Q8_0, 1, MK, FK, 5102);
+        auto hwv = make_random_quant_tensor(GgmlType::Q8_0, 1, MV, FK, 5103);
+        auto hw6 = make_random_quant_tensor(GgmlType::Q6_K, 1, MQ6, FK, 5104);
+        auto hw8 = make_random_quant_tensor(GgmlType::Q8_0, 1, MQ8, FK, 5105);
+
+        float *dx = nullptr, *dyq = nullptr, *dyk = nullptr, *dyv = nullptr, *dy6 = nullptr, *dy8 = nullptr;
+        BlockQ8_1* dxq8 = nullptr;
+        void *dwq = nullptr, *dwk = nullptr, *dwv = nullptr, *dw6 = nullptr, *dw8 = nullptr;
+        hip_check(hipMalloc(&dx, hx.size() * sizeof(float)), "fused dx");
+        hip_check(hipMalloc(&dxq8, FB * (FK / 32) * sizeof(BlockQ8_1)), "fused dxq8");
+        hip_check(hipMalloc(&dyq, FB * MQ * sizeof(float)), "fused dyq");
+        hip_check(hipMalloc(&dyk, FB * MK * sizeof(float)), "fused dyk");
+        hip_check(hipMalloc(&dyv, FB * MV * sizeof(float)), "fused dyv");
+        hip_check(hipMalloc(&dy6, FB * MQ6 * sizeof(float)), "fused dy6");
+        hip_check(hipMalloc(&dy8, FB * MQ8 * sizeof(float)), "fused dy8");
+        hip_check(hipMalloc(&dwq, hwq.size()), "fused dwq");
+        hip_check(hipMalloc(&dwk, hwk.size()), "fused dwk");
+        hip_check(hipMalloc(&dwv, hwv.size()), "fused dwv");
+        hip_check(hipMalloc(&dw6, hw6.size()), "fused dw6");
+        hip_check(hipMalloc(&dw8, hw8.size()), "fused dw8");
+        hip_check(hipMemcpy(dx, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice), "fused cpy dx");
+        hip_check(hipMemcpy(dwq, hwq.data(), hwq.size(), hipMemcpyHostToDevice), "fused cpy dwq");
+        hip_check(hipMemcpy(dwk, hwk.data(), hwk.size(), hipMemcpyHostToDevice), "fused cpy dwk");
+        hip_check(hipMemcpy(dwv, hwv.data(), hwv.size(), hipMemcpyHostToDevice), "fused cpy dwv");
+        hip_check(hipMemcpy(dw6, hw6.data(), hw6.size(), hipMemcpyHostToDevice), "fused cpy dw6");
+        hip_check(hipMemcpy(dw8, hw8.data(), hw8.size(), hipMemcpyHostToDevice), "fused cpy dw8");
+        quant_q8_1_vec(dx, dxq8, FB, FK, nullptr);
+
+        auto cpu_mm = [&](GgmlType dt, const std::vector<uint8_t>& hw, int M_cur) {
+            std::vector<float> cw(M_cur * FK), cy(FB * M_cur, 0.0f);
+            const size_t rb = ggml_row_bytes(dt, FK);
+            for (int r = 0; r < M_cur; ++r) cpu_dequant_row(dt, hw.data() + r * rb, cw.data() + r * FK, FK);
+            for (int b = 0; b < FB; ++b)
+                for (int r = 0; r < M_cur; ++r) {
+                    double s = 0.0;
+                    for (int c = 0; c < FK; ++c) s += double(cw[r * FK + c]) * double(hx[b * FK + c]);
+                    cy[b * M_cur + r] = static_cast<float>(s);
+                }
+            return cy;
+        };
+        const auto ref_q = cpu_mm(GgmlType::Q8_0, hwq, MQ);
+        const auto ref_k = cpu_mm(GgmlType::Q8_0, hwk, MK);
+        const auto ref_v = cpu_mm(GgmlType::Q8_0, hwv, MV);
+        const auto ref_6 = cpu_mm(GgmlType::Q6_K, hw6, MQ6);
+        const auto ref_8 = cpu_mm(GgmlType::Q8_0, hw8, MQ8);
+
+        TensorRef rq{dwq, GgmlType::Q8_0, MQ, FK, 1};
+        TensorRef rk{dwk, GgmlType::Q8_0, MK, FK, 1};
+        TensorRef rv{dwv, GgmlType::Q8_0, MV, FK, 1};
+        TensorRef r6{dw6, GgmlType::Q6_K, MQ6, FK, 1};
+        TensorRef r8{dw8, GgmlType::Q8_0, MQ8, FK, 1};
+
+        auto check_vec = [&](const char* name, const std::vector<float>& ref, float* d_got) {
+            std::vector<float> got(ref.size());
+            hip_check(hipMemcpy(got.data(), d_got, got.size() * sizeof(float), hipMemcpyDeviceToHost), name);
+            const auto err = compare_vecs(ref, got);
+            const bool ok = (err.l2_rel <= 0.015);
+            if (!ok) all_pass = false;
+            std::printf("  %-26s: l2_rel=%.3e max_abs=%.3e [%s]\n", name, err.l2_rel, err.max_abs, ok ? "PASS" : "FAIL");
+        };
+
+        quant_gemv_decode_q8_0_qkv(rq, rk, rv, dx, dyq, dyk, dyv, FB, nullptr, GemvActMode::q8_1_dp4a);
+        hip_check(hipDeviceSynchronize(), "qkv f32");
+        check_vec("Fused QKV (f32) Q", ref_q, dyq);
+        check_vec("Fused QKV (f32) K", ref_k, dyk);
+        check_vec("Fused QKV (f32) V", ref_v, dyv);
+
+        quant_gemv_decode_q8_0_qkv(rq, rk, rv, dxq8, dyq, dyk, dyv, FB, nullptr);
+        hip_check(hipDeviceSynchronize(), "qkv q8_1");
+        check_vec("Fused QKV (q8_1) Q", ref_q, dyq);
+        check_vec("Fused QKV (q8_1) K", ref_k, dyk);
+        check_vec("Fused QKV (q8_1) V", ref_v, dyv);
+
+        quant_gemv_decode_q6_K_q8_0_pair(r6, r8, dx, dy6, dy8, FB, nullptr, GemvActMode::q8_1_dp4a);
+        hip_check(hipDeviceSynchronize(), "pair f32");
+        check_vec("Fused Q6K+Q80 (f32) Q6K", ref_6, dy6);
+        check_vec("Fused Q6K+Q80 (f32) Q80", ref_8, dy8);
+
+        quant_gemv_decode_q6_K_q8_0_pair_q8_1(r6, r8, dxq8, dy6, dy8, FB, nullptr);
+        hip_check(hipDeviceSynchronize(), "pair q8_1");
+        check_vec("Fused Q6K+Q80 (q8_1) Q6K", ref_6, dy6);
+        check_vec("Fused Q6K+Q80 (q8_1) Q80", ref_8, dy8);
+
+        // Split-K Q8_0 [2048 -> 64] parity check
+        quant_gemv_decode(r8, dx, dy8, FB, nullptr, false, GemvActMode::q8_1_dp4a);
+        hip_check(hipDeviceSynchronize(), "splitk q80");
+        check_vec("Split-K Q8_0 [2048->64]", ref_8, dy8);
+
+        (void)hipFree(dx); (void)hipFree(dxq8);
+        (void)hipFree(dyq); (void)hipFree(dyk); (void)hipFree(dyv);
+        (void)hipFree(dy6); (void)hipFree(dy8);
+        (void)hipFree(dwq); (void)hipFree(dwk); (void)hipFree(dwv);
+        (void)hipFree(dw6); (void)hipFree(dw8);
+    }
+
+    // 5c. Full-Scale Fused Batched-MoE Prefill Parity (T=512, top_k=8, n_exp=256, d_model=2048, d_ff=512)
+    std::printf("\n--- Phase 4A Full-Scale Fused MoE Prefill Parity (T=512, top_k=8, E=256, 2048->512->2048) ---\n");
+    {
+        constexpr int PT = 512, PK = 8, PE = 256, PD = 2048, PFF = 512;
+        constexpr int PASSIGN = PT * PK;
+        std::vector<float> hx(PT * PD);
+        for (auto& v : hx) v = xdist(rng);
+
+        // Realistic skewed router distribution (some empty experts, some >32 tokens, avg 16 tokens/expert)
+        std::uniform_int_distribution<int> edist(0, PE - 1);
+        std::vector<int32_t> h_top_ids(PASSIGN);
+        std::vector<float> h_top_wts(PASSIGN);
+        for (int t = 0; t < PT; ++t) {
+            float ws = 0.0f;
+            for (int k = 0; k < PK; ++k) {
+                int e = (t < 10) ? (k * 3 + (t % 2)) : edist(rng);
+                // Keep expert IDs distinct per token for clean testing
+                for (int prev = 0; prev < k; ++prev) {
+                    if (h_top_ids[t * PK + prev] == e) e = (e + 1) % PE;
+                }
+                h_top_ids[t * PK + k] = e;
+                h_top_wts[t * PK + k] = 0.1f + 0.02f * k;
+                ws += h_top_wts[t * PK + k];
+            }
+            for (int k = 0; k < PK; ++k) h_top_wts[t * PK + k] /= ws;
+        }
+        std::vector<int32_t> h_off(PE + 1, 0), h_cnt(PE, 0);
+        for (int i = 0; i < PASSIGN; ++i) ++h_cnt[h_top_ids[i]];
+        for (int e = 0; e < PE; ++e) h_off[e + 1] = h_off[e] + h_cnt[e];
+        std::vector<int32_t> h_pos(h_off.begin(), h_off.begin() + PE);
+        std::vector<int32_t> h_btok(PASSIGN);
+        std::vector<float> h_bwt(PASSIGN);
+        for (int t = 0; t < PT; ++t) {
+            for (int k = 0; k < PK; ++k) {
+                const int e = h_top_ids[t * PK + k];
+                const int dst = h_pos[e]++;
+                h_btok[dst] = t;
+                h_bwt[dst] = h_top_wts[t * PK + k];
+            }
+        }
+
+        float *dx = nullptr, *d_out_pf = nullptr, *d_out_ref = nullptr, *d_bwt = nullptr;
+        BlockQ8_1 *dxq8 = nullptr, *d_binter_q8 = nullptr;
+        int32_t *d_off = nullptr, *d_btok = nullptr, *d_ids = nullptr;
+        float *d_wts = nullptr, *d_hid_ref = nullptr;
+        hip_check(hipMalloc(&dx, hx.size() * sizeof(float)), "pf512 dx");
+        hip_check(hipMalloc(&dxq8, static_cast<size_t>(PT) * (PD / 32) * sizeof(BlockQ8_1)), "pf512 dxq8");
+        hip_check(hipMalloc(&d_binter_q8, static_cast<size_t>(PASSIGN) * (PFF / 32) * sizeof(BlockQ8_1)), "pf512 binter_q8");
+        hip_check(hipMalloc(&d_out_pf, static_cast<size_t>(PT) * PD * sizeof(float)), "pf512 out_pf");
+        hip_check(hipMalloc(&d_out_ref, static_cast<size_t>(PT) * PD * sizeof(float)), "pf512 out_ref");
+        hip_check(hipMalloc(&d_off, h_off.size() * sizeof(int32_t)), "pf512 off");
+        hip_check(hipMalloc(&d_btok, h_btok.size() * sizeof(int32_t)), "pf512 btok");
+        hip_check(hipMalloc(&d_bwt, h_bwt.size() * sizeof(float)), "pf512 bwt");
+        hip_check(hipMalloc(&d_ids, h_top_ids.size() * sizeof(int32_t)), "pf512 ids");
+        hip_check(hipMalloc(&d_wts, h_top_wts.size() * sizeof(float)), "pf512 wts");
+        hip_check(hipMalloc(&d_hid_ref, static_cast<size_t>(PASSIGN) * PFF * sizeof(float)), "pf512 hid_ref");
+
+        hip_check(hipMemcpy(dx, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice), "pf512 cpy dx");
+        hip_check(hipMemcpy(d_off, h_off.data(), h_off.size() * sizeof(int32_t), hipMemcpyHostToDevice), "pf512 cpy off");
+        hip_check(hipMemcpy(d_btok, h_btok.data(), h_btok.size() * sizeof(int32_t), hipMemcpyHostToDevice), "pf512 cpy btok");
+        hip_check(hipMemcpy(d_bwt, h_bwt.data(), h_bwt.size() * sizeof(float), hipMemcpyHostToDevice), "pf512 cpy bwt");
+        hip_check(hipMemcpy(d_ids, h_top_ids.data(), h_top_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice), "pf512 cpy ids");
+        hip_check(hipMemcpy(d_wts, h_top_wts.data(), h_top_wts.size() * sizeof(float), hipMemcpyHostToDevice), "pf512 cpy wts");
+        quant_q8_1_vec(dx, dxq8, PT, PD, nullptr);
+
+        const GgmlType pf_types[] = { GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::IQ4_XS, GgmlType::Q4_K };
+        for (GgmlType dt : pf_types) {
+            auto hwg = make_random_quant_tensor(dt, PE, PFF, PD, 8100u + static_cast<uint32_t>(dt));
+            auto hwu = make_random_quant_tensor(dt, PE, PFF, PD, 8200u + static_cast<uint32_t>(dt));
+            auto hwd = make_random_quant_tensor(dt, PE, PD, PFF, 8300u + static_cast<uint32_t>(dt));
+            void *dwg = nullptr, *dwu = nullptr, *dwd = nullptr;
+            hip_check(hipMalloc(&dwg, hwg.size()), "pf512 wg");
+            hip_check(hipMalloc(&dwu, hwu.size()), "pf512 wu");
+            hip_check(hipMalloc(&dwd, hwd.size()), "pf512 wd");
+            hip_check(hipMemcpy(dwg, hwg.data(), hwg.size(), hipMemcpyHostToDevice), "pf512 cpy wg");
+            hip_check(hipMemcpy(dwu, hwu.data(), hwu.size(), hipMemcpyHostToDevice), "pf512 cpy wu");
+            hip_check(hipMemcpy(dwd, hwd.data(), hwd.size(), hipMemcpyHostToDevice), "pf512 cpy wd");
+
+            TensorRef rwg{dwg, dt, PFF, PD, PE}, rwu{dwu, dt, PFF, PD, PE}, rwd{dwd, dt, PD, PFF, PE};
+            // Exact FP32-activation GPU reference across all 512 tokens
+            quant_moe_gate_up_silu(rwg, rwu, dx, d_ids, d_hid_ref, PT, PK, nullptr, GemvActMode::fp32_ref);
+            quant_moe_down_weighted_sum(rwd, d_hid_ref, d_ids, d_wts, d_out_ref, PT, PK, nullptr, false, GemvActMode::fp32_ref);
+            // Single-launch fused prefill (gate+up+SiLU+q8 -> down+scatter)
+            quant_moe_prefill_gate_up_silu(rwg, rwu, dxq8, d_off, d_btok, nullptr, d_binter_q8, PT, PASSIGN, nullptr);
+            quant_moe_prefill_down(rwd, d_binter_q8, d_off, d_out_pf, PASSIGN, nullptr, d_btok, d_bwt, PT, true);
+            hip_check(hipDeviceSynchronize(), "pf512 sync");
+
+            std::vector<float> vref(PT * PD), vgot(PT * PD);
+            hip_check(hipMemcpy(vref.data(), d_out_ref, vref.size() * sizeof(float), hipMemcpyDeviceToHost), "pf512 d2h ref");
+            hip_check(hipMemcpy(vgot.data(), d_out_pf, vgot.size() * sizeof(float), hipMemcpyDeviceToHost), "pf512 d2h got");
+            const auto err = compare_vecs(vref, vgot);
+            const bool ok = (err.l2_rel <= 0.025);
+            if (!ok) all_pass = false;
+            std::printf("  Fused MoE Prefill T=512 %-8s: l2_rel=%.3e max_abs=%.3e [%s]\n",
+                        ggml_type_name(dt), err.l2_rel, err.max_abs, ok ? "PASS" : "FAIL");
+            (void)hipFree(dwg); (void)hipFree(dwu); (void)hipFree(dwd);
+        }
+
+        (void)hipFree(dx); (void)hipFree(dxq8); (void)hipFree(d_binter_q8);
+        (void)hipFree(d_out_pf); (void)hipFree(d_out_ref);
+        (void)hipFree(d_off); (void)hipFree(d_btok); (void)hipFree(d_bwt);
+        (void)hipFree(d_ids); (void)hipFree(d_wts); (void)hipFree(d_hid_ref);
     }
 
     // 6. Tier-1 QuantBlas parity check on representative types (N=64, M=256, K=512)
@@ -893,6 +1176,37 @@ bool run_parity_suite() {
         }
         (void)hipFree(dx);
         (void)hipFree(dy);
+
+        // Large-N / Full-K QuantBlas fast-mode parity (verifies dynamic n_step=2048 & full K=8192 tiling)
+        {
+            constexpr int LN = 2048, LM = 260, LK = 8192;
+            std::vector<float> lhx(static_cast<size_t>(LN) * LK);
+            for (auto& v : lhx) v = xdist(rng) * 0.25f;
+            auto lhw = make_random_quant_tensor(GgmlType::Q8_0, 1, LM, LK, 7891);
+            float *ldx = nullptr, *ldy_fast = nullptr, *ldy_ref = nullptr;
+            void* ldw = nullptr;
+            hip_check(hipMalloc(&ldx, lhx.size() * sizeof(float)), "qbl dx");
+            hip_check(hipMalloc(&ldy_fast, static_cast<size_t>(LN) * LM * sizeof(float)), "qbl dyf");
+            hip_check(hipMalloc(&ldy_ref, static_cast<size_t>(LN) * LM * sizeof(float)), "qbl dyr");
+            hip_check(hipMalloc(&ldw, lhw.size()), "qbl dw");
+            hip_check(hipMemcpy(ldx, lhx.data(), lhx.size() * sizeof(float), hipMemcpyHostToDevice), "qbl cpy x");
+            hip_check(hipMemcpy(ldw, lhw.data(), lhw.size(), hipMemcpyHostToDevice), "qbl cpy w");
+            TensorRef lwr{ldw, GgmlType::Q8_0, LM, LK, 1};
+            blas.set_fast_mode(true);
+            blas.enqueue(lwr, ldx, ldy_fast, LN, nullptr);
+            blas.set_fast_mode(false);
+            blas.enqueue(lwr, ldx, ldy_ref, LN, nullptr);
+            hip_check(hipDeviceSynchronize(), "qbl sync");
+            std::vector<float> vf(static_cast<size_t>(LN) * LM), vr(static_cast<size_t>(LN) * LM);
+            hip_check(hipMemcpy(vf.data(), ldy_fast, vf.size() * sizeof(float), hipMemcpyDeviceToHost), "qbl d2hf");
+            hip_check(hipMemcpy(vr.data(), ldy_ref, vr.size() * sizeof(float), hipMemcpyDeviceToHost), "qbl d2hr");
+            const auto err = compare_vecs(vr, vf);
+            const bool ok = (err.l2_rel <= 2e-3);
+            if (!ok) all_pass = false;
+            std::printf("  QuantBlas fast T=2048 Q8_0 [8192->260]: l2_rel=%.3e max_abs=%.3e [%s]\n",
+                        err.l2_rel, err.max_abs, ok ? "PASS" : "FAIL");
+            (void)hipFree(ldx); (void)hipFree(ldy_fast); (void)hipFree(ldy_ref); (void)hipFree(ldw);
+        }
     }
 
     (void)hipFree(d_x);
@@ -1039,15 +1353,96 @@ void run_bandwidth_benchmark() {
     };
 
     // Critical Q6_K & Q8_0 Qwen4 decode shapes (HIP Graph replay matches real B=1 decode!)
+    auto bench_gemv_q8_1 = [&](const char* label, GgmlType dt, int K, int M) {
+        const size_t w_bytes = ggml_expert_bytes(dt, M, K);
+        const int slots = std::max(1, static_cast<int>((kMinColdPoolBytes + w_bytes - 1) / w_bytes));
+        const size_t alloc_bytes = static_cast<size_t>(slots) * w_bytes;
+        uint8_t* d_w_pool = nullptr;
+        BlockQ8_1* d_xq8 = nullptr;
+        float* d_y = nullptr;
+        hip_check(hipMalloc(&d_w_pool, alloc_bytes), "bench w pool q8");
+        hip_check(hipMalloc(&d_xq8, static_cast<size_t>(K / 32) * sizeof(BlockQ8_1)), "bench xq8");
+        hip_check(hipMalloc(&d_y, static_cast<size_t>(M) * sizeof(float)), "bench y q8");
+        hip_check(hipMemset(d_w_pool, 0x3C, alloc_bytes), "memset w q8");
+        hip_check(hipMemset(d_xq8, 0x3C, static_cast<size_t>(K / 32) * sizeof(BlockQ8_1)), "memset xq8");
+
+        const int iters = (w_bytes > (100ull << 20)) ? 4 : std::max(slots, 64);
+        const auto st = measure_5_trials_rotating(w_bytes, slots, [&](int s, hipStream_t strm) {
+            TensorRef wref{d_w_pool + static_cast<size_t>(s) * w_bytes, dt, M, K, 1};
+            quant_gemv_decode_q8_1(wref, d_xq8, d_y, 1, strm, false);
+        }, iters, true);
+
+        std::printf("%-36s | %9.2f | %9.2f | %9.2f | %9.2f | %8.1f\n",
+                    label, double(w_bytes) / (1024.0 * 1024.0),
+                    st.median_us, st.min_us, st.max_us, st.eff_gbs_median);
+
+        (void)hipFree(d_w_pool); (void)hipFree(d_xq8); (void)hipFree(d_y);
+    };
+
     bench_gemv("Q6_K  [2048 -> 12288]  (qkv_gate)", GgmlType::Q6_K, 2048, 12288, true);
+    bench_gemv_q8_1("Q6_K  [2048 -> 12288]  (q8_1)", GgmlType::Q6_K, 2048, 12288);
     bench_gemv("Q6_K  [2048 -> 248320] (lm_head)",  GgmlType::Q6_K, 2048, 248320, true);
     bench_gemv("Q8_0  [2048 -> 184320] (roofline)", GgmlType::Q8_0, 2048, 184320, true);
     bench_gemv("Q8_0  [2048 -> 8192]   (attn_q)",   GgmlType::Q8_0, 2048, 8192, true);
     bench_gemv("Q8_0  [4096 -> 2048]   (ssm_out)",  GgmlType::Q8_0, 4096, 2048, true);
+    bench_gemv_q8_1("Q8_0  [4096 -> 2048]   (q8_1)", GgmlType::Q8_0, 4096, 2048);
     bench_gemv("Q8_0  [8192 -> 260]    (hc_proj)",  GgmlType::Q8_0, 8192, 260, true);
+    bench_gemv_q8_1("Q8_0  [8192 -> 260]    (q8_1)", GgmlType::Q8_0, 8192, 260);
     bench_gemv("Q8_0  [256  -> 8192]   (hc_up)",    GgmlType::Q8_0, 256,  8192, true);
     bench_gemv("Q8_0  [2048 -> 512]    (shexp_gu)", GgmlType::Q8_0, 2048, 512, true);
     bench_gemv("Q8_0  [512  -> 2048]   (shexp_dn)", GgmlType::Q8_0, 512,  2048, true);
+    bench_gemv("Q8_0  [2048 -> 64]     (beta_alp)", GgmlType::Q8_0, 2048, 64, true);
+
+    // Fused Q8_0 QKV [2048 -> 8192+512+512] and Fused Q6K+Q80 [2048 -> 12288+64]
+    {
+        const size_t wq_b = ggml_expert_bytes(GgmlType::Q8_0, 8192, 2048);
+        const size_t wk_b = ggml_expert_bytes(GgmlType::Q8_0, 512, 2048);
+        const size_t wv_b = ggml_expert_bytes(GgmlType::Q8_0, 512, 2048);
+        const size_t tot_b = wq_b + wk_b + wv_b;
+        const int slots = std::max(1, static_cast<int>((kMinColdPoolBytes + tot_b - 1) / tot_b));
+        uint8_t* pool = nullptr; BlockQ8_1* dxq8 = nullptr; float *yq = nullptr, *yk = nullptr, *yv = nullptr;
+        hip_check(hipMalloc(&pool, static_cast<size_t>(slots) * tot_b), "qkv pool");
+        hip_check(hipMalloc(&dxq8, (2048 / 32) * sizeof(BlockQ8_1)), "qkv xq8");
+        hip_check(hipMalloc(&yq, 8192 * sizeof(float)), "qkv yq");
+        hip_check(hipMalloc(&yk, 512 * sizeof(float)), "qkv yk");
+        hip_check(hipMalloc(&yv, 512 * sizeof(float)), "qkv yv");
+        hip_check(hipMemset(pool, 0x3C, static_cast<size_t>(slots) * tot_b), "qkv memset");
+        hip_check(hipMemset(dxq8, 0x3C, (2048 / 32) * sizeof(BlockQ8_1)), "qkv x memset");
+        const auto st = measure_5_trials_rotating(tot_b, slots, [&](int s, hipStream_t strm) {
+            uint8_t* p = pool + static_cast<size_t>(s) * tot_b;
+            TensorRef rq{p, GgmlType::Q8_0, 8192, 2048, 1};
+            TensorRef rk{p + wq_b, GgmlType::Q8_0, 512, 2048, 1};
+            TensorRef rv{p + wq_b + wk_b, GgmlType::Q8_0, 512, 2048, 1};
+            quant_gemv_decode_q8_0_qkv(rq, rk, rv, dxq8, yq, yk, yv, 1, strm);
+        }, std::max(slots, 64), true);
+        std::printf("%-36s | %9.2f | %9.2f | %9.2f | %9.2f | %8.1f\n",
+                    "Fused QKV Q8_0 [2048->8192+512+512]", double(tot_b) / (1024.0 * 1024.0),
+                    st.median_us, st.min_us, st.max_us, st.eff_gbs_median);
+        (void)hipFree(pool); (void)hipFree(dxq8); (void)hipFree(yq); (void)hipFree(yk); (void)hipFree(yv);
+    }
+    {
+        const size_t w6_b = ggml_expert_bytes(GgmlType::Q6_K, 12288, 2048);
+        const size_t w8_b = ggml_expert_bytes(GgmlType::Q8_0, 64, 2048);
+        const size_t tot_b = w6_b + w8_b;
+        const int slots = std::max(1, static_cast<int>((kMinColdPoolBytes + tot_b - 1) / tot_b));
+        uint8_t* pool = nullptr; BlockQ8_1* dxq8 = nullptr; float *y6 = nullptr, *y8 = nullptr;
+        hip_check(hipMalloc(&pool, static_cast<size_t>(slots) * tot_b), "pair pool");
+        hip_check(hipMalloc(&dxq8, (2048 / 32) * sizeof(BlockQ8_1)), "pair xq8");
+        hip_check(hipMalloc(&y6, 12288 * sizeof(float)), "pair y6");
+        hip_check(hipMalloc(&y8, 64 * sizeof(float)), "pair y8");
+        hip_check(hipMemset(pool, 0x3C, static_cast<size_t>(slots) * tot_b), "pair memset");
+        hip_check(hipMemset(dxq8, 0x3C, (2048 / 32) * sizeof(BlockQ8_1)), "pair x memset");
+        const auto st = measure_5_trials_rotating(tot_b, slots, [&](int s, hipStream_t strm) {
+            uint8_t* p = pool + static_cast<size_t>(s) * tot_b;
+            TensorRef r6{p, GgmlType::Q6_K, 12288, 2048, 1};
+            TensorRef r8{p + w6_b, GgmlType::Q8_0, 64, 2048, 1};
+            quant_gemv_decode_q6_K_q8_0_pair_q8_1(r6, r8, dxq8, y6, y8, 1, strm);
+        }, std::max(slots, 64), true);
+        std::printf("%-36s | %9.2f | %9.2f | %9.2f | %9.2f | %8.1f\n",
+                    "Fused Q6K+Q80 [2048->12288+64] q8_1", double(tot_b) / (1024.0 * 1024.0),
+                    st.median_us, st.min_us, st.max_us, st.eff_gbs_median);
+        (void)hipFree(pool); (void)hipFree(dxq8); (void)hipFree(y6); (void)hipFree(y8);
+    }
 
     std::printf("-------------------------------------+-----------+-----------+-----------+-----------+-----------\n");
 
@@ -1065,15 +1460,20 @@ void run_bandwidth_benchmark() {
 
     int32_t* d_ids_all = nullptr;
     float *d_wts = nullptr, *d_x = nullptr, *d_hid = nullptr, *d_out = nullptr;
+    BlockQ8_1 *d_x_q8 = nullptr, *d_hid_q8 = nullptr;
     hip_check(hipMalloc(&d_ids_all, h_ids_all.size() * sizeof(int32_t)), "moe d_ids");
     hip_check(hipMalloc(&d_wts, sizeof(h_wts)), "moe d_wts");
     hip_check(hipMalloc(&d_x, D_MODEL * sizeof(float)), "moe d_x");
     hip_check(hipMalloc(&d_hid, TOP_K * D_FF * sizeof(float)), "moe d_hid");
     hip_check(hipMalloc(&d_out, D_MODEL * sizeof(float)), "moe d_out");
+    hip_check(hipMalloc(&d_x_q8, (D_MODEL / 32) * sizeof(BlockQ8_1)), "moe d_x_q8");
+    hip_check(hipMalloc(&d_hid_q8, TOP_K * (D_FF / 32) * sizeof(BlockQ8_1)), "moe d_hid_q8");
     hip_check(hipMemcpy(d_ids_all, h_ids_all.data(), h_ids_all.size() * sizeof(int32_t), hipMemcpyHostToDevice), "moe cpy ids");
     hip_check(hipMemcpy(d_wts, h_wts, sizeof(h_wts), hipMemcpyHostToDevice), "moe cpy wts");
     hip_check(hipMemset(d_x, 0x3C, D_MODEL * sizeof(float)), "moe memset x");
     hip_check(hipMemset(d_hid, 0x3C, TOP_K * D_FF * sizeof(float)), "moe memset hid");
+    hip_check(hipMemset(d_x_q8, 0x3C, (D_MODEL / 32) * sizeof(BlockQ8_1)), "moe memset xq8");
+    hip_check(hipMemset(d_hid_q8, 0x3C, TOP_K * (D_FF / 32) * sizeof(BlockQ8_1)), "moe memset hidq8");
 
     for (GgmlType dt : moe_types) {
         const size_t gu_total = static_cast<size_t>(E) * ggml_expert_bytes(dt, D_FF, D_MODEL);
@@ -1093,9 +1493,11 @@ void run_bandwidth_benchmark() {
         TensorRef wg{d_wg, dt, D_FF, D_MODEL, E};
         TensorRef wu{d_wu, dt, D_FF, D_MODEL, E};
 
-        char label_gu[64], label_dn[64];
-        std::snprintf(label_gu, sizeof(label_gu), "MoE-8 %-7s gate+up [2048->512]", ggml_type_name(dt));
-        std::snprintf(label_dn, sizeof(label_dn), "MoE-8 %-7s down    [512->2048]", ggml_type_name(dt));
+        char label_gu[64], label_gu_q8[64], label_dn[64], label_dn_q8[64];
+        std::snprintf(label_gu, sizeof(label_gu), "MoE-8 %-7s gate+up (f32)", ggml_type_name(dt));
+        std::snprintf(label_gu_q8, sizeof(label_gu_q8), "MoE-8 %-7s gate+up (q8_1)", ggml_type_name(dt));
+        std::snprintf(label_dn, sizeof(label_dn), "MoE-8 %-7s down    (f32)", ggml_type_name(dt));
+        std::snprintf(label_dn_q8, sizeof(label_dn_q8), "MoE-8 %-7s down    (q8_1)", ggml_type_name(dt));
 
         const auto st_gu = measure_5_trials_rotating(gu_active, N_SETS, [&](int s, hipStream_t strm) {
             quant_moe_gate_up_silu(wg, wu, d_x, d_ids_all + s * TOP_K, d_hid, 1, TOP_K, strm, GemvActMode::q8_1_dp4a);
@@ -1103,6 +1505,13 @@ void run_bandwidth_benchmark() {
         std::printf("%-36s | %9.2f | %9.2f | %9.2f | %9.2f | %8.1f\n",
                     label_gu, double(gu_active) / (1024.0 * 1024.0),
                     st_gu.median_us, st_gu.min_us, st_gu.max_us, st_gu.eff_gbs_median);
+
+        const auto st_gu_q8 = measure_5_trials_rotating(gu_active, N_SETS, [&](int s, hipStream_t strm) {
+            quant_moe_gate_up_silu_q8_1(wg, wu, d_x_q8, d_ids_all + s * TOP_K, d_hid, 1, TOP_K, strm);
+        }, 64, true);
+        std::printf("%-36s | %9.2f | %9.2f | %9.2f | %9.2f | %8.1f\n",
+                    label_gu_q8, double(gu_active) / (1024.0 * 1024.0),
+                    st_gu_q8.median_us, st_gu_q8.min_us, st_gu_q8.max_us, st_gu_q8.eff_gbs_median);
 
         const auto st_dn = measure_5_trials_rotating(dn_active, N_SETS * dn_copies, [&](int s, hipStream_t strm) {
             const int copy_idx = (s / N_SETS) % dn_copies;
@@ -1114,6 +1523,16 @@ void run_bandwidth_benchmark() {
                     label_dn, double(dn_active) / (1024.0 * 1024.0),
                     st_dn.median_us, st_dn.min_us, st_dn.max_us, st_dn.eff_gbs_median);
 
+        const auto st_dn_q8 = measure_5_trials_rotating(dn_active, N_SETS * dn_copies, [&](int s, hipStream_t strm) {
+            const int copy_idx = (s / N_SETS) % dn_copies;
+            const int set_idx = s % N_SETS;
+            TensorRef wd{d_wd + static_cast<size_t>(copy_idx) * dn_total, dt, D_MODEL, D_FF, E};
+            quant_moe_down_weighted_sum_q8_1(wd, d_hid_q8, d_ids_all + set_idx * TOP_K, d_wts, d_out, 1, TOP_K, strm, false);
+        }, 64, true);
+        std::printf("%-36s | %9.2f | %9.2f | %9.2f | %9.2f | %8.1f\n",
+                    label_dn_q8, double(dn_active) / (1024.0 * 1024.0),
+                    st_dn_q8.median_us, st_dn_q8.min_us, st_dn_q8.max_us, st_dn_q8.eff_gbs_median);
+
         (void)hipFree(d_wg);
         (void)hipFree(d_wu);
         (void)hipFree(d_wd);
@@ -1124,6 +1543,161 @@ void run_bandwidth_benchmark() {
     (void)hipFree(d_x);
     (void)hipFree(d_hid);
     (void)hipFree(d_out);
+    (void)hipFree(d_x_q8);
+    (void)hipFree(d_hid_q8);
+
+    // ========================================================================
+    // Part C: 5-Trial Single-Launch Fused Batched-MoE Prefill Benchmark
+    // (T=512 & T=2048, E=256, top_k=8, d_model=2048, d_ff=512, 40-layer eff tok/s)
+    // ========================================================================
+    std::printf("\n============================================================================================================\n");
+    std::printf(" PART C: 5-Trial Single-Launch Fused Batched-MoE Prefill Benchmark (E=256, top-8, 2048->512->2048)\n");
+    std::printf("============================================================================================================\n");
+    std::printf("%-30s | %9s | %9s | %9s | %10s | %12s\n",
+                "DType & Chunk T", "G+U (us)", "Down (us)", "Tot (us)", "Eff GB/s", "40L MoE tok/s");
+    std::printf("-------------------------------+-----------+-----------+-----------+------------+-------------\n");
+
+    const GgmlType pf_bench_types[] = {
+        GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::IQ4_XS, GgmlType::Q4_K
+    };
+    const int pf_Ts[] = {512, 2048};
+
+    for (int T : pf_Ts) {
+        const int total_assign = T * TOP_K;
+        // Balanced realistic routing: T*8 assignments across 256 experts (avg T*8/256 per expert)
+        std::mt19937 rng_pf(12345u + T);
+        std::uniform_int_distribution<int> edist(0, E - 1);
+        std::vector<int32_t> h_off(E + 1, 0), h_cnt(E, 0), h_btok(total_assign);
+        std::vector<float> h_bwt(total_assign, 0.125f);
+        std::vector<int32_t> h_raw(total_assign);
+        for (int i = 0; i < total_assign; ++i) {
+            const int e = edist(rng_pf);
+            h_raw[i] = e;
+            ++h_cnt[e];
+        }
+        for (int e = 0; e < E; ++e) h_off[e + 1] = h_off[e] + h_cnt[e];
+        std::vector<int32_t> h_pos(h_off.begin(), h_off.begin() + E);
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < TOP_K; ++k) {
+                const int e = h_raw[t * TOP_K + k];
+                h_btok[h_pos[e]++] = t;
+            }
+        }
+
+        BlockQ8_1 *d_xq8_pf = nullptr, *d_inter_q8_pf = nullptr;
+        int32_t *d_off_pf = nullptr, *d_btok_pf = nullptr;
+        float *d_bout_pf = nullptr;
+        hip_check(hipMalloc(&d_xq8_pf, static_cast<size_t>(T) * (D_MODEL / 32) * sizeof(BlockQ8_1)), "pfb xq8");
+        hip_check(hipMalloc(&d_inter_q8_pf, static_cast<size_t>(total_assign) * (D_FF / 32) * sizeof(BlockQ8_1)), "pfb inter_q8");
+        hip_check(hipMalloc(&d_off_pf, h_off.size() * sizeof(int32_t)), "pfb off");
+        hip_check(hipMalloc(&d_btok_pf, h_btok.size() * sizeof(int32_t)), "pfb btok");
+        hip_check(hipMalloc(&d_bout_pf, static_cast<size_t>(total_assign) * D_MODEL * sizeof(float)), "pfb bout");
+        hip_check(hipMemset(d_xq8_pf, 0x3C, static_cast<size_t>(T) * (D_MODEL / 32) * sizeof(BlockQ8_1)), "pfb mx");
+        hip_check(hipMemcpy(d_off_pf, h_off.data(), h_off.size() * sizeof(int32_t), hipMemcpyHostToDevice), "pfb coff");
+        hip_check(hipMemcpy(d_btok_pf, h_btok.data(), h_btok.size() * sizeof(int32_t), hipMemcpyHostToDevice), "pfb cbtok");
+
+        for (GgmlType dt : pf_bench_types) {
+            const size_t gu_bytes = static_cast<size_t>(E) * ggml_expert_bytes(dt, D_FF, D_MODEL);
+            const size_t dn_bytes = static_cast<size_t>(E) * ggml_expert_bytes(dt, D_MODEL, D_FF);
+            const size_t tot_w_bytes = 2 * gu_bytes + dn_bytes;
+
+            uint8_t *d_wg = nullptr, *d_wu = nullptr, *d_wd = nullptr;
+            hip_check(hipMalloc(&d_wg, gu_bytes), "pfb wg");
+            hip_check(hipMalloc(&d_wu, gu_bytes), "pfb wu");
+            hip_check(hipMalloc(&d_wd, dn_bytes), "pfb wd");
+            hip_check(hipMemset(d_wg, 0x3C, gu_bytes), "pfb mwg");
+            hip_check(hipMemset(d_wu, 0x3C, gu_bytes), "pfb mwu");
+            hip_check(hipMemset(d_wd, 0x3C, dn_bytes), "pfb mwd");
+
+            TensorRef wg{d_wg, dt, D_FF, D_MODEL, E};
+            TensorRef wu{d_wu, dt, D_FF, D_MODEL, E};
+            TensorRef wd{d_wd, dt, D_MODEL, D_FF, E};
+
+            const auto st_gu = measure_5_trials_rotating(2 * gu_bytes, 1, [&](int, hipStream_t strm) {
+                quant_moe_prefill_gate_up_silu(wg, wu, d_xq8_pf, d_off_pf, d_btok_pf,
+                                               nullptr, d_inter_q8_pf, T, total_assign, strm);
+            }, 8, false);
+
+            const auto st_dn = measure_5_trials_rotating(dn_bytes, 1, [&](int, hipStream_t strm) {
+                quant_moe_prefill_down(wd, d_inter_q8_pf, d_off_pf, d_bout_pf, total_assign, strm);
+            }, 8, false);
+
+            const double tot_us = st_gu.median_us + st_dn.median_us;
+            const double eff_gbs = (static_cast<double>(tot_w_bytes) / (tot_us * 1e-6)) / 1e9;
+            const double tok_s_40l = static_cast<double>(T) / (40.0 * tot_us * 1e-6);
+
+            char label[64];
+            std::snprintf(label, sizeof(label), "Prefill T=%-4d %-8s", T, ggml_type_name(dt));
+            std::printf("%-30s | %9.1f | %9.1f | %9.1f | %10.1f | %12.0f\n",
+                        label, st_gu.median_us, st_dn.median_us, tot_us, eff_gbs, tok_s_40l);
+
+            (void)hipFree(d_wg); (void)hipFree(d_wu); (void)hipFree(d_wd);
+        }
+
+        (void)hipFree(d_xq8_pf); (void)hipFree(d_inter_q8_pf);
+        (void)hipFree(d_off_pf); (void)hipFree(d_btok_pf); (void)hipFree(d_bout_pf);
+    }
+
+    // ========================================================================
+    // Part D: 5-Trial Tier-1 QuantBlas Dense Prefill Benchmark (T=512 & T=2048)
+    // ========================================================================
+    std::printf("\n============================================================================================================\n");
+    std::printf(" PART D: 5-Trial Tier-1 QuantBlas Dense Prefill Benchmark (skip_lo=true, T=512 & T=2048)\n");
+    std::printf("============================================================================================================\n");
+    std::printf("%-36s | %9s | %9s | %9s | %9s | %8s\n",
+                "Shape & Chunk T", "Med (us)", "Min (us)", "Max (us)", "TFLOP/s", "tok/s");
+    std::printf("-------------------------------------+-----------+-----------+-----------+-----------+---------\n");
+    {
+        QuantBlas qblas;
+        qblas.set_fast_mode(true);
+        struct DensePfShape {
+            const char* name;
+            GgmlType dt;
+            int M;
+            int K;
+        };
+        const DensePfShape shapes[] = {
+            {"Q6_K [2048->12288] qkv_gate", GgmlType::Q6_K, 12288, 2048},
+            {"Q8_0 [4096->2048]  attn_o",   GgmlType::Q8_0,  2048, 4096},
+            {"Q8_0 [2048->8192]  attn_q",   GgmlType::Q8_0,  8192, 2048},
+            {"Q8_0 [8192->260]   hc_proj",  GgmlType::Q8_0,   260, 8192},
+        };
+        const int Ts[] = {512, 2048};
+        for (int T : Ts) {
+            for (const auto& s : shapes) {
+                const size_t w_bytes = ggml_expert_bytes(s.dt, s.M, s.K);
+                uint8_t* dw = nullptr;
+                float *dx = nullptr, *dy = nullptr;
+                hip_check(hipMalloc(&dw, w_bytes), "qb pf dw");
+                hip_check(hipMalloc(&dx, static_cast<size_t>(T) * s.K * sizeof(float)), "qb pf dx");
+                hip_check(hipMalloc(&dy, static_cast<size_t>(T) * s.M * sizeof(float)), "qb pf dy");
+                hip_check(hipMemset(dw, 0x3C, w_bytes), "qb pf mdw");
+                hip_check(hipMemset(dx, 0x3C, static_cast<size_t>(T) * s.K * sizeof(float)), "qb pf mdx");
+
+                TensorRef wref{dw, s.dt, s.M, s.K, 1};
+                // Warm up plan discovery & algorithm caching before 5-trial timing
+                qblas.enqueue(wref, dx, dy, T, nullptr);
+                hip_check(hipDeviceSynchronize(), "qb pf warmup");
+
+                const auto st = measure_5_trials_rotating(w_bytes, 1, [&](int, hipStream_t strm) {
+                    qblas.enqueue(wref, dx, dy, T, strm);
+                }, 8, false);
+
+                const double flops = 2.0 * double(T) * double(s.M) * double(s.K);
+                const double tflops = (flops / (st.median_us * 1e-6)) / 1e12;
+                const double toks = double(T) / (st.median_us * 1e-6);
+
+                char label[64];
+                std::snprintf(label, sizeof(label), "T=%-4d %s", T, s.name);
+                std::printf("%-36s | %9.1f | %9.1f | %9.1f | %9.2f | %8.0f\n",
+                            label, st.median_us, st.min_us, st.max_us, tflops, toks);
+
+                (void)hipFree(dw);
+                (void)hipFree(dx);
+                (void)hipFree(dy);
+            }
+        }
+    }
 }
 
 } // namespace
