@@ -1,6 +1,7 @@
 #pragma once
 
 #include <bit>
+#include <charconv>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -8,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -34,6 +36,20 @@ inline std::vector<std::vector<uint32_t>> read_corpus(const char* path) {
     }
     if (!input.eof() || prompts.empty()) throw std::runtime_error("empty or unreadable token corpus");
     return prompts;
+}
+
+inline size_t read_decode_prefix(std::string_view argument,
+                                 const std::vector<std::vector<uint32_t>>& prompts) {
+    size_t prefix = 0;
+    const char* end = argument.data() + argument.size();
+    const auto parsed = std::from_chars(argument.data(), end, prefix);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || prefix < 2 || prefix > context - 2)
+        throw std::invalid_argument("invalid decode prefix length");
+    for (const auto& ids : prompts) {
+        if (ids.size() < prefix + 2)
+            throw std::invalid_argument("decode corpus needs a continuation token and next-token target");
+    }
+    return prefix;
 }
 
 inline void write_logits(std::ofstream& output, std::span<const float> logits) {

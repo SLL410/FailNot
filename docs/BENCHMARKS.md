@@ -10,7 +10,7 @@ All measurements below were collected on live AMD Radeon RX 7900 XTX (`gfx1100`)
 
 ## At a Glance (RX 7900 XTX)
 
-### Precision Highlights (`f16/f16` KV vs Pure FP32 Sequential Oracle, 1,024 Tokens)
+### Prefill Precision Highlights (`f16/f16` KV vs FP32 Sequential Oracle, 1,024 Positions)
 
 | Model | Engine / Mode | Mean KLD ↓ | p99 KLD ↓ | Top-1 Match ↑ | Logit Cosine ↑ | ΔPPL (%) |
 |---|---|---:|---:|---:|---:|---:|
@@ -44,7 +44,7 @@ All measurements below were collected on live AMD Radeon RX 7900 XTX (`gfx1100`)
 | **Toolchain** | ROCm 10.2.0 (`clang++`, `rocBLAS`, `hipBLASLt`) |
 | **LLM Checkpoints** | Unsloth `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` (`Q4_0`, `0` MTP tensors); `mtp-gemma-4-26B-A4B-it-Q4_0.gguf` (`225.2 MiB`, `0 B` KV); Unsloth `gemma-4-31B-it-qat-UD-Q4_K_XL.gguf` (60L Dense `Q4_0`, `16.09 GiB`); `mtp-gemma-4-31B-it-Q4_0.gguf` (`251.9 MiB`, `0 B` KV) |
 | **Vision Projector** | `gemma-4-26B-it-mmproj.gguf` (27-layer Gemma 4 ViT) |
-| **Methodology** | Speed: warmup + 5-trial median unless noted; greedy parity checked token-for-token vs 100% GPU-resident reference. Precision: single teacher-forced pass over 1,024 tokens, FP64 metrics over all 262,144 softcapped logits |
+| **Methodology** | Speed uses warmup and a 5-trial median unless noted. Greedy parity is checked token-for-token against a GPU-resident reference. Precision uses teacher-forced passes and FP64 metrics over all 262,144 softcapped logits. |
 
 ---
 
@@ -133,6 +133,74 @@ c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
 ```
 
 </details>
+
+### 1C. Single-Token Decode Precision
+
+This run used the same Unsloth checkpoints, RX 7900 XTX, ROCm 10.2.0, and two fixtures as the prefill measurements. Each sequence contains the original 512-token prefix, 128 continuation tokens, and one held-out next-token target. Both models produced the same 641-ID sequences with corpus SHA-256 `a3a2532a8696568a5ca0089c642dd38e0d606e408465f58a6f00aa8983565cf9`.
+
+Each mode first populated KV using its own prefill path. Each continuation token then went through a separate `B=1` decode call. PPL, KLD, token agreement, and logit error cover the resulting 256 decode positions and their 256 next-token targets. The measurements include any differences carried over from prefill. The run used a 1,024-token context and no drafting. All logits were scored after the model's softcap.
+
+The Oracle used sequential reference prefill, eager reference decode, and f16 KV. FailNot Default and Ultra-Fast used their respective WMMA prefill settings followed by the same HIP graph decode configuration. Both quantized KV modes used Default prefill and HIP graph decode. llama.cpp used batched prefill followed by one-token calls with f16 KV and Flash Attention. The eager control rebuilt the prefix with the same Default settings and used the Default graph run as its reference. Bytewise comparison of the starting KV is `NOT_RUN`.
+
+| Model | Mode | K/V | PPL | ΔPPL (%) | Mean KLD | p99 KLD | Max KLD | Top-1 (%) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 26B-A4B | FailNot Oracle | `f16/f16` | 21.43751 | 0.00000 | 0.000000 | 0.000000 | 0.000000 | 100.000 |
+| 26B-A4B | FailNot Default (graph) | `f16/f16` | 21.48127 | +0.20414 | 0.007601 | 0.106670 | 0.186606 | 97.656 |
+| 26B-A4B | FailNot Ultra-Fast (graph) | `f16/f16` | 21.46234 | +0.11586 | 0.010306 | 0.169234 | 0.267187 | 97.266 |
+| 26B-A4B | llama.cpp ROCm/HIP (FA) | `f16/f16` | 21.45642 | +0.08822 | 0.078167 | 1.132553 | 2.532208 | 90.625 |
+| 26B-A4B | FailNot Default (graph) | `q8_0/q8_0` | 21.73480 | +1.38678 | 0.053395 | 0.910065 | 1.316872 | 95.703 |
+| 26B-A4B | FailNot Default (graph) | `q8_0/q4_0` | 22.15526 | +3.34809 | 0.161051 | 1.427786 | 3.435163 | 85.156 |
+| 26B-A4B | FailNot Default (eager) | `f16/f16` | 21.48127 | +0.20414 | 0.007601 | 0.106670 | 0.186606 | 97.656 |
+| 31B Dense | FailNot Oracle | `f16/f16` | 46.92823 | 0.00000 | 0.000000 | 0.000000 | 0.000000 | 100.000 |
+| 31B Dense | FailNot Default (graph) | `f16/f16` | 47.13517 | +0.44097 | 0.000098 | 0.001220 | 0.001770 | 99.609 |
+| 31B Dense | FailNot Ultra-Fast (graph) | `f16/f16` | 47.30789 | +0.80902 | 0.000258 | 0.003566 | 0.007397 | 99.609 |
+| 31B Dense | llama.cpp ROCm/HIP (FA) | `f16/f16` | 45.60634 | -2.81684 | 0.009372 | 0.177005 | 0.422536 | 96.484 |
+| 31B Dense | FailNot Default (graph) | `q8_0/q8_0` | 46.85928 | -0.14692 | 0.002233 | 0.025207 | 0.052168 | 98.047 |
+| 31B Dense | FailNot Default (graph) | `q8_0/q4_0` | 52.08830 | +10.99567 | 0.072607 | 0.906894 | 1.915647 | 88.281 |
+| 31B Dense | FailNot Default (eager) | `f16/f16` | 47.13613 | +0.44303 | 0.000097 | 0.001205 | 0.001690 | 99.609 |
+
+#### Matched-prefill control
+
+| Model | Mean KLD | p99 KLD | Top-1 agreement (%) | Logit RMS | Max abs logit error |
+|---|---:|---:|---:|---:|---:|
+| 26B-A4B | 0 | 0 | 100.000 | 0 | 0 |
+| 31B Dense | 3.61345e-07 | 4.38432e-06 | 100.000 | 0.00218435 | 0.0841494 |
+
+<details>
+<summary>Decode logit and secondary metrics</summary>
+
+| Model | Mode | K/V | Top-5 overlap (%) | Mean \|Δp\| | Mean cosine | Logit RMS | Max abs logit error |
+|---|---|---|---:|---:|---:|---:|---:|
+| 26B-A4B | FailNot Oracle | `f16/f16` | 100.000 | 0.000000 | 1.000000 | 0.000000 | 0.000000 |
+| 26B-A4B | FailNot Default (graph) | `f16/f16` | 97.188 | 0.009957 | 0.998062 | 0.256934 | 5.571522 |
+| 26B-A4B | FailNot Ultra-Fast (graph) | `f16/f16` | 96.797 | 0.011312 | 0.997209 | 0.290246 | 5.725163 |
+| 26B-A4B | llama.cpp ROCm/HIP (FA) | `f16/f16` | 87.656 | 0.045611 | 0.977278 | 0.800418 | 24.760158 |
+| 26B-A4B | FailNot Default (graph) | `q8_0/q8_0` | 89.141 | 0.032517 | 0.984816 | 0.657831 | 24.325606 |
+| 26B-A4B | FailNot Default (graph) | `q8_0/q4_0` | 81.719 | 0.072641 | 0.958081 | 1.170020 | 21.451774 |
+| 26B-A4B | FailNot Default (eager) | `f16/f16` | 97.188 | 0.009957 | 0.998062 | 0.256934 | 5.571522 |
+| 31B Dense | FailNot Oracle | `f16/f16` | 100.000 | 0.000000 | 1.000000 | 0.000000 | 0.000000 |
+| 31B Dense | FailNot Default (graph) | `f16/f16` | 99.609 | 0.002022 | 0.999976 | 0.047108 | 0.516515 |
+| 31B Dense | FailNot Ultra-Fast (graph) | `f16/f16` | 99.453 | 0.003216 | 0.999945 | 0.072474 | 1.063540 |
+| 31B Dense | llama.cpp ROCm/HIP (FA) | `f16/f16` | 96.719 | 0.017248 | 0.998990 | 0.313410 | 8.615329 |
+| 31B Dense | FailNot Default (graph) | `q8_0/q8_0` | 97.969 | 0.009915 | 0.999649 | 0.178184 | 4.532959 |
+| 31B Dense | FailNot Default (graph) | `q8_0/q4_0` | 89.219 | 0.050688 | 0.993435 | 0.907610 | 15.634798 |
+| 31B Dense | FailNot Default (eager) | `f16/f16` | 99.609 | 0.002019 | 0.999976 | 0.046861 | 0.512181 |
+
+</details>
+
+The engine revision for this run was `b0fd54f9e473e59991ad26ced513c77187ad8cae` with the decode probe changes. Use the probe build commands above and run both checkpoints as follows.
+
+```bash
+source /opt/gemma4-rocm10.2/env.sh
+/opt/gemma4-rocm10.2/run-7900xtx python tools/precision_bench.py \
+  --model "$HOME/다운로드/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf" \
+  --tokens-per-prompt 512 --decode-tokens 128 --kv-quant --compare-eager \
+  > build/decode-precision-unsloth-26b.json 2> build/decode-precision-unsloth-26b.log
+/opt/gemma4-rocm10.2/run-7900xtx python tools/precision_bench.py \
+  --model /media/user/Storage/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf \
+  --tokens-per-prompt 512 --decode-tokens 128 --kv-quant --compare-eager \
+  > build/decode-precision-unsloth-31b.json 2> build/decode-precision-unsloth-31b.log
+```
 
 ---
 

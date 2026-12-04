@@ -39,8 +39,10 @@ g4::KvFormat kv_format(std::string_view value) {
 }
 
 void run(const char* model_path, const char* tokens, const char* stream,
-         std::string_view backend, g4::KvFormat key, g4::KvFormat value) {
+         std::string_view backend, g4::KvFormat key, g4::KvFormat value,
+         const char* decode_prefix, bool decode_graph) {
     const auto prompts = read_corpus(tokens);
+    const auto prefix = decode_prefix ? read_decode_prefix(decode_prefix, prompts) : 0;
     const bool sequential = backend == "sequential";
     if (!sequential && backend != "wmma") throw std::invalid_argument("unsupported prefill backend");
     hipDeviceProp_t gpu{};
@@ -65,6 +67,7 @@ void run(const char* model_path, const char* tokens, const char* stream,
     options.prefill_chunk = sequential ? 128 : context;
     options.fast_attention = !sequential;
     options.tiled_prefill_attention = !sequential;
+    options.decode_graph = decode_graph;
     g4::gpu::set_linear_backend(sequential ? g4::gpu::LinearBackend::reference : g4::gpu::LinearBackend::packed4);
     g4::Model model(reader, options);
     if (model.inspection().offload_experts_per_layer != 0 || model.has_mtp())
@@ -83,12 +86,20 @@ void run(const char* model_path, const char* tokens, const char* stream,
     };
     for (const auto& ids : prompts) {
         model.reset(0);
-        if (sequential) {
+        size_t expected_position = ids.size();
+        if (prefix) {
+            model.prefill(0, std::span(ids).first(prefix));
+            if (model.position(0) != prefix) throw std::runtime_error("wrong FailNot prefix position");
+            // The final corpus token serves as the target for the last decode row.
+            for (uint32_t id : std::span(ids).subspan(prefix, ids.size() - prefix - 1))
+                emit(model.forward_logits(0, id));
+            --expected_position;
+        } else if (sequential) {
             for (uint32_t id : ids) emit(model.forward_logits(0, id));
         } else {
             model.prefill_with_logits(0, ids, emit);
         }
-        if (model.position(0) != ids.size()) throw std::runtime_error("wrong FailNot position");
+        if (model.position(0) != expected_position) throw std::runtime_error("wrong FailNot position");
     }
     output.close();
     if (!output) throw std::runtime_error("logit stream close failed");
@@ -99,12 +110,16 @@ int main(int argc, char** argv) {
     try {
         if (argc >= 5 && std::string_view(argv[1]) == "tokenize")
             tokenize(argv[2], std::stoi(argv[3]), std::span(argv + 4, size_t(argc - 4)));
-        else if (argc == 8 && std::string_view(argv[1]) == "run")
-            run(argv[2], argv[3], argv[4], argv[5], kv_format(argv[6]), kv_format(argv[7]));
-        else
+        else if ((argc == 8 || argc == 10) && std::string_view(argv[1]) == "run") {
+            const std::string_view schedule = argc == 10 ? argv[9] : "eager";
+            if (schedule != "graph" && schedule != "eager")
+                throw std::invalid_argument("expected graph or eager decode");
+            run(argv[2], argv[3], argv[4], argv[5], kv_format(argv[6]), kv_format(argv[7]),
+                argc == 10 ? argv[8] : nullptr, schedule == "graph");
+        } else
             throw std::invalid_argument(
                 "usage: g4_precision_probe tokenize MODEL LENGTH FIXTURE...\n"
-                "       g4_precision_probe run MODEL CORPUS STREAM sequential|wmma KV_K KV_V");
+                "       g4_precision_probe run MODEL CORPUS STREAM sequential|wmma KV_K KV_V [PREFIX graph|eager]");
     } catch (const std::exception& error) {
         std::cerr << "FailNot precision probe: " << error.what() << '\n';
         return 1;

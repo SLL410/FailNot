@@ -8,8 +8,10 @@
 int main(int argc, char** argv) {
     using namespace precision;
     try {
-        if (argc != 4) throw std::invalid_argument("usage: precision_llama_probe MODEL CORPUS STREAM");
+        if (argc != 4 && argc != 5)
+            throw std::invalid_argument("usage: precision_llama_probe MODEL CORPUS STREAM [PREFIX]");
         const auto prompts = read_corpus(argv[2]);
+        const auto prefix = argc == 5 ? read_decode_prefix(argv[4], prompts) : 0;
         llama_backend_init();
         struct BackendCleanup {
             ~BackendCleanup() { llama_backend_free(); }
@@ -50,22 +52,35 @@ int main(int argc, char** argv) {
         if (!batch) throw std::runtime_error("llama batch creation failed");
         std::ofstream output(argv[3], std::ios::binary);
         if (!output) throw std::runtime_error("cannot open logit stream");
-        for (const auto& ids : prompts) {
-            llama_memory_clear(llama_get_memory(ctx.get()), true);
+        auto process = [&](std::span<const uint32_t> ids, llama_pos start, bool all_logits) {
             llama_batch_ext_clear(batch.get());
             for (llama_pos i = 0; i < llama_pos(ids.size()); ++i) {
                 const int32_t index = llama_batch_ext_add_token(batch.get(), 0, llama_token(ids[i]));
                 if (index != i) throw std::runtime_error("failed to add token to llama batch");
-                llama_batch_ext_set_pos(batch.get(), index, &i);
-                llama_batch_ext_set_output_logits(batch.get(), index, true);
+                const llama_pos position = start + i;
+                llama_batch_ext_set_pos(batch.get(), index, &position);
+                llama_batch_ext_set_output_logits(batch.get(), index, all_logits || i + 1 == llama_pos(ids.size()));
             }
             if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0)
                 throw std::runtime_error("llama_process failed");
             llama_synchronize(ctx.get());
-            for (int32_t i = 0; i < int32_t(ids.size()); ++i) {
-                const float* logits = llama_get_logits_ith(ctx.get(), i);
-                if (!logits) throw std::runtime_error("missing llama logit row");
-                write_logits(output, std::span(logits, vocab));
+        };
+        auto emit = [&](int32_t index) {
+            const float* logits = llama_get_logits_ith(ctx.get(), index);
+            if (!logits) throw std::runtime_error("missing llama logit row");
+            write_logits(output, std::span(logits, vocab));
+        };
+        for (const auto& ids : prompts) {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            if (prefix) {
+                process(std::span(ids).first(prefix), 0, false);
+                for (size_t i = prefix; i + 1 < ids.size(); ++i) {
+                    process(std::span(ids).subspan(i, 1), llama_pos(i), true);
+                    emit(0);
+                }
+            } else {
+                process(ids, 0, true);
+                for (size_t i = 0; i < ids.size(); ++i) emit(int32_t(i));
             }
         }
         output.close();

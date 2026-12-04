@@ -81,10 +81,11 @@ def summarize(rows, oracle_nll):
     }
 
 
-def score_mode(command, env, reference, targets, is_oracle):
-    # Only the oracle corpus stays in RAM. Candidate rows arrive one at a time
-    # through a pipe, on a descriptor separate from normal backend output.
+def score_mode(command, env, reference, targets, capture=None, paired_reference=None):
+    # Only reference corpora stay in RAM. Candidate rows arrive one at a time
+    # on a pipe separate from normal backend output.
     rows = np.empty((len(targets), 8), dtype=np.float64)
+    paired_rows = np.empty_like(rows) if paired_reference is not None else None
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd, "rb") as pipe:
         try:
@@ -102,9 +103,11 @@ def score_mode(command, env, reference, targets, is_oracle):
                             f"(probe exit status {child.wait()})"
                         )
                     candidate = np.frombuffer(data, dtype="<f4")
-                    if is_oracle:
-                        reference[i] = candidate
+                    if capture is not None:
+                        capture[i] = candidate
                     rows[i] = score_row(reference[i], candidate, target)
+                    if paired_rows is not None:
+                        paired_rows[i] = score_row(paired_reference[i], candidate, target)
                 if pipe.read(1):
                     raise RuntimeError("extra data after final logit row")
                 if child.wait() != 0:
@@ -112,7 +115,7 @@ def score_mode(command, env, reference, targets, is_oracle):
             finally:
                 if child.poll() is None:
                     child.kill()
-    return rows
+    return rows, paired_rows
 
 
 def main():
@@ -121,13 +124,27 @@ def main():
     parser.add_argument("--failnot-probe", type=Path, default=ROOT / "build/g4_precision_probe")
     parser.add_argument("--llama-probe", type=Path, default=ROOT / "build/precision_llama_probe")
     parser.add_argument("--tokens-per-prompt", type=int, default=512,
-                        help="512–1024 for measurements, down to 2 for smoke tests")
+                        help="Prefill tokens per prompt. The minimum is 2.")
+    parser.add_argument("--decode-tokens", type=int, default=0, metavar="N",
+                        help="Score N single-token steps after prefill. A value of 0 scores prefill.")
+    parser.add_argument("--compare-eager", action="store_true",
+                        help="Compare eager and HIP graph decode with the same Default prefill settings.")
     parser.add_argument("--fixture", action="append", type=Path,
                         help="Repeat for multiple fixtures. Defaults to TLS and libpng.")
     parser.add_argument("--kv-quant", action="store_true", help="Include the two quantized KV cases.")
     args = parser.parse_args()
     if not 2 <= args.tokens_per_prompt <= 1024:
         parser.error("--tokens-per-prompt must be 2..1024")
+    if args.decode_tokens < 0:
+        parser.error("--decode-tokens must be nonnegative")
+    prefix = args.tokens_per_prompt if args.decode_tokens else 0
+    corpus_length = args.tokens_per_prompt
+    if prefix:
+        corpus_length += args.decode_tokens + 1
+    if corpus_length > 1024:
+        parser.error("prefill tokens, decode tokens, and held-out target must fit in 1024 tokens")
+    if args.compare_eager and not prefix:
+        parser.error("--compare-eager requires --decode-tokens")
     fixtures = args.fixture or [FIXTURES / "01_tls_networking.txt", FIXTURES / "02_libpng_graphics.txt"]
     model = args.model.resolve(strict=True)
     failnot = str(args.failnot_probe.resolve(strict=True))
@@ -135,44 +152,62 @@ def main():
     # Inherit the launcher GPU selection and SDK, and pin engine mode variables below.
     base_env = {k: v for k, v in os.environ.items()
                 if not k.startswith(("G4_", "GGML_", "LLAMA_"))}
-    encode_args = [failnot, "tokenize", str(model), str(args.tokens_per_prompt),
+    encode_args = [failnot, "tokenize", str(model), str(corpus_length),
                    *(str(path.resolve(strict=True)) for path in fixtures)]
     corpus = subprocess.check_output(encode_args, env=base_env)
     prompts = [list(map(int, line.split())) for line in corpus.splitlines()]
     if len(prompts) != len(fixtures) or any(
-        len(ids) != args.tokens_per_prompt or not all(0 <= token < VOCAB for token in ids)
+        len(ids) != corpus_length or not all(0 <= token < VOCAB for token in ids)
         for ids in prompts
     ):
         raise ValueError("unexpected tokenized corpus")
-    targets = [target for prompt in prompts for target in [*prompt[1:], None]]
+    if prefix:
+        targets = [target for prompt in prompts for target in prompt[prefix + 1:]]
+    else:
+        targets = [target for prompt in prompts for target in [*prompt[1:], None]]
     reference = np.empty((len(targets), VOCAB), dtype=np.float32)
+    graph_reference = np.empty_like(reference) if args.compare_eager else None
     report = {
         "model": model.name,
         "model_sha256": sha256_file(model),
         "fixtures": [{"file": path.name, "sha256": sha256_file(path)} for path in fixtures],
         "corpus_sha256": hashlib.sha256(corpus).hexdigest(),
         "positions": len(targets),
-        "ppl_targets": len(targets) - len(prompts),
+        "ppl_targets": len(targets) if prefix else len(targets) - len(prompts),
         "tokens_per_prompt": [len(prompt) for prompt in prompts],
         "vocab": VOCAB,
         "results": {},
     }
+    if prefix:
+        report.update(prefill_tokens_per_prompt=prefix, decode_tokens_per_prompt=args.decode_tokens)
 
     with tempfile.TemporaryDirectory(prefix="gemma4-precision-") as tmp:
         corpus_path = Path(tmp) / "tokens.txt"
         corpus_path.write_bytes(corpus)
         native = [failnot, "run", str(model), str(corpus_path), "{stream}"]
+        llama_command = [llama, str(model), str(corpus_path), "{stream}"]
+        if prefix:
+            llama_command.append(str(prefix))
+
+        def native_command(backend, key, value, schedule):
+            command = [*native, backend, key, value]
+            if prefix:
+                command.extend((str(prefix), schedule))
+            return command
+
         modes = [
-            ("oracle", [*native, "sequential", "f16", "f16"], 0, 0),
-            ("failnot_skip0", [*native, "wmma", "f16", "f16"], 1, 0),
-            ("failnot_skip3", [*native, "wmma", "f16", "f16"], 1, 1),
-            ("llama_hip", [llama, str(model), str(corpus_path), "{stream}"], None, None),
+            ("oracle", native_command("sequential", "f16", "f16", "eager"), 0, 0),
+            ("failnot_skip0", native_command("wmma", "f16", "f16", "graph"), 1, 0),
+            ("failnot_skip3", native_command("wmma", "f16", "f16", "graph"), 1, 1),
+            ("llama_hip", llama_command, None, None),
         ]
         if args.kv_quant:
             modes.extend([
-                ("failnot_q8_q8", [*native, "wmma", "q8_0", "q8_0"], 1, 0),
-                ("failnot_q8_q4", [*native, "wmma", "q8_0", "q4_0"], 1, 0),
+                ("failnot_q8_q8", native_command("wmma", "q8_0", "q8_0", "graph"), 1, 0),
+                ("failnot_q8_q4", native_command("wmma", "q8_0", "q4_0", "graph"), 1, 0),
             ])
+        if args.compare_eager:
+            modes.append(("failnot_skip0_eager", native_command("wmma", "f16", "f16", "eager"), 1, 0))
 
         for name, command, wmma, ultra in modes:
             print(f"Measuring {name} on {len(targets)} positions", file=sys.stderr, flush=True)
@@ -180,10 +215,20 @@ def main():
             if wmma is not None:
                 env["G4_FP16_PREFILL_FAST_WMMA"] = str(wmma)
                 env["G4_ULTRA_FAST"] = str(ultra)
-            rows = score_mode(command, env, reference, targets, name == "oracle")
+            capture = None
+            if name == "oracle":
+                capture = reference
+            elif name == "failnot_skip0":
+                capture = graph_reference
+            paired_reference = graph_reference if name == "failnot_skip0_eager" else None
+            rows, paired_rows = score_mode(command, env, reference, targets, capture, paired_reference)
             if name == "oracle":
                 oracle_nll = np.nanmean(rows[:, 0])
+            elif name == "failnot_skip0":
+                graph_nll = np.nanmean(rows[:, 0])
             report["results"][name] = summarize(rows, oracle_nll)
+            if paired_rows is not None:
+                report["eager_vs_graph"] = summarize(paired_rows, graph_nll)
     json.dump(report, sys.stdout, indent=2, allow_nan=False)
     print()
 
