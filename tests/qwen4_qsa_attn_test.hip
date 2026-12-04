@@ -1,4 +1,6 @@
 #include "qwen4_35b_attn.hpp"
+#include "g4/quant/gemv_decode.hpp"
+#include "g4/quant/types.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -1373,6 +1375,425 @@ void test_hip_graph_capture_and_timing() {
     CHECK_HIP(hipFree(d_rscratch));
 }
 
+// ============================================================================
+// Test 6: Fused BF16 Indexer q_proj + k_proj Parity & Fused BlockQ8_1 Emit Parity
+// ============================================================================
+
+inline uint16_t f32_to_bf16_bits(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    // Round to nearest even BF16
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float bf16_bits_to_f32(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+void verify_q8_1_parity(
+    const char* label,
+    const std::vector<g4::quant::BlockQ8_1>& got,
+    const std::vector<g4::quant::BlockQ8_1>& ref) {
+    CHECK_TRUE(got.size() == ref.size(), "%s: BlockQ8_1 size mismatch", label);
+    int qs_diffs = 0;
+    float max_d_err = 0.0f;
+    float max_s_err = 0.0f;
+    for (size_t b = 0; b < got.size(); ++b) {
+        const float gd = f16_bits_to_f32(got[b].d);
+        const float rd = f16_bits_to_f32(ref[b].d);
+        const float gs = f16_bits_to_f32(got[b].s);
+        const float rs = f16_bits_to_f32(ref[b].s);
+        max_d_err = std::max(max_d_err, std::fabs(gd - rd));
+        max_s_err = std::max(max_s_err, std::fabs(gs - rs));
+        for (int i = 0; i < 32; ++i) {
+            const int diff = std::abs(int(got[b].qs[i]) - int(ref[b].qs[i]));
+            CHECK_TRUE(diff <= 1, "%s: block %zu elem %d qs diff=%d (got=%d ref=%d)",
+                       label, b, i, diff, int(got[b].qs[i]), int(ref[b].qs[i]));
+            if (diff != 0) ++qs_diffs;
+        }
+    }
+    CHECK_TRUE(max_d_err <= 1e-6f && max_s_err <= 1e-3f && qs_diffs <= 4,
+               "%s: q8_1 parity failed (max_d=%.2e max_s=%.2e qs_diffs=%d)",
+               label, double(max_d_err), double(max_s_err), qs_diffs);
+}
+
+void test_bf16_idx_qk_and_q8_1_emit_parity() {
+    std::printf("[Test 6] Fused BF16 idx q_proj+k_proj parity & fused BlockQ8_1 emit parity...\n");
+    Rng rng(7007ULL);
+
+    // 6A. qsa_idx_qk_proj_bf16_decode parity for batch = 1 and batch = 4 (+ HIP Graph replay)
+    {
+        constexpr int kCols = 2048;
+        constexpr int kQRows = 512;
+        constexpr int kKRows = 128;
+        constexpr int kBatch = 4;
+
+        std::vector<uint16_t> h_wq(size_t(kQRows) * kCols);
+        std::vector<uint16_t> h_wk(size_t(kKRows) * kCols);
+        std::vector<float> h_x(size_t(kBatch) * kCols);
+        for (auto& v : h_wq) v = f32_to_bf16_bits(rng.uniform(-0.5f, 0.5f));
+        for (auto& v : h_wk) v = f32_to_bf16_bits(rng.uniform(-0.5f, 0.5f));
+        for (auto& v : h_x)  v = rng.uniform(-1.0f, 1.0f);
+
+        std::vector<float> ref_yq(size_t(kBatch) * kQRows, 0.0f);
+        std::vector<float> ref_yk(size_t(kBatch) * kKRows, 0.0f);
+        for (int b = 0; b < kBatch; ++b) {
+            for (int r = 0; r < kQRows; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < kCols; ++c) {
+                    s += double(bf16_bits_to_f32(h_wq[size_t(r) * kCols + c])) * double(h_x[size_t(b) * kCols + c]);
+                }
+                ref_yq[size_t(b) * kQRows + r] = float(s);
+            }
+            for (int r = 0; r < kKRows; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < kCols; ++c) {
+                    s += double(bf16_bits_to_f32(h_wk[size_t(r) * kCols + c])) * double(h_x[size_t(b) * kCols + c]);
+                }
+                ref_yk[size_t(b) * kKRows + r] = float(s);
+            }
+        }
+
+        uint16_t *d_wq = nullptr, *d_wk = nullptr;
+        float *d_x = nullptr, *d_yq = nullptr, *d_yk = nullptr;
+        CHECK_HIP(hipMalloc(&d_wq, h_wq.size() * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_wk, h_wk.size() * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_x,  h_x.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_yq, ref_yq.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_yk, ref_yk.size() * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_wq, h_wq.data(), h_wq.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_wk, h_wk.data(), h_wk.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_x,  h_x.data(),  h_x.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        g4::quant::TensorRef rq{d_wq, g4::quant::GgmlType::BF16, kQRows, kCols, 1};
+        g4::quant::TensorRef rk{d_wk, g4::quant::GgmlType::BF16, kKRows, kCols, 1};
+
+        // Test batch=1 via TensorRef overload + HIP Graph
+        hipStream_t stream = nullptr;
+        CHECK_HIP(hipStreamCreate(&stream));
+        hipGraph_t g = nullptr;
+        hipGraphExec_t exec = nullptr;
+        CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+        qsa_idx_qk_proj_bf16_decode(rq, rk, d_x, d_yq, d_yk, 1, stream);
+        CHECK_HIP(hipStreamEndCapture(stream, &g));
+        CHECK_HIP(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+        CHECK_HIP(hipGraphLaunch(exec, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        std::vector<float> got_yq1(kQRows), got_yk1(kKRows);
+        CHECK_HIP(hipMemcpy(got_yq1.data(), d_yq, kQRows * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_yk1.data(), d_yk, kKRows * sizeof(float), hipMemcpyDeviceToHost));
+        const auto eq1 = compare_vecs(got_yq1.data(), ref_yq.data(), kQRows);
+        const auto ek1 = compare_vecs(got_yk1.data(), ref_yk.data(), kKRows);
+        CHECK_TRUE(eq1.max_abs < 5e-5f && ek1.max_abs < 5e-5f,
+                   "BF16 idx qk B=1 err=(%g, %g)", double(eq1.max_abs), double(ek1.max_abs));
+
+        // Test batch=4 eager
+        qsa_idx_qk_proj_bf16_decode(d_wq, d_wk, d_x, d_yq, d_yk, kBatch, stream);
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<float> got_yq4(ref_yq.size()), got_yk4(ref_yk.size());
+        CHECK_HIP(hipMemcpy(got_yq4.data(), d_yq, ref_yq.size() * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_yk4.data(), d_yk, ref_yk.size() * sizeof(float), hipMemcpyDeviceToHost));
+        const auto eq4 = compare_vecs(got_yq4.data(), ref_yq.data(), ref_yq.size());
+        const auto ek4 = compare_vecs(got_yk4.data(), ref_yk.data(), ref_yk.size());
+        CHECK_TRUE(eq4.max_abs < 5e-5f && ek4.max_abs < 5e-5f,
+                   "BF16 idx qk B=4 err=(%g, %g)", double(eq4.max_abs), double(ek4.max_abs));
+        std::printf("  PASS [qsa_idx_qk_proj_bf16_decode]: B=1(graph) err=(%.2e, %.2e), B=4 err=(%.2e, %.2e)\n",
+                    double(eq1.max_abs), double(ek1.max_abs), double(eq4.max_abs), double(ek4.max_abs));
+
+        CHECK_HIP(hipGraphExecDestroy(exec)); CHECK_HIP(hipGraphDestroy(g));
+        CHECK_HIP(hipStreamDestroy(stream));
+        CHECK_HIP(hipFree(d_wq)); CHECK_HIP(hipFree(d_wk));
+        CHECK_HIP(hipFree(d_x));  CHECK_HIP(hipFree(d_yq)); CHECK_HIP(hipFree(d_yk));
+    }
+
+    // 6B. out_q8_opt parity on qsa_decode_attn (splits=1, splits=16) and
+    //     qsa_decode_select_and_attn (short pos=63 & sparse pos=2054) vs quant_q8_1_vec!
+    {
+        constexpr int T = 2055;
+        CpuRefModel ref;
+        ref.generate(T, 8008ULL);
+
+        float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr;
+        float *d_qw = nullptr, *d_kw = nullptr, *d_iq = nullptr, *d_ik = nullptr;
+        float *d_iqw = nullptr, *d_ikw = nullptr;
+        float *d_qout = nullptr, *d_gout = nullptr, *d_iqout = nullptr, *d_out = nullptr;
+        void *d_ck = nullptr, *d_cv = nullptr, *d_ws = nullptr;
+        uint16_t* d_kp = nullptr;
+        float* d_tail = nullptr;
+        uint32_t* d_pos = nullptr;
+        g4::quant::BlockQ8_1 *d_q8_fused = nullptr, *d_q8_ref = nullptr;
+
+        const uint32_t max_blocks = qsa_completed_blocks(uint32_t(T));
+        const size_t ws_bytes = qsa_decode_workspace_bytes(max_blocks, 16);
+        constexpr size_t kQ8Blocks = (kQsaNumHeads * kQsaHeadDim) / 32;
+
+        CHECK_HIP(hipMalloc(&d_qg,    ref.q_gate_raw.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_k,     ref.k_raw_in.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_v,     ref.v_in.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_qw,    kQsaHeadDim * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_kw,    kQsaHeadDim * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iq,    ref.idx_q_raw.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ik,    ref.idx_k_raw.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqw,   kQsaIdxHeadDim * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ikw,   kQsaIdxHeadDim * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_qout,  ref.q_prepped.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_gout,  ref.gate_prepped.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqout, ref.idx_q_prepped.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out,   size_t(kQsaNumHeads * kQsaHeadDim) * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ck,    size_t(T) * kv_token_bytes(KvFormat::f16, kQsaNumKvHeads, kQsaHeadDim)));
+        CHECK_HIP(hipMalloc(&d_cv,    size_t(T) * kv_token_bytes(KvFormat::f16, kQsaNumKvHeads, kQsaHeadDim)));
+        CHECK_HIP(hipMalloc(&d_kp,    size_t(max_blocks) * kQsaIdxHeadDim * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_tail,  qsa_idx_tail_bytes()));
+        CHECK_HIP(hipMalloc(&d_ws,    ws_bytes));
+        CHECK_HIP(hipMalloc(&d_pos,   sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_q8_fused, kQ8Blocks * sizeof(g4::quant::BlockQ8_1)));
+        CHECK_HIP(hipMalloc(&d_q8_ref,   kQ8Blocks * sizeof(g4::quant::BlockQ8_1)));
+
+        CHECK_HIP(hipMemcpy(d_qg,  ref.q_gate_raw.data(),   ref.q_gate_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_k,   ref.k_raw_in.data(),     ref.k_raw_in.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_v,   ref.v_in.data(),         ref.v_in.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_qw,  ref.q_norm_w.data(),     kQsaHeadDim * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_kw,  ref.k_norm_w.data(),     kQsaHeadDim * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_iq,  ref.idx_q_raw.data(),    ref.idx_q_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ik,  ref.idx_k_raw.data(),    ref.idx_k_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_iqw, ref.idx_q_norm_w.data(), kQsaIdxHeadDim * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ikw, ref.idx_k_norm_w.data(), kQsaIdxHeadDim * sizeof(float), hipMemcpyHostToDevice));
+
+        QsaKvCacheView kv{d_ck, d_cv, KvFormat::f16, KvFormat::f16, nullptr, 0, 0, uint32_t(T)};
+        QsaIndexerCacheView ic{d_kp, d_tail, nullptr, nullptr, 0, 0, max_blocks};
+        qsa_qkv_prep_and_store_prefill(
+            d_qg, d_k, d_v, d_qw, d_kw, d_qout, d_gout, kv,
+            d_iq, d_ik, d_iqw, d_ikw, d_iqout, &ic, 0u, T);
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<g4::quant::BlockQ8_1> h_fused(kQ8Blocks), h_ref(kQ8Blocks);
+        auto check_q8 = [&](const char* tag, uint32_t pos_val, int mode) {
+            CHECK_HIP(hipMemcpy(d_pos, &pos_val, sizeof(uint32_t), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemset(d_q8_fused, 0, kQ8Blocks * sizeof(g4::quant::BlockQ8_1)));
+            const float* qp = d_qout + size_t(pos_val) * 4096;
+            const float* gp = d_gout + size_t(pos_val) * 4096;
+            const float* iqp = d_iqout + size_t(pos_val) * 512;
+            if (mode == 0) {
+                qsa_decode_attn(qp, gp, kv, d_pos, nullptr, nullptr, d_out, nullptr, 0, 1, nullptr, d_q8_fused);
+            } else if (mode == 1) {
+                qsa_decode_attn(qp, gp, kv, d_pos, nullptr, nullptr, d_out, d_ws, ws_bytes, 16, nullptr, d_q8_fused);
+            } else {
+                qsa_decode_select_and_attn(qp, gp, iqp, kv, ic, d_pos, max_blocks, d_out, d_ws, ws_bytes, 16, nullptr, d_q8_fused);
+            }
+            g4::quant::quant_q8_1_vec(d_out, d_q8_ref, 1, 4096, nullptr);
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(h_fused.data(), d_q8_fused, kQ8Blocks * sizeof(g4::quant::BlockQ8_1), hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(h_ref.data(),   d_q8_ref,   kQ8Blocks * sizeof(g4::quant::BlockQ8_1), hipMemcpyDeviceToHost));
+            verify_q8_1_parity(tag, h_fused, h_ref);
+        };
+
+        check_q8("decode_attn splits=1 pos=63",           63u,   0);
+        check_q8("decode_attn splits=16 pos=63",          63u,   1);
+        check_q8("decode_attn splits=16 pos=1023",        1023u, 1);
+        check_q8("select_and_attn short pos=63",          63u,   2);
+        check_q8("select_and_attn mid pos=1023",          1023u, 2);
+        check_q8("select_and_attn sparse pos=2054",       2054u, 2);
+        std::printf("  PASS [out_q8_opt BlockQ8_1 emit]: exact parity vs quant_q8_1_vec across splits=1/16, short/mid/sparse!\n");
+
+        CHECK_HIP(hipFree(d_qg));      CHECK_HIP(hipFree(d_k));       CHECK_HIP(hipFree(d_v));
+        CHECK_HIP(hipFree(d_qw));      CHECK_HIP(hipFree(d_kw));      CHECK_HIP(hipFree(d_iq));
+        CHECK_HIP(hipFree(d_ik));      CHECK_HIP(hipFree(d_iqw));     CHECK_HIP(hipFree(d_ikw));
+        CHECK_HIP(hipFree(d_qout));    CHECK_HIP(hipFree(d_gout));    CHECK_HIP(hipFree(d_iqout));
+        CHECK_HIP(hipFree(d_out));     CHECK_HIP(hipFree(d_ck));      CHECK_HIP(hipFree(d_cv));
+        CHECK_HIP(hipFree(d_kp));      CHECK_HIP(hipFree(d_tail));    CHECK_HIP(hipFree(d_ws));
+        CHECK_HIP(hipFree(d_pos));     CHECK_HIP(hipFree(d_q8_fused));CHECK_HIP(hipFree(d_q8_ref));
+    }
+}
+
+// ============================================================================
+// Test 7: 5-Trial Decode & Prefill Performance Report
+// ============================================================================
+
+template <typename Fn>
+void run_5trial_bench(const char* name, hipStream_t stream, int warmup, int iters, Fn&& fn) {
+    for (int i = 0; i < warmup; ++i) fn();
+    CHECK_HIP(hipStreamSynchronize(stream));
+    hipEvent_t e0, e1;
+    CHECK_HIP(hipEventCreate(&e0));
+    CHECK_HIP(hipEventCreate(&e1));
+    double trials[5];
+    for (int t = 0; t < 5; ++t) {
+        CHECK_HIP(hipEventRecord(e0, stream));
+        for (int i = 0; i < iters; ++i) fn();
+        CHECK_HIP(hipEventRecord(e1, stream));
+        CHECK_HIP(hipEventSynchronize(e1));
+        float ms = 0.0f;
+        CHECK_HIP(hipEventElapsedTime(&ms, e0, e1));
+        trials[t] = double(ms) * 1000.0 / double(iters);
+    }
+    double sorted[5];
+    std::copy(trials, trials + 5, sorted);
+    std::sort(sorted, sorted + 5);
+    std::printf("  %-44s: med=%7.2f us | [%6.2f, %6.2f, %6.2f, %6.2f, %6.2f]\n",
+                name, sorted[2], trials[0], trials[1], trials[2], trials[3], trials[4]);
+    CHECK_HIP(hipEventDestroy(e0));
+    CHECK_HIP(hipEventDestroy(e1));
+}
+
+void test_5trial_perf_suite() {
+    std::printf("[Test 7] 5-Trial QSA Decode & Prefill Benchmark Suite (f16 paged KV)...\n");
+    hipStream_t stream = nullptr;
+    CHECK_HIP(hipStreamCreate(&stream));
+
+    // 7A. Fused BF16 idx q_proj + k_proj vs 2x separate quant_gemv_decode
+    {
+        uint16_t *d_wq = nullptr, *d_wk = nullptr;
+        float *d_x = nullptr, *d_yq = nullptr, *d_yk = nullptr;
+        CHECK_HIP(hipMalloc(&d_wq, 512 * 2048 * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_wk, 128 * 2048 * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_x,  2048 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_yq, 512 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_yk, 128 * sizeof(float)));
+        CHECK_HIP(hipMemset(d_wq, 0x3C, 512 * 2048 * sizeof(uint16_t)));
+        CHECK_HIP(hipMemset(d_wk, 0x3C, 128 * 2048 * sizeof(uint16_t)));
+        CHECK_HIP(hipMemset(d_x,  0,    2048 * sizeof(float)));
+        g4::quant::TensorRef rq{d_wq, g4::quant::GgmlType::BF16, 512, 2048, 1};
+        g4::quant::TensorRef rk{d_wk, g4::quant::GgmlType::BF16, 128, 2048, 1};
+
+        run_5trial_bench("BF16 idx q+k (2x quant_gemv_decode eager)", stream, 10, 50, [&]() {
+            g4::quant::quant_gemv_decode(rq, d_x, d_yq, 1, stream, false);
+            g4::quant::quant_gemv_decode(rk, d_x, d_yk, 1, stream, false);
+        });
+        run_5trial_bench("BF16 idx q+k (qsa_idx_qk_proj_bf16 eager)", stream, 10, 50, [&]() {
+            qsa_idx_qk_proj_bf16_decode(rq, rk, d_x, d_yq, d_yk, 1, stream);
+        });
+
+        CHECK_HIP(hipFree(d_wq)); CHECK_HIP(hipFree(d_wk));
+        CHECK_HIP(hipFree(d_x));  CHECK_HIP(hipFree(d_yq)); CHECK_HIP(hipFree(d_yk));
+    }
+
+    // 7B. Decode QSA: pos=63, 511, 2047, 199999 (eager + fused out_q8_opt)
+    {
+        constexpr uint32_t kMaxTokens = 200000;
+        constexpr uint32_t kMaxBlocks = kMaxTokens / 4;
+        constexpr uint32_t kPages = kv_pages_for_tokens(kMaxTokens);
+        std::vector<int32_t> h_pt(kPages);
+        std::iota(h_pt.begin(), h_pt.end(), 0);
+
+        int32_t* d_pt = nullptr;
+        void *d_ck = nullptr, *d_cv = nullptr, *d_ws = nullptr;
+        uint16_t* d_kp = nullptr;
+        float *d_tail = nullptr, *d_q = nullptr, *d_g = nullptr, *d_iq = nullptr, *d_out = nullptr;
+        uint32_t* d_pos = nullptr;
+        g4::quant::BlockQ8_1* d_q8 = nullptr;
+        const size_t ws_bytes = qsa_decode_workspace_bytes(kMaxBlocks, 16);
+
+        CHECK_HIP(hipMalloc(&d_pt,   kPages * sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_pt, h_pt.data(), kPages * sizeof(int32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMalloc(&d_ck,   size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMalloc(&d_cv,   size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMalloc(&d_kp,   size_t(kPages) * qsa_idx_pooled_page_bytes()));
+        CHECK_HIP(hipMalloc(&d_tail, qsa_idx_tail_bytes()));
+        CHECK_HIP(hipMalloc(&d_ws,   ws_bytes));
+        CHECK_HIP(hipMalloc(&d_q,    4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_g,    4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iq,   512 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out,  4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_q8,   (4096 / 32) * sizeof(g4::quant::BlockQ8_1)));
+        CHECK_HIP(hipMalloc(&d_pos,  sizeof(uint32_t)));
+        CHECK_HIP(hipMemset(d_ck, 0x3C, size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMemset(d_cv, 0x3C, size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMemset(d_kp, 0x3C, size_t(kPages) * qsa_idx_pooled_page_bytes()));
+        CHECK_HIP(hipMemset(d_q,  0, 4096 * sizeof(float)));
+        CHECK_HIP(hipMemset(d_g,  0, 4096 * sizeof(float)));
+        CHECK_HIP(hipMemset(d_iq, 0, 512 * sizeof(float)));
+
+        QsaKvCacheView kv{d_ck, d_cv, KvFormat::f16, KvFormat::f16, d_pt, kPages, 0, 0};
+        QsaIndexerCacheView ic{d_kp, d_tail, nullptr, d_pt, kPages, 0, 0};
+
+        for (uint32_t p : {63u, 511u, 2047u}) {
+            CHECK_HIP(hipMemcpy(d_pos, &p, sizeof(uint32_t), hipMemcpyHostToDevice));
+            char label[128];
+            std::snprintf(label, sizeof(label), "decode attn+q8 (splits=16)   pos=%u", p);
+            run_5trial_bench(label, stream, 10, 50, [&]() {
+                qsa_decode_attn(d_q, d_g, kv, d_pos, nullptr, nullptr, d_out, d_ws, ws_bytes, 16, stream, d_q8);
+            });
+            std::snprintf(label, sizeof(label), "decode select+attn+q8 (coop) pos=%u", p);
+            run_5trial_bench(label, stream, 10, 50, [&]() {
+                qsa_decode_select_and_attn(d_q, d_g, d_iq, kv, ic, d_pos, kMaxBlocks, d_out, d_ws, ws_bytes, 16, stream, d_q8);
+            });
+        }
+        {
+            const uint32_t p200k = 199999u;
+            CHECK_HIP(hipMemcpy(d_pos, &p200k, sizeof(uint32_t), hipMemcpyHostToDevice));
+            run_5trial_bench("decode select+attn+q8 (coop) pos=199999", stream, 10, 50, [&]() {
+                qsa_decode_select_and_attn(d_q, d_g, d_iq, kv, ic, d_pos, kMaxBlocks, d_out, d_ws, ws_bytes, 16, stream, d_q8);
+            });
+        }
+
+        CHECK_HIP(hipFree(d_pt));  CHECK_HIP(hipFree(d_ck)); CHECK_HIP(hipFree(d_cv));
+        CHECK_HIP(hipFree(d_kp));  CHECK_HIP(hipFree(d_tail)); CHECK_HIP(hipFree(d_ws));
+        CHECK_HIP(hipFree(d_q));   CHECK_HIP(hipFree(d_g));  CHECK_HIP(hipFree(d_iq));
+        CHECK_HIP(hipFree(d_out)); CHECK_HIP(hipFree(d_q8)); CHECK_HIP(hipFree(d_pos));
+    }
+
+    // 7C. Prefill QSA: T=512 (pos 0..511, 1536..2047, 2048..2559) & T=2048 (pos 0..2047)
+    {
+        constexpr uint32_t kMaxTokens = 4096;
+        constexpr uint32_t kPages = kv_pages_for_tokens(kMaxTokens);
+        std::vector<int32_t> h_pt(kPages);
+        std::iota(h_pt.begin(), h_pt.end(), 0);
+
+        int32_t* d_pt = nullptr;
+        void *d_ck = nullptr, *d_cv = nullptr, *d_ws = nullptr;
+        uint16_t* d_kp = nullptr;
+        float *d_tail = nullptr, *d_q = nullptr, *d_g = nullptr, *d_iq = nullptr, *d_out = nullptr;
+        const size_t ws_bytes = qsa_prefill_workspace_bytes(512, kMaxTokens / 4);
+
+        CHECK_HIP(hipMalloc(&d_pt,   kPages * sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_pt, h_pt.data(), kPages * sizeof(int32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMalloc(&d_ck,   size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMalloc(&d_cv,   size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMalloc(&d_kp,   size_t(kPages) * qsa_idx_pooled_page_bytes()));
+        CHECK_HIP(hipMalloc(&d_tail, qsa_idx_tail_bytes()));
+        CHECK_HIP(hipMalloc(&d_ws,   ws_bytes));
+        CHECK_HIP(hipMalloc(&d_q,    2048 * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_g,    2048 * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iq,   2048 * 512 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out,  2048 * 4096 * sizeof(float)));
+        CHECK_HIP(hipMemset(d_ck, 0x3C, size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMemset(d_cv, 0x3C, size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMemset(d_kp, 0x3C, size_t(kPages) * qsa_idx_pooled_page_bytes()));
+        CHECK_HIP(hipMemset(d_q,  0, 2048 * 4096 * sizeof(float)));
+        CHECK_HIP(hipMemset(d_g,  0, 2048 * 4096 * sizeof(float)));
+        CHECK_HIP(hipMemset(d_iq, 0, 2048 * 512 * sizeof(float)));
+
+        QsaKvCacheView kv{d_ck, d_cv, KvFormat::f16, KvFormat::f16, d_pt, kPages, 0, 0};
+        QsaIndexerCacheView ic{d_kp, d_tail, nullptr, d_pt, kPages, 0, 0};
+
+        run_5trial_bench("prefill T=512  pos=0..511 (dense WMMA)", stream, 3, 10, [&]() {
+            qsa_prefill_attn(d_q, d_g, d_iq, kv, ic, 0u, 512, d_out, d_ws, ws_bytes, stream);
+        });
+        run_5trial_bench("prefill T=512  pos=1536..2047 (dense WMMA)", stream, 3, 10, [&]() {
+            qsa_prefill_attn(d_q, d_g, d_iq, kv, ic, 1536u, 512, d_out, d_ws, ws_bytes, stream);
+        });
+        run_5trial_bench("prefill T=512  pos=2048..2559 (sparse QSA)", stream, 3, 5, [&]() {
+            qsa_prefill_attn(d_q, d_g, d_iq, kv, ic, 2048u, 512, d_out, d_ws, ws_bytes, stream);
+        });
+        run_5trial_bench("prefill T=2048 pos=0..2047 (dense WMMA)", stream, 2, 5, [&]() {
+            qsa_prefill_attn(d_q, d_g, d_iq, kv, ic, 0u, 2048, d_out, d_ws, ws_bytes, stream);
+        });
+
+        CHECK_HIP(hipFree(d_pt));  CHECK_HIP(hipFree(d_ck)); CHECK_HIP(hipFree(d_cv));
+        CHECK_HIP(hipFree(d_kp));  CHECK_HIP(hipFree(d_tail)); CHECK_HIP(hipFree(d_ws));
+        CHECK_HIP(hipFree(d_q));   CHECK_HIP(hipFree(d_g));  CHECK_HIP(hipFree(d_iq));
+        CHECK_HIP(hipFree(d_out));
+    }
+
+    CHECK_HIP(hipStreamDestroy(stream));
+}
+
 } // namespace
 
 int main() {
@@ -1386,6 +1807,8 @@ int main() {
     test_qsa_2052_and_2055_boundaries();
     test_radix_topk_stress_and_long_context_perf();
     test_hip_graph_capture_and_timing();
+    test_bf16_idx_qk_and_q8_1_emit_parity();
+    test_5trial_perf_suite();
 
     std::printf("ALL QWEN4 QSA ATTENTION TESTS PASSED!\n");
     return 0;

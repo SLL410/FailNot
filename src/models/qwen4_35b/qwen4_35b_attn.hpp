@@ -12,6 +12,7 @@
 //   - ggml/src/ggml-cuda/lightning-indexer.cu:189-329 (ReLU head-sum scoring)
 
 #include "g4/kv_format.hpp"
+#include "g4/quant/types.hpp"
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -142,6 +143,46 @@ struct QsaIndexerCacheView {
     uint32_t       session_id        = 0;
     uint32_t       capacity_blocks   = 0;       // linear block capacity (when page_table == nullptr)
 };
+
+// ============================================================================
+// 0. Fused BF16 Indexer q_proj + k_proj Decode Projection
+// ============================================================================
+
+// Computes BOTH idx_q_out [batch, q_rows] (default 512) AND idx_k_out [batch, k_rows]
+// (default 128) from x [batch, cols] (default 2048) in ONE high-occupancy Split-K
+// BF16 GEMV launch (~2.5 MiB total weight read, zero workspace, zero global atomics).
+// Supports arbitrary batch >= 1 and HIP-Graph capture. `cols` must be divisible by 8.
+void qsa_idx_qk_proj_bf16_decode(
+    const void* w_idx_q_bf16,
+    const void* w_idx_k_bf16,
+    const float* x,
+    float* idx_q_out,
+    float* idx_k_out,
+    int batch = 1,
+    hipStream_t stream = nullptr,
+    int cols = 2048,
+    int q_rows = kQsaIdxNumHeads * kQsaIdxHeadDim,
+    int k_rows = kQsaIdxHeadDim);
+
+// Convenience TensorRef overload validating BF16 dtype and matching inner dimensions.
+inline void qsa_idx_qk_proj_bf16_decode(
+    const g4::quant::TensorRef& w_idx_q,
+    const g4::quant::TensorRef& w_idx_k,
+    const float* x,
+    float* idx_q_out,
+    float* idx_k_out,
+    int batch = 1,
+    hipStream_t stream = nullptr) {
+    if (w_idx_q.dtype != g4::quant::GgmlType::BF16 ||
+        w_idx_k.dtype != g4::quant::GgmlType::BF16 ||
+        w_idx_q.cols != w_idx_k.cols) {
+        throw std::invalid_argument(
+            "qsa_idx_qk_proj_bf16_decode: requires BF16 weights with matching cols");
+    }
+    qsa_idx_qk_proj_bf16_decode(
+        w_idx_q.ptr, w_idx_k.ptr, x, idx_q_out, idx_k_out,
+        batch, stream, w_idx_q.cols, w_idx_q.rows, w_idx_k.rows);
+}
 
 // ============================================================================
 // 1. Fused Q/gate Split + QK RMSNorm + Partial IMRoPE(64) + KV Store +
@@ -276,6 +317,9 @@ void qsa_top512_select_decode(
 //     attends all selected_count[0] (<= 512) blocks (4 contiguous tokens each) +
 //     the (device_pos[0] + 1) % 4 incomplete tail tokens.
 // - Supports f16, q8_0, q4_0, f32 KV formats and paged or linear caches.
+// - Optional `out_q8_opt` ([4096 / 32] = 128 BlockQ8_1): when non-null, emits
+//   quantized BlockQ8_1 activations of the gated output in the same epilogue,
+//   eliminating a separate quant_q8_1_vec launch before attn_output.
 // - HIP-Graph capture-safe (reads pos and selected_count from device memory).
 void qsa_decode_attn(
     const float* q,
@@ -288,11 +332,13 @@ void qsa_decode_attn(
     void* workspace,
     size_t workspace_bytes,
     int max_splits = 16,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
 
 // End-to-end T=1 decode helper: runs indexer score + top-512 selection (auto-bypassed
-// when n_vis_blocks <= 512) + qsa_decode_attn using a single workspace buffer sized via
-// qsa_decode_workspace_bytes(max_blocks, max_splits).
+// with zero extra launches when n_vis_blocks <= 512) + qsa_decode_attn using a single
+// workspace buffer sized via qsa_decode_workspace_bytes(max_blocks, max_splits).
+// Optional `out_q8_opt` fuses BlockQ8_1 quantization of the [4096] gated output.
 void qsa_decode_select_and_attn(
     const float* q,
     const float* gate,
@@ -305,7 +351,8 @@ void qsa_decode_select_and_attn(
     void* workspace,
     size_t workspace_bytes,
     int max_splits = 16,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
 
 // Prefill Gated GQA attention given pre-selected blocks (or dense when selected_blocks == nullptr).
 // For each token t at pos_t = start_pos + t:
