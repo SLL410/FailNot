@@ -114,6 +114,10 @@ void quant_moe_gate_up_silu(const TensorRef& w_gate,
 
 // Pre-quantized BlockQ8_1 variant of quant_moe_gate_up_silu (eliminates redundant x quantization;
 // x_q8 has shape [batch, d_model/32]). Supports all 18 quantized GGML types.
+// When out_q8_opt != nullptr, also fuses BlockQ8_1 quantization of the [batch * top_k, d_ff]
+// SiLU(gate)*up output directly in the epilogue (bit-exact with quant_q8_1_vec, eliminating
+// a standalone quant_q8_1_vec launch before quant_moe_down_weighted_sum_q8_1; out may be
+// nullptr when out_q8_opt != nullptr, and d_ff must be a multiple of 32).
 void quant_moe_gate_up_silu_q8_1(const TensorRef& w_gate,
                                  const TensorRef& w_up,
                                  const BlockQ8_1* x_q8,
@@ -121,7 +125,8 @@ void quant_moe_gate_up_silu_q8_1(const TensorRef& w_gate,
                                  float* out,
                                  int batch,
                                  int top_k,
-                                 hipStream_t stream = nullptr);
+                                 hipStream_t stream = nullptr,
+                                 BlockQ8_1* out_q8_opt = nullptr);
 
 // Fused MoE down projection + weighted reduction across top-k routed experts in 1 kernel:
 //   For each b in [0, batch), r in [0, d_model):

@@ -817,19 +817,39 @@ bool run_parity_suite() {
         hip_check(hipMemcpy(got_moe_q8.data(), d_moe_out, got_moe_q8.size() * sizeof(float), hipMemcpyDeviceToHost), "cpy moe q8");
         const auto moe_q8_err = compare_vecs(cpu_moe_out, got_moe_q8);
 
-        // GPU MoE pre-quantized q8_1 parity (all 18 quantized types)
+        // GPU MoE pre-quantized q8_1 + fused out_q8_opt BIT-EXACT parity (all 18 quantized types)
         if (dtype != GgmlType::F32 && dtype != GgmlType::F16 && dtype != GgmlType::BF16) {
-            BlockQ8_1* d_hid_q8 = nullptr;
-            hip_check(hipMalloc(&d_hid_q8, static_cast<size_t>(B) * TOP_K * (moe_dff / 32) * sizeof(BlockQ8_1)), "malloc hid_q8");
-            quant_moe_gate_up_silu_q8_1(wg_ref, wu_ref, d_xq8, d_moe_ids, d_hid_local, B, TOP_K, nullptr);
-            quant_q8_1_vec(d_hid_local, d_hid_q8, B * TOP_K, moe_dff, nullptr);
-            quant_moe_down_weighted_sum_q8_1(wd_ref, d_hid_q8, d_moe_ids, d_moe_wts, d_moe_out, B, TOP_K, nullptr, false);
+            const size_t q8_bytes = static_cast<size_t>(B) * TOP_K * (moe_dff / 32) * sizeof(BlockQ8_1);
+            BlockQ8_1 *d_hid_q8_ref = nullptr, *d_hid_q8_fused = nullptr;
+            hip_check(hipMalloc(&d_hid_q8_ref, q8_bytes), "malloc hid_q8_ref");
+            hip_check(hipMalloc(&d_hid_q8_fused, q8_bytes), "malloc hid_q8_fused");
+
+            // 1. Fused out + out_q8_opt vs standalone quant_q8_1_vec(out): must be 100% BIT-EXACT!
+            quant_moe_gate_up_silu_q8_1(wg_ref, wu_ref, d_xq8, d_moe_ids, d_hid_local, B, TOP_K, nullptr, d_hid_q8_fused);
+            quant_q8_1_vec(d_hid_local, d_hid_q8_ref, B * TOP_K, moe_dff, nullptr);
+            hip_check(hipDeviceSynchronize(), "sync moe fused q8 bitexact");
+            std::vector<uint8_t> h_q8_ref(q8_bytes), h_q8_fused(q8_bytes);
+            hip_check(hipMemcpy(h_q8_ref.data(), d_hid_q8_ref, q8_bytes, hipMemcpyDeviceToHost), "cpy q8 ref");
+            hip_check(hipMemcpy(h_q8_fused.data(), d_hid_q8_fused, q8_bytes, hipMemcpyDeviceToHost), "cpy q8 fused");
+            if (std::memcmp(h_q8_ref.data(), h_q8_fused.data(), q8_bytes) != 0) {
+                std::fprintf(stderr, "FAIL out_q8_opt bit-exact mismatch on %s\n", ggml_type_name(dtype));
+                all_pass = false;
+            }
+
+            // 2. Fused out_q8_opt-only (out == nullptr) -> quant_moe_down_weighted_sum_q8_1
+            hip_check(hipMemset(d_hid_q8_fused, 0, q8_bytes), "zero hid_q8_fused");
+            quant_moe_gate_up_silu_q8_1(wg_ref, wu_ref, d_xq8, d_moe_ids, nullptr, B, TOP_K, nullptr, d_hid_q8_fused);
+            quant_moe_down_weighted_sum_q8_1(wd_ref, d_hid_q8_fused, d_moe_ids, d_moe_wts, d_moe_out, B, TOP_K, nullptr, false);
             hip_check(hipDeviceSynchronize(), "sync moe preq8");
             std::vector<float> got_moe_preq8(B * D_MODEL);
             hip_check(hipMemcpy(got_moe_preq8.data(), d_moe_out, got_moe_preq8.size() * sizeof(float), hipMemcpyDeviceToHost), "cpy moe preq8");
             const auto moe_preq8_err = compare_vecs(cpu_moe_out, got_moe_preq8);
-            if (moe_preq8_err.l2_rel > 0.025) all_pass = false;
-            (void)hipFree(d_hid_q8);
+            if (moe_preq8_err.l2_rel > 0.025) {
+                std::fprintf(stderr, "FAIL moe_preq8 %s: l2_rel=%.3e\n", ggml_type_name(dtype), moe_preq8_err.l2_rel);
+                all_pass = false;
+            }
+            (void)hipFree(d_hid_q8_ref);
+            (void)hipFree(d_hid_q8_fused);
         }
 
         // GPU Single-Launch Fused Batched-MoE Prefill parity (ALL 21 types!)
@@ -1123,6 +1143,142 @@ bool run_parity_suite() {
         (void)hipFree(d_out_pf); (void)hipFree(d_out_ref);
         (void)hipFree(d_off); (void)hipFree(d_btok); (void)hipFree(d_bwt);
         (void)hipFree(d_ids); (void)hipFree(d_wts); (void)hipFree(d_hid_ref);
+    }
+
+    // 5d. Phase 4C Odd-Bucket Grouped WMMA MoE Prefill Parity (counts = 0, 1, 3, 15, 16, 17, 64, 129)
+    // Exercises BOTH MT=32 (avg_m=15.3) and MT=96 (avg_m=30.6) WMMA paths across all key routed dtypes!
+    std::printf("\n--- Phase 4C Odd-Bucket Grouped WMMA MoE Prefill Parity (counts={0,1,3,15,16,17,64,129}, 9 dtypes) ---\n");
+    {
+        constexpr int OD = 512, OFF = 256;
+        // Two bucket configurations: E=8 (avg_m=30.6 -> MT=96 WMMA!) and E=16 (avg_m=15.3 -> MT=32 WMMA!)
+        const int odd_counts[8] = {0, 1, 3, 15, 16, 17, 64, 129};
+        constexpr int OT = 129; // unique tokens
+        constexpr int OASSIGN = 0 + 1 + 3 + 15 + 16 + 17 + 64 + 129; // 245
+
+        std::vector<float> hx(OT * OD);
+        for (auto& v : hx) v = xdist(rng);
+
+        float* dx = nullptr;
+        BlockQ8_1 *dxq8 = nullptr, *d_binter_q8 = nullptr;
+        float *d_binter = nullptr, *d_bout = nullptr, *d_scatter = nullptr;
+        hip_check(hipMalloc(&dx, hx.size() * sizeof(float)), "odd dx");
+        hip_check(hipMalloc(&dxq8, static_cast<size_t>(OT) * (OD / 32) * sizeof(BlockQ8_1)), "odd dxq8");
+        hip_check(hipMalloc(&d_binter, static_cast<size_t>(OASSIGN) * OFF * sizeof(float)), "odd binter");
+        hip_check(hipMalloc(&d_binter_q8, static_cast<size_t>(OASSIGN) * (OFF / 32) * sizeof(BlockQ8_1)), "odd binter_q8");
+        hip_check(hipMalloc(&d_bout, static_cast<size_t>(OASSIGN) * OD * sizeof(float)), "odd bout");
+        hip_check(hipMalloc(&d_scatter, static_cast<size_t>(OT) * OD * sizeof(float)), "odd scatter");
+        hip_check(hipMemcpy(dx, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice), "odd cpy dx");
+        quant_q8_1_vec(dx, dxq8, OT, OD, nullptr);
+
+        const GgmlType odd_types[] = {
+            GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::IQ4_XS, GgmlType::Q4_K,
+            GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ2_S, GgmlType::Q8_0, GgmlType::Q6_K
+        };
+
+        for (int cfg = 0; cfg < 2; ++cfg) {
+            const int OE = (cfg == 0) ? 8 : 16; // cfg 0 -> avg=30.6 (MT=96), cfg 1 -> avg=15.3 (MT=32)
+            std::vector<int32_t> h_off(OE + 1, 0), h_btok(OASSIGN);
+            std::vector<float> h_bwt(OASSIGN);
+            int cur = 0;
+            for (int e = 0; e < OE; ++e) {
+                const int cnt = (e < 8) ? odd_counts[e] : 0;
+                h_off[e] = cur;
+                for (int i = 0; i < cnt; ++i) {
+                    h_btok[cur] = (i * 7 + e * 13) % OT;
+                    h_bwt[cur] = 0.25f + 0.01f * (i % 10);
+                    ++cur;
+                }
+            }
+            h_off[OE] = cur;
+
+            int32_t *d_off = nullptr, *d_btok = nullptr;
+            float* d_bwt = nullptr;
+            hip_check(hipMalloc(&d_off, h_off.size() * sizeof(int32_t)), "odd off");
+            hip_check(hipMalloc(&d_btok, h_btok.size() * sizeof(int32_t)), "odd btok");
+            hip_check(hipMalloc(&d_bwt, h_bwt.size() * sizeof(float)), "odd bwt");
+            hip_check(hipMemcpy(d_off, h_off.data(), h_off.size() * sizeof(int32_t), hipMemcpyHostToDevice), "odd coff");
+            hip_check(hipMemcpy(d_btok, h_btok.data(), h_btok.size() * sizeof(int32_t), hipMemcpyHostToDevice), "odd cbtok");
+            hip_check(hipMemcpy(d_bwt, h_bwt.data(), h_bwt.size() * sizeof(float), hipMemcpyHostToDevice), "odd cbwt");
+
+            for (GgmlType dt : odd_types) {
+                auto hwg = make_random_quant_tensor(dt, OE, OFF, OD, 9100u + cfg * 100u + static_cast<uint32_t>(dt));
+                auto hwu = make_random_quant_tensor(dt, OE, OFF, OD, 9200u + cfg * 100u + static_cast<uint32_t>(dt));
+                auto hwd = make_random_quant_tensor(dt, OE, OD, OFF, 9300u + cfg * 100u + static_cast<uint32_t>(dt));
+                void *dwg = nullptr, *dwu = nullptr, *dwd = nullptr;
+                hip_check(hipMalloc(&dwg, hwg.size()), "odd wg");
+                hip_check(hipMalloc(&dwu, hwu.size()), "odd wu");
+                hip_check(hipMalloc(&dwd, hwd.size()), "odd wd");
+                hip_check(hipMemcpy(dwg, hwg.data(), hwg.size(), hipMemcpyHostToDevice), "odd cwg");
+                hip_check(hipMemcpy(dwu, hwu.data(), hwu.size(), hipMemcpyHostToDevice), "odd cwu");
+                hip_check(hipMemcpy(dwd, hwd.data(), hwd.size(), hipMemcpyHostToDevice), "odd cwd");
+
+                TensorRef rwg{dwg, dt, OFF, OD, OE}, rwu{dwu, dt, OFF, OD, OE}, rwd{dwd, dt, OD, OFF, OE};
+
+                // Exact CPU reference for all 245 odd-bucket slots (SCATTER=0 and SCATTER=1)
+                std::vector<float> ref_bout(static_cast<size_t>(OASSIGN) * OD, 0.0f);
+                std::vector<float> ref_scatter(static_cast<size_t>(OT) * OD, 0.0f);
+                const size_t rb_gu = ggml_row_bytes(dt, OD), eb_gu = ggml_expert_bytes(dt, OFF, OD);
+                const size_t rb_dn = ggml_row_bytes(dt, OFF), eb_dn = ggml_expert_bytes(dt, OD, OFF);
+                std::vector<float> wg_e(OFF * OD), wu_e(OFF * OD), wd_e(OD * OFF);
+                for (int e = 0; e < OE; ++e) {
+                    const int s0 = h_off[e], s1 = h_off[e + 1];
+                    if (s0 >= s1) continue;
+                    for (int r = 0; r < OFF; ++r) {
+                        cpu_dequant_row(dt, hwg.data() + e * eb_gu + r * rb_gu, wg_e.data() + r * OD, OD);
+                        cpu_dequant_row(dt, hwu.data() + e * eb_gu + r * rb_gu, wu_e.data() + r * OD, OD);
+                    }
+                    for (int r = 0; r < OD; ++r) {
+                        cpu_dequant_row(dt, hwd.data() + e * eb_dn + r * rb_dn, wd_e.data() + r * OFF, OFF);
+                    }
+                    for (int s = s0; s < s1; ++s) {
+                        const int tok = h_btok[s];
+                        const float wt = h_bwt[s];
+                        std::vector<float> hid(OFF);
+                        for (int r = 0; r < OFF; ++r) {
+                            double sg = 0.0, su = 0.0;
+                            for (int c = 0; c < OD; ++c) {
+                                sg += double(wg_e[r * OD + c]) * double(hx[tok * OD + c]);
+                                su += double(wu_e[r * OD + c]) * double(hx[tok * OD + c]);
+                            }
+                            const float fg = static_cast<float>(sg);
+                            hid[r] = (fg / (1.0f + std::exp(-fg))) * static_cast<float>(su);
+                        }
+                        for (int r = 0; r < OD; ++r) {
+                            double sd = 0.0;
+                            for (int c = 0; c < OFF; ++c) sd += double(wd_e[r * OFF + c]) * double(hid[c]);
+                            const float fv = static_cast<float>(sd);
+                            ref_bout[static_cast<size_t>(s) * OD + r] = fv;
+                            ref_scatter[static_cast<size_t>(tok) * OD + r] += wt * fv;
+                        }
+                    }
+                }
+
+                // GPU WMMA path (SCATTER=0 bucket_out + SCATTER=1 scatter-add)
+                quant_moe_prefill_gate_up_silu(rwg, rwu, dxq8, d_off, d_btok, d_binter, d_binter_q8, OT, OASSIGN, nullptr);
+                quant_moe_prefill_down(rwd, d_binter_q8, d_off, d_bout, OASSIGN, nullptr);
+                quant_moe_prefill_down(rwd, d_binter_q8, d_off, d_scatter, OASSIGN, nullptr, d_btok, d_bwt, OT, true);
+                hip_check(hipDeviceSynchronize(), "odd sync");
+
+                std::vector<float> got_bout(static_cast<size_t>(OASSIGN) * OD);
+                std::vector<float> got_scatter(static_cast<size_t>(OT) * OD);
+                hip_check(hipMemcpy(got_bout.data(), d_bout, got_bout.size() * sizeof(float), hipMemcpyDeviceToHost), "odd d2h bout");
+                hip_check(hipMemcpy(got_scatter.data(), d_scatter, got_scatter.size() * sizeof(float), hipMemcpyDeviceToHost), "odd d2h scat");
+
+                const auto err_b = compare_vecs(ref_bout, got_bout);
+                const auto err_s = compare_vecs(ref_scatter, got_scatter);
+                const bool ok = (err_b.l2_rel <= 0.025) && (err_s.l2_rel <= 0.025);
+                if (!ok) all_pass = false;
+                std::printf("  Odd-WMMA (%s) %-8s: bucket_l2=%.3e scatter_l2=%.3e [%s]\n",
+                            cfg == 0 ? "MT=96" : "MT=32", ggml_type_name(dt),
+                            err_b.l2_rel, err_s.l2_rel, ok ? "PASS" : "FAIL");
+
+                (void)hipFree(dwg); (void)hipFree(dwu); (void)hipFree(dwd);
+            }
+            (void)hipFree(d_off); (void)hipFree(d_btok); (void)hipFree(d_bwt);
+        }
+
+        (void)hipFree(dx); (void)hipFree(dxq8); (void)hipFree(d_binter);
+        (void)hipFree(d_binter_q8); (void)hipFree(d_bout); (void)hipFree(d_scatter);
     }
 
     // 6. Tier-1 QuantBlas parity check on representative types (N=64, M=256, K=512)
@@ -1493,9 +1649,10 @@ void run_bandwidth_benchmark() {
         TensorRef wg{d_wg, dt, D_FF, D_MODEL, E};
         TensorRef wu{d_wu, dt, D_FF, D_MODEL, E};
 
-        char label_gu[64], label_gu_q8[64], label_dn[64], label_dn_q8[64];
+        char label_gu[64], label_gu_q8[64], label_gu_q8e[64], label_dn[64], label_dn_q8[64];
         std::snprintf(label_gu, sizeof(label_gu), "MoE-8 %-7s gate+up (f32)", ggml_type_name(dt));
         std::snprintf(label_gu_q8, sizeof(label_gu_q8), "MoE-8 %-7s gate+up (q8_1)", ggml_type_name(dt));
+        std::snprintf(label_gu_q8e, sizeof(label_gu_q8e), "MoE-8 %-7s gate+up (q8+em)", ggml_type_name(dt));
         std::snprintf(label_dn, sizeof(label_dn), "MoE-8 %-7s down    (f32)", ggml_type_name(dt));
         std::snprintf(label_dn_q8, sizeof(label_dn_q8), "MoE-8 %-7s down    (q8_1)", ggml_type_name(dt));
 
@@ -1512,6 +1669,13 @@ void run_bandwidth_benchmark() {
         std::printf("%-36s | %9.2f | %9.2f | %9.2f | %9.2f | %8.1f\n",
                     label_gu_q8, double(gu_active) / (1024.0 * 1024.0),
                     st_gu_q8.median_us, st_gu_q8.min_us, st_gu_q8.max_us, st_gu_q8.eff_gbs_median);
+
+        const auto st_gu_q8e = measure_5_trials_rotating(gu_active, N_SETS, [&](int s, hipStream_t strm) {
+            quant_moe_gate_up_silu_q8_1(wg, wu, d_x_q8, d_ids_all + s * TOP_K, nullptr, 1, TOP_K, strm, d_hid_q8);
+        }, 64, true);
+        std::printf("%-36s | %9.2f | %9.2f | %9.2f | %9.2f | %8.1f\n",
+                    label_gu_q8e, double(gu_active) / (1024.0 * 1024.0),
+                    st_gu_q8e.median_us, st_gu_q8e.min_us, st_gu_q8e.max_us, st_gu_q8e.eff_gbs_median);
 
         const auto st_dn = measure_5_trials_rotating(dn_active, N_SETS * dn_copies, [&](int s, hipStream_t strm) {
             const int copy_idx = (s / N_SETS) % dn_copies;

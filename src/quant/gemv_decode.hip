@@ -14,7 +14,9 @@
 #include "g4/quant/lut_tables.hpp"
 #include "g4/gpu_arch.hpp"
 #include "arch/gfx11/dot_ops.hpp"
+#include "arch/gfx11/quant_wmma_gfx11.hpp"
 #include "arch/gfx12/dot_ops.hpp"
+#include "arch/gfx12/quant_wmma_gfx12.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -1053,6 +1055,206 @@ __device__ __forceinline__ float dot_iq3_s_8lanes(const uint8_t* __restrict__ bp
     }
     return (d * xblk_d(xb)) * static_cast<float>(static_cast<int>(1u + 2u * ls) * sumi);
 }
+
+// Register-cached BlockQ8_1 helpers for zero-reload MoE decode inner loops.
+struct RegQ8_1 {
+    uint4 q0;
+    uint4 q1;
+    float d;
+    float s;
+};
+
+__device__ __forceinline__ RegQ8_1 load_reg_q8_1(const BlockQ8_1& src) {
+    RegQ8_1 r;
+    r.q0 = load_u4(src.qs);
+    r.q1 = load_u4(src.qs + 16);
+    r.d = fp16_bits_to_f32(src.d);
+    r.s = fp16_bits_to_f32(src.s);
+    return r;
+}
+
+__device__ __forceinline__ int32_t dp4a_u4_reg(int32_t w0, int32_t w1, int32_t w2, int32_t w3,
+                                               uint4 u, int32_t acc) {
+    acc = arch_dp4a(w0, static_cast<int32_t>(u.x), acc);
+    acc = arch_dp4a(w1, static_cast<int32_t>(u.y), acc);
+    acc = arch_dp4a(w2, static_cast<int32_t>(u.z), acc);
+    acc = arch_dp4a(w3, static_cast<int32_t>(u.w), acc);
+    return acc;
+}
+
+template <GgmlType Type>
+__device__ __forceinline__ float dot_sb256_iq_reg(const uint8_t* __restrict__ bp,
+                                                  const RegQ8_1& xb,
+                                                  const void* __restrict__ lut_lds,
+                                                  int sub8) {
+    if constexpr (Type == GgmlType::IQ4_XS) {
+        const uint2 hdr = load_u2(bp);
+        const float d = fp16_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+        const uint32_t scales_h = hdr.x >> 16;
+        const uint32_t scales_l = hdr.y;
+        const int ls = static_cast<int>(((scales_l >> (4 * sub8)) & 0x0Fu) |
+                                        (((scales_h >> (2 * sub8)) & 3u) << 4));
+        const uint4 qv = load_u4(bp + 8 + 16 * sub8);
+        const int2 v0 = lut16_perm_pair(qv.x, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+        const int2 v1 = lut16_perm_pair(qv.y, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+        const int2 v2 = lut16_perm_pair(qv.z, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+        const int2 v3 = lut16_perm_pair(qv.w, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+        int32_t sumi = dp4a_u4_reg(v0.x, v1.x, v2.x, v3.x, xb.q0, 0);
+        sumi = dp4a_u4_reg(v0.y, v1.y, v2.y, v3.y, xb.q1, sumi);
+        return (d * xb.d) * static_cast<float>((ls - 32) * sumi);
+    } else if constexpr (Type == GgmlType::IQ3_XXS) {
+        const auto* grid_lds = static_cast<const uint32_t*>(lut_lds);
+        const float d = fp16_bits_to_f32(load_u16(bp));
+        const uint2 q0123 = load_u2(bp + 2 + 8 * sub8);
+        const uint32_t aux32 = load_u32(bp + 66 + 4 * sub8);
+        const uint32_t xs[8] = {xb.q0.x, xb.q0.y, xb.q0.z, xb.q0.w, xb.q1.x, xb.q1.y, xb.q1.z, xb.q1.w};
+        int32_t sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
+            const uint32_t s8 = unpack_ksigns_7bit(aux32 >> (7 * l));
+            sumi = arch_dp4a(apply_signs_4bytes(grid_lds[qw & 0xFFu], s8), static_cast<int32_t>(xs[2 * l + 0]), sumi);
+            sumi = arch_dp4a(apply_signs_4bytes(grid_lds[(qw >> 8) & 0xFFu], s8 >> 4), static_cast<int32_t>(xs[2 * l + 1]), sumi);
+        }
+        const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+        return (db * xb.d) * static_cast<float>(sumi);
+    } else if constexpr (Type == GgmlType::IQ3_S) {
+        const auto* grid_lds = static_cast<const uint32_t*>(lut_lds);
+        const float d = fp16_bits_to_f32(load_u16(bp));
+        const uint2 q0123 = load_u2(bp + 2 + 8 * sub8);
+        const uint32_t qh = bp[66 + sub8];
+        const uint32_t s4 = load_u32(bp + 74 + 4 * sub8);
+        const uint8_t sc = bp[106 + (sub8 >> 1)];
+        const uint32_t ls = (sub8 & 1) ? (sc >> 4) : (sc & 0x0Fu);
+        const uint32_t xs[8] = {xb.q0.x, xb.q0.y, xb.q0.z, xb.q0.w, xb.q1.x, xb.q1.y, xb.q1.z, xb.q1.w};
+        int32_t sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
+            const uint32_t idx1 = (qw & 0xFFu)        | ((qh << (8 - 2 * l)) & 0x100u);
+            const uint32_t idx2 = ((qw >> 8) & 0xFFu) | ((qh << (7 - 2 * l)) & 0x100u);
+            const uint32_t s8 = (s4 >> (8 * l)) & 0xFFu;
+            sumi = arch_dp4a(apply_signs_4bytes(grid_lds[idx1], s8), static_cast<int32_t>(xs[2 * l + 0]), sumi);
+            sumi = arch_dp4a(apply_signs_4bytes(grid_lds[idx2], s8 >> 4), static_cast<int32_t>(xs[2 * l + 1]), sumi);
+        }
+        return (d * xb.d) * static_cast<float>(static_cast<int>(1u + 2u * ls) * sumi);
+    } else if constexpr (Type == GgmlType::IQ2_XXS) {
+        const auto* grid_lds = static_cast<const uint64_t*>(lut_lds);
+        const float d = fp16_bits_to_f32(load_u16(bp));
+        const uint2 aux = load_u2(bp + 2 + 8 * sub8);
+        const uint32_t xs[8] = {xb.q0.x, xb.q0.y, xb.q0.z, xb.q0.w, xb.q1.x, xb.q1.y, xb.q1.z, xb.q1.w};
+        int32_t sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g64 = grid_lds[(aux.x >> (8 * l)) & 0xFFu];
+            const uint32_t s8 = unpack_ksigns_7bit(aux.y >> (7 * l));
+            sumi = arch_dp4a(apply_signs_4bytes(static_cast<uint32_t>(g64), s8), static_cast<int32_t>(xs[2 * l + 0]), sumi);
+            sumi = arch_dp4a(apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4), static_cast<int32_t>(xs[2 * l + 1]), sumi);
+        }
+        const float db = d * (0.5f + static_cast<float>(aux.y >> 28)) * 0.25f;
+        return (db * xb.d) * static_cast<float>(sumi);
+    } else if constexpr (Type == GgmlType::IQ2_XS) {
+        const auto* grid_lds = static_cast<const uint64_t*>(lut_lds);
+        const float d = fp16_bits_to_f32(load_u16(bp));
+        const uint2 q0123 = load_u2(bp + 2 + 8 * sub8);
+        const uint8_t sc = bp[66 + sub8];
+        const uint32_t xs[8] = {xb.q0.x, xb.q0.y, xb.q0.z, xb.q0.w, xb.q1.x, xb.q1.y, xb.q1.z, xb.q1.w};
+        int32_t sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q16 = (l < 2) ? ((q0123.x >> (16 * l)) & 0xFFFFu) : ((q0123.y >> (16 * (l - 2))) & 0xFFFFu);
+            const uint64_t g64 = grid_lds[q16 & 511u];
+            const uint32_t s8 = unpack_ksigns_7bit(q16 >> 9);
+            const int32_t g0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
+            const int32_t g1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
+            if (l < 2) {
+                sumi0 = arch_dp4a(g0, static_cast<int32_t>(xs[2 * l + 0]), sumi0);
+                sumi0 = arch_dp4a(g1, static_cast<int32_t>(xs[2 * l + 1]), sumi0);
+            } else {
+                sumi1 = arch_dp4a(g0, static_cast<int32_t>(xs[2 * l + 0]), sumi1);
+                sumi1 = arch_dp4a(g1, static_cast<int32_t>(xs[2 * l + 1]), sumi1);
+            }
+        }
+        const float s0 = 0.5f + static_cast<float>(sc & 0x0Fu);
+        const float s1 = 0.5f + static_cast<float>(sc >> 4);
+        return (d * xb.d * 0.25f) * (s0 * static_cast<float>(sumi0) + s1 * static_cast<float>(sumi1));
+    } else if constexpr (Type == GgmlType::IQ2_S) {
+        const auto* grid_lds = static_cast<const uint64_t*>(lut_lds);
+        const float d = fp16_bits_to_f32(load_u16(bp));
+        const uint32_t qlo4 = load_u32(bp + 2 + 4 * sub8);
+        const uint32_t s4 = load_u32(bp + 34 + 4 * sub8);
+        const uint32_t qh = bp[66 + sub8];
+        const uint8_t sc = bp[74 + sub8];
+        const uint32_t xs[8] = {xb.q0.x, xb.q0.y, xb.q0.z, xb.q0.w, xb.q1.x, xb.q1.y, xb.q1.z, xb.q1.w};
+        int32_t sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = ((qlo4 >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+            const uint64_t g64 = grid_lds[idx];
+            const uint32_t s8 = (s4 >> (8 * l)) & 0xFFu;
+            const int32_t g0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
+            const int32_t g1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
+            if (l < 2) {
+                sumi0 = arch_dp4a(g0, static_cast<int32_t>(xs[2 * l + 0]), sumi0);
+                sumi0 = arch_dp4a(g1, static_cast<int32_t>(xs[2 * l + 1]), sumi0);
+            } else {
+                sumi1 = arch_dp4a(g0, static_cast<int32_t>(xs[2 * l + 0]), sumi1);
+                sumi1 = arch_dp4a(g1, static_cast<int32_t>(xs[2 * l + 1]), sumi1);
+            }
+        }
+        const float s0 = 0.5f + static_cast<float>(sc & 0x0Fu);
+        const float s1 = 0.5f + static_cast<float>(sc >> 4);
+        return (d * xb.d * 0.25f) * (s0 * static_cast<float>(sumi0) + s1 * static_cast<float>(sumi1));
+    }
+    return 0.0f;
+}
+
+template <GgmlType Type>
+__device__ __forceinline__ float dot_q45k_reg(const uint8_t* __restrict__ bp,
+                                              uint4 u0, uint4 u1,
+                                              float d0, float s0, float d1, float s1,
+                                              int sub8) {
+    const int g = sub8 >> 1;
+    const int half = sub8 & 1;
+    float d, dmin;
+    uint32_t sc0, m0, sc1, m1;
+    unpack_q4k_hdr_scales(load_u4(bp), g, d, dmin, sc0, m0, sc1, m1);
+
+    int32_t sumi0, sumi1;
+    if constexpr (Type == GgmlType::Q4_K) {
+        const uint4 qv = load_u4(bp + 16 + 32 * g + 16 * half);
+        sumi0 = dp4a_u4_reg(static_cast<int32_t>(qv.x & 0x0F0F0F0Fu),
+                            static_cast<int32_t>(qv.y & 0x0F0F0F0Fu),
+                            static_cast<int32_t>(qv.z & 0x0F0F0F0Fu),
+                            static_cast<int32_t>(qv.w & 0x0F0F0F0Fu), u0, 0);
+        sumi1 = dp4a_u4_reg(static_cast<int32_t>((qv.x >> 4) & 0x0F0F0F0Fu),
+                            static_cast<int32_t>((qv.y >> 4) & 0x0F0F0F0Fu),
+                            static_cast<int32_t>((qv.z >> 4) & 0x0F0F0F0Fu),
+                            static_cast<int32_t>((qv.w >> 4) & 0x0F0F0F0Fu), u1, 0);
+    } else {
+        const uint4 qhv = load_u4(bp + 16 + 16 * half);
+        const uint4 qlv = load_u4(bp + 48 + 32 * g + 16 * half);
+        const int sh0 = 2 * g;
+        const int sh1 = 2 * g + 1;
+        sumi0 = dp4a_u4_reg(static_cast<int32_t>((qlv.x & 0x0F0F0F0Fu) | (((qhv.x >> sh0) << 4) & 0x10101010u)),
+                            static_cast<int32_t>((qlv.y & 0x0F0F0F0Fu) | (((qhv.y >> sh0) << 4) & 0x10101010u)),
+                            static_cast<int32_t>((qlv.z & 0x0F0F0F0Fu) | (((qhv.z >> sh0) << 4) & 0x10101010u)),
+                            static_cast<int32_t>((qlv.w & 0x0F0F0F0Fu) | (((qhv.w >> sh0) << 4) & 0x10101010u)), u0, 0);
+        sumi1 = dp4a_u4_reg(static_cast<int32_t>(((qlv.x >> 4) & 0x0F0F0F0Fu) | (((qhv.x >> sh1) << 4) & 0x10101010u)),
+                            static_cast<int32_t>(((qlv.y >> 4) & 0x0F0F0F0Fu) | (((qhv.y >> sh1) << 4) & 0x10101010u)),
+                            static_cast<int32_t>(((qlv.z >> 4) & 0x0F0F0F0Fu) | (((qhv.z >> sh1) << 4) & 0x10101010u)),
+                            static_cast<int32_t>(((qlv.w >> 4) & 0x0F0F0F0Fu) | (((qhv.w >> sh1) << 4) & 0x10101010u)), u1, 0);
+    }
+    const float fd = d0 * static_cast<float>(sumi0 * static_cast<int>(sc0))
+                   + d1 * static_cast<float>(sumi1 * static_cast<int>(sc1));
+    const float fm = (half == 0) ? (s0 * static_cast<float>(m0) + s1 * static_cast<float>(m1)) : 0.0f;
+    return d * fd - dmin * fm;
+}
+
+template <GgmlType Type>
+constexpr bool kIsIqSb256Type =
+    (Type == GgmlType::IQ4_XS  || Type == GgmlType::IQ3_XXS || Type == GgmlType::IQ3_S ||
+     Type == GgmlType::IQ2_XXS || Type == GgmlType::IQ2_XS  || Type == GgmlType::IQ2_S);
 
 // ============================================================================
 // Specialized High-Bandwidth Q6_K Decode GEMV (Target: >= 780-830 GB/s)
@@ -2254,12 +2456,43 @@ void k_moe_gate_up_silu_q8(const uint8_t* __restrict__ w_gate,
             for (int sb = sb_off; sb < num_sb; sb += sb_step) {
                 const size_t off = static_cast<size_t>(sb) * kBlkBytes;
                 const BlockQ8_1* x8 = x_q8_b + sb * 8;
+                if constexpr (kIsIqSb256Type<Type>) {
+                    const RegQ8_1 xr = load_reg_q8_1(x8[sub8]);
 #pragma unroll
-                for (int r = 0; r < RowsPerSub; ++r) {
-                    const int row = base_row + r;
-                    if (row < d_ff) {
-                        acc_g[r] += dot_sb256_dispatch<Type>(wg_exp + static_cast<size_t>(row) * row_stride + off, x8, lut_lds, sub8);
-                        acc_u[r] += dot_sb256_dispatch<Type>(wu_exp + static_cast<size_t>(row) * row_stride + off, x8, lut_lds, sub8);
+                    for (int r = 0; r < RowsPerSub; ++r) {
+                        const int row = base_row + r;
+                        if (row < d_ff) {
+                            acc_g[r] += dot_sb256_iq_reg<Type>(wg_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                            acc_u[r] += dot_sb256_iq_reg<Type>(wu_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                        }
+                    }
+                } else if constexpr (Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
+                    const int g = sub8 >> 1;
+                    const int half = sub8 & 1;
+                    const BlockQ8_1& xb0 = x8[2 * g + 0];
+                    const BlockQ8_1& xb1 = x8[2 * g + 1];
+                    const uint4 u0 = load_u4(xb0.qs + half * 16);
+                    const uint4 u1 = load_u4(xb1.qs + half * 16);
+                    const float d0 = fp16_bits_to_f32(xb0.d);
+                    const float s0 = (half == 0) ? fp16_bits_to_f32(xb0.s) : 0.0f;
+                    const float d1 = fp16_bits_to_f32(xb1.d);
+                    const float s1 = (half == 0) ? fp16_bits_to_f32(xb1.s) : 0.0f;
+#pragma unroll
+                    for (int r = 0; r < RowsPerSub; ++r) {
+                        const int row = base_row + r;
+                        if (row < d_ff) {
+                            acc_g[r] += dot_q45k_reg<Type>(wg_exp + static_cast<size_t>(row) * row_stride + off, u0, u1, d0, s0, d1, s1, sub8);
+                            acc_u[r] += dot_q45k_reg<Type>(wu_exp + static_cast<size_t>(row) * row_stride + off, u0, u1, d0, s0, d1, s1, sub8);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int r = 0; r < RowsPerSub; ++r) {
+                        const int row = base_row + r;
+                        if (row < d_ff) {
+                            acc_g[r] += dot_sb256_dispatch<Type>(wg_exp + static_cast<size_t>(row) * row_stride + off, x8, lut_lds, sub8);
+                            acc_u[r] += dot_sb256_dispatch<Type>(wu_exp + static_cast<size_t>(row) * row_stride + off, x8, lut_lds, sub8);
+                        }
                     }
                 }
             }
@@ -2360,6 +2593,221 @@ void k_moe_gate_up_silu_q8(const uint8_t* __restrict__ w_gate,
     }
 }
 
+// Fused Decode MoE Gate + Up + SiLU with in-epilogue BlockQ8_1 quantization (32 rows/CTA).
+// Grid: (d_ff / 32, top_k, batch), Block: 256 (8 waves x 32 lanes x 4 rows/wave = 32 rows/CTA).
+// Full 32-lane waves stream 4 superblocks in parallel (only 2 K-iters for K=2048!) and reuse
+// register-cached x_q8 across 8 dots (4 rows x gate+up), emitting bit-exact BlockQ8_1 in epilogue!
+template <GgmlType Type>
+__global__ __launch_bounds__(256)
+void k_moe_gate_up_silu_q8_blk32(const uint8_t* __restrict__ w_gate,
+                                 const uint8_t* __restrict__ w_up,
+                                 const BlockQ8_1* __restrict__ x_q8_global,
+                                 const int32_t* __restrict__ expert_ids,
+                                 const void* __restrict__ lut_global,
+                                 float* __restrict__ out,
+                                 BlockQ8_1* __restrict__ out_q8,
+                                 int experts, int d_ff, int d_model, int top_k) {
+    constexpr int kLutCount = LutSpec<Type>::Count;
+    using LutElem = typename LutSpec<Type>::Elem;
+
+    alignas(16) __shared__ LutElem lut_lds[kLutCount > 0 ? kLutCount : 1];
+    alignas(16) __shared__ float s_out[32];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    constexpr bool kUseSub16 = (Type == GgmlType::Q4_K || Type == GgmlType::Q5_K);
+    constexpr int kSubwarp = kUseSub16 ? 16 : 32;
+    constexpr int kRowsPerSub = kUseSub16 ? 2 : 4;
+    const int sub_id = tid / kSubwarp;
+    const int sub_lane = tid % kSubwarp;
+    const int k_slot = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int blk_x = static_cast<int>(blockIdx.x);
+    const int base_row_local = sub_id * kRowsPerSub;
+    const int base_row = blk_x * 32 + base_row_local;
+    const size_t slot_idx = static_cast<size_t>(b) * top_k + k_slot;
+
+    const int e = expert_ids[slot_idx];
+    if (e < 0 || e >= experts) {
+        if (out != nullptr && sub_lane < kRowsPerSub) {
+            const int row = base_row + sub_lane;
+            if (row < d_ff) out[slot_idx * d_ff + row] = 0.0f;
+        }
+        if (out_q8 != nullptr && tid < 8) {
+            BlockQ8_1& ob = out_q8[slot_idx * (d_ff >> 5) + blk_x];
+            const uint32_t z = 0u;
+            __builtin_memcpy(ob.qs + tid * 4, &z, sizeof(uint32_t));
+            if (tid == 0) { ob.d = 0u; ob.s = 0u; }
+        }
+        return;
+    }
+
+    if constexpr (kLutCount > 0) {
+        load_lut_to_lds<LutElem, kLutCount>(lut_lds, static_cast<const LutElem*>(lut_global));
+    }
+
+    const int num_blk32 = d_model >> 5;
+    const size_t row_stride = ggml_row_bytes(Type, d_model);
+    const size_t exp_stride = static_cast<size_t>(d_ff) * row_stride;
+    const uint8_t* wg_exp = w_gate + static_cast<size_t>(e) * exp_stride;
+    const uint8_t* wu_exp = w_up   + static_cast<size_t>(e) * exp_stride;
+    const BlockQ8_1* x_q8_b = x_q8_global + static_cast<size_t>(b) * num_blk32;
+
+    float acc_g[kRowsPerSub];
+    float acc_u[kRowsPerSub];
+#pragma unroll
+    for (int r = 0; r < kRowsPerSub; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+
+    if constexpr (Type == GgmlType::Q6_K) {
+        const int sub16 = sub_lane & 15;
+        const int sb_off = sub_lane >> 4;
+        const int num_sb = num_blk32 >> 3;
+        for (int sb = sb_off; sb < num_sb; sb += 2) {
+            const size_t off = static_cast<size_t>(sb) * sizeof(BlockQ6_K);
+            const BlockQ8_1* x8 = x_q8_b + sb * 8;
+#pragma unroll
+            for (int r = 0; r < kRowsPerSub; ++r) {
+                const int row = base_row + r;
+                if (row < d_ff) {
+                    acc_g[r] += dot_q6_K_16lanes_q8_1(wg_exp + static_cast<size_t>(row) * row_stride + off, x8, sub16);
+                    acc_u[r] += dot_q6_K_16lanes_q8_1(wu_exp + static_cast<size_t>(row) * row_stride + off, x8, sub16);
+                }
+            }
+        }
+    } else if constexpr (Type == GgmlType::Q8_0) {
+        const int sub2 = sub_lane & 1;
+        const int bi_off = sub_lane >> 1;
+        for (int bi = bi_off; bi < num_blk32; bi += 16) {
+            const size_t off = static_cast<size_t>(bi) * sizeof(BlockQ8_0);
+            int32_t u0, u1, u2, u3;
+            float dx;
+            load_half_blk32_q8_1(x_q8_b + bi, sub2, u0, u1, u2, u3, dx);
+#pragma unroll
+            for (int r = 0; r < kRowsPerSub; ++r) {
+                const int row = base_row + r;
+                if (row < d_ff) {
+                    acc_g[r] += dot_q8_0_2lanes_reg(wg_exp + static_cast<size_t>(row) * row_stride + off, sub2, u0, u1, u2, u3, dx);
+                    acc_u[r] += dot_q8_0_2lanes_reg(wu_exp + static_cast<size_t>(row) * row_stride + off, sub2, u0, u1, u2, u3, dx);
+                }
+            }
+        }
+    } else if constexpr (ggml_block_elements(Type) == 32) {
+        constexpr int kBlkBytes = ggml_block_bytes(Type);
+        const int sub2 = sub_lane & 1;
+        const int bi_off = sub_lane >> 1;
+        for (int bi = bi_off; bi < num_blk32; bi += 16) {
+            const size_t off = static_cast<size_t>(bi) * kBlkBytes;
+#pragma unroll
+            for (int r = 0; r < kRowsPerSub; ++r) {
+                const int row = base_row + r;
+                if (row < d_ff) {
+                    acc_g[r] += dot_blk32_dispatch<Type>(wg_exp + static_cast<size_t>(row) * row_stride + off, x_q8_b[bi], sub2);
+                    acc_u[r] += dot_blk32_dispatch<Type>(wu_exp + static_cast<size_t>(row) * row_stride + off, x_q8_b[bi], sub2);
+                }
+            }
+        }
+    } else {
+        constexpr int kBlkBytes = ggml_block_bytes(Type);
+        constexpr int kSbStep = kSubwarp >> 3;
+        const int sub8 = sub_lane & 7;
+        const int sb_off = sub_lane >> 3;
+        const int num_sb = num_blk32 >> 3;
+        for (int sb = sb_off; sb < num_sb; sb += kSbStep) {
+            const size_t off = static_cast<size_t>(sb) * kBlkBytes;
+            const BlockQ8_1* x8 = x_q8_b + sb * 8;
+            if constexpr (kIsIqSb256Type<Type>) {
+                const RegQ8_1 xr = load_reg_q8_1(x8[sub8]);
+#pragma unroll
+                for (int r = 0; r < kRowsPerSub; ++r) {
+                    const int row = base_row + r;
+                    if (row < d_ff) {
+                        acc_g[r] += dot_sb256_iq_reg<Type>(wg_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                        acc_u[r] += dot_sb256_iq_reg<Type>(wu_exp + static_cast<size_t>(row) * row_stride + off, xr, lut_lds, sub8);
+                    }
+                }
+            } else if constexpr (Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
+                const int g = sub8 >> 1;
+                const int half = sub8 & 1;
+                const BlockQ8_1& xb0 = x8[2 * g + 0];
+                const BlockQ8_1& xb1 = x8[2 * g + 1];
+                const uint4 u0 = load_u4(xb0.qs + half * 16);
+                const uint4 u1 = load_u4(xb1.qs + half * 16);
+                const float d0 = fp16_bits_to_f32(xb0.d);
+                const float s0 = (half == 0) ? fp16_bits_to_f32(xb0.s) : 0.0f;
+                const float d1 = fp16_bits_to_f32(xb1.d);
+                const float s1 = (half == 0) ? fp16_bits_to_f32(xb1.s) : 0.0f;
+#pragma unroll
+                for (int r = 0; r < kRowsPerSub; ++r) {
+                    const int row = base_row + r;
+                    if (row < d_ff) {
+                        acc_g[r] += dot_q45k_reg<Type>(wg_exp + static_cast<size_t>(row) * row_stride + off, u0, u1, d0, s0, d1, s1, sub8);
+                        acc_u[r] += dot_q45k_reg<Type>(wu_exp + static_cast<size_t>(row) * row_stride + off, u0, u1, d0, s0, d1, s1, sub8);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < kRowsPerSub; ++r) {
+                    const int row = base_row + r;
+                    if (row < d_ff) {
+                        acc_g[r] += dot_sb256_dispatch<Type>(wg_exp + static_cast<size_t>(row) * row_stride + off, x8, lut_lds, sub8);
+                        acc_u[r] += dot_sb256_dispatch<Type>(wu_exp + static_cast<size_t>(row) * row_stride + off, x8, lut_lds, sub8);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < kRowsPerSub; ++r) {
+        acc_g[r] = subwarp_reduce_sum<kSubwarp>(acc_g[r]);
+        acc_u[r] = subwarp_reduce_sum<kSubwarp>(acc_u[r]);
+        const int row = base_row + r;
+        if (sub_lane == 0) {
+            const float val = (row < d_ff) ? (silu_f32(acc_g[r]) * acc_u[r]) : 0.0f;
+            if (out != nullptr && row < d_ff) {
+                out[slot_idx * d_ff + row] = val;
+            }
+            if (out_q8 != nullptr) {
+                s_out[base_row_local + r] = val;
+            }
+        }
+    }
+
+    if (out_q8 != nullptr) {
+        __syncthreads();
+        if (tid < 8) {
+            float4 v;
+            __builtin_memcpy(&v, s_out + tid * 4, sizeof(float4));
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+            const float d = amax * (1.0f / 127.0f);
+            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int q0 = __float2int_rn(v.x * id);
+            const int q1 = __float2int_rn(v.y * id);
+            const int q2 = __float2int_rn(v.z * id);
+            const int q3 = __float2int_rn(v.w * id);
+            const uint32_t packed =
+                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))      ) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) <<  8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+            BlockQ8_1& ob = out_q8[slot_idx * (d_ff >> 5) + blk_x];
+            __builtin_memcpy(ob.qs + tid * 4, &packed, sizeof(uint32_t));
+            int sum_q = q0 + q1 + q2 + q3;
+            sum_q += __shfl_xor(sum_q, 4, 32);
+            sum_q += __shfl_xor(sum_q, 2, 32);
+            sum_q += __shfl_xor(sum_q, 1, 32);
+            if (tid == 0) {
+                const __half dh = __float2half(d);
+                const __half sh = __float2half(d * static_cast<float>(sum_q));
+                __builtin_memcpy(&ob.d, &dh, sizeof(uint16_t));
+                __builtin_memcpy(&ob.s, &sh, sizeof(uint16_t));
+            }
+        }
+    }
+}
+
 template <GgmlType Type>
 __global__ __launch_bounds__(128)
 void k_moe_gate_up_silu_fp32(const uint8_t* __restrict__ w_gate,
@@ -2422,7 +2870,7 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
     using LutElem = typename LutSpec<Type>::Elem;
 
     alignas(16) __shared__ LutElem lut_lds[kLutCount > 0 ? kLutCount : 1];
-    __shared__ float s_part[RowsPerCta][8];
+    __shared__ float s_part[RowsPerCta][4];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int k_slot = tid >> 4; // 0..7
@@ -2448,40 +2896,97 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
         if (e >= 0 && e < experts) {
             const uint8_t* w_exp = w_down + static_cast<size_t>(e) * exp_stride;
             const BlockQ8_1* x8_base = hidden_q8 + (static_cast<size_t>(b) * 8 + k_slot) * blk32_per_exp;
+            if constexpr (kIsIqSb256Type<Type>) {
+                constexpr int kBlkBytes = ggml_block_bytes(Type);
+                const int sub8 = sub16 & 7;
+                const int sb_off = sub16 >> 3;
+                const int nsb = blk32_per_exp >> 3;
+                if (nsb == 2) {
+                    // Qwen4 d_ff=512 fast path: preload the single BlockQ8_1 into registers ONCE for all RowsPerCta!
+                    const RegQ8_1 xr = load_reg_q8_1(x8_base[sb_off * 8 + sub8]);
+                    const size_t sb_byte_off = static_cast<size_t>(sb_off) * kBlkBytes;
 #pragma unroll
-            for (int r = 0; r < RowsPerCta; ++r) {
-                const int row = base_row + r;
-                if (row < d_model) {
-                    const uint8_t* w_row = w_exp + static_cast<size_t>(row) * row_stride;
-                    if constexpr (Type == GgmlType::Q6_K) {
-                        const int nsb = blk32_per_exp >> 3;
-                        for (int sb = 0; sb < nsb; ++sb) {
-                            acc[r] += dot_q6_K_16lanes_q8_1(w_row + static_cast<size_t>(sb) * sizeof(BlockQ6_K),
-                                                            x8_base + sb * 8, sub16);
+                    for (int r = 0; r < RowsPerCta; ++r) {
+                        const int row = base_row + r;
+                        if (row < d_model) {
+                            acc[r] += dot_sb256_iq_reg<Type>(w_exp + static_cast<size_t>(row) * row_stride + sb_byte_off, xr, lut_lds, sub8);
                         }
-                    } else if constexpr (Type == GgmlType::Q8_0) {
-                        const int sub2 = sub16 & 1;
-                        const int bi_off = sub16 >> 1;
-                        for (int bi = bi_off; bi < blk32_per_exp; bi += 8) {
-                            acc[r] += dot_q8_0_2lanes(w_row + static_cast<size_t>(bi) * sizeof(BlockQ8_0),
-                                                      x8_base[bi], sub2);
+                    }
+                } else {
+                    for (int sb = sb_off; sb < nsb; sb += 2) {
+                        const RegQ8_1 xr = load_reg_q8_1(x8_base[sb * 8 + sub8]);
+                        const size_t sb_byte_off = static_cast<size_t>(sb) * kBlkBytes;
+#pragma unroll
+                        for (int r = 0; r < RowsPerCta; ++r) {
+                            const int row = base_row + r;
+                            if (row < d_model) {
+                                acc[r] += dot_sb256_iq_reg<Type>(w_exp + static_cast<size_t>(row) * row_stride + sb_byte_off, xr, lut_lds, sub8);
+                            }
                         }
-                    } else if constexpr (ggml_block_elements(Type) == 32) {
-                        constexpr int kBlkBytes = ggml_block_bytes(Type);
-                        const int sub2 = sub16 & 1;
-                        const int bi_off = sub16 >> 1;
-                        for (int bi = bi_off; bi < blk32_per_exp; bi += 8) {
-                            acc[r] += dot_blk32_dispatch<Type>(w_row + static_cast<size_t>(bi) * kBlkBytes,
-                                                               x8_base[bi], sub2);
+                    }
+                }
+            } else if constexpr (Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
+                constexpr int kBlkBytes = ggml_block_bytes(Type);
+                const int sub8 = sub16 & 7;
+                const int sb_off = sub16 >> 3;
+                const int nsb = blk32_per_exp >> 3;
+                const int g = sub8 >> 1;
+                const int half = sub8 & 1;
+                for (int sb = sb_off; sb < nsb; sb += 2) {
+                    const BlockQ8_1* x8 = x8_base + sb * 8;
+                    const BlockQ8_1& xb0 = x8[2 * g + 0];
+                    const BlockQ8_1& xb1 = x8[2 * g + 1];
+                    const uint4 u0 = load_u4(xb0.qs + half * 16);
+                    const uint4 u1 = load_u4(xb1.qs + half * 16);
+                    const float d0 = fp16_bits_to_f32(xb0.d);
+                    const float s0 = (half == 0) ? fp16_bits_to_f32(xb0.s) : 0.0f;
+                    const float d1 = fp16_bits_to_f32(xb1.d);
+                    const float s1 = (half == 0) ? fp16_bits_to_f32(xb1.s) : 0.0f;
+                    const size_t sb_byte_off = static_cast<size_t>(sb) * kBlkBytes;
+#pragma unroll
+                    for (int r = 0; r < RowsPerCta; ++r) {
+                        const int row = base_row + r;
+                        if (row < d_model) {
+                            acc[r] += dot_q45k_reg<Type>(w_exp + static_cast<size_t>(row) * row_stride + sb_byte_off, u0, u1, d0, s0, d1, s1, sub8);
                         }
-                    } else {
-                        constexpr int kBlkBytes = ggml_block_bytes(Type);
-                        const int sub8 = sub16 & 7;
-                        const int sb_off = sub16 >> 3;
-                        const int nsb = blk32_per_exp >> 3;
-                        for (int sb = sb_off; sb < nsb; sb += 2) {
-                            acc[r] += dot_sb256_dispatch<Type>(w_row + static_cast<size_t>(sb) * kBlkBytes,
-                                                               x8_base + sb * 8, lut_lds, sub8);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < RowsPerCta; ++r) {
+                    const int row = base_row + r;
+                    if (row < d_model) {
+                        const uint8_t* w_row = w_exp + static_cast<size_t>(row) * row_stride;
+                        if constexpr (Type == GgmlType::Q6_K) {
+                            const int nsb = blk32_per_exp >> 3;
+                            for (int sb = 0; sb < nsb; ++sb) {
+                                acc[r] += dot_q6_K_16lanes_q8_1(w_row + static_cast<size_t>(sb) * sizeof(BlockQ6_K),
+                                                                x8_base + sb * 8, sub16);
+                            }
+                        } else if constexpr (Type == GgmlType::Q8_0) {
+                            const int sub2 = sub16 & 1;
+                            const int bi_off = sub16 >> 1;
+                            for (int bi = bi_off; bi < blk32_per_exp; bi += 8) {
+                                acc[r] += dot_q8_0_2lanes(w_row + static_cast<size_t>(bi) * sizeof(BlockQ8_0),
+                                                          x8_base[bi], sub2);
+                            }
+                        } else if constexpr (ggml_block_elements(Type) == 32) {
+                            constexpr int kBlkBytes = ggml_block_bytes(Type);
+                            const int sub2 = sub16 & 1;
+                            const int bi_off = sub16 >> 1;
+                            for (int bi = bi_off; bi < blk32_per_exp; bi += 8) {
+                                acc[r] += dot_blk32_dispatch<Type>(w_row + static_cast<size_t>(bi) * kBlkBytes,
+                                                                   x8_base[bi], sub2);
+                            }
+                        } else {
+                            constexpr int kBlkBytes = ggml_block_bytes(Type);
+                            const int sub8 = sub16 & 7;
+                            const int sb_off = sub16 >> 3;
+                            const int nsb = blk32_per_exp >> 3;
+                            for (int sb = sb_off; sb < nsb; sb += 2) {
+                                acc[r] += dot_sb256_dispatch<Type>(w_row + static_cast<size_t>(sb) * kBlkBytes,
+                                                                   x8_base + sb * 8, lut_lds, sub8);
+                            }
                         }
                     }
                 }
@@ -2539,18 +3044,21 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
         }
     }
 
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
 #pragma unroll
     for (int r = 0; r < RowsPerCta; ++r) {
-        const float v = subwarp_reduce_sum<16>(acc[r]) * wt;
-        if (sub16 == 0) s_part[r][k_slot] = v;
+        float v = subwarp_reduce_sum<16>(acc[r]) * wt;
+        // Pair-reduce experts (0+1), (2+3), (4+5), (6+7) inside each wave32 before LDS!
+        v += __shfl_xor(v, 16, 32);
+        if (lane == 0) s_part[r][wave] = v;
     }
     __syncthreads();
 
     if (tid < RowsPerCta) {
         const int row = base_row + tid;
         if (row < d_model) {
-            const float sum = (s_part[tid][0] + s_part[tid][1]) + (s_part[tid][2] + s_part[tid][3])
-                            + (s_part[tid][4] + s_part[tid][5]) + (s_part[tid][6] + s_part[tid][7]);
+            const float sum = (s_part[tid][0] + s_part[tid][1]) + (s_part[tid][2] + s_part[tid][3]);
             float* dst = out + static_cast<size_t>(b) * d_model + row;
             *dst = add_residual ? (*dst + sum) : sum;
         }
@@ -2852,7 +3360,7 @@ void launch_gemv_q6_K(const uint8_t* w, const float* x_f32, const BlockQ8_1* x_q
                            w, x_f32, x_q8, y, rows, cols, add_res);
     } else if (rows >= 4096 && cols <= 2048) {
         // Medium-large Q6_K shapes ([2048->12288] qkv_gate): zero-LDS, zero-barrier in-register!
-        // 8 rows/CTA (1536 CTAs = 6144 waves) beats 3072 CTAs by ~4.8 us on both f32 and q8_1!
+        // 8 rows/CTA (1536 CTAs = 6144 waves) with register-cached x_q8 reuse across 2 rows/wave.
         const dim3 grid((rows + 7) / 8, batch);
         hipLaunchKernelGGL((k_gemv_q6_K_reg<2, 4, FromPreQuant>), grid, dim3(128), 0, stream,
                            w, x_f32, x_q8, y, rows, cols, add_res);
@@ -2953,7 +3461,8 @@ void launch_moe_gate_up_typed(const uint8_t* wg, const uint8_t* wu,
                               const float* x_f32, const BlockQ8_1* x_q8,
                               const int32_t* ids, float* out,
                               int experts, int d_ff, int d_model, int batch, int top_k,
-                              GemvActMode mode, hipStream_t stream) {
+                              GemvActMode mode, hipStream_t stream,
+                              BlockQ8_1* out_q8_opt = nullptr) {
     const void* lut = lut_ptr_for_type(Type);
     if constexpr (!FromPreQuant) {
         if (mode == GemvActMode::fp32_ref ||
@@ -2965,6 +3474,14 @@ void launch_moe_gate_up_typed(const uint8_t* wg, const uint8_t* wu,
         }
     }
     if constexpr (FromPreQuant) {
+        if (out_q8_opt != nullptr) {
+            // Fused BlockQ8_1 epilogue (32 rows/CTA, 256 threads = 8 waves x 4 rows/wave):
+            // eliminates standalone quant_q8_1_vec launch with bit-exact Q8_1 output!
+            const dim3 grid((d_ff + 31) / 32, top_k, batch);
+            hipLaunchKernelGGL((k_moe_gate_up_silu_q8_blk32<Type>), grid, dim3(256), 0, stream,
+                               wg, wu, x_q8, ids, lut, out, out_q8_opt, experts, d_ff, d_model, top_k);
+            return;
+        }
         // Compact LUT-heavy dtypes (IQ2_*, IQ3_XXS) prefer 2 rows/wave (512 CTAs) to amortize
         // LUT preload; heavier 3.5-4.5bpw dtypes prefer 1 row/wave (1024 CTAs) for max latency hiding.
         constexpr int kRowsPerSub =
@@ -3004,7 +3521,7 @@ void launch_moe_down_typed(const uint8_t* wd,
         }
     }
     if (top_k == 8 && FromPreQuant) {
-        // Pre-quantized hidden_q8: zero h_lds, 4 rows/CTA -> 512 CTAs = 2048 waves, parallel 8 experts!
+        // Pre-quantized hidden_q8: register-cached x8 + wave32 pair-reduce, 4 rows/CTA -> 512 CTAs = 2048 waves!
         const dim3 grid((d_model + 3) / 4, batch);
         hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, true>), grid, dim3(128), 0, stream,
                            wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
@@ -3737,6 +4254,875 @@ void k_moe_prefill_down(const uint8_t* __restrict__ w_down,
     }
 }
 
+// ============================================================================
+// Tier 2 Grouped FP16 WMMA (16x16x16, RDNA3 gfx11 & RDNA4 gfx12) MoE Prefill
+// Dequantizes quantized weights on-the-fly directly into bank-conflict-free
+// FP16 LDS tiles (stride=72 halfs = 144B) and accumulates in FP32 via WMMA.
+// ============================================================================
+
+#if G4_DEVICE_WMMA_GFX11
+using ActiveWmma = arch_gfx11::WmmaTraits;
+using WmmaFloat8 = arch_gfx11::Float8;
+#elif G4_DEVICE_WMMA_GFX12
+using ActiveWmma = arch_gfx12::WmmaTraits;
+using WmmaFloat8 = arch_gfx12::Float8;
+#else
+using WmmaFloat8 = float __attribute__((ext_vector_type(8)));
+struct ActiveWmma {
+    using Frag = int;
+    __device__ __forceinline__ static int k_offset(int) { return 0; }
+    __device__ __forceinline__ static int c_row(int, int) { return 0; }
+    __device__ __forceinline__ static int c_col(int) { return 0; }
+    __device__ __forceinline__ static Frag zero_frag() { return 0; }
+    __device__ __forceinline__ static Frag load_frag(const _Float16*) { __builtin_trap(); return 0; }
+    __device__ __forceinline__ static WmmaFloat8 mma(Frag, Frag, WmmaFloat8) { __builtin_trap(); return WmmaFloat8{}; }
+};
+#endif
+
+__device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
+    const __half2 h = __float22half2_rn(make_float2(a, b));
+    uint32_t u;
+    __builtin_memcpy(&u, &h, sizeof(u));
+    return u;
+}
+
+__device__ __forceinline__ uint4 pack_f16x8(float v0, float v1, float v2, float v3,
+                                            float v4, float v5, float v6, float v7) {
+    return make_uint4(pack_f16x2(v0, v1),
+                      pack_f16x2(v2, v3),
+                      pack_f16x2(v4, v5),
+                      pack_f16x2(v6, v7));
+}
+
+__device__ __forceinline__ void store_f16x8_swiz(uint4* row_u4, int col_u4, int swiz,
+                                                 float v0, float v1, float v2, float v3,
+                                                 float v4, float v5, float v6, float v7) {
+    row_u4[col_u4 ^ swiz] = pack_f16x8(v0, v1, v2, v3, v4, v5, v6, v7);
+}
+
+__device__ __forceinline__ void store_zero_f16x32_swiz(uint4* row_u4, int col_u4_base, int swiz) {
+    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+    row_u4[(col_u4_base + 0) ^ swiz] = z;
+    row_u4[(col_u4_base + 1) ^ swiz] = z;
+    row_u4[(col_u4_base + 2) ^ swiz] = z;
+    row_u4[(col_u4_base + 3) ^ swiz] = z;
+}
+
+__device__ __forceinline__ void store_i8x8_scaled_swiz(uint4* row_u4, int col_u4, int swiz,
+                                                       int32_t w0, int32_t w1, float scale) {
+    store_f16x8_swiz(row_u4, col_u4, swiz,
+        scale * static_cast<float>(static_cast<int8_t>(w0)),
+        scale * static_cast<float>(static_cast<int8_t>(w0 >> 8)),
+        scale * static_cast<float>(static_cast<int8_t>(w0 >> 16)),
+        scale * static_cast<float>(static_cast<int8_t>(w0 >> 24)),
+        scale * static_cast<float>(static_cast<int8_t>(w1)),
+        scale * static_cast<float>(static_cast<int8_t>(w1 >> 8)),
+        scale * static_cast<float>(static_cast<int8_t>(w1 >> 16)),
+        scale * static_cast<float>(static_cast<int8_t>(w1 >> 24)));
+}
+
+__device__ __forceinline__ void store_u8x8_affine_swiz(uint4* row_u4, int col_u4, int swiz,
+                                                       uint32_t w0, uint32_t w1,
+                                                       float scale, float bias) {
+    store_f16x8_swiz(row_u4, col_u4, swiz,
+        __builtin_fmaf(scale, static_cast<float>(w0 & 0xFFu), bias),
+        __builtin_fmaf(scale, static_cast<float>((w0 >> 8) & 0xFFu), bias),
+        __builtin_fmaf(scale, static_cast<float>((w0 >> 16) & 0xFFu), bias),
+        __builtin_fmaf(scale, static_cast<float>((w0 >> 24) & 0xFFu), bias),
+        __builtin_fmaf(scale, static_cast<float>(w1 & 0xFFu), bias),
+        __builtin_fmaf(scale, static_cast<float>((w1 >> 8) & 0xFFu), bias),
+        __builtin_fmaf(scale, static_cast<float>((w1 >> 16) & 0xFFu), bias),
+        __builtin_fmaf(scale, static_cast<float>((w1 >> 24) & 0xFFu), bias));
+}
+
+// Loads a 16-elem (gfx11 Half16) or 8-elem (gfx12 Half8) WMMA fragment from an XOR-swizzled
+// 64-FP16 (8 uint4) LDS row with zero bank conflicts and zero row padding!
+__device__ __forceinline__ ActiveWmma::Frag load_frag_swiz(const uint4* row_u4,
+                                                           int ks_u4,
+                                                           int lane_hi,
+                                                           int swiz) {
+#if G4_DEVICE_WMMA_GFX11
+    (void)lane_hi;
+    const uint4 lo = row_u4[(ks_u4 + 0) ^ swiz];
+    const uint4 hi = row_u4[(ks_u4 + 1) ^ swiz];
+    ActiveWmma::Frag f;
+    __builtin_memcpy(&f, &lo, 16);
+    __builtin_memcpy(reinterpret_cast<char*>(&f) + 16, &hi, 16);
+    return f;
+#elif G4_DEVICE_WMMA_GFX12
+    const uint4 v = row_u4[(ks_u4 + lane_hi) ^ swiz];
+    return __builtin_bit_cast(ActiveWmma::Frag, v);
+#else
+    (void)row_u4; (void)ks_u4; (void)lane_hi; (void)swiz;
+    __builtin_trap();
+    return ActiveWmma::zero_frag();
+#endif
+}
+
+// Dequantizes 32 elements (half in {0, 1}) of a 64-element K-tile starting at k_base
+// (multiple of 64) from one weight row into XOR-swizzled FP16 LDS dst_row_u4[0..7]. Covers all 21 types.
+template <GgmlType Type>
+__device__ __forceinline__ void dequant_k64_half_to_f16(const uint8_t* __restrict__ w_row,
+                                                        int k_base,
+                                                        int num_blk32,
+                                                        int half,
+                                                        int swiz,
+                                                        const void* __restrict__ lut_lds,
+                                                        uint4* __restrict__ dst_row_u4) {
+    const int bi = (k_base >> 5) + half;
+    const int c_half = half * 4;
+    if (w_row == nullptr || bi >= num_blk32) {
+        if constexpr (Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            dst_row_u4[(2 * half + 0) ^ swiz] = z;
+            dst_row_u4[(2 * half + 1) ^ swiz] = z;
+            dst_row_u4[(4 + 2 * half + 0) ^ swiz] = z;
+            dst_row_u4[(4 + 2 * half + 1) ^ swiz] = z;
+        } else {
+            store_zero_f16x32_swiz(dst_row_u4, c_half, swiz);
+        }
+        return;
+    }
+
+    if constexpr (Type == GgmlType::F32) {
+        const float* p = reinterpret_cast<const float*>(w_row) + static_cast<size_t>(bi) * 32;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4 v0, v1;
+            __builtin_memcpy(&v0, p + j * 8 + 0, sizeof(float4));
+            __builtin_memcpy(&v1, p + j * 8 + 4, sizeof(float4));
+            store_f16x8_swiz(dst_row_u4, c_half + j, swiz, v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+        }
+    } else if constexpr (Type == GgmlType::F16) {
+        const uint8_t* p = w_row + static_cast<size_t>(bi) * 64;
+        dst_row_u4[(c_half + 0) ^ swiz] = load_u4(p +  0);
+        dst_row_u4[(c_half + 1) ^ swiz] = load_u4(p + 16);
+        dst_row_u4[(c_half + 2) ^ swiz] = load_u4(p + 32);
+        dst_row_u4[(c_half + 3) ^ swiz] = load_u4(p + 48);
+    } else if constexpr (Type == GgmlType::BF16) {
+        const uint8_t* p = w_row + static_cast<size_t>(bi) * 64;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint4 wv = load_u4(p + j * 16);
+            store_f16x8_swiz(dst_row_u4, c_half + j, swiz,
+                bf16_bits_to_f32(static_cast<uint16_t>(wv.x & 0xFFFFu)),
+                bf16_bits_to_f32(static_cast<uint16_t>(wv.x >> 16)),
+                bf16_bits_to_f32(static_cast<uint16_t>(wv.y & 0xFFFFu)),
+                bf16_bits_to_f32(static_cast<uint16_t>(wv.y >> 16)),
+                bf16_bits_to_f32(static_cast<uint16_t>(wv.z & 0xFFFFu)),
+                bf16_bits_to_f32(static_cast<uint16_t>(wv.z >> 16)),
+                bf16_bits_to_f32(static_cast<uint16_t>(wv.w & 0xFFFFu)),
+                bf16_bits_to_f32(static_cast<uint16_t>(wv.w >> 16)));
+        }
+    } else if constexpr (ggml_block_elements(Type) == 32) {
+        constexpr int kBlkBytes = ggml_block_bytes(Type);
+        const uint8_t* bp = w_row + static_cast<size_t>(bi) * kBlkBytes;
+        if constexpr (Type == GgmlType::Q8_0) {
+            const float d = fp16_bits_to_f32(load_u16(bp));
+            const uint4 a0 = load_u4(bp + 2);
+            const uint4 a1 = load_u4(bp + 18);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, static_cast<int32_t>(a0.x), static_cast<int32_t>(a0.y), d);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, static_cast<int32_t>(a0.z), static_cast<int32_t>(a0.w), d);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, static_cast<int32_t>(a1.x), static_cast<int32_t>(a1.y), d);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, static_cast<int32_t>(a1.z), static_cast<int32_t>(a1.w), d);
+        } else if constexpr (Type == GgmlType::IQ4_NL || Type == GgmlType::MXFP4) {
+            const float d = (Type == GgmlType::IQ4_NL) ? fp16_bits_to_f32(load_u16(bp)) : e8m0_to_fp32_half(bp[0]);
+            const uint4 qv = load_u4(bp + ((Type == GgmlType::IQ4_NL) ? 2 : 1));
+            const uint32_t p0 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm0 : kMxfp4Perm0;
+            const uint32_t p1 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm1 : kMxfp4Perm1;
+            const uint32_t p2 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm2 : kMxfp4Perm2;
+            const uint32_t p3 = (Type == GgmlType::IQ4_NL) ? kIq4nlPerm3 : kMxfp4Perm3;
+            const int2 v0 = lut16_perm_pair(qv.x, p0, p1, p2, p3);
+            const int2 v1 = lut16_perm_pair(qv.y, p0, p1, p2, p3);
+            const int2 v2 = lut16_perm_pair(qv.z, p0, p1, p2, p3);
+            const int2 v3 = lut16_perm_pair(qv.w, p0, p1, p2, p3);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, v0.x, v1.x, d);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, v2.x, v3.x, d);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, v0.y, v1.y, d);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, v2.y, v3.y, d);
+        } else if constexpr (Type == GgmlType::Q4_0 || Type == GgmlType::Q4_1) {
+            const float d = fp16_bits_to_f32(load_u16(bp));
+            const float m = (Type == GgmlType::Q4_0) ? (-8.0f * d) : fp16_bits_to_f32(load_u16(bp + 2));
+            const uint4 qv = load_u4(bp + ((Type == GgmlType::Q4_0) ? 2 : 4));
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, qv.x & 0x0F0F0F0Fu, qv.y & 0x0F0F0F0Fu, d, m);
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, qv.z & 0x0F0F0F0Fu, qv.w & 0x0F0F0F0Fu, d, m);
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, (qv.x >> 4) & 0x0F0F0F0Fu, (qv.y >> 4) & 0x0F0F0F0Fu, d, m);
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, (qv.z >> 4) & 0x0F0F0F0Fu, (qv.w >> 4) & 0x0F0F0F0Fu, d, m);
+        } else if constexpr (Type == GgmlType::Q5_0 || Type == GgmlType::Q5_1) {
+            const float d = fp16_bits_to_f32(load_u16(bp));
+            const float m = (Type == GgmlType::Q5_0) ? (-16.0f * d) : fp16_bits_to_f32(load_u16(bp + 2));
+            const uint32_t qh_all = load_u32(bp + ((Type == GgmlType::Q5_1) ? 4 : 2));
+            const uint4 qv = load_u4(bp + ((Type == GgmlType::Q5_1) ? 8 : 6));
+            const uint32_t qs[4] = {qv.x, qv.y, qv.z, qv.w};
+            uint32_t lo[4], hi[4];
+#pragma unroll
+            for (int idx = 0; idx < 4; ++idx) {
+                const uint32_t vl = qs[idx];
+                const uint32_t vh = qh_all >> (4 * idx);
+                lo[idx] = (vl & 0x0F0F0F0Fu) | ((vh << 4) & 0x00000010u) | ((vh << 11) & 0x00001000u) |
+                          ((vh << 18) & 0x00100000u) | ((vh << 25) & 0x10000000u);
+                hi[idx] = ((vl >> 4) & 0x0F0F0F0Fu) | ((vh >> 12) & 0x00000010u) | ((vh >> 5) & 0x00001000u) |
+                          ((vh << 2) & 0x00100000u) | ((vh << 9) & 0x10000000u);
+            }
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, lo[0], lo[1], d, m);
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, lo[2], lo[3], d, m);
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, hi[0], hi[1], d, m);
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, hi[2], hi[3], d, m);
+        }
+    } else {
+        constexpr int kBlkBytes = ggml_block_bytes(Type);
+        const int sb = k_base >> 8;
+        const int g = (k_base >> 6) & 3;
+        const int ib32 = (g << 1) + half; // 0..7 inside the 256-elem super-block
+        const uint8_t* bp = w_row + static_cast<size_t>(sb) * kBlkBytes;
+
+        if constexpr (Type == GgmlType::IQ3_XXS) {
+            const auto* grid = static_cast<const uint32_t*>(lut_lds);
+            const float d = fp16_bits_to_f32(load_u16(bp));
+            const uint2 q0123 = load_u2(bp + 2 + 8 * ib32);
+            const uint32_t aux32 = load_u32(bp + 66 + 4 * ib32);
+            const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
+                const uint32_t s8 = unpack_ksigns_7bit(aux32 >> (7 * l));
+                const int32_t v1 = apply_signs_4bytes(grid[qw & 0xFFu], s8);
+                const int32_t v2 = apply_signs_4bytes(grid[(qw >> 8) & 0xFFu], s8 >> 4);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v1, v2, db);
+            }
+        } else if constexpr (Type == GgmlType::IQ3_S) {
+            const auto* grid = static_cast<const uint32_t*>(lut_lds);
+            const float d = fp16_bits_to_f32(load_u16(bp));
+            const uint2 q0123 = load_u2(bp + 2 + 8 * ib32);
+            const uint32_t qh = bp[66 + ib32];
+            const uint32_t s4 = load_u32(bp + 74 + 4 * ib32);
+            const uint8_t sc = bp[106 + (ib32 >> 1)];
+            const uint32_t ls = (ib32 & 1) ? (sc >> 4) : (sc & 0x0Fu);
+            const float db = d * static_cast<float>(1u + 2u * ls);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t qw = (l < 2) ? (q0123.x >> (16 * l)) : (q0123.y >> (16 * (l - 2)));
+                const uint32_t idx1 = (qw & 0xFFu)        | ((qh << (8 - 2 * l)) & 0x100u);
+                const uint32_t idx2 = ((qw >> 8) & 0xFFu) | ((qh << (7 - 2 * l)) & 0x100u);
+                const uint32_t s8 = (s4 >> (8 * l)) & 0xFFu;
+                const int32_t v1 = apply_signs_4bytes(grid[idx1], s8);
+                const int32_t v2 = apply_signs_4bytes(grid[idx2], s8 >> 4);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v1, v2, db);
+            }
+        } else if constexpr (Type == GgmlType::IQ4_XS) {
+            const uint2 hdr = load_u2(bp);
+            const float d = fp16_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+            const uint32_t scales_h = hdr.x >> 16;
+            const uint32_t scales_l = hdr.y;
+            const int ls = static_cast<int>(((scales_l >> (4 * ib32)) & 0x0Fu) |
+                                            (((scales_h >> (2 * ib32)) & 3u) << 4));
+            const float dl = d * static_cast<float>(ls - 32);
+            const uint4 qv = load_u4(bp + 8 + 16 * ib32);
+            const int2 v0 = lut16_perm_pair(qv.x, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+            const int2 v1 = lut16_perm_pair(qv.y, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+            const int2 v2 = lut16_perm_pair(qv.z, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+            const int2 v3 = lut16_perm_pair(qv.w, kIq4nlPerm0, kIq4nlPerm1, kIq4nlPerm2, kIq4nlPerm3);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, v0.x, v1.x, dl);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, v2.x, v3.x, dl);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, v0.y, v1.y, dl);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, v2.y, v3.y, dl);
+        } else if constexpr (Type == GgmlType::Q4_K) {
+            float d, dmin;
+            uint32_t sc0, m0, sc1, m1;
+            unpack_q4k_hdr_scales(load_u4(bp), g, d, dmin, sc0, m0, sc1, m1);
+            const float d0 = d * static_cast<float>(sc0);
+            const float mn0 = -dmin * static_cast<float>(m0);
+            const float d1 = d * static_cast<float>(sc1);
+            const float mn1 = -dmin * static_cast<float>(m1);
+            const uint4 qv = load_u4(bp + 16 + 32 * g + 16 * half);
+            store_u8x8_affine_swiz(dst_row_u4, 2 * half + 0, swiz, qv.x & 0x0F0F0F0Fu, qv.y & 0x0F0F0F0Fu, d0, mn0);
+            store_u8x8_affine_swiz(dst_row_u4, 2 * half + 1, swiz, qv.z & 0x0F0F0F0Fu, qv.w & 0x0F0F0F0Fu, d0, mn0);
+            store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 0, swiz, (qv.x >> 4) & 0x0F0F0F0Fu, (qv.y >> 4) & 0x0F0F0F0Fu, d1, mn1);
+            store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 1, swiz, (qv.z >> 4) & 0x0F0F0F0Fu, (qv.w >> 4) & 0x0F0F0F0Fu, d1, mn1);
+        } else if constexpr (Type == GgmlType::Q5_K) {
+            float d, dmin;
+            uint32_t sc0, m0, sc1, m1;
+            unpack_q4k_hdr_scales(load_u4(bp), g, d, dmin, sc0, m0, sc1, m1);
+            const float d0 = d * static_cast<float>(sc0);
+            const float mn0 = -dmin * static_cast<float>(m0);
+            const float d1 = d * static_cast<float>(sc1);
+            const float mn1 = -dmin * static_cast<float>(m1);
+            const uint4 qhv = load_u4(bp + 16 + 16 * half);
+            const uint4 qlv = load_u4(bp + 48 + 32 * g + 16 * half);
+            const int sh0 = 2 * g;
+            const int sh1 = 2 * g + 1;
+            const uint32_t lo0 = (qlv.x & 0x0F0F0F0Fu) | (((qhv.x >> sh0) << 4) & 0x10101010u);
+            const uint32_t lo1 = (qlv.y & 0x0F0F0F0Fu) | (((qhv.y >> sh0) << 4) & 0x10101010u);
+            const uint32_t lo2 = (qlv.z & 0x0F0F0F0Fu) | (((qhv.z >> sh0) << 4) & 0x10101010u);
+            const uint32_t lo3 = (qlv.w & 0x0F0F0F0Fu) | (((qhv.w >> sh0) << 4) & 0x10101010u);
+            const uint32_t hi0 = ((qlv.x >> 4) & 0x0F0F0F0Fu) | (((qhv.x >> sh1) << 4) & 0x10101010u);
+            const uint32_t hi1 = ((qlv.y >> 4) & 0x0F0F0F0Fu) | (((qhv.y >> sh1) << 4) & 0x10101010u);
+            const uint32_t hi2 = ((qlv.z >> 4) & 0x0F0F0F0Fu) | (((qhv.z >> sh1) << 4) & 0x10101010u);
+            const uint32_t hi3 = ((qlv.w >> 4) & 0x0F0F0F0Fu) | (((qhv.w >> sh1) << 4) & 0x10101010u);
+            store_u8x8_affine_swiz(dst_row_u4, 2 * half + 0, swiz, lo0, lo1, d0, mn0);
+            store_u8x8_affine_swiz(dst_row_u4, 2 * half + 1, swiz, lo2, lo3, d0, mn0);
+            store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 0, swiz, hi0, hi1, d1, mn1);
+            store_u8x8_affine_swiz(dst_row_u4, 4 + 2 * half + 1, swiz, hi2, hi3, d1, mn1);
+        } else if constexpr (Type == GgmlType::Q6_K) {
+            const int n_half = ib32 >> 2;
+            const int sub_q = ib32 & 3;
+            const float d = fp16_bits_to_f32(load_u16(bp + 208));
+            const uint8_t* ql_p = bp + 64 * n_half + 32 * (sub_q & 1);
+            const uint8_t* qh_p = bp + 128 + 32 * n_half;
+            const int8_t* sc_p = reinterpret_cast<const int8_t*>(bp + 192 + 8 * n_half + 2 * sub_q);
+            const int ql_sh = (sub_q & 2) ? 4 : 0;
+            const int qh_sh = 2 * sub_q;
+            const float s0 = d * static_cast<float>(sc_p[0]);
+            const float s1 = d * static_cast<float>(sc_p[1]);
+            const uint4 ql0 = load_u4(ql_p + 0);
+            const uint4 qh0 = load_u4(qh_p + 0);
+            const uint4 ql1 = load_u4(ql_p + 16);
+            const uint4 qh1 = load_u4(qh_p + 16);
+            auto q6_word = [&](uint32_t qlw, uint32_t qhw) -> int32_t {
+                return q6_to_signed4(((qlw >> ql_sh) & 0x0F0F0F0Fu) | (((qhw >> qh_sh) << 4) & 0x30303030u));
+            };
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 0, swiz, q6_word(ql0.x, qh0.x), q6_word(ql0.y, qh0.y), s0);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 1, swiz, q6_word(ql0.z, qh0.z), q6_word(ql0.w, qh0.w), s0);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 2, swiz, q6_word(ql1.x, qh1.x), q6_word(ql1.y, qh1.y), s1);
+            store_i8x8_scaled_swiz(dst_row_u4, c_half + 3, swiz, q6_word(ql1.z, qh1.z), q6_word(ql1.w, qh1.w), s1);
+        } else if constexpr (Type == GgmlType::Q2_K) {
+            const int n_half = ib32 >> 2;
+            const int j = ib32 & 3;
+            const float d = fp16_bits_to_f32(load_u16(bp + 80));
+            const float dmin = fp16_bits_to_f32(load_u16(bp + 82));
+            const uint8_t sc0 = bp[8 * n_half + 2 * j + 0];
+            const uint8_t sc1 = bp[8 * n_half + 2 * j + 1];
+            const uint4 q_lo = load_u4(bp + 16 + 32 * n_half + 0);
+            const uint4 q_hi = load_u4(bp + 16 + 32 * n_half + 16);
+            const int sh = 2 * j;
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, (q_lo.x >> sh) & 0x03030303u, (q_lo.y >> sh) & 0x03030303u,
+                                   d * static_cast<float>(sc0 & 0x0Fu), -dmin * static_cast<float>(sc0 >> 4));
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, (q_lo.z >> sh) & 0x03030303u, (q_lo.w >> sh) & 0x03030303u,
+                                   d * static_cast<float>(sc0 & 0x0Fu), -dmin * static_cast<float>(sc0 >> 4));
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, (q_hi.x >> sh) & 0x03030303u, (q_hi.y >> sh) & 0x03030303u,
+                                   d * static_cast<float>(sc1 & 0x0Fu), -dmin * static_cast<float>(sc1 >> 4));
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, (q_hi.z >> sh) & 0x03030303u, (q_hi.w >> sh) & 0x03030303u,
+                                   d * static_cast<float>(sc1 & 0x0Fu), -dmin * static_cast<float>(sc1 >> 4));
+        } else if constexpr (Type == GgmlType::Q3_K) {
+            const int n_half = ib32 >> 2;
+            const int j = ib32 & 3;
+            const float d_all = fp16_bits_to_f32(load_u16(bp + 108));
+            const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+            const uint32_t s0_raw = load_u32(bp + 96), s1_raw = load_u32(bp + 100), tmp = load_u32(bp + 104);
+            const uint32_t a0 = (s0_raw & kmask2) | (((tmp >> 0) & kmask1) << 4);
+            const uint32_t a1 = (s1_raw & kmask2) | (((tmp >> 2) & kmask1) << 4);
+            const uint32_t a2 = ((s0_raw >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+            const uint32_t a3 = ((s1_raw >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+            const uint32_t sw = (n_half == 0) ? ((j < 2) ? a0 : a1) : ((j < 2) ? a2 : a3);
+            const int sc0_i = static_cast<int>(static_cast<int8_t>((sw >> ((j & 1) << 4)) & 0xFFu)) - 32;
+            const int sc1_i = static_cast<int>(static_cast<int8_t>((sw >> (((j & 1) << 4) + 8)) & 0xFFu)) - 32;
+            const float dl0 = d_all * static_cast<float>(sc0_i);
+            const float dl1 = d_all * static_cast<float>(sc1_i);
+            const uint4 hm0 = load_u4(bp + 0);
+            const uint4 hm1 = load_u4(bp + 16);
+            const uint4 q0 = load_u4(bp + 32 + 32 * n_half + 0);
+            const uint4 q1 = load_u4(bp + 32 + 32 * n_half + 16);
+            const int sh = 2 * j;
+            const int hm_sh = 4 * n_half + j;
+            auto q3_word = [&](uint32_t qw, uint32_t hmw) -> uint32_t {
+                return ((qw >> sh) & 0x03030303u) | (((hmw >> hm_sh) << 2) & 0x04040404u);
+            };
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 0, swiz, q3_word(q0.x, hm0.x), q3_word(q0.y, hm0.y), dl0, -4.0f * dl0);
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 1, swiz, q3_word(q0.z, hm0.z), q3_word(q0.w, hm0.w), dl0, -4.0f * dl0);
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 2, swiz, q3_word(q1.x, hm1.x), q3_word(q1.y, hm1.y), dl1, -4.0f * dl1);
+            store_u8x8_affine_swiz(dst_row_u4, c_half + 3, swiz, q3_word(q1.z, hm1.z), q3_word(q1.w, hm1.w), dl1, -4.0f * dl1);
+        } else if constexpr (Type == GgmlType::IQ2_XXS) {
+            const auto* grid = static_cast<const uint64_t*>(lut_lds);
+            const float d = fp16_bits_to_f32(load_u16(bp));
+            const uint2 aux = load_u2(bp + 2 + 8 * ib32);
+            const float db = d * (0.5f + static_cast<float>(aux.y >> 28)) * 0.25f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g64 = grid[(aux.x >> (8 * l)) & 0xFFu];
+                const uint32_t s8 = unpack_ksigns_7bit(aux.y >> (7 * l));
+                const int32_t v0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
+                const int32_t v1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v0, v1, db);
+            }
+        } else if constexpr (Type == GgmlType::IQ2_XS) {
+            const auto* grid = static_cast<const uint64_t*>(lut_lds);
+            const float d = fp16_bits_to_f32(load_u16(bp));
+            const uint2 q0123 = load_u2(bp + 2 + 8 * ib32);
+            const uint8_t sc = bp[66 + ib32];
+            const float db0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+            const float db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t q16 = (l < 2) ? ((q0123.x >> (16 * l)) & 0xFFFFu) : ((q0123.y >> (16 * (l - 2))) & 0xFFFFu);
+                const uint64_t g64 = grid[q16 & 511u];
+                const uint32_t s8 = unpack_ksigns_7bit(q16 >> 9);
+                const int32_t v0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
+                const int32_t v1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v0, v1, (l < 2) ? db0 : db1);
+            }
+        } else if constexpr (Type == GgmlType::IQ2_S) {
+            const auto* grid = static_cast<const uint64_t*>(lut_lds);
+            const float d = fp16_bits_to_f32(load_u16(bp));
+            const uint32_t qlo4 = load_u32(bp + 2 + 4 * ib32);
+            const uint32_t s4 = load_u32(bp + 34 + 4 * ib32);
+            const uint32_t qh = bp[66 + ib32];
+            const uint8_t sc = bp[74 + ib32];
+            const float db0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+            const float db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t idx = ((qlo4 >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+                const uint64_t g64 = grid[idx];
+                const uint32_t s8 = (s4 >> (8 * l)) & 0xFFu;
+                const int32_t v0 = apply_signs_4bytes(static_cast<uint32_t>(g64), s8);
+                const int32_t v1 = apply_signs_4bytes(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
+                store_i8x8_scaled_swiz(dst_row_u4, c_half + l, swiz, v0, v1, (l < 2) ? db0 : db1);
+            }
+        }
+    }
+}
+
+// Branchless 4x K-step (KT=64) WMMA inner loop for ActiveM in {1, 2, 3} interleaved M-tiles
+// and 2 N-tiles (gate+up or 2 consecutive down tiles). Reads XOR-swizzled 8-uint4 LDS rows
+// with zero bank conflicts and zero row padding (fits 2 CTAs/CU < 32 KiB even with 2 KiB LUT!).
+template <int ActiveM, int MT, int MaxM>
+__device__ __forceinline__ void wmma_k64_2n(const uint4 (&x_lds)[MT][8],
+                                            const uint4 (&w_lds)[128][8],
+                                            int m0, int m1, int m2,
+                                            int n0, int n1,
+                                            int lane_mn, int lane_hi, int swiz,
+                                            WmmaFloat8 (&acc0)[MaxM],
+                                            WmmaFloat8 (&acc1)[MaxM]) {
+#pragma unroll
+    for (int ks_u4 = 0; ks_u4 < 8; ks_u4 += 2) {
+        const auto b0 = load_frag_swiz(w_lds[n0 + lane_mn], ks_u4, lane_hi, swiz);
+        const auto b1 = load_frag_swiz(w_lds[n1 + lane_mn], ks_u4, lane_hi, swiz);
+        const auto a0 = load_frag_swiz(x_lds[m0 + lane_mn], ks_u4, lane_hi, swiz);
+        acc0[0] = ActiveWmma::mma(a0, b0, acc0[0]);
+        acc1[0] = ActiveWmma::mma(a0, b1, acc1[0]);
+        if constexpr (ActiveM >= 2) {
+            const auto a1 = load_frag_swiz(x_lds[m1 + lane_mn], ks_u4, lane_hi, swiz);
+            acc0[1] = ActiveWmma::mma(a1, b0, acc0[1]);
+            acc1[1] = ActiveWmma::mma(a1, b1, acc1[1]);
+        }
+        if constexpr (ActiveM >= 3) {
+            const auto a2 = load_frag_swiz(x_lds[m2 + lane_mn], ks_u4, lane_hi, swiz);
+            acc0[2] = ActiveWmma::mma(a2, b0, acc0[2]);
+            acc1[2] = ActiveWmma::mma(a2, b1, acc1[2]);
+        }
+    }
+}
+
+// Grouped FP16 WMMA (16x16x16) Batched-MoE Prefill Gate + Up + SiLU (+ optional fused BlockQ8_1).
+// Grid: (ceil(d_ff / 64), n_experts), Block: 256 (8 waves = 2 M-waves x 4 N-waves).
+// Computes 64 gate rows + 64 up rows = 128 effective N rows sharing XOR-swizzled X_lds[MT, 64]
+// (total LDS <= 31.1 KiB even for MT=96 + 2 KiB IQ3_S LUT -> 2 CTAs/CU = 16 waves/CU!).
+template <GgmlType Type, int MT>
+__global__ __launch_bounds__(256)
+void k_moe_prefill_gate_up_silu_wmma(const uint8_t* __restrict__ w_gate,
+                                     const uint8_t* __restrict__ w_up,
+                                     const BlockQ8_1* __restrict__ x_q8,
+                                     const int32_t* __restrict__ expert_offsets,
+                                     const int32_t* __restrict__ bucket_token_ids,
+                                     const void* __restrict__ lut_global,
+                                     float* __restrict__ bucket_inter,
+                                     BlockQ8_1* __restrict__ bucket_inter_q8,
+                                     int d_ff, int d_model) {
+    static_assert(MT == 32 || MT == 96);
+    constexpr int kMTilesPerWave = MT / 32; // 1 for MT=32, 3 for MT=96
+    constexpr int kLutCount = LutSpec<Type>::Count;
+    using LutElem = typename LutSpec<Type>::Elem;
+
+    const int e = static_cast<int>(blockIdx.y);
+    const int s_begin = expert_offsets[e];
+    const int s_end = expert_offsets[e + 1];
+    if (s_begin >= s_end) return;
+
+    struct SharedTile {
+        uint4 x[MT][8];   // MT x 64 FP16 (XOR-swizzled: 128B/row, 0 padding, 0 bank conflicts!)
+        uint4 w[128][8];  // 128 x 64 FP16 (64 gate + 64 up)
+    };
+    union alignas(16) SharedBuf {
+        SharedTile tile;
+        float inter[MT][64];
+    };
+    alignas(16) __shared__ LutElem lut_lds[kLutCount > 0 ? kLutCount : 1];
+    alignas(16) __shared__ SharedBuf smem;
+    __shared__ int32_t tok_ids_lds[MT];
+
+    if constexpr (kLutCount > 0) {
+        load_lut_to_lds<LutElem, kLutCount>(lut_lds, static_cast<const LutElem*>(lut_global));
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;   // 0..7
+    const int lane = tid & 31;   // 0..31
+    const int wm = wave >> 2;    // 0..1 (interleaved M-tiles: wm*16 + 0, 32, 64)
+    const int wn = wave & 3;     // 0..3 (4x 16-col N-tiles for gate + 4x 16-col for up)
+
+    const int n_base = static_cast<int>(blockIdx.x) * 64;
+    const int num_blk32 = d_model >> 5;
+    const size_t row_stride = ggml_row_bytes(Type, d_model);
+    const size_t exp_stride = static_cast<size_t>(d_ff) * row_stride;
+    const uint8_t* wg_exp = w_gate + static_cast<size_t>(e) * exp_stride;
+    const uint8_t* wu_exp = w_up   + static_cast<size_t>(e) * exp_stride;
+
+    // 256 threads = 128 weight rows (64 gate + 64 up) x 2 threads/row (1 dequant_k64_half_to_f16/thread!)
+    const int w_row_idx = tid >> 1;    // 0..127
+    const int w_half = tid & 1;        // 0..1
+    const int w_swiz = w_row_idx & 7;
+    const int w_is_up = w_row_idx >> 6;
+    const int w_n_local = w_row_idx & 63;
+    const int w_global_row = n_base + w_n_local;
+    const uint8_t* w_my_row = (w_global_row < d_ff)
+        ? ((w_is_up ? wu_exp : wg_exp) + static_cast<size_t>(w_global_row) * row_stride)
+        : nullptr;
+
+    // Cooperative X load: 256 threads = 32 tokens/pass x 8 threads/token (1 pass for MT=32, 3 passes for MT=96)
+    const int x_m_off = tid >> 3;      // 0..31
+    const int x_c8 = tid & 7;          // 0..7
+    const int x_swiz_col = x_c8 ^ (x_m_off & 7);
+    const int x_blk_sub = x_c8 >> 2;   // 0..1
+    const int x_qs_off = (x_c8 & 3) * 8;
+
+    const int m0 = wm * 16;
+    const int m1 = (kMTilesPerWave >= 2) ? (wm * 16 + 32) : 0;
+    const int m2 = (kMTilesPerWave >= 3) ? (wm * 16 + 64) : 0;
+    const int n_gate = wn * 16;
+    const int n_up = 64 + wn * 16;
+    const int lane_mn = lane & 15;
+    const int lane_hi = lane >> 4;
+    const int lane_swiz = lane & 7;
+    const bool want_q8 = (bucket_inter_q8 != nullptr);
+
+    for (int s_base = s_begin; s_base < s_end; s_base += MT) {
+        const int t_cur = min(MT, s_end - s_base);
+        const int t_pad16 = (t_cur + 15) & ~15;
+        if (tid < MT) {
+            tok_ids_lds[tid] = (tid < t_cur) ? bucket_token_ids[s_base + tid] : 0;
+        }
+        __syncthreads();
+
+        WmmaFloat8 acc_g[kMTilesPerWave];
+        WmmaFloat8 acc_u[kMTilesPerWave];
+#pragma unroll
+        for (int mi = 0; mi < kMTilesPerWave; ++mi) {
+            acc_g[mi] = WmmaFloat8{};
+            acc_u[mi] = WmmaFloat8{};
+        }
+
+        const int active_m = (kMTilesPerWave >= 3 && m2 < t_cur) ? 3
+                           : (kMTilesPerWave >= 2 && m1 < t_cur) ? 2
+                           : (m0 < t_cur) ? 1 : 0;
+
+        const BlockQ8_1* x_tok_ptr[MT / 32];
+#pragma unroll
+        for (int pass = 0; pass < MT / 32; ++pass) {
+            const int m = pass * 32 + x_m_off;
+            x_tok_ptr[pass] = (m < t_cur)
+                ? (x_q8 + static_cast<size_t>(tok_ids_lds[m]) * num_blk32 + x_blk_sub)
+                : nullptr;
+        }
+
+        for (int k_base = 0; k_base < d_model; k_base += 64) {
+            // 1. Batched global loads for all MT/32 X passes (overlaps latency in flight!)
+            const bool bi_valid = ((k_base >> 5) + x_blk_sub) < num_blk32;
+            uint2 q8_r[MT / 32];
+            uint16_t d_r[MT / 32];
+#pragma unroll
+            for (int pass = 0; pass < MT / 32; ++pass) {
+                if (x_tok_ptr[pass] != nullptr && bi_valid) {
+                    const BlockQ8_1* p = x_tok_ptr[pass] + (k_base >> 5);
+                    d_r[pass] = p->d;
+                    q8_r[pass] = load_u2(p->qs + x_qs_off);
+                } else {
+                    d_r[pass] = 0u;
+                    q8_r[pass] = make_uint2(0u, 0u);
+                }
+            }
+#pragma unroll
+            for (int pass = 0; pass < MT / 32; ++pass) {
+                const int m = pass * 32 + x_m_off;
+                if (m < t_pad16) {
+                    if (x_tok_ptr[pass] != nullptr && bi_valid) {
+                        const float xd = fp16_bits_to_f32(d_r[pass]);
+                        store_i8x8_scaled_swiz(smem.tile.x[m], x_c8, x_m_off & 7,
+                                               static_cast<int32_t>(q8_r[pass].x),
+                                               static_cast<int32_t>(q8_r[pass].y), xd);
+                    } else {
+                        smem.tile.x[m][x_swiz_col] = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            }
+
+            // 2. Cooperative quantized weight dequant into XOR-swizzled smem.tile.w[128][8]
+            dequant_k64_half_to_f16<Type>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds, smem.tile.w[w_row_idx]);
+            __syncthreads();
+
+            // 3. Branchless 4x K-step WMMA sharing X across gate & up
+            if constexpr (kMTilesPerWave == 3) {
+                if (active_m == 3) {
+                    wmma_k64_2n<3>(smem.tile.x, smem.tile.w, m0, m1, m2, n_gate, n_up, lane_mn, lane_hi, lane_swiz, acc_g, acc_u);
+                } else if (active_m == 2) {
+                    wmma_k64_2n<2>(smem.tile.x, smem.tile.w, m0, m1, m2, n_gate, n_up, lane_mn, lane_hi, lane_swiz, acc_g, acc_u);
+                } else if (active_m == 1) {
+                    wmma_k64_2n<1>(smem.tile.x, smem.tile.w, m0, m1, m2, n_gate, n_up, lane_mn, lane_hi, lane_swiz, acc_g, acc_u);
+                }
+            } else {
+                if (active_m == 1) {
+                    wmma_k64_2n<1>(smem.tile.x, smem.tile.w, m0, m1, m2, n_gate, n_up, lane_mn, lane_hi, lane_swiz, acc_g, acc_u);
+                }
+            }
+            if (k_base + 64 < d_model) __syncthreads();
+        }
+
+        if (want_q8) __syncthreads(); // Ensure all waves finished reading smem.tile before writing smem.inter
+
+        const int n_local = wn * 16 + ActiveWmma::c_col(lane);
+        const int row = n_base + n_local;
+        const int m_bases[3] = {m0, m1, m2};
+#pragma unroll
+        for (int mi = 0; mi < kMTilesPerWave; ++mi) {
+            if (mi < active_m) {
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int m_local = m_bases[mi] + ActiveWmma::c_row(lane, g);
+                    if (m_local < t_cur) {
+                        const float val = (row < d_ff) ? (silu_f32(acc_g[mi][g]) * acc_u[mi][g]) : 0.0f;
+                        if (bucket_inter != nullptr && row < d_ff) {
+                            bucket_inter[static_cast<size_t>(s_base + m_local) * d_ff + row] = val;
+                        }
+                        if (want_q8) {
+                            smem.inter[m_local][n_local] = val;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (want_q8) {
+            __syncthreads();
+            const int grp = tid >> 3; // 0..31
+            const int ql = tid & 7;   // 0..7
+            const int n_blk_ff = d_ff >> 5;
+            const int blk_x0 = static_cast<int>(blockIdx.x) * 2;
+            const int total_qblks = t_cur * 2;
+            for (int qidx = grp; qidx < total_qblks; qidx += 32) {
+                const int qt = qidx >> 1;
+                const int qb = qidx & 1;
+                const int blk_x = blk_x0 + qb;
+                if (blk_x < n_blk_ff) {
+                    float4 v;
+                    __builtin_memcpy(&v, &smem.inter[qt][qb * 32 + ql * 4], sizeof(float4));
+                    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                    const float d = amax * (1.0f / 127.0f);
+                    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                    const int q0 = __float2int_rn(v.x * id);
+                    const int q1 = __float2int_rn(v.y * id);
+                    const int q2 = __float2int_rn(v.z * id);
+                    const int q3 = __float2int_rn(v.w * id);
+                    const uint32_t packed =
+                        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))      ) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) <<  8) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+                    BlockQ8_1& out_b = bucket_inter_q8[static_cast<size_t>(s_base + qt) * n_blk_ff + blk_x];
+                    __builtin_memcpy(out_b.qs + ql * 4, &packed, sizeof(uint32_t));
+                    int sum_q = q0 + q1 + q2 + q3;
+                    sum_q += __shfl_xor(sum_q, 4, 32);
+                    sum_q += __shfl_xor(sum_q, 2, 32);
+                    sum_q += __shfl_xor(sum_q, 1, 32);
+                    if (ql == 0) {
+                        const __half dh = __float2half(d);
+                        const __half sh = __float2half(d * static_cast<float>(sum_q));
+                        __builtin_memcpy(&out_b.d, &dh, sizeof(uint16_t));
+                        __builtin_memcpy(&out_b.s, &sh, sizeof(uint16_t));
+                    }
+                }
+            }
+        }
+        if (s_base + MT < s_end) __syncthreads();
+    }
+}
+
+// Grouped FP16 WMMA (16x16x16) Batched-MoE Prefill Down Projection.
+// Grid: (ceil(d_model / 128), n_experts), Block: 256 (8 waves = 2 M-waves x 4 N-waves).
+// Computes MT x 128 output tile per CTA (MT = 32 or 96) with XOR-swizzled LDS (<= 31.5 KiB -> 2 CTAs/CU!).
+template <GgmlType Type, int MT>
+__global__ __launch_bounds__(256)
+void k_moe_prefill_down_wmma(const uint8_t* __restrict__ w_down,
+                             const BlockQ8_1* __restrict__ bucket_inter_q8,
+                             const int32_t* __restrict__ expert_offsets,
+                             const int32_t* __restrict__ bucket_token_ids,
+                             const float* __restrict__ bucket_weights,
+                             const void* __restrict__ lut_global,
+                             float* __restrict__ bucket_out,
+                             int d_model, int d_ff) {
+    static_assert(MT == 32 || MT == 96);
+    constexpr int kMTilesPerWave = MT / 32; // 1 for MT=32, 3 for MT=96
+    constexpr int kLutCount = LutSpec<Type>::Count;
+    using LutElem = typename LutSpec<Type>::Elem;
+
+    const int e = static_cast<int>(blockIdx.y);
+    const int s_begin = expert_offsets[e];
+    const int s_end = expert_offsets[e + 1];
+    if (s_begin >= s_end) return;
+
+    alignas(16) __shared__ LutElem lut_lds[kLutCount > 0 ? kLutCount : 1];
+    alignas(16) __shared__ uint4 x_lds[MT][8];
+    alignas(16) __shared__ uint4 w_lds[128][8];
+    __shared__ int32_t tok_ids_lds[MT];
+    __shared__ float wt_lds[MT];
+
+    if constexpr (kLutCount > 0) {
+        load_lut_to_lds<LutElem, kLutCount>(lut_lds, static_cast<const LutElem*>(lut_global));
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = wave >> 2; // 0..1
+    const int wn = wave & 3;  // 0..3
+
+    const int n_base = static_cast<int>(blockIdx.x) * 128;
+    const int num_blk32 = d_ff >> 5;
+    const size_t row_stride = ggml_row_bytes(Type, d_ff);
+    const size_t exp_stride = static_cast<size_t>(d_model) * row_stride;
+    const uint8_t* wd_exp = w_down + static_cast<size_t>(e) * exp_stride;
+
+    const int w_row_idx = tid >> 1; // 0..127
+    const int w_half = tid & 1;     // 0..1
+    const int w_swiz = w_row_idx & 7;
+    const int w_global_row = n_base + w_row_idx;
+    const uint8_t* w_my_row = (w_global_row < d_model)
+        ? (wd_exp + static_cast<size_t>(w_global_row) * row_stride)
+        : nullptr;
+
+    const int x_m_off = tid >> 3; // 0..31
+    const int x_c8 = tid & 7;
+    const int x_swiz_col = x_c8 ^ (x_m_off & 7);
+    const int x_blk_sub = x_c8 >> 2;
+    const int x_qs_off = (x_c8 & 3) * 8;
+
+    const int m0 = wm * 16;
+    const int m1 = (kMTilesPerWave >= 2) ? (wm * 16 + 32) : 0;
+    const int m2 = (kMTilesPerWave >= 3) ? (wm * 16 + 64) : 0;
+    const int n0 = wn * 32;
+    const int n1 = wn * 32 + 16;
+    const int lane_mn = lane & 15;
+    const int lane_hi = lane >> 4;
+    const int lane_swiz = lane & 7;
+    const bool scatter_mode = (bucket_token_ids != nullptr && bucket_weights != nullptr);
+
+    for (int s_base = s_begin; s_base < s_end; s_base += MT) {
+        const int t_cur = min(MT, s_end - s_base);
+        const int t_pad16 = (t_cur + 15) & ~15;
+        if (scatter_mode && tid < MT) {
+            tok_ids_lds[tid] = (tid < t_cur) ? bucket_token_ids[s_base + tid] : 0;
+            wt_lds[tid] = (tid < t_cur) ? bucket_weights[s_base + tid] : 0.0f;
+        }
+
+        WmmaFloat8 acc0[kMTilesPerWave];
+        WmmaFloat8 acc1[kMTilesPerWave];
+#pragma unroll
+        for (int mi = 0; mi < kMTilesPerWave; ++mi) {
+            acc0[mi] = WmmaFloat8{};
+            acc1[mi] = WmmaFloat8{};
+        }
+
+        const int active_m = (kMTilesPerWave >= 3 && m2 < t_cur) ? 3
+                           : (kMTilesPerWave >= 2 && m1 < t_cur) ? 2
+                           : (m0 < t_cur) ? 1 : 0;
+
+        const BlockQ8_1* x_tok_ptr[MT / 32];
+#pragma unroll
+        for (int pass = 0; pass < MT / 32; ++pass) {
+            const int m = pass * 32 + x_m_off;
+            x_tok_ptr[pass] = (m < t_cur)
+                ? (bucket_inter_q8 + static_cast<size_t>(s_base + m) * num_blk32 + x_blk_sub)
+                : nullptr;
+        }
+
+        for (int k_base = 0; k_base < d_ff; k_base += 64) {
+            const bool bi_valid = ((k_base >> 5) + x_blk_sub) < num_blk32;
+            uint2 q8_r[MT / 32];
+            uint16_t d_r[MT / 32];
+#pragma unroll
+            for (int pass = 0; pass < MT / 32; ++pass) {
+                if (x_tok_ptr[pass] != nullptr && bi_valid) {
+                    const BlockQ8_1* p = x_tok_ptr[pass] + (k_base >> 5);
+                    d_r[pass] = p->d;
+                    q8_r[pass] = load_u2(p->qs + x_qs_off);
+                } else {
+                    d_r[pass] = 0u;
+                    q8_r[pass] = make_uint2(0u, 0u);
+                }
+            }
+#pragma unroll
+            for (int pass = 0; pass < MT / 32; ++pass) {
+                const int m = pass * 32 + x_m_off;
+                if (m < t_pad16) {
+                    if (x_tok_ptr[pass] != nullptr && bi_valid) {
+                        const float xd = fp16_bits_to_f32(d_r[pass]);
+                        store_i8x8_scaled_swiz(x_lds[m], x_c8, x_m_off & 7,
+                                               static_cast<int32_t>(q8_r[pass].x),
+                                               static_cast<int32_t>(q8_r[pass].y), xd);
+                    } else {
+                        x_lds[m][x_swiz_col] = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            }
+
+            dequant_k64_half_to_f16<Type>(w_my_row, k_base, num_blk32, w_half, w_swiz, lut_lds, w_lds[w_row_idx]);
+            __syncthreads();
+
+            if constexpr (kMTilesPerWave == 3) {
+                if (active_m == 3) {
+                    wmma_k64_2n<3>(x_lds, w_lds, m0, m1, m2, n0, n1, lane_mn, lane_hi, lane_swiz, acc0, acc1);
+                } else if (active_m == 2) {
+                    wmma_k64_2n<2>(x_lds, w_lds, m0, m1, m2, n0, n1, lane_mn, lane_hi, lane_swiz, acc0, acc1);
+                } else if (active_m == 1) {
+                    wmma_k64_2n<1>(x_lds, w_lds, m0, m1, m2, n0, n1, lane_mn, lane_hi, lane_swiz, acc0, acc1);
+                }
+            } else {
+                if (active_m == 1) {
+                    wmma_k64_2n<1>(x_lds, w_lds, m0, m1, m2, n0, n1, lane_mn, lane_hi, lane_swiz, acc0, acc1);
+                }
+            }
+            if (k_base + 64 < d_ff) __syncthreads();
+        }
+
+        const int c0 = n_base + n0 + ActiveWmma::c_col(lane);
+        const int c1 = n_base + n1 + ActiveWmma::c_col(lane);
+        const int m_bases[3] = {m0, m1, m2};
+#pragma unroll
+        for (int mi = 0; mi < kMTilesPerWave; ++mi) {
+            if (mi < active_m) {
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int m_local = m_bases[mi] + ActiveWmma::c_row(lane, g);
+                    if (m_local < t_cur) {
+                        if (scatter_mode) {
+                            const size_t tok_off = static_cast<size_t>(tok_ids_lds[m_local]) * d_model;
+                            const float wt = wt_lds[m_local];
+                            if (c0 < d_model) atomicAdd(bucket_out + tok_off + c0, wt * acc0[mi][g]);
+                            if (c1 < d_model) atomicAdd(bucket_out + tok_off + c1, wt * acc1[mi][g]);
+                        } else {
+                            const size_t slot_off = static_cast<size_t>(s_base + m_local) * d_model;
+                            if (c0 < d_model) bucket_out[slot_off + c0] = acc0[mi][g];
+                            if (c1 < d_model) bucket_out[slot_off + c1] = acc1[mi][g];
+                        }
+                    }
+                }
+            }
+        }
+        if (s_base + MT < s_end) __syncthreads();
+    }
+}
+
 template <GgmlType Type>
 void launch_moe_prefill_gate_up_typed(const uint8_t* wg, const uint8_t* wu,
                                       const BlockQ8_1* x_q8,
@@ -3745,8 +5131,25 @@ void launch_moe_prefill_gate_up_typed(const uint8_t* wg, const uint8_t* wu,
                                       float* bucket_inter,
                                       BlockQ8_1* bucket_inter_q8,
                                       int experts, int d_ff, int d_model,
+                                      int total_assignments,
                                       hipStream_t stream) {
     const void* lut = lut_ptr_for_type(Type);
+    const bool use_wmma = g4::gpu_arch::is_supported_wmma_arch() &&
+                          (total_assignments >= 64) &&
+                          (total_assignments >= experts * 8);
+    if (use_wmma) {
+        const dim3 grid((d_ff + 63) / 64, experts);
+        if (total_assignments >= experts * 28) {
+            hipLaunchKernelGGL((k_moe_prefill_gate_up_silu_wmma<Type, 96>), grid, dim3(256), 0, stream,
+                               wg, wu, x_q8, expert_offsets, bucket_token_ids, lut,
+                               bucket_inter, bucket_inter_q8, d_ff, d_model);
+        } else {
+            hipLaunchKernelGGL((k_moe_prefill_gate_up_silu_wmma<Type, 32>), grid, dim3(256), 0, stream,
+                               wg, wu, x_q8, expert_offsets, bucket_token_ids, lut,
+                               bucket_inter, bucket_inter_q8, d_ff, d_model);
+        }
+        return;
+    }
     const dim3 grid((d_ff + 31) / 32, experts);
     hipLaunchKernelGGL((k_moe_prefill_gate_up_silu<Type, 8>), grid, dim3(256), 0, stream,
                        wg, wu, x_q8, expert_offsets, bucket_token_ids, lut,
@@ -3761,8 +5164,25 @@ void launch_moe_prefill_down_typed(const uint8_t* wd,
                                    const float* bucket_weights,
                                    float* bucket_out,
                                    int experts, int d_model, int d_ff,
+                                   int total_assignments,
                                    hipStream_t stream) {
     const void* lut = lut_ptr_for_type(Type);
+    const bool use_wmma = g4::gpu_arch::is_supported_wmma_arch() &&
+                          (total_assignments >= 64) &&
+                          (total_assignments >= experts * 8);
+    if (use_wmma) {
+        const dim3 grid((d_model + 127) / 128, experts);
+        if (total_assignments >= experts * 28) {
+            hipLaunchKernelGGL((k_moe_prefill_down_wmma<Type, 96>), grid, dim3(256), 0, stream,
+                               wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights,
+                               lut, bucket_out, d_model, d_ff);
+        } else {
+            hipLaunchKernelGGL((k_moe_prefill_down_wmma<Type, 32>), grid, dim3(256), 0, stream,
+                               wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights,
+                               lut, bucket_out, d_model, d_ff);
+        }
+        return;
+    }
     const dim3 grid((d_model + 31) / 32, experts);
     hipLaunchKernelGGL((k_moe_prefill_down<Type, 16>), grid, dim3(256), 0, stream,
                        wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights,
@@ -4013,8 +5433,7 @@ void quant_gemv_decode_q6_K_q8_0_pair(const TensorRef& w_q6k,
         return;
     }
     const int cta_q6k = (w_q6k.rows + 7) / 8;
-    const int cta_q8 = w_q8_0.rows;
-    const dim3 grid(cta_q6k + cta_q8, batch);
+    const dim3 grid(cta_q6k + w_q8_0.rows, batch);
     hipLaunchKernelGGL((k_gemv_q6_K_q8_0_pair<false>), grid, dim3(128), 0, stream,
                        w_q6k.expert_ptr(0), w_q8_0.expert_ptr(0),
                        x, nullptr, y_q6k, y_q8_0,
@@ -4040,8 +5459,7 @@ void quant_gemv_decode_q6_K_q8_0_pair_q8_1(const TensorRef& w_q6k,
         throw std::invalid_argument("quant_gemv_decode_q6_K_q8_0_pair_q8_1: cols mismatch");
     }
     const int cta_q6k = (w_q6k.rows + 7) / 8;
-    const int cta_q8 = w_q8_0.rows;
-    const dim3 grid(cta_q6k + cta_q8, batch);
+    const dim3 grid(cta_q6k + w_q8_0.rows, batch);
     hipLaunchKernelGGL((k_gemv_q6_K_q8_0_pair<true>), grid, dim3(128), 0, stream,
                        w_q6k.expert_ptr(0), w_q8_0.expert_ptr(0),
                        nullptr, x_q8, y_q6k, y_q8_0,
@@ -4134,14 +5552,20 @@ void quant_moe_gate_up_silu_q8_1(const TensorRef& w_gate,
                                  float* out,
                                  int batch,
                                  int top_k,
-                                 hipStream_t stream) {
+                                 hipStream_t stream,
+                                 BlockQ8_1* out_q8_opt) {
     validate_tensor_ref(w_gate, "quant_moe_gate_up_silu_q8_1(gate)");
     validate_tensor_ref(w_up, "quant_moe_gate_up_silu_q8_1(up)");
-    if (!x_q8 || !expert_ids || !out) throw std::invalid_argument("quant_moe_gate_up_silu_q8_1: null pointer");
+    if (!x_q8 || !expert_ids || (!out && !out_q8_opt)) {
+        throw std::invalid_argument("quant_moe_gate_up_silu_q8_1: null pointer");
+    }
     if (batch <= 0 || top_k <= 0) throw std::invalid_argument("quant_moe_gate_up_silu_q8_1: invalid batch/top_k");
     if (w_gate.rows != w_up.rows || w_gate.cols != w_up.cols ||
         w_gate.experts != w_up.experts || w_gate.dtype != w_up.dtype) {
         throw std::invalid_argument("quant_moe_gate_up_silu_q8_1: w_gate and w_up shape/dtype mismatch");
+    }
+    if (out_q8_opt != nullptr && (w_gate.rows % 32) != 0) {
+        throw std::invalid_argument("quant_moe_gate_up_silu_q8_1: d_ff must be a multiple of 32 for out_q8_opt");
     }
 
     const auto* wg = static_cast<const uint8_t*>(w_gate.ptr);
@@ -4150,24 +5574,24 @@ void quant_moe_gate_up_silu_q8_1(const TensorRef& w_gate,
     constexpr GemvActMode kMode = GemvActMode::q8_1_dp4a;
 
     switch (w_gate.dtype) {
-        case GgmlType::Q4_0:    launch_moe_gate_up_typed<GgmlType::Q4_0, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::Q4_1:    launch_moe_gate_up_typed<GgmlType::Q4_1, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::Q5_0:    launch_moe_gate_up_typed<GgmlType::Q5_0, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::Q5_1:    launch_moe_gate_up_typed<GgmlType::Q5_1, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::Q8_0:    launch_moe_gate_up_typed<GgmlType::Q8_0, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::Q2_K:    launch_moe_gate_up_typed<GgmlType::Q2_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::Q3_K:    launch_moe_gate_up_typed<GgmlType::Q3_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::Q4_K:    launch_moe_gate_up_typed<GgmlType::Q4_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::Q5_K:    launch_moe_gate_up_typed<GgmlType::Q5_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::Q6_K:    launch_moe_gate_up_typed<GgmlType::Q6_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::IQ2_XXS: launch_moe_gate_up_typed<GgmlType::IQ2_XXS, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::IQ2_XS:  launch_moe_gate_up_typed<GgmlType::IQ2_XS, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::IQ2_S:   launch_moe_gate_up_typed<GgmlType::IQ2_S, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::IQ3_XXS: launch_moe_gate_up_typed<GgmlType::IQ3_XXS, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::IQ3_S:   launch_moe_gate_up_typed<GgmlType::IQ3_S, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::IQ4_NL:  launch_moe_gate_up_typed<GgmlType::IQ4_NL, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::IQ4_XS:  launch_moe_gate_up_typed<GgmlType::IQ4_XS, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
-        case GgmlType::MXFP4:   launch_moe_gate_up_typed<GgmlType::MXFP4, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream); break;
+        case GgmlType::Q4_0:    launch_moe_gate_up_typed<GgmlType::Q4_0, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::Q4_1:    launch_moe_gate_up_typed<GgmlType::Q4_1, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::Q5_0:    launch_moe_gate_up_typed<GgmlType::Q5_0, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::Q5_1:    launch_moe_gate_up_typed<GgmlType::Q5_1, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::Q8_0:    launch_moe_gate_up_typed<GgmlType::Q8_0, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::Q2_K:    launch_moe_gate_up_typed<GgmlType::Q2_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::Q3_K:    launch_moe_gate_up_typed<GgmlType::Q3_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::Q4_K:    launch_moe_gate_up_typed<GgmlType::Q4_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::Q5_K:    launch_moe_gate_up_typed<GgmlType::Q5_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::Q6_K:    launch_moe_gate_up_typed<GgmlType::Q6_K, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::IQ2_XXS: launch_moe_gate_up_typed<GgmlType::IQ2_XXS, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::IQ2_XS:  launch_moe_gate_up_typed<GgmlType::IQ2_XS, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::IQ2_S:   launch_moe_gate_up_typed<GgmlType::IQ2_S, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::IQ3_XXS: launch_moe_gate_up_typed<GgmlType::IQ3_XXS, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::IQ3_S:   launch_moe_gate_up_typed<GgmlType::IQ3_S, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::IQ4_NL:  launch_moe_gate_up_typed<GgmlType::IQ4_NL, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::IQ4_XS:  launch_moe_gate_up_typed<GgmlType::IQ4_XS, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
+        case GgmlType::MXFP4:   launch_moe_gate_up_typed<GgmlType::MXFP4, true>(wg, wu, nullptr, x_q8, expert_ids, out, E, d_ff, d_model, batch, top_k, kMode, stream, out_q8_opt); break;
         default: throw std::invalid_argument("quant_moe_gate_up_silu_q8_1: requires a quantized GGML dtype");
     }
     hip_check(hipGetLastError(), "quant_moe_gate_up_silu_q8_1");
@@ -4303,27 +5727,27 @@ void quant_moe_prefill_gate_up_silu(const TensorRef& w_gate,
     const int E = w_gate.experts, d_ff = w_gate.rows, d_model = w_gate.cols;
 
     switch (w_gate.dtype) {
-        case GgmlType::F32:     launch_moe_prefill_gate_up_typed<GgmlType::F32>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::F16:     launch_moe_prefill_gate_up_typed<GgmlType::F16>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::BF16:    launch_moe_prefill_gate_up_typed<GgmlType::BF16>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q4_0:    launch_moe_prefill_gate_up_typed<GgmlType::Q4_0>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q4_1:    launch_moe_prefill_gate_up_typed<GgmlType::Q4_1>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q5_0:    launch_moe_prefill_gate_up_typed<GgmlType::Q5_0>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q5_1:    launch_moe_prefill_gate_up_typed<GgmlType::Q5_1>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q8_0:    launch_moe_prefill_gate_up_typed<GgmlType::Q8_0>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q2_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q2_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q3_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q3_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q4_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q4_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q5_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q5_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::Q6_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q6_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::IQ2_XXS: launch_moe_prefill_gate_up_typed<GgmlType::IQ2_XXS>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::IQ2_XS:  launch_moe_prefill_gate_up_typed<GgmlType::IQ2_XS>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::IQ2_S:   launch_moe_prefill_gate_up_typed<GgmlType::IQ2_S>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::IQ3_XXS: launch_moe_prefill_gate_up_typed<GgmlType::IQ3_XXS>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::IQ3_S:   launch_moe_prefill_gate_up_typed<GgmlType::IQ3_S>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::IQ4_NL:  launch_moe_prefill_gate_up_typed<GgmlType::IQ4_NL>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::IQ4_XS:  launch_moe_prefill_gate_up_typed<GgmlType::IQ4_XS>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
-        case GgmlType::MXFP4:   launch_moe_prefill_gate_up_typed<GgmlType::MXFP4>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, stream); break;
+        case GgmlType::F32:     launch_moe_prefill_gate_up_typed<GgmlType::F32>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::F16:     launch_moe_prefill_gate_up_typed<GgmlType::F16>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::BF16:    launch_moe_prefill_gate_up_typed<GgmlType::BF16>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q4_0:    launch_moe_prefill_gate_up_typed<GgmlType::Q4_0>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q4_1:    launch_moe_prefill_gate_up_typed<GgmlType::Q4_1>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q5_0:    launch_moe_prefill_gate_up_typed<GgmlType::Q5_0>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q5_1:    launch_moe_prefill_gate_up_typed<GgmlType::Q5_1>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q8_0:    launch_moe_prefill_gate_up_typed<GgmlType::Q8_0>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q2_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q2_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q3_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q3_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q4_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q4_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q5_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q5_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::Q6_K:    launch_moe_prefill_gate_up_typed<GgmlType::Q6_K>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::IQ2_XXS: launch_moe_prefill_gate_up_typed<GgmlType::IQ2_XXS>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::IQ2_XS:  launch_moe_prefill_gate_up_typed<GgmlType::IQ2_XS>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::IQ2_S:   launch_moe_prefill_gate_up_typed<GgmlType::IQ2_S>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::IQ3_XXS: launch_moe_prefill_gate_up_typed<GgmlType::IQ3_XXS>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::IQ3_S:   launch_moe_prefill_gate_up_typed<GgmlType::IQ3_S>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::IQ4_NL:  launch_moe_prefill_gate_up_typed<GgmlType::IQ4_NL>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::IQ4_XS:  launch_moe_prefill_gate_up_typed<GgmlType::IQ4_XS>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
+        case GgmlType::MXFP4:   launch_moe_prefill_gate_up_typed<GgmlType::MXFP4>(wg, wu, x_q8, expert_offsets, bucket_token_ids, bucket_inter, bucket_inter_q8, E, d_ff, d_model, total_assignments, stream); break;
         default: throw std::invalid_argument("quant_moe_prefill_gate_up_silu: unsupported dtype");
     }
     hip_check(hipGetLastError(), "quant_moe_prefill_gate_up_silu");
@@ -4364,27 +5788,27 @@ void quant_moe_prefill_down(const TensorRef& w_down,
     const int E = w_down.experts, d_model = w_down.rows, d_ff = w_down.cols;
 
     switch (w_down.dtype) {
-        case GgmlType::F32:     launch_moe_prefill_down_typed<GgmlType::F32>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::F16:     launch_moe_prefill_down_typed<GgmlType::F16>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::BF16:    launch_moe_prefill_down_typed<GgmlType::BF16>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q4_0:    launch_moe_prefill_down_typed<GgmlType::Q4_0>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q4_1:    launch_moe_prefill_down_typed<GgmlType::Q4_1>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q5_0:    launch_moe_prefill_down_typed<GgmlType::Q5_0>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q5_1:    launch_moe_prefill_down_typed<GgmlType::Q5_1>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q8_0:    launch_moe_prefill_down_typed<GgmlType::Q8_0>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q2_K:    launch_moe_prefill_down_typed<GgmlType::Q2_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q3_K:    launch_moe_prefill_down_typed<GgmlType::Q3_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q4_K:    launch_moe_prefill_down_typed<GgmlType::Q4_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q5_K:    launch_moe_prefill_down_typed<GgmlType::Q5_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::Q6_K:    launch_moe_prefill_down_typed<GgmlType::Q6_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::IQ2_XXS: launch_moe_prefill_down_typed<GgmlType::IQ2_XXS>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::IQ2_XS:  launch_moe_prefill_down_typed<GgmlType::IQ2_XS>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::IQ2_S:   launch_moe_prefill_down_typed<GgmlType::IQ2_S>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::IQ3_XXS: launch_moe_prefill_down_typed<GgmlType::IQ3_XXS>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::IQ3_S:   launch_moe_prefill_down_typed<GgmlType::IQ3_S>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::IQ4_NL:  launch_moe_prefill_down_typed<GgmlType::IQ4_NL>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::IQ4_XS:  launch_moe_prefill_down_typed<GgmlType::IQ4_XS>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
-        case GgmlType::MXFP4:   launch_moe_prefill_down_typed<GgmlType::MXFP4>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, stream); break;
+        case GgmlType::F32:     launch_moe_prefill_down_typed<GgmlType::F32>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::F16:     launch_moe_prefill_down_typed<GgmlType::F16>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::BF16:    launch_moe_prefill_down_typed<GgmlType::BF16>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q4_0:    launch_moe_prefill_down_typed<GgmlType::Q4_0>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q4_1:    launch_moe_prefill_down_typed<GgmlType::Q4_1>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q5_0:    launch_moe_prefill_down_typed<GgmlType::Q5_0>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q5_1:    launch_moe_prefill_down_typed<GgmlType::Q5_1>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q8_0:    launch_moe_prefill_down_typed<GgmlType::Q8_0>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q2_K:    launch_moe_prefill_down_typed<GgmlType::Q2_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q3_K:    launch_moe_prefill_down_typed<GgmlType::Q3_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q4_K:    launch_moe_prefill_down_typed<GgmlType::Q4_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q5_K:    launch_moe_prefill_down_typed<GgmlType::Q5_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::Q6_K:    launch_moe_prefill_down_typed<GgmlType::Q6_K>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::IQ2_XXS: launch_moe_prefill_down_typed<GgmlType::IQ2_XXS>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::IQ2_XS:  launch_moe_prefill_down_typed<GgmlType::IQ2_XS>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::IQ2_S:   launch_moe_prefill_down_typed<GgmlType::IQ2_S>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::IQ3_XXS: launch_moe_prefill_down_typed<GgmlType::IQ3_XXS>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::IQ3_S:   launch_moe_prefill_down_typed<GgmlType::IQ3_S>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::IQ4_NL:  launch_moe_prefill_down_typed<GgmlType::IQ4_NL>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::IQ4_XS:  launch_moe_prefill_down_typed<GgmlType::IQ4_XS>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
+        case GgmlType::MXFP4:   launch_moe_prefill_down_typed<GgmlType::MXFP4>(wd, bucket_inter_q8, expert_offsets, bucket_token_ids, bucket_weights, bucket_out, E, d_model, d_ff, total_assignments, stream); break;
         default: throw std::invalid_argument("quant_moe_prefill_down: unsupported dtype");
     }
     hip_check(hipGetLastError(), "quant_moe_prefill_down");
