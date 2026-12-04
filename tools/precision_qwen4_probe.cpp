@@ -38,7 +38,7 @@ struct ProbeArgs {
     std::string ref_dir = "/home/user/.gemini/antigravity/brain/3d641f7c-153d-40c6-be94-27b6e5f71528/scratch/qwen4_gate0";
     std::string mode = "parity"; // parity | bench | all
     std::string prefill_backend = "wmma"; // wmma | sequential | rocblas
-    uint32_t prefill_chunk = 512;
+    uint32_t prefill_chunk = 1024;
     std::string kv_format = "f16";
     uint64_t ple_cache_mib = 0;
     bool paged_kv = true;
@@ -47,6 +47,9 @@ struct ProbeArgs {
     int bench_trials = 5;
     int bench_decode_steps = 64;
     int bench_decode_warmup = 8;
+    bool bench_skip_decode = false;
+    bool bench_skip_prefill = false;
+    int bench_long_ctx = 0; // if > 0, also benchmark decode after prefilling this many tokens
     std::vector<int> bench_prefill_lens = {2052, 4096};
 };
 
@@ -98,6 +101,9 @@ ProbeArgs parse_args(int argc, char** argv) {
         } else if (k == "--bench-trials") a.bench_trials = std::stoi(need());
         else if (k == "--bench-decode-steps") a.bench_decode_steps = std::stoi(need());
         else if (k == "--bench-decode-warmup") a.bench_decode_warmup = std::stoi(need());
+        else if (k == "--bench-skip-decode") a.bench_skip_decode = true;
+        else if (k == "--bench-skip-prefill") a.bench_skip_prefill = true;
+        else if (k == "--bench-long-ctx") a.bench_long_ctx = std::stoi(need());
         else if (k == "--bench-prefill-lens") a.bench_prefill_lens = parse_csv_ints(need());
         else if (k == "--help" || k == "-h") {
             std::cout
@@ -106,7 +112,7 @@ ProbeArgs parse_args(int argc, char** argv) {
                 << "  --ref-dir <dir>             Gate 0 reference oracle directory\n"
                 << "  --mode parity|bench|all     Execution mode (default: parity)\n"
                 << "  --prefill-backend wmma|sequential|rocblas (default: wmma)\n"
-                << "  --prefill-chunk <N>         Prefill chunk size (default: 512)\n"
+                << "  --prefill-chunk <N>         Prefill chunk size (default: 1024, max 2048)\n"
                 << "  --kv-format f16|q8_0|q4_0   KV format (default: f16)\n"
                 << "  --ple-cache-mib <N>         PLE hot-row cache MiB (default: 0 = pure NVMe)\n"
                 << "  --paged-kv 0|1              Enable paged KV (default: 1)\n"
@@ -114,6 +120,9 @@ ProbeArgs parse_args(int argc, char** argv) {
                 << "  --cases 1,2,3,4             Parity cases to run (default: 1,2,3,4)\n"
                 << "  --bench-trials <N>          Speed benchmark trials (default: 5)\n"
                 << "  --bench-decode-steps <N>    Decode steps per trial (default: 64)\n"
+                << "  --bench-skip-decode         Skip short-ctx decode benchmark\n"
+                << "  --bench-skip-prefill        Skip prefill benchmarks\n"
+                << "  --bench-long-ctx <N>        Also run decode benchmark at context N (0=off)\n"
                 << "  --bench-prefill-lens <csv>  Prefill lengths (default: 2052,4096)\n";
             std::exit(0);
         } else {
@@ -390,65 +399,98 @@ void run_bench(g4::Model& model, const ProbeArgs& a) {
     const auto case3_tokens = read_tokens_bin(ref_dir / "case3_tokens.bin");
 
     // 1. Short-context B=1 decode 5-trial benchmark.
-    std::vector<double> dec_tok_s;
-    std::vector<double> dec_ms_tok;
-    for (int trial = 0; trial < a.bench_trials; ++trial) {
-        if (!model.can_truncate(0, 0)) throw std::runtime_error("can_truncate(0,0) returned false");
-        model.truncate(0, 0);
-        uint32_t tok = model.prefill(0, case1_tokens);
-        for (int w = 0; w < a.bench_decode_warmup; ++w) {
-            tok = model.step(0, tok);
-        }
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int s = 0; s < a.bench_decode_steps; ++s) {
-            tok = model.step(0, tok);
-        }
-        const auto t1 = std::chrono::steady_clock::now();
-        const double sec = std::chrono::duration<double>(t1 - t0).count();
-        const double tps = static_cast<double>(a.bench_decode_steps) / sec;
-        const double mpt = (sec * 1000.0) / static_cast<double>(a.bench_decode_steps);
-        dec_tok_s.push_back(tps);
-        dec_ms_tok.push_back(mpt);
-        std::printf("[Bench-Decode] trial=%d/%d steps=%d elapsed=%.4fs speed=%.2f tok/s (%.3f ms/tok)\n",
-                    trial + 1, a.bench_trials, a.bench_decode_steps, sec, tps, mpt);
-    }
-    const double med_tps = median_of(dec_tok_s);
-    const double mean_tps = std::accumulate(dec_tok_s.begin(), dec_tok_s.end(), 0.0) / dec_tok_s.size();
-    const auto [min_it, max_it] = std::minmax_element(dec_tok_s.begin(), dec_tok_s.end());
-    std::printf("[Bench-Decode-Summary] trials=%d median=%.2f tok/s mean=%.2f tok/s min=%.2f max=%.2f (median %.3f ms/tok)\n",
-                a.bench_trials, med_tps, mean_tps, *min_it, *max_it, median_of(dec_ms_tok));
-
-    // 2. Prefill 5-trial benchmarks (e.g. P=2052, P=4096).
-    for (int plen : a.bench_prefill_lens) {
-        if (plen <= 0 || static_cast<uint32_t>(plen) > a.context) continue;
-        std::vector<uint32_t> prompt;
-        prompt.reserve(static_cast<size_t>(plen));
-        while (prompt.size() < static_cast<size_t>(plen)) {
-            const size_t take = std::min(case3_tokens.size(), static_cast<size_t>(plen) - prompt.size());
-            prompt.insert(prompt.end(), case3_tokens.begin(), case3_tokens.begin() + static_cast<std::ptrdiff_t>(take));
-        }
-
-        // Warmup
-        model.reset(0);
-        (void)model.prefill(0, prompt);
-
-        std::vector<double> pf_tps;
+    if (!a.bench_skip_decode) {
+        std::vector<double> dec_tok_s;
+        std::vector<double> dec_ms_tok;
         for (int trial = 0; trial < a.bench_trials; ++trial) {
-            model.reset(0);
+            if (!model.can_truncate(0, 0)) throw std::runtime_error("can_truncate(0,0) returned false");
+            model.truncate(0, 0);
+            uint32_t tok = model.prefill(0, case1_tokens);
+            for (int w = 0; w < a.bench_decode_warmup; ++w) {
+                tok = model.step(0, tok);
+            }
             const auto t0 = std::chrono::steady_clock::now();
-            (void)model.prefill(0, prompt);
+            for (int s = 0; s < a.bench_decode_steps; ++s) {
+                tok = model.step(0, tok);
+            }
             const auto t1 = std::chrono::steady_clock::now();
             const double sec = std::chrono::duration<double>(t1 - t0).count();
-            const double tps = static_cast<double>(plen) / sec;
-            pf_tps.push_back(tps);
-            std::printf("[Bench-Prefill P=%d] trial=%d/%d elapsed=%.4fs speed=%.2f tok/s\n",
-                        plen, trial + 1, a.bench_trials, sec, tps);
+            const double tps = static_cast<double>(a.bench_decode_steps) / sec;
+            const double mpt = (sec * 1000.0) / static_cast<double>(a.bench_decode_steps);
+            dec_tok_s.push_back(tps);
+            dec_ms_tok.push_back(mpt);
+            std::printf("[Bench-Decode] trial=%d/%d steps=%d elapsed=%.4fs speed=%.2f tok/s (%.3f ms/tok)\n",
+                        trial + 1, a.bench_trials, a.bench_decode_steps, sec, tps, mpt);
         }
-        const double med = median_of(pf_tps);
-        const double mean = std::accumulate(pf_tps.begin(), pf_tps.end(), 0.0) / pf_tps.size();
-        const auto [mn, mx] = std::minmax_element(pf_tps.begin(), pf_tps.end());
-        std::printf("[Bench-Prefill-Summary P=%d] trials=%d median=%.2f tok/s mean=%.2f tok/s min=%.2f max=%.2f\n",
-                    plen, a.bench_trials, med, mean, *mn, *mx);
+        const double med_tps = median_of(dec_tok_s);
+        const double mean_tps = std::accumulate(dec_tok_s.begin(), dec_tok_s.end(), 0.0) / dec_tok_s.size();
+        const auto [min_it, max_it] = std::minmax_element(dec_tok_s.begin(), dec_tok_s.end());
+        std::printf("[Bench-Decode-Summary] trials=%d median=%.2f tok/s mean=%.2f tok/s min=%.2f max=%.2f (median %.3f ms/tok)\n",
+                    a.bench_trials, med_tps, mean_tps, *min_it, *max_it, median_of(dec_ms_tok));
+    }
+
+    // 1b. Optional long-context B=1 decode benchmark (e.g. QSA sparse eviction active at ctx >= 2052).
+    if (a.bench_long_ctx > 0 && static_cast<uint32_t>(a.bench_long_ctx + a.bench_decode_steps + a.bench_decode_warmup + 4) <= a.context) {
+        std::vector<uint32_t> long_prompt;
+        long_prompt.reserve(static_cast<size_t>(a.bench_long_ctx));
+        while (long_prompt.size() < static_cast<size_t>(a.bench_long_ctx)) {
+            const size_t take = std::min(case3_tokens.size(), static_cast<size_t>(a.bench_long_ctx) - long_prompt.size());
+            long_prompt.insert(long_prompt.end(), case3_tokens.begin(), case3_tokens.begin() + static_cast<std::ptrdiff_t>(take));
+        }
+        std::vector<double> ldec_tps, ldec_mpt;
+        for (int trial = 0; trial < a.bench_trials; ++trial) {
+            model.reset(0);
+            uint32_t tok = model.prefill(0, long_prompt);
+            for (int w = 0; w < a.bench_decode_warmup; ++w) tok = model.step(0, tok);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int s = 0; s < a.bench_decode_steps; ++s) tok = model.step(0, tok);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double sec = std::chrono::duration<double>(t1 - t0).count();
+            const double tps = static_cast<double>(a.bench_decode_steps) / sec;
+            const double mpt = (sec * 1000.0) / static_cast<double>(a.bench_decode_steps);
+            ldec_tps.push_back(tps);
+            ldec_mpt.push_back(mpt);
+            std::printf("[Bench-Decode-LongCtx ctx=%d] trial=%d/%d steps=%d elapsed=%.4fs speed=%.2f tok/s (%.3f ms/tok)\n",
+                        a.bench_long_ctx, trial + 1, a.bench_trials, a.bench_decode_steps, sec, tps, mpt);
+        }
+        const auto [mn, mx] = std::minmax_element(ldec_tps.begin(), ldec_tps.end());
+        std::printf("[Bench-Decode-LongCtx-Summary ctx=%d] trials=%d median=%.2f tok/s min=%.2f max=%.2f (median %.3f ms/tok)\n",
+                    a.bench_long_ctx, a.bench_trials, median_of(ldec_tps), *mn, *mx, median_of(ldec_mpt));
+    }
+
+    // 2. Prefill 5-trial benchmarks (e.g. P=2052, P=4096).
+    if (!a.bench_skip_prefill) {
+        for (int plen : a.bench_prefill_lens) {
+            if (plen <= 0 || static_cast<uint32_t>(plen) > a.context) continue;
+            std::vector<uint32_t> prompt;
+            prompt.reserve(static_cast<size_t>(plen));
+            while (prompt.size() < static_cast<size_t>(plen)) {
+                const size_t take = std::min(case3_tokens.size(), static_cast<size_t>(plen) - prompt.size());
+                prompt.insert(prompt.end(), case3_tokens.begin(), case3_tokens.begin() + static_cast<std::ptrdiff_t>(take));
+            }
+
+            // Warmup
+            model.reset(0);
+            (void)model.prefill(0, prompt);
+
+            std::vector<double> pf_tps;
+            for (int trial = 0; trial < a.bench_trials; ++trial) {
+                model.reset(0);
+                const auto t0 = std::chrono::steady_clock::now();
+                (void)model.prefill(0, prompt);
+                const auto t1 = std::chrono::steady_clock::now();
+                const double sec = std::chrono::duration<double>(t1 - t0).count();
+                const double tps = static_cast<double>(plen) / sec;
+                pf_tps.push_back(tps);
+                std::printf("[Bench-Prefill P=%d chunk=%u] trial=%d/%d elapsed=%.4fs speed=%.2f tok/s\n",
+                            plen, a.prefill_chunk, trial + 1, a.bench_trials, sec, tps);
+            }
+            const double med = median_of(pf_tps);
+            const double mean = std::accumulate(pf_tps.begin(), pf_tps.end(), 0.0) / pf_tps.size();
+            const auto [mn, mx] = std::minmax_element(pf_tps.begin(), pf_tps.end());
+            std::printf("[Bench-Prefill-Summary P=%d chunk=%u] trials=%d median=%.2f tok/s mean=%.2f tok/s min=%.2f max=%.2f\n",
+                        plen, a.prefill_chunk, a.bench_trials, med, mean, *mn, *mx);
+        }
     }
 }
 
@@ -464,12 +506,18 @@ int main(int argc, char** argv) {
         }
         const char* act_env = std::getenv("G4_QWEN4_ACT_MODE");
         const char* graph_env = std::getenv("G4_QWEN4_GRAPH");
+        const char* fast_env = std::getenv("G4_QWEN4_BLAS_FAST");
+        const char* scat_env = std::getenv("G4_QWEN4_MOE_SCATTER");
+        const char* preq_env = std::getenv("G4_QWEN4_MOE_DOWN_PREQUANT");
         std::printf("Device: %s (%s)\n", gpu.name, gpu.gcnArchName);
-        std::printf("Config: mode=%s prefill=%s chunk=%u kv=%s paged=%d ple_cache_mib=%llu act=%s graph=%s ctx=%u\n",
+        std::printf("Config: mode=%s prefill=%s chunk=%u kv=%s paged=%d ple_cache_mib=%llu act=%s graph=%s blas_fast=%s moe_scatter=%s moe_preq=%s ctx=%u\n",
                     a.mode.c_str(), a.prefill_backend.c_str(), a.prefill_chunk, a.kv_format.c_str(),
                     a.paged_kv ? 1 : 0, static_cast<unsigned long long>(a.ple_cache_mib),
                     (act_env && *act_env) ? act_env : "q8_1(default)",
                     (graph_env && *graph_env) ? graph_env : "1(default)",
+                    (fast_env && *fast_env) ? fast_env : "1(default)",
+                    (scat_env && *scat_env) ? scat_env : "0(default)",
+                    (preq_env && *preq_env) ? preq_env : "0(default)",
                     a.context);
 
         const auto load_t0 = std::chrono::steady_clock::now();

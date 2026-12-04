@@ -851,6 +851,82 @@ void moe_gather_weighted_sum_scalar_kernel(const float* __restrict__ expert_outs
     out[tid] = acc;
 }
 
+// ============================================================================
+// Kernel 6: Zero-Sync Single-CTA GPU MoE Bucketing (num_experts == 256)
+// Grid: 1 CTA, Block: 256 threads (8 wave32s; 1 thread per expert).
+// ============================================================================
+__global__ __launch_bounds__(256)
+void moe_build_buckets_gpu_256_kernel(const int32_t* __restrict__ top_ids,
+                                      const float* __restrict__ top_weights,
+                                      int32_t* __restrict__ expert_offsets,
+                                      int32_t* __restrict__ sorted_token_ids,
+                                      float* __restrict__ sorted_weights,
+                                      int32_t* __restrict__ token_slot_to_sorted,
+                                      int total_assignments,
+                                      int top_k) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+
+    __shared__ int32_t s_counts[256];
+    __shared__ int32_t s_cursor[256];
+    __shared__ int32_t s_wave_sums[8];
+    __shared__ int32_t s_wave_prefix[8];
+
+    s_counts[tid] = 0;
+    __syncthreads();
+
+    for (int i = tid; i < total_assignments; i += 256) {
+        const int32_t e = top_ids[i];
+        if (static_cast<uint32_t>(e) < 256u) {
+            atomicAdd(&s_counts[e], 1);
+        }
+    }
+    __syncthreads();
+
+    const int32_t v = s_counts[tid];
+    int32_t x = v;
+    {
+        int32_t t = __shfl_up(x, 1, 32);  if (lane >= 1)  x += t;
+        t = __shfl_up(x, 2, 32);          if (lane >= 2)  x += t;
+        t = __shfl_up(x, 4, 32);          if (lane >= 4)  x += t;
+        t = __shfl_up(x, 8, 32);          if (lane >= 8)  x += t;
+        t = __shfl_up(x, 16, 32);         if (lane >= 16) x += t;
+    }
+    if (lane == 31) s_wave_sums[wave] = x;
+    __syncthreads();
+
+    if (wave == 0) {
+        const int32_t orig = (lane < 8) ? s_wave_sums[lane] : 0;
+        int32_t w = orig;
+        int32_t wt = __shfl_up(w, 1, 32); if (lane >= 1) w += wt;
+        wt = __shfl_up(w, 2, 32);         if (lane >= 2) w += wt;
+        wt = __shfl_up(w, 4, 32);         if (lane >= 4) w += wt;
+        if (lane < 8) s_wave_prefix[lane] = w - orig;
+    }
+    __syncthreads();
+
+    const int32_t excl = (x - v) + s_wave_prefix[wave];
+    s_cursor[tid] = excl;
+    expert_offsets[tid] = excl;
+    if (tid == 0) expert_offsets[256] = total_assignments;
+    __syncthreads();
+
+    for (int i = tid; i < total_assignments; i += 256) {
+        const int32_t e = top_ids[i];
+        if (static_cast<uint32_t>(e) < 256u) {
+            const int32_t dst = atomicAdd(&s_cursor[e], 1);
+            sorted_token_ids[dst] = i / top_k;
+            if (sorted_weights != nullptr && top_weights != nullptr) {
+                sorted_weights[dst] = top_weights[i];
+            }
+            if (token_slot_to_sorted != nullptr) {
+                token_slot_to_sorted[i] = dst;
+            }
+        }
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -1148,6 +1224,32 @@ MoeBuckets build_moe_buckets(const int32_t* top_ids,
         }
     }
     return b;
+}
+
+void moe_build_buckets_gpu(const int32_t* top_ids,
+                           const float* top_weights,
+                           int32_t* expert_offsets,
+                           int32_t* sorted_token_ids,
+                           float* sorted_weights,
+                           int32_t* token_slot_to_sorted,
+                           int tokens,
+                           int num_experts,
+                           int top_k,
+                           hipStream_t stream) {
+    if (tokens <= 0) return;
+    if (num_experts != 256 || top_k <= 0) {
+        throw std::invalid_argument("moe_build_buckets_gpu: requires num_experts == 256 and top_k > 0");
+    }
+    if (!top_ids || !expert_offsets || !sorted_token_ids) {
+        throw std::invalid_argument("moe_build_buckets_gpu: null pointer");
+    }
+    const int total_assignments = tokens * top_k;
+    hipLaunchKernelGGL(moe_build_buckets_gpu_256_kernel,
+                       dim3(1u), dim3(256u), 0, stream,
+                       top_ids, top_weights, expert_offsets,
+                       sorted_token_ids, sorted_weights, token_slot_to_sorted,
+                       total_assignments, top_k);
+    hip_check(hipGetLastError(), "moe_build_buckets_gpu_256");
 }
 
 void moe_gather_tokens(const float* x,

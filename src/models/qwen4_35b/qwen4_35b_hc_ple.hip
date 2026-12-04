@@ -821,6 +821,8 @@ void ple_gate_and_conv_norm_2048_kernel(const float* __restrict__ key_proj,
 
     __shared__ float s_k[8];
     __shared__ float s_q[8];
+    __shared__ float s_dot[8];
+    __shared__ float s_g[8];
     if (lane == 0) {
         s_k[wave] = k_sq;
         s_q[wave] = q_sq;
@@ -845,10 +847,10 @@ void ple_gate_and_conv_norm_2048_kernel(const float* __restrict__ key_proj,
                  k6 * wk[i6] * q6 * wq[i6] + k7 * wk[i7] * q7 * wq[i7]) * scale_kq;
 
     dot = subwarp_reduce_sum<32>(dot);
-    if (lane == 0) s_k[wave] = dot;
+    if (lane == 0) s_dot[wave] = dot;
     __syncthreads();
 
-    float s_raw = (lane < 8) ? s_k[lane] : 0.0f;
+    float s_raw = (lane < 8) ? s_dot[lane] : 0.0f;
     s_raw = __shfl(subwarp_reduce_sum<8>(s_raw), 0, 32);
     const float s = s_raw * rsqrtf(2048.0f);
     // Exact match to ggml_sgn(s) * sqrt(clamp(|s|, 1e-6, inf)) (qwen4exp.cpp:1441-1442).
@@ -871,10 +873,10 @@ void ple_gate_and_conv_norm_2048_kernel(const float* __restrict__ key_proj,
     float g_sq = g0 * g0 + g1 * g1 + g2 * g2 + g3 * g3 +
                  g4 * g4 + g5 * g5 + g6 * g6 + g7 * g7;
     g_sq = subwarp_reduce_sum<32>(g_sq);
-    if (lane == 0) s_q[wave] = g_sq;
+    if (lane == 0) s_g[wave] = g_sq;
     __syncthreads();
 
-    float tg = (lane < 8) ? s_q[lane] : 0.0f;
+    float tg = (lane < 8) ? s_g[lane] : 0.0f;
     tg = __shfl(subwarp_reduce_sum<8>(tg), 0, 32);
     const float inv_g = rsqrtf(tg * (1.0f / 2048.0f) + eps);
 
@@ -926,6 +928,8 @@ void ple_gate_and_conv_norm_generic_kernel(const float* __restrict__ key_proj,
     q_sq = subwarp_reduce_sum<32>(q_sq);
     __shared__ float s_k[8];
     __shared__ float s_q[8];
+    __shared__ float s_dot[8];
+    __shared__ float s_g[8];
     if (lane == 0) {
         s_k[wave] = k_sq;
         s_q[wave] = q_sq;
@@ -944,10 +948,10 @@ void ple_gate_and_conv_norm_generic_kernel(const float* __restrict__ key_proj,
         dot += (k_ptr[d] * inv_k * wk[d]) * (q_ptr[d] * inv_q * wq[d]);
     }
     dot = subwarp_reduce_sum<32>(dot);
-    if (lane == 0) s_k[wave] = dot;
+    if (lane == 0) s_dot[wave] = dot;
     __syncthreads();
 
-    const float s_raw = __shfl(subwarp_reduce_sum<8>((lane < 8) ? s_k[lane] : 0.0f), 0, 32);
+    const float s_raw = __shfl(subwarp_reduce_sum<8>((lane < 8) ? s_dot[lane] : 0.0f), 0, 32);
     const float s = s_raw * rsqrtf(static_cast<float>(d_model));
     const float sgn_s = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
     const float gate = dev_sigmoid(sgn_s * sqrtf(fmaxf(fabsf(s), 1e-6f)));
@@ -960,10 +964,10 @@ void ple_gate_and_conv_norm_generic_kernel(const float* __restrict__ key_proj,
         g_sq += gv * gv;
     }
     g_sq = subwarp_reduce_sum<32>(g_sq);
-    if (lane == 0) s_q[wave] = g_sq;
+    if (lane == 0) s_g[wave] = g_sq;
     __syncthreads();
 
-    const float tg = __shfl(subwarp_reduce_sum<8>((lane < 8) ? s_q[lane] : 0.0f), 0, 32);
+    const float tg = __shfl(subwarp_reduce_sum<8>((lane < 8) ? s_g[lane] : 0.0f), 0, 32);
     const float inv_g = rsqrtf(tg / static_cast<float>(d_model) + eps);
     const float* wc = w_norm_conv + w_off;
     float* n_ptr = normed_out + stream_off;
