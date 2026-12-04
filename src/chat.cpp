@@ -1210,4 +1210,559 @@ Gemma4OutputParser::Delta Gemma4OutputParser::finish() {
     return delta;
 }
 
+namespace {
+
+std::string resolve_qwen_effort(const ChatTemplateOptions& opts) {
+    if (opts.reasoning_effort.empty()) {
+        return opts.enable_thinking ? "high" : "off";
+    }
+    if (opts.reasoning_effort == "off") {
+        if (opts.enable_thinking) {
+            throw std::invalid_argument(
+                "Chat: conflicting thinking settings: enable_thinking=true with reasoning_effort=off");
+        }
+        return "off";
+    }
+    if (opts.reasoning_effort == "xhigh" || opts.reasoning_effort == "high" || opts.reasoning_effort == "low") {
+        return opts.reasoning_effort;
+    }
+    throw std::invalid_argument(
+        "Chat: unexpected Qwen4 reasoning_effort '" + opts.reasoning_effort +
+        "'; supported values are xhigh, high, low, off");
+}
+
+TokenId try_special_token(const Tokenizer& tok, std::string_view spelling) noexcept {
+    try {
+        return tok.special_token(spelling);
+    } catch (...) {
+        return -1;
+    }
+}
+
+JsonValue parse_qwen_param_value(std::string_view raw) {
+    const std::string_view trimmed = unicode_trim(raw);
+    if (!trimmed.empty()) {
+        const char c = trimmed.front();
+        const bool maybe_json =
+            trimmed == "true" || trimmed == "false" || trimmed == "null" ||
+            c == '{' || c == '[' || c == '-' || (c >= '0' && c <= '9');
+        if (maybe_json) {
+            try {
+                return parse_json(trimmed);
+            } catch (...) {
+                // Fall back to exact string when not a standalone JSON literal.
+            }
+        }
+    }
+    return JsonValue(std::string(raw));
+}
+
+std::string_view strip_single_xml_newlines(std::string_view v) noexcept {
+    if (v.size() >= 2 && v[0] == '\r' && v[1] == '\n') v.remove_prefix(2);
+    else if (!v.empty() && v[0] == '\n') v.remove_prefix(1);
+    if (v.size() >= 2 && v[v.size() - 2] == '\r' && v[v.size() - 1] == '\n') v.remove_suffix(2);
+    else if (!v.empty() && v.back() == '\n') v.remove_suffix(1);
+    return v;
+}
+
+} // namespace
+
+std::string strip_qwen_thinking(std::string_view text) {
+    constexpr std::string_view kOpen = "<think>";
+    constexpr std::string_view kClose = "</think>";
+    std::string result;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t close_pos = text.find(kClose, pos);
+        const std::string_view part = (close_pos == std::string_view::npos)
+            ? text.substr(pos)
+            : text.substr(pos, close_pos - pos);
+        const size_t open_pos = part.find(kOpen);
+        if (open_pos != std::string_view::npos) {
+            result.append(part.substr(0, open_pos));
+        } else {
+            result.append(part);
+        }
+        if (close_pos == std::string_view::npos) break;
+        pos = close_pos + kClose.size();
+    }
+    return std::string(unicode_trim(result));
+}
+
+std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
+                                      const std::vector<ChatMessage>& messages,
+                                      const ChatTemplateOptions& opts) {
+    if (tokenizer.family() != TokenizerFamily::qwen_bpe) {
+        throw std::runtime_error("Chat: encode_qwen_chat requires a Qwen BPE tokenizer");
+    }
+    for (const auto& msg : messages) {
+        if (!msg.images.empty()) {
+            throw std::invalid_argument("unsupported media input; text only");
+        }
+    }
+
+    const std::string effort = resolve_qwen_effort(opts);
+
+    const TokenId id_im_start = tokenizer.special_token("<|im_start|>");
+    const TokenId id_im_end = tokenizer.special_token("<|im_end|>");
+    const TokenId id_think_open = tokenizer.special_token("<think>");
+    const TokenId id_think_close = tokenizer.special_token("</think>");
+    const TokenId id_tool_call_open = tokenizer.special_token("<tool_call>");
+    const TokenId id_tool_call_close = tokenizer.special_token("</tool_call>");
+
+    std::vector<TokenId> out;
+    // Anti-injection: every message/tool payload is tokenized with parse_special=false.
+    auto literal = [&](std::string_view s) {
+        if (s.empty()) return;
+        auto v = tokenizer.encode(s, /*add_bos=*/false, /*parse_special=*/false);
+        out.insert(out.end(), v.begin(), v.end());
+    };
+
+    // 1. Mandatory opening system turn (effort declaration + optional # Tools XML block).
+    out.push_back(id_im_start);
+    literal("system\nReasoning effort is set to " + effort + ".");
+    if (!opts.tools.empty()) {
+        literal("\n\n# Tools\n\n"
+                "You may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n"
+                "<tools>\n");
+        for (const auto& td : opts.tools) {
+            JsonValue::Object fn_obj;
+            fn_obj["name"] = td.name;
+            if (!td.description.empty()) fn_obj["description"] = td.description;
+            if (!td.parameters.is_null()) fn_obj["parameters"] = td.parameters;
+            if (!td.response.is_null()) fn_obj["response"] = td.response;
+            JsonValue::Object tool_obj;
+            tool_obj["type"] = "function";
+            tool_obj["function"] = JsonValue(std::move(fn_obj));
+            literal(dump_json(JsonValue(std::move(tool_obj))) + "\n");
+        }
+        literal("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+        out.push_back(id_tool_call_open);
+        literal("\n<function={function-name}>\n"
+                "<parameter={parameter-name}>\n"
+                "{parameter-value}\n"
+                "</parameter>\n"
+                "</function>\n");
+        out.push_back(id_tool_call_close);
+    }
+    out.push_back(id_im_end);
+    literal("\n");
+
+    // 2. Reorder contiguous text-only tool-result runs by preceding assistant tool_calls[].id
+    //    only when every tool_call_id in the run resolves (matching official Qwen4 template).
+    std::vector<const ChatMessage*> ordered;
+    ordered.reserve(messages.size());
+    std::vector<std::string> call_ids;
+    struct PendingTool {
+        size_t position;
+        const ChatMessage* msg;
+    };
+    std::vector<PendingTool> pending;
+    bool unresolved = false;
+
+    auto flush_pending = [&]() {
+        if (!unresolved && pending.size() > 1) {
+            std::stable_sort(pending.begin(), pending.end(),
+                             [](const PendingTool& a, const PendingTool& b) {
+                                 return a.position < b.position;
+                             });
+        }
+        for (const auto& item : pending) ordered.push_back(item.msg);
+        pending.clear();
+        unresolved = false;
+    };
+
+    for (const auto& msg : messages) {
+        if (msg.role != "tool") {
+            flush_pending();
+            if (msg.role == "assistant") {
+                call_ids.clear();
+                for (const auto& tc : msg.tool_calls) {
+                    if (!tc.id.empty()) call_ids.push_back(tc.id);
+                }
+            }
+            ordered.push_back(&msg);
+        } else {
+            size_t match_pos = std::string::npos;
+            if (!msg.tool_call_id.empty()) {
+                for (size_t idx = 0; idx < call_ids.size(); ++idx) {
+                    if (call_ids[idx] == msg.tool_call_id) {
+                        match_pos = idx;
+                        break;
+                    }
+                }
+            }
+            if (match_pos == std::string::npos) unresolved = true;
+            pending.push_back(PendingTool{match_pos, &msg});
+        }
+    }
+    flush_pending();
+
+    // 3. When preserve_thinking=false, reasoning survives only on and after the last user turn.
+    int last_user = -1;
+    if (!opts.preserve_thinking) {
+        for (size_t i = 0; i < ordered.size(); ++i) {
+            if (ordered[i]->role == "user") last_user = static_cast<int>(i);
+        }
+    }
+
+    // 4. Render all conversation messages.
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        const auto& msg = *ordered[i];
+        const std::string_view role = (msg.role == "developer") ? std::string_view("system") : std::string_view(msg.role);
+        if (role == "system" || role == "user") {
+            out.push_back(id_im_start);
+            literal(role);
+            literal("\n");
+            literal(msg.content);
+            out.push_back(id_im_end);
+            literal("\n");
+        } else if (role == "assistant") {
+            const std::string_view reasoning =
+                (!opts.preserve_thinking && static_cast<int>(i) < last_user)
+                    ? std::string_view{}
+                    : unicode_trim(msg.reasoning_content);
+            const std::string_view content = unicode_trim(msg.content);
+            out.push_back(id_im_start);
+            literal("assistant\n");
+            out.push_back(id_think_open);
+            literal(reasoning);
+            out.push_back(id_think_close);
+            literal(content);
+            for (const auto& tc : msg.tool_calls) {
+                out.push_back(id_tool_call_open);
+                literal("\n<function=");
+                literal(tc.name);
+                literal(">\n");
+                const std::string_view trimmed_args = unicode_trim(tc.arguments_json);
+                if (!trimmed_args.empty()) {
+                    const JsonValue parsed = parse_json(trimmed_args);
+                    if (!parsed.is_object()) {
+                        throw std::invalid_argument(
+                            "Chat: Qwen4 tool_call arguments must be a JSON object");
+                    }
+                    for (const auto& [arg_name, arg_val] : parsed.as_object()) {
+                        literal("<parameter=");
+                        literal(arg_name);
+                        literal(">\n");
+                        if (arg_val.is_string()) {
+                            literal(arg_val.as_string());
+                        } else {
+                            literal(dump_json(arg_val));
+                        }
+                        literal("\n</parameter>\n");
+                    }
+                }
+                literal("</function>\n");
+                out.push_back(id_tool_call_close);
+            }
+            out.push_back(id_im_end);
+            literal("\n");
+        } else if (role == "tool") {
+            out.push_back(id_im_start);
+            literal("tool\n");
+            literal(msg.content);
+            literal("\n");
+            out.push_back(id_im_end);
+            literal("\n");
+        } else {
+            throw std::invalid_argument(
+                "Chat: unexpected message role '" + msg.role +
+                "'; supported roles are system, developer, user, assistant, tool");
+        }
+    }
+
+    // 5. Generation prompt.
+    if (opts.add_generation_prompt) {
+        out.push_back(id_im_start);
+        literal("assistant\n");
+        out.push_back(id_think_open);
+        if (effort == "off") {
+            out.push_back(id_think_close);
+        }
+    }
+
+    return out;
+}
+
+std::vector<TokenId> encode_chat(const Tokenizer& tokenizer,
+                                 const std::vector<ChatMessage>& messages,
+                                 const ChatTemplateOptions& opts) {
+    if (tokenizer.family() == TokenizerFamily::qwen_bpe) {
+        return encode_qwen_chat(tokenizer, messages, opts);
+    }
+    return encode_gemma4_chat(tokenizer, messages, opts);
+}
+
+bool chat_starts_in_thinking(const Tokenizer& tokenizer, const ChatTemplateOptions& opts) {
+    if (tokenizer.family() == TokenizerFamily::qwen_bpe) {
+        return opts.add_generation_prompt && (resolve_qwen_effort(opts) != "off");
+    }
+    return false;
+}
+
+std::optional<ToolCall> parse_qwen_tool_call(std::string_view raw_body, uint64_t call_index) {
+    const std::string_view trimmed = unicode_trim(raw_body);
+    if (trimmed.empty()) return std::nullopt;
+
+    constexpr std::string_view kFnOpen = "<function=";
+    constexpr std::string_view kFnClose = "</function>";
+    constexpr std::string_view kParamOpen = "<parameter=";
+    constexpr std::string_view kParamClose = "</parameter>";
+
+    const size_t fn_pos = trimmed.find(kFnOpen);
+    if (fn_pos != std::string_view::npos) {
+        const size_t name_start = fn_pos + kFnOpen.size();
+        const size_t name_end = trimmed.find('>', name_start);
+        if (name_end == std::string_view::npos) return std::nullopt;
+        std::string fn_name(unicode_trim(trimmed.substr(name_start, name_end - name_start)));
+        if (fn_name.empty()) return std::nullopt;
+
+        const size_t body_start = name_end + 1;
+        const size_t fn_close_pos = trimmed.find(kFnClose, body_start);
+        const std::string_view fn_body = (fn_close_pos == std::string_view::npos)
+            ? trimmed.substr(body_start)
+            : trimmed.substr(body_start, fn_close_pos - body_start);
+
+        JsonValue::Object args_obj;
+        size_t cursor = 0;
+        while (cursor < fn_body.size()) {
+            const size_t p_open = fn_body.find(kParamOpen, cursor);
+            if (p_open == std::string_view::npos) break;
+            const size_t pn_start = p_open + kParamOpen.size();
+            const size_t pn_end = fn_body.find('>', pn_start);
+            if (pn_end == std::string_view::npos) break;
+            std::string param_name(unicode_trim(fn_body.substr(pn_start, pn_end - pn_start)));
+            const size_t pv_start = pn_end + 1;
+            const size_t p_close = fn_body.find(kParamClose, pv_start);
+            if (p_close == std::string_view::npos) {
+                if (!param_name.empty()) {
+                    const std::string_view val = strip_single_xml_newlines(fn_body.substr(pv_start));
+                    args_obj[std::move(param_name)] = parse_qwen_param_value(val);
+                }
+                break;
+            }
+            if (!param_name.empty()) {
+                const std::string_view val =
+                    strip_single_xml_newlines(fn_body.substr(pv_start, p_close - pv_start));
+                args_obj[std::move(param_name)] = parse_qwen_param_value(val);
+            }
+            cursor = p_close + kParamClose.size();
+        }
+
+        ToolCall tc;
+        tc.id = "call_q4_" + std::to_string(call_index);
+        tc.name = std::move(fn_name);
+        tc.arguments_json = dump_json(JsonValue(std::move(args_obj)));
+        return tc;
+    }
+
+    // Fallback: OpenAI/Qwen2.5 JSON tool_call body {"name": "...", "arguments": {...}}.
+    if (trimmed.front() == '{') {
+        try {
+            const JsonValue obj = parse_json(trimmed);
+            if (obj.is_object()) {
+                std::string fn_name = obj.string_or("name");
+                if (fn_name.empty()) return std::nullopt;
+                std::string args_json = "{}";
+                if (const auto* args = obj.find("arguments")) {
+                    if (args->is_string()) {
+                        args_json = args->as_string();
+                    } else if (!args->is_null()) {
+                        args_json = dump_json(*args);
+                    }
+                }
+                ToolCall tc;
+                tc.id = "call_q4_" + std::to_string(call_index);
+                tc.name = std::move(fn_name);
+                tc.arguments_json = std::move(args_json);
+                return tc;
+            }
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    return std::nullopt;
+}
+
+QwenOutputParser::QwenOutputParser(const Tokenizer& tokenizer, bool started_in_thinking)
+    : tok_(tokenizer),
+      state_(started_in_thinking ? State::Thinking : State::Content),
+      saw_thinking_(started_in_thinking) {
+    id_think_open_ = try_special_token(tok_, "<think>");
+    id_think_close_ = try_special_token(tok_, "</think>");
+    id_tool_call_open_ = try_special_token(tok_, "<tool_call>");
+    id_tool_call_close_ = try_special_token(tok_, "</tool_call>");
+}
+
+std::string QwenOutputParser::flush_complete_utf8(std::string& pending, bool final_flush) {
+    if (pending.empty()) return {};
+    std::string out;
+    size_t i = 0;
+    while (i < pending.size()) {
+        const unsigned char b = static_cast<unsigned char>(pending[i]);
+        size_t need = 0;
+        if (b < 0x80) need = 1;
+        else if (b >= 0xc2 && b <= 0xdf) need = 2;
+        else if (b >= 0xe0 && b <= 0xef) need = 3;
+        else if (b >= 0xf0 && b <= 0xf4) need = 4;
+        else {
+            out.append("\xef\xbf\xbd");
+            ++i;
+            continue;
+        }
+        if (i + need > pending.size()) {
+            if (!final_flush) break;
+            out.append("\xef\xbf\xbd");
+            ++i;
+            continue;
+        }
+        bool ok = true;
+        for (size_t k = 1; k < need; ++k) {
+            const unsigned char c = static_cast<unsigned char>(pending[i + k]);
+            if ((c & 0xc0) != 0x80 ||
+                (k == 1 && ((b == 0xe0 && c < 0xa0) || (b == 0xed && c > 0x9f) ||
+                            (b == 0xf0 && c < 0x90) || (b == 0xf4 && c > 0x8f)))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            out.append(pending, i, need);
+            i += need;
+        } else {
+            out.append("\xef\xbf\xbd");
+            ++i;
+        }
+    }
+    pending.erase(0, i);
+    return out;
+}
+
+QwenOutputParser::Delta QwenOutputParser::push(TokenId id) {
+    Delta delta;
+    if (id_think_open_ >= 0 && id == id_think_open_) {
+        if (state_ == State::Content && !utf8_pending_content_.empty()) {
+            delta.content = flush_complete_utf8(utf8_pending_content_, true);
+            full_content_ += delta.content;
+        }
+        state_ = State::Thinking;
+        saw_thinking_ = true;
+        return delta;
+    }
+    if (id_think_close_ >= 0 && id == id_think_close_) {
+        if (state_ == State::Thinking) {
+            delta.reasoning = flush_complete_utf8(utf8_pending_reasoning_, true);
+            full_reasoning_ += delta.reasoning;
+        }
+        state_ = State::Content;
+        return delta;
+    }
+    if (id_tool_call_open_ >= 0 && id == id_tool_call_open_) {
+        if (state_ == State::Thinking) {
+            delta.reasoning = flush_complete_utf8(utf8_pending_reasoning_, true);
+            full_reasoning_ += delta.reasoning;
+        } else if (state_ == State::Content && !utf8_pending_content_.empty()) {
+            delta.content = flush_complete_utf8(utf8_pending_content_, true);
+            full_content_ += delta.content;
+        }
+        state_ = State::ToolCall;
+        tool_buf_.clear();
+        return delta;
+    }
+    if (id_tool_call_close_ >= 0 && id == id_tool_call_close_) {
+        if (state_ == State::ToolCall) {
+            if (auto tc = parse_qwen_tool_call(tool_buf_, next_call_index_++)) {
+                tool_calls_.push_back(*tc);
+                delta.tool_calls.push_back(std::move(*tc));
+            }
+            tool_buf_.clear();
+            state_ = State::Content;
+        }
+        return delta;
+    }
+
+    if (state_ == State::ToolCall) {
+        if (!tok_.is_special(id)) {
+            tool_buf_ += tok_.token_piece(id, true);
+        }
+        return delta;
+    }
+
+    if (tok_.is_special(id)) return delta;
+    const std::string piece = tok_.token_piece(id, true);
+    if (piece.empty()) return delta;
+
+    if (state_ == State::Thinking) {
+        ++thinking_tokens_;
+        utf8_pending_reasoning_ += piece;
+        delta.reasoning = flush_complete_utf8(utf8_pending_reasoning_, false);
+        full_reasoning_ += delta.reasoning;
+        return delta;
+    }
+
+    // State::Content
+    utf8_pending_content_ += piece;
+    delta.content = flush_complete_utf8(utf8_pending_content_, false);
+    full_content_ += delta.content;
+    return delta;
+}
+
+QwenOutputParser::Delta QwenOutputParser::finish() {
+    Delta delta;
+    delta.reasoning = flush_complete_utf8(utf8_pending_reasoning_, true);
+    full_reasoning_ += delta.reasoning;
+    delta.content = flush_complete_utf8(utf8_pending_content_, true);
+    full_content_ += delta.content;
+    if (state_ == State::ToolCall && !tool_buf_.empty()) {
+        if (auto tc = parse_qwen_tool_call(tool_buf_, next_call_index_++)) {
+            tool_calls_.push_back(*tc);
+            delta.tool_calls.push_back(std::move(*tc));
+        }
+        tool_buf_.clear();
+    }
+    return delta;
+}
+
+ChatOutputParser::ChatOutputParser(const Tokenizer& tokenizer, bool started_in_thinking)
+    : impl_(tokenizer.family() == TokenizerFamily::qwen_bpe
+                ? std::variant<Gemma4OutputParser, QwenOutputParser>(
+                      std::in_place_type<QwenOutputParser>, tokenizer, started_in_thinking)
+                : std::variant<Gemma4OutputParser, QwenOutputParser>(
+                      std::in_place_type<Gemma4OutputParser>, tokenizer, started_in_thinking)) {}
+
+ChatOutputParser::Delta ChatOutputParser::push(TokenId id) {
+    return std::visit([&](auto& p) { return p.push(id); }, impl_);
+}
+
+ChatOutputParser::Delta ChatOutputParser::finish() {
+    return std::visit([&](auto& p) { return p.finish(); }, impl_);
+}
+
+bool ChatOutputParser::in_thinking() const noexcept {
+    return std::visit([](const auto& p) { return p.in_thinking(); }, impl_);
+}
+
+bool ChatOutputParser::saw_thinking() const noexcept {
+    return std::visit([](const auto& p) { return p.saw_thinking(); }, impl_);
+}
+
+uint32_t ChatOutputParser::thinking_tokens() const noexcept {
+    return std::visit([](const auto& p) { return p.thinking_tokens(); }, impl_);
+}
+
+const std::string& ChatOutputParser::full_reasoning() const noexcept {
+    return std::visit([](const auto& p) -> const std::string& { return p.full_reasoning(); }, impl_);
+}
+
+const std::string& ChatOutputParser::full_content() const noexcept {
+    return std::visit([](const auto& p) -> const std::string& { return p.full_content(); }, impl_);
+}
+
+const std::vector<ToolCall>& ChatOutputParser::tool_calls() const noexcept {
+    return std::visit([](const auto& p) -> const std::vector<ToolCall>& { return p.tool_calls(); }, impl_);
+}
+
 } // namespace g4

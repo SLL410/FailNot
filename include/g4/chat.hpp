@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace g4 {
@@ -54,6 +55,9 @@ struct ChatTemplateOptions {
     bool preserve_thinking = false; // Preserve prior thinking on assistant turns with tool_calls.
     bool add_generation_prompt = true;
     std::vector<ToolDefinition> tools;
+    // Optional Qwen4 reasoning effort: "" (auto: "high" when enable_thinking else "off"),
+    // "xhigh", "high", "low", or "off". Ignored by Gemma 4 templates.
+    std::string reasoning_effort;
 };
 
 struct ChatImageSpan {
@@ -193,6 +197,101 @@ private:
     std::vector<ToolCall> tool_calls_;
 
     static std::string flush_complete_utf8(std::string& pending, bool final_flush);
+};
+
+// Encodes multi-turn text-only messages using the official Qwen4 ChatML/XML-tool template
+// (mandatory opening system effort turn, optional # Tools XML block, tool-result reordering
+// by tool_call_id, anti-injection parse_special=false on all message/tool payloads).
+std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
+                                      const std::vector<ChatMessage>& messages,
+                                      const ChatTemplateOptions& opts = {});
+
+// Family-dispatched text-only chat encoder selecting encode_gemma4_chat or encode_qwen_chat
+// based on tokenizer.family().
+std::vector<TokenId> encode_chat(const Tokenizer& tokenizer,
+                                 const std::vector<ChatMessage>& messages,
+                                 const ChatTemplateOptions& opts = {});
+
+// Returns whether the generation prompt produced by encode_chat() leaves the model
+// immediately inside a thinking block (e.g., Qwen4 when reasoning effort != "off").
+bool chat_starts_in_thinking(const Tokenizer& tokenizer, const ChatTemplateOptions& opts = {});
+
+// Parses a single Qwen4 XML tool call body:
+//   <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
+// Also accepts JSON fallback {"name":...,"arguments":{...}}. Returns std::nullopt if malformed.
+std::optional<ToolCall> parse_qwen_tool_call(std::string_view raw_body, uint64_t call_index = 0);
+
+// Strips <think>...</think> blocks from prior Qwen assistant text.
+std::string strip_qwen_thinking(std::string_view text);
+
+// Incremental token-by-token output parser for Qwen4 responses.
+// Separates <think>...</think> into reasoning, parses XML <tool_call>...</tool_call>
+// into structured ToolCall entries, and flushes valid UTF-8 chunks for SSE streaming.
+class QwenOutputParser {
+public:
+    using Delta = Gemma4OutputParser::Delta;
+
+    explicit QwenOutputParser(const Tokenizer& tokenizer, bool started_in_thinking = false);
+
+    // Feed one generated token and return any newly ready UTF-8 deltas / completed tool calls.
+    Delta push(TokenId id);
+
+    // Flush any remaining buffered bytes at end-of-generation (replaces truncated UTF-8 with U+FFFD).
+    Delta finish();
+
+    bool in_thinking() const noexcept { return state_ == State::Thinking; }
+    bool saw_thinking() const noexcept { return saw_thinking_; }
+    uint32_t thinking_tokens() const noexcept { return thinking_tokens_; }
+
+    const std::string& full_reasoning() const noexcept { return full_reasoning_; }
+    const std::string& full_content() const noexcept { return full_content_; }
+    const std::vector<ToolCall>& tool_calls() const noexcept { return tool_calls_; }
+
+private:
+    enum class State { Content, Thinking, ToolCall };
+
+    const Tokenizer& tok_;
+    TokenId id_think_open_ = -1;
+    TokenId id_think_close_ = -1;
+    TokenId id_tool_call_open_ = -1;
+    TokenId id_tool_call_close_ = -1;
+
+    State state_ = State::Content;
+    bool saw_thinking_ = false;
+    uint32_t thinking_tokens_ = 0;
+    uint64_t next_call_index_ = 0;
+
+    std::string tool_buf_;
+    std::string utf8_pending_content_;
+    std::string utf8_pending_reasoning_;
+
+    std::string full_reasoning_;
+    std::string full_content_;
+    std::vector<ToolCall> tool_calls_;
+
+    static std::string flush_complete_utf8(std::string& pending, bool final_flush);
+};
+
+// Family-dispatched streaming output parser facade wrapping Gemma4OutputParser or QwenOutputParser.
+class ChatOutputParser {
+public:
+    using Delta = Gemma4OutputParser::Delta;
+
+    explicit ChatOutputParser(const Tokenizer& tokenizer, bool started_in_thinking = false);
+
+    Delta push(TokenId id);
+    Delta finish();
+
+    bool in_thinking() const noexcept;
+    bool saw_thinking() const noexcept;
+    uint32_t thinking_tokens() const noexcept;
+
+    const std::string& full_reasoning() const noexcept;
+    const std::string& full_content() const noexcept;
+    const std::vector<ToolCall>& tool_calls() const noexcept;
+
+private:
+    std::variant<Gemma4OutputParser, QwenOutputParser> impl_;
 };
 
 } // namespace g4
