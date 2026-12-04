@@ -36,104 +36,12 @@ void expect_throw(F&& fn, const char* msg) {
     throw std::runtime_error(std::string("expected exception: ") + msg);
 }
 
-// Reads a GGUF v3 file's KV metadata header verbatim and writes a temporary 0-tensor
-// metadata-only GGUF file so GgufReader can load the real 248,320-token Qwen4 vocabulary
-// without requiring every quantized tensor dtype to be registered in ggml_type_layout().
 struct TempFileGuard {
     std::string path;
     ~TempFileGuard() {
         if (!path.empty()) std::remove(path.c_str());
     }
 };
-
-uint64_t read_u64_le(std::istream& in) {
-    uint64_t v = 0;
-    if (!in.read(reinterpret_cast<char*>(&v), 8)) throw std::runtime_error("unexpected EOF reading u64");
-    return v;
-}
-
-uint32_t read_u32_le(std::istream& in) {
-    uint32_t v = 0;
-    if (!in.read(reinterpret_cast<char*>(&v), 4)) throw std::runtime_error("unexpected EOF reading u32");
-    return v;
-}
-
-void skip_gguf_value(std::istream& in, uint32_t vtype) {
-    switch (vtype) {
-        case 0: case 1: case 7: in.seekg(1, std::ios::cur); break;
-        case 2: case 3: in.seekg(2, std::ios::cur); break;
-        case 4: case 5: case 6: in.seekg(4, std::ios::cur); break;
-        case 10: case 11: case 12: in.seekg(8, std::ios::cur); break;
-        case 8: {
-            const uint64_t len = read_u64_le(in);
-            in.seekg(static_cast<std::streamoff>(len), std::ios::cur);
-            break;
-        }
-        case 9: {
-            const uint32_t etype = read_u32_le(in);
-            const uint64_t count = read_u64_le(in);
-            for (uint64_t i = 0; i < count; ++i) skip_gguf_value(in, etype);
-            break;
-        }
-        default:
-            throw std::runtime_error("unknown GGUF metadata type: " + std::to_string(vtype));
-    }
-    if (!in) throw std::runtime_error("unexpected EOF skipping GGUF metadata value");
-}
-
-std::string build_metadata_only_gguf(const std::string& src_path) {
-    std::ifstream in(src_path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open source Qwen4 GGUF: " + src_path);
-
-    char magic[4]{};
-    if (!in.read(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) {
-        throw std::runtime_error("invalid GGUF magic in: " + src_path);
-    }
-    const uint32_t version = read_u32_le(in);
-    const uint64_t tensor_count = read_u64_le(in);
-    const uint64_t kv_count = read_u64_le(in);
-    (void)tensor_count;
-    if (version != 3) throw std::runtime_error("expected GGUF v3");
-
-    const std::streampos kv_start = in.tellg();
-    for (uint64_t i = 0; i < kv_count; ++i) {
-        const uint64_t klen = read_u64_le(in);
-        in.seekg(static_cast<std::streamoff>(klen), std::ios::cur);
-        const uint32_t vtype = read_u32_le(in);
-        skip_gguf_value(in, vtype);
-    }
-    const std::streampos kv_end = in.tellg();
-    const size_t kv_bytes = static_cast<size_t>(kv_end - kv_start);
-
-    std::vector<char> kv_buf(kv_bytes);
-    in.seekg(kv_start);
-    if (!in.read(kv_buf.data(), static_cast<std::streamsize>(kv_bytes))) {
-        throw std::runtime_error("failed reading KV section from Qwen4 GGUF");
-    }
-
-    const std::string dst_path =
-        "/tmp/qwen4_meta_only_" + std::to_string(static_cast<unsigned long long>(::getpid())) + ".gguf";
-    std::ofstream out(dst_path, std::ios::binary | std::ios::trunc);
-    if (!out) throw std::runtime_error("cannot create temp GGUF: " + dst_path);
-
-    const uint64_t zero_tensors = 0;
-    out.write("GGUF", 4);
-    out.write(reinterpret_cast<const char*>(&version), 4);
-    out.write(reinterpret_cast<const char*>(&zero_tensors), 8);
-    out.write(reinterpret_cast<const char*>(&kv_count), 8);
-    out.write(kv_buf.data(), static_cast<std::streamsize>(kv_buf.size()));
-
-    // Pad to 32-byte GGUF alignment.
-    const size_t pos = 24 + kv_buf.size();
-    const size_t pad = (32 - (pos % 32)) % 32;
-    if (pad) {
-        std::array<char, 32> zeros{};
-        out.write(zeros.data(), static_cast<std::streamsize>(pad));
-    }
-    out.flush();
-    if (!out) throw std::runtime_error("failed writing temp metadata-only GGUF");
-    return dst_path;
-}
 
 // Writes a minimal synthetic GPT-2 BPE GGUF v3 file with selectable pre-tokenizer ("qwen4" vs "qwen2")
 // to test pre-tokenizer family differences cleanly.
@@ -685,10 +593,11 @@ int main(int argc, char** argv) {
             return 77;
         }
 
-        TempFileGuard meta_guard{build_metadata_only_gguf(qwen4_path)};
-        // Destroy GgufReader immediately after Tokenizer construction to prove vocabulary ownership.
+        // Open the real split GGUF directly (GgufReader supports multi-shard split GGUFs
+        // without faulting tensor payloads) and destroy it immediately after Tokenizer
+        // construction to prove vocabulary ownership.
         g4::Tokenizer tok = [&] {
-            g4::GgufReader reader(meta_guard.path);
+            g4::GgufReader reader(qwen4_path);
             return g4::Tokenizer(reader);
         }();
 
