@@ -5,6 +5,8 @@
 // RDNA4 (gfx1201) compatibility with zero VGPR spills.
 
 #include "g4/quant/types.hpp"
+#include "g4/quant/soa_repack.hpp"
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
@@ -207,5 +209,116 @@ void quant_moe_prefill_down(const TensorRef& w_down,
                             const float* bucket_weights = nullptr,
                             int scatter_tokens = 0,
                             bool zero_scatter_out = false);
+
+// ============================================================================
+// Tier 2 FP16-X & FP16 bucket_inter Grouped WMMA Batched-MoE Prefill (ALL 21 Types)
+// Consumes pre-converted FP16 x_f16 directly (zero Q8_1->FP16 unpack) and emits
+// FP16 bucket_inter_f16 + per-(slot, 64-col K-tile) power-of-two float inter_scales
+// (guaranteed zero FP16 overflow even for 1e6f intermediate activations!).
+// ============================================================================
+
+// Required number of float entries in inter_scales for (total_assignments, d_ff).
+constexpr size_t quant_moe_prefill_f16_scale_count(int total_assignments, int d_ff) noexcept {
+    return (total_assignments > 0 && d_ff > 0)
+        ? static_cast<size_t>(total_assignments) * static_cast<size_t>((d_ff + 63) / 64)
+        : 0u;
+}
+
+// Single-launch FP16-X grouped WMMA MoE gate + up + SiLU -> FP16 bucket_inter_f16 + inter_scales.
+//   x_f16:            [tokens, d_model] row-major FP16 input
+//   expert_offsets:   [n_experts + 1] CSR offsets
+//   bucket_token_ids: [total_assignments] token indices in [0, tokens)
+//   bucket_inter_f16: [total_assignments, d_ff] row-major FP16 output
+//   inter_scales:     [total_assignments, ceil(d_ff / 64)] power-of-two FP32 scale per (slot, 64-col tile)
+//                     (may be nullptr only if caller guarantees |silu(g)*u| <= 65504)
+void quant_moe_prefill_gate_up_silu_f16(const TensorRef& w_gate,
+                                        const TensorRef& w_up,
+                                        const __half* x_f16,
+                                        const int32_t* expert_offsets,
+                                        const int32_t* bucket_token_ids,
+                                        __half* bucket_inter_f16,
+                                        float* inter_scales,
+                                        int tokens,
+                                        int total_assignments,
+                                        hipStream_t stream = nullptr);
+
+// Single-launch FP16 grouped WMMA MoE down projection consuming bucket_inter_f16 + inter_scales directly
+// into WMMA (zero FP32->FP16 or Q8_1->FP16 conversion, halves bucket_inter memory traffic!).
+void quant_moe_prefill_down_f16(const TensorRef& w_down,
+                                const __half* bucket_inter_f16,
+                                const float* inter_scales,
+                                const int32_t* expert_offsets,
+                                float* bucket_out,
+                                int total_assignments,
+                                hipStream_t stream = nullptr,
+                                const int32_t* bucket_token_ids = nullptr,
+                                const float* bucket_weights = nullptr,
+                                int scatter_tokens = 0,
+                                bool zero_scatter_out = false);
+
+// ============================================================================
+// Tier 2 Lossless 16B-Aligned SoA Decode GEMVs (Q8_0 & Q6_K) + MALL Non-Temporal A/B
+// Consumes weights repacked via repack_q8_0_to_soa / repack_q6_K_to_soa (0 B extra VRAM).
+// ============================================================================
+
+void quant_gemv_decode_q8_0_soa_q8_1(const TensorRef& w_soa,
+                                     const BlockQ8_1* x_q8,
+                                     float* y,
+                                     int batch = 1,
+                                     hipStream_t stream = nullptr,
+                                     bool add_residual = false,
+                                     int expert_idx = 0);
+
+void quant_gemv_decode_q6_K_soa_q8_1(const TensorRef& w_soa,
+                                     const BlockQ8_1* x_q8,
+                                     float* y,
+                                     int batch = 1,
+                                     hipStream_t stream = nullptr,
+                                     bool add_residual = false,
+                                     int expert_idx = 0,
+                                     bool non_temporal = false);
+
+void quant_gemv_decode_q6_K_q8_0_pair_soa_q8_1(const TensorRef& w_q6k_soa,
+                                               const TensorRef& w_q8_0_soa,
+                                               const BlockQ8_1* x_q8,
+                                               float* y_q6k,
+                                               float* y_q8_0,
+                                               int batch = 1,
+                                               hipStream_t stream = nullptr,
+                                               bool non_temporal_q6k = false);
+
+void quant_gemv_decode_q8_0_soa_qkv(const TensorRef& w_q_soa,
+                                    const TensorRef& w_k_soa,
+                                    const TensorRef& w_v_soa,
+                                    const BlockQ8_1* x_q8,
+                                    float* y_q,
+                                    float* y_k,
+                                    float* y_v,
+                                    int batch = 1,
+                                    hipStream_t stream = nullptr);
+
+// MALL Non-Temporal streaming-load A/B test entry points for MoE-8 decode
+// (supports IQ3_XXS, IQ3_S, IQ4_XS, Q4_K for controlled A/B evaluation).
+void quant_moe_gate_up_silu_q8_1_nt(const TensorRef& w_gate,
+                                    const TensorRef& w_up,
+                                    const BlockQ8_1* x_q8,
+                                    const int32_t* expert_ids,
+                                    float* out,
+                                    int batch,
+                                    int top_k,
+                                    bool non_temporal,
+                                    hipStream_t stream = nullptr,
+                                    BlockQ8_1* out_q8_opt = nullptr);
+
+void quant_moe_down_weighted_sum_q8_1_nt(const TensorRef& w_down,
+                                         const BlockQ8_1* hidden_q8,
+                                         const int32_t* expert_ids,
+                                         const float* expert_weights,
+                                         float* out,
+                                         int batch,
+                                         int top_k,
+                                         bool non_temporal,
+                                         hipStream_t stream = nullptr,
+                                         bool add_residual = false);
 
 } // namespace g4::quant

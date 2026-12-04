@@ -90,11 +90,15 @@ struct GemmKey {
     int m = 0;
     int n = 0;
     int k = 0;
+    int ldb = 0;
     int ldc = 0;
     bool fast_1pass = false;
+    bool out_f16 = false;
 
     bool operator==(const GemmKey& o) const noexcept {
-        return m == o.m && n == o.n && k == o.k && ldc == o.ldc && fast_1pass == o.fast_1pass;
+        return m == o.m && n == o.n && k == o.k &&
+               ldb == o.ldb && ldc == o.ldc &&
+               fast_1pass == o.fast_1pass && out_f16 == o.out_f16;
     }
 };
 
@@ -103,8 +107,9 @@ struct GemmKeyHash {
         size_t h = static_cast<size_t>(key.m) * 2654435761ull;
         h ^= static_cast<size_t>(key.n) * 2246822519ull + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(key.k) * 3266489917ull + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(key.ldb) * 374761393ull + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(key.ldc) * 668265263ull + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= static_cast<size_t>(key.fast_1pass ? 1u : 0u);
+        h ^= static_cast<size_t>((key.fast_1pass ? 1u : 0u) | (key.out_f16 ? 2u : 0u));
         return h;
     }
 };
@@ -137,6 +142,7 @@ std::unique_ptr<LtPlan> build_gemm_plan(hipblasLtHandle_t handle,
                                         int m, int n, int k,
                                         int lda, int ldb, int ldc,
                                         size_t max_ws_bytes, bool need_corr,
+                                        bool out_f16,
                                         const char* ctx,
                                         const hipblasLtMatmulAlgo_t* preferred_algo = nullptr,
                                         const void* bench_a = nullptr,
@@ -152,9 +158,10 @@ std::unique_ptr<LtPlan> build_gemm_plan(hipblasLtHandle_t handle,
     lt_check(hipblasLtMatmulDescSetAttribute(plan->op, HIPBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)), ctx);
 
     // Col-major: A = W_tile(k, m)^T -> (m, k); B = X_tile(k, n) -> (k, n); C = Y(m, n), ldc = M.
+    const hipDataType c_type = out_f16 ? HIP_R_16F : HIP_R_32F;
     lt_check(hipblasLtMatrixLayoutCreate(&plan->a, HIP_R_16F, uint64_t(k), uint64_t(m), lda), ctx);
     lt_check(hipblasLtMatrixLayoutCreate(&plan->b, HIP_R_16F, uint64_t(k), uint64_t(n), ldb), ctx);
-    lt_check(hipblasLtMatrixLayoutCreate(&plan->c, HIP_R_32F, uint64_t(m), uint64_t(n), ldc), ctx);
+    lt_check(hipblasLtMatrixLayoutCreate(&plan->c, c_type,    uint64_t(m), uint64_t(n), ldc), ctx);
 
     const bool do_bench = (bench_a != nullptr && bench_b != nullptr && bench_c != nullptr);
 
@@ -253,9 +260,9 @@ struct QuantBlas::Impl {
     void* scratch = nullptr;
     bool owns_scratch = false;
     bool skip_lo = false;
-    bool fast_algo_probed[2] = {false, false};
-    bool has_fast_algo[2] = {false, false};
-    hipblasLtMatmulAlgo_t fast_algo[2]{};
+    bool fast_algo_probed[3] = {false, false, false};
+    bool has_fast_algo[3] = {false, false, false};
+    hipblasLtMatmulAlgo_t fast_algo[3]{};
 
     std::unordered_map<GemmKey, std::unique_ptr<LtPlan>, GemmKeyHash> plans;
 
@@ -291,12 +298,12 @@ struct QuantBlas::Impl {
         if (owns_handle && handle) (void)hipblasLtDestroy(handle);
     }
 
-    void discover_fast_algo(bool fast_1pass, hipStream_t stream) {
-        const int idx = fast_1pass ? 1 : 0;
+    void discover_fast_algo(bool fast_1pass, bool out_f16, hipStream_t stream) {
+        const int idx = out_f16 ? 2 : (fast_1pass ? 1 : 0);
         if (fast_algo_probed[idx]) return;
         if (stream_is_capturing(stream)) return;
         fast_algo_probed[idx] = true;
-        // One-shot fallback candidate timing on a representative TN FP16->FP32 shape inside the 64 MiB arena.
+        // One-shot fallback candidate timing on a representative TN FP16->FP32/FP16 shape inside the 64 MiB arena.
         constexpr int probe_m = 4096;
         constexpr int probe_n = 512;
         constexpr int probe_k = 2048;
@@ -310,7 +317,8 @@ struct QuantBlas::Impl {
         try {
             auto probe = build_gemm_plan(handle, probe_m, probe_n, probe_k,
                                          probe_k, probe_k, probe_m,
-                                         QuantBlas::blas_bytes, !fast_1pass, "QuantBlas probe",
+                                         QuantBlas::blas_bytes, !fast_1pass && !out_f16, out_f16,
+                                         "QuantBlas probe",
                                          nullptr,
                                          base + a_off, base + b_off, base + c_off,
                                          base + QuantBlas::tile_bytes, stream);
@@ -321,21 +329,22 @@ struct QuantBlas::Impl {
         }
     }
 
-    LtPlan& get_plan(int m, int n, int k, int ldc, bool fast_1pass,
+    LtPlan& get_plan(int m, int n, int k, int ldb, int ldc, bool fast_1pass, bool out_f16 = false,
                      const void* bench_a = nullptr,
                      const void* bench_b = nullptr,
                      void* bench_c = nullptr,
                      void* bench_ws = nullptr,
                      hipStream_t bench_stream = nullptr) {
-        const GemmKey key{m, n, k, ldc, fast_1pass};
+        const GemmKey key{m, n, k, ldb, ldc, fast_1pass, out_f16};
         auto it = plans.find(key);
         if (it != plans.end()) return *it->second;
 
-        const int idx = fast_1pass ? 1 : 0;
+        const int idx = out_f16 ? 2 : (fast_1pass ? 1 : 0);
         const bool can_bench = (bench_a != nullptr && bench_b != nullptr && bench_c != nullptr &&
                                 n >= 64 && !stream_is_capturing(bench_stream));
-        auto plan = build_gemm_plan(handle, m, n, k, k, k, ldc,
-                                    QuantBlas::blas_bytes, !fast_1pass, "QuantBlas",
+        auto plan = build_gemm_plan(handle, m, n, k, k, ldb, ldc,
+                                    QuantBlas::blas_bytes, !fast_1pass && !out_f16, out_f16,
+                                    "QuantBlas",
                                     has_fast_algo[idx] ? &fast_algo[idx] : nullptr,
                                     can_bench ? bench_a : nullptr,
                                     can_bench ? bench_b : nullptr,
@@ -431,7 +440,7 @@ void QuantBlas::enqueue(const TensorRef& w,
 
     // Fallback probe only needed when callers arrive with beta != 0 on first call.
     if (beta != 0.0f && N >= 64) {
-        impl_->discover_fast_algo(fast_1pass, stream);
+        impl_->discover_fast_algo(fast_1pass, false, stream);
     }
 
     for (size_t n0 = 0; n0 < N; n0 += n_step) {
@@ -481,7 +490,7 @@ void QuantBlas::enqueue(const TensorRef& w,
             if (w.dtype == GgmlType::F16 && k0 == 0 && k_cur == K) {
                 const auto* w_f16 = reinterpret_cast<const __half*>(w.expert_ptr(expert_idx));
                 LtPlan& plan = impl_->get_plan(
-                    int(M), int(n_cur), int(K), int(M), fast_1pass,
+                    int(M), int(n_cur), int(K), int(K), int(M), fast_1pass, false,
                     y_write_only ? static_cast<const void*>(w_f16) : nullptr,
                     y_write_only ? static_cast<const void*>(x_hi) : nullptr,
                     y_write_only ? static_cast<void*>(y_chunk) : nullptr,
@@ -509,7 +518,7 @@ void QuantBlas::enqueue(const TensorRef& w,
 
                 float* y_tile = y_chunk + m0;
                 LtPlan& plan = impl_->get_plan(
-                    int(m_cur), int(n_cur), int(k_cur), int(M), fast_1pass,
+                    int(m_cur), int(n_cur), int(k_cur), int(k_cur), int(M), fast_1pass, false,
                     y_write_only ? static_cast<const void*>(w_tile) : nullptr,
                     y_write_only ? static_cast<const void*>(x_hi) : nullptr,
                     y_write_only ? static_cast<void*>(y_tile) : nullptr,
@@ -529,6 +538,201 @@ void QuantBlas::enqueue(const TensorRef& w,
                              "QuantBlas lo");
                 }
             }
+        }
+    }
+}
+
+void QuantBlas::gemm_f16_in(const TensorRef& w,
+                            const __half* x_f16,
+                            float* y_f32,
+                            int batch_tokens,
+                            hipStream_t stream,
+                            int expert_idx,
+                            float beta) {
+    validate_tensor_ref(w, "QuantBlas::gemm_f16_in");
+    require(x_f16 && y_f32, "QuantBlas::gemm_f16_in: null x_f16 or y_f32 pointer");
+    require(batch_tokens > 0, "QuantBlas::gemm_f16_in: batch_tokens must be > 0");
+    require(expert_idx >= 0 && expert_idx < w.experts, "QuantBlas::gemm_f16_in: expert_idx out of range");
+
+    const size_t N = static_cast<size_t>(batch_tokens);
+    const size_t M = static_cast<size_t>(w.rows);
+    const size_t K = static_cast<size_t>(w.cols);
+    const size_t blk = static_cast<size_t>(ggml_block_elements(w.dtype));
+
+    auto* base = static_cast<unsigned char*>(impl_->scratch);
+    __half* w_tile = reinterpret_cast<__half*>(base);
+    void* blas_ws = base + tile_bytes;
+
+    if (beta != 0.0f && N >= 64) {
+        impl_->discover_fast_algo(true, false, stream);
+    }
+
+    // Zero-copy shortcut when weights are already contiguous FP16.
+    const float alpha = 1.0f;
+    if (w.dtype == GgmlType::F16) {
+        const auto* w_f16 = reinterpret_cast<const __half*>(w.expert_ptr(expert_idx));
+        const bool y_write_only = (beta == 0.0f);
+        LtPlan& plan = impl_->get_plan(
+            int(M), int(N), int(K), int(K), int(M), true, false,
+            y_write_only ? static_cast<const void*>(w_f16) : nullptr,
+            y_write_only ? static_cast<const void*>(x_f16) : nullptr,
+            y_write_only ? static_cast<void*>(y_f32) : nullptr,
+            blas_ws, stream);
+        lt_check(hipblasLtMatmul(impl_->handle, plan.op, &alpha,
+                                 w_f16, plan.a, x_f16, plan.b,
+                                 &beta, y_f32, plan.c, y_f32, plan.c,
+                                 &plan.algo, blas_ws, plan.workspace, stream),
+                 "QuantBlas::gemm_f16_in F16 direct");
+        return;
+    }
+
+    // Entire 48 MiB tile arena is available for weight dequantization (zero X copy/conversion!).
+    size_t k_step = K;
+    const size_t min_m_for_full_k = std::min<size_t>(M, 64u);
+    if (min_m_for_full_k * K * sizeof(__half) > tile_bytes) {
+        const size_t k_align = std::max<size_t>(blk, 256u);
+        const size_t max_k = tile_bytes / (min_m_for_full_k * sizeof(__half));
+        k_step = (max_k / k_align) * k_align;
+        if (k_step == 0) k_step = blk;
+    }
+
+    for (size_t k0 = 0; k0 < K; k0 += k_step) {
+        const size_t k_cur = std::min(k_step, K - k0);
+        // Keep w_tile + y_tile resident inside the 96 MiB Infinity Cache (MALL) for large outputs.
+        const size_t w_budget = (M * N * sizeof(float) > (48ull << 20)) ? (24ull << 20) : tile_bytes;
+        size_t max_m = w_budget / (k_cur * sizeof(__half));
+        if (max_m > 64) max_m &= ~size_t(63);
+        if (max_m < 1) max_m = tile_bytes / (k_cur * sizeof(__half));
+        require(max_m >= 1, "QuantBlas::gemm_f16_in: insufficient tile arena for M tile");
+
+        size_t m_step = M;
+        if (M > max_m) {
+            const size_t n_tiles = (M + max_m - 1) / max_m;
+            m_step = (M + n_tiles - 1) / n_tiles;
+            if (m_step > 64) {
+                const size_t aligned = (m_step + 63) & ~size_t(63);
+                m_step = (aligned <= max_m) ? aligned : max_m;
+            }
+        }
+
+        const __half* x_k = x_f16 + k0;
+        const float beta_cur = (k0 == 0) ? beta : 1.0f;
+        const bool y_write_only = (beta_cur == 0.0f);
+
+        for (size_t m0 = 0; m0 < M; m0 += m_step) {
+            const size_t m_cur = std::min(m_step, M - m0);
+            dequant_tile_to_fp16(w, w_tile,
+                                 int(m0), int(m_cur), int(k0), int(k_cur),
+                                 stream, expert_idx);
+
+            float* y_tile = y_f32 + m0;
+            LtPlan& plan = impl_->get_plan(
+                int(m_cur), int(N), int(k_cur), int(K), int(M), true, false,
+                y_write_only ? static_cast<const void*>(w_tile) : nullptr,
+                y_write_only ? static_cast<const void*>(x_k) : nullptr,
+                y_write_only ? static_cast<void*>(y_tile) : nullptr,
+                blas_ws, stream);
+
+            lt_check(hipblasLtMatmul(impl_->handle, plan.op, &alpha,
+                                     w_tile, plan.a, x_k, plan.b,
+                                     &beta_cur, y_tile, plan.c, y_tile, plan.c,
+                                     &plan.algo, blas_ws, plan.workspace, stream),
+                     "QuantBlas::gemm_f16_in");
+        }
+    }
+}
+
+void QuantBlas::gemm_f16_in_f16_out(const TensorRef& w,
+                                    const __half* x_f16,
+                                    __half* y_f16,
+                                    int batch_tokens,
+                                    hipStream_t stream,
+                                    int expert_idx,
+                                    float beta) {
+    validate_tensor_ref(w, "QuantBlas::gemm_f16_in_f16_out");
+    require(x_f16 && y_f16, "QuantBlas::gemm_f16_in_f16_out: null x_f16 or y_f16 pointer");
+    require(batch_tokens > 0, "QuantBlas::gemm_f16_in_f16_out: batch_tokens must be > 0");
+    require(expert_idx >= 0 && expert_idx < w.experts, "QuantBlas::gemm_f16_in_f16_out: expert_idx out of range");
+
+    const size_t N = static_cast<size_t>(batch_tokens);
+    const size_t M = static_cast<size_t>(w.rows);
+    const size_t K = static_cast<size_t>(w.cols);
+    const size_t blk = static_cast<size_t>(ggml_block_elements(w.dtype));
+
+    auto* base = static_cast<unsigned char*>(impl_->scratch);
+    __half* w_tile = reinterpret_cast<__half*>(base);
+    void* blas_ws = base + tile_bytes;
+
+    if (beta != 0.0f && N >= 64) {
+        impl_->discover_fast_algo(true, true, stream);
+    }
+
+    const float alpha = 1.0f;
+    if (w.dtype == GgmlType::F16) {
+        const auto* w_f16 = reinterpret_cast<const __half*>(w.expert_ptr(expert_idx));
+        const bool y_write_only = (beta == 0.0f);
+        LtPlan& plan = impl_->get_plan(
+            int(M), int(N), int(K), int(K), int(M), true, true,
+            y_write_only ? static_cast<const void*>(w_f16) : nullptr,
+            y_write_only ? static_cast<const void*>(x_f16) : nullptr,
+            y_write_only ? static_cast<void*>(y_f16) : nullptr,
+            blas_ws, stream);
+        lt_check(hipblasLtMatmul(impl_->handle, plan.op, &alpha,
+                                 w_f16, plan.a, x_f16, plan.b,
+                                 &beta, y_f16, plan.c, y_f16, plan.c,
+                                 &plan.algo, blas_ws, plan.workspace, stream),
+                 "QuantBlas::gemm_f16_in_f16_out F16 direct");
+        return;
+    }
+
+    size_t k_step = K;
+    const size_t min_m_for_full_k = std::min<size_t>(M, 64u);
+    if (min_m_for_full_k * K * sizeof(__half) > tile_bytes) {
+        const size_t k_align = std::max<size_t>(blk, 256u);
+        const size_t max_k = tile_bytes / (min_m_for_full_k * sizeof(__half));
+        k_step = (max_k / k_align) * k_align;
+        if (k_step == 0) k_step = blk;
+    }
+
+    for (size_t k0 = 0; k0 < K; k0 += k_step) {
+        const size_t k_cur = std::min(k_step, K - k0);
+        size_t max_m = tile_bytes / (k_cur * sizeof(__half));
+        if (max_m > 64) max_m &= ~size_t(63);
+        require(max_m >= 1, "QuantBlas::gemm_f16_in_f16_out: insufficient tile arena for M tile");
+
+        size_t m_step = M;
+        if (M > max_m) {
+            const size_t n_tiles = (M + max_m - 1) / max_m;
+            m_step = (M + n_tiles - 1) / n_tiles;
+            if (m_step > 64) {
+                const size_t aligned = (m_step + 63) & ~size_t(63);
+                m_step = (aligned <= max_m) ? aligned : max_m;
+            }
+        }
+
+        const __half* x_k = x_f16 + k0;
+        const float beta_cur = (k0 == 0) ? beta : 1.0f;
+        const bool y_write_only = (beta_cur == 0.0f);
+
+        for (size_t m0 = 0; m0 < M; m0 += m_step) {
+            const size_t m_cur = std::min(m_step, M - m0);
+            dequant_tile_to_fp16(w, w_tile,
+                                 int(m0), int(m_cur), int(k0), int(k_cur),
+                                 stream, expert_idx);
+
+            __half* y_tile = y_f16 + m0;
+            LtPlan& plan = impl_->get_plan(
+                int(m_cur), int(N), int(k_cur), int(K), int(M), true, true,
+                y_write_only ? static_cast<const void*>(w_tile) : nullptr,
+                y_write_only ? static_cast<const void*>(x_k) : nullptr,
+                y_write_only ? static_cast<void*>(y_tile) : nullptr,
+                blas_ws, stream);
+
+            lt_check(hipblasLtMatmul(impl_->handle, plan.op, &alpha,
+                                     w_tile, plan.a, x_k, plan.b,
+                                     &beta_cur, y_tile, plan.c, y_tile, plan.c,
+                                     &plan.algo, blas_ws, plan.workspace, stream),
+                     "QuantBlas::gemm_f16_in_f16_out");
         }
     }
 }
