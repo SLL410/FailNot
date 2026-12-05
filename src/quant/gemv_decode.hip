@@ -7442,9 +7442,10 @@ __device__ __forceinline__ void dot_sb256_direct_tokens(const uint8_t* __restric
 }
 
 // Zero-LDS, zero-barrier batched verify Gate+Up+SiLU for IQ4_XS/Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL/IQ3_XXS/IQ3_S.
-// Eliminates 5 KiB x_lds + 4 barriers per tile, scales up to 8 tokens/tile for B=16/32,
-// and runs the exact B=1 register-cached fast path when t_cur == 1 (80-95% of B=2/4 experts!).
-template <GgmlType Type>
+// Eliminates 5 KiB x_lds + 4 barriers per tile, uses MaxTile=4 (low-VGPR, high wave occupancy) for B<=16
+// and MaxTile=8 for B>16 to avoid hot-expert weight reloads, and runs the exact B=1 register-cached fast
+// path when t_cur == 1 (75-100% of B=2..8 experts!).
+template <GgmlType Type, int MaxTile = 4>
 __global__ __launch_bounds__(128)
 void k_moe_verify_gate_up_silu_direct(const uint8_t* __restrict__ w_gate,
                                       const uint8_t* __restrict__ w_up,
@@ -7488,8 +7489,8 @@ void k_moe_verify_gate_up_silu_direct(const uint8_t* __restrict__ w_gate,
     const uint8_t* wg_row = w_gate + static_cast<size_t>(e) * exp_stride + static_cast<size_t>(row) * row_stride;
     const uint8_t* wu_row = w_up   + static_cast<size_t>(e) * exp_stride + static_cast<size_t>(row) * row_stride;
 
-    for (int s_base = s_begin; s_base < s_end; s_base += 8) {
-        const int t_cur = min(8, s_end - s_base);
+    for (int s_base = s_begin; s_base < s_end; s_base += MaxTile) {
+        const int t_cur = min(MaxTile, s_end - s_base);
         if (t_cur == 1) {
             // Exact B=1 register-cached fast path: loads x_q8 ONCE across BOTH wg_row and wu_row!
             const int tok0 = bucket_token_ids[s_base];
@@ -7608,7 +7609,7 @@ void k_moe_verify_gate_up_silu_direct(const uint8_t* __restrict__ w_gate,
                     bucket_inter_f32[static_cast<size_t>(s_base + t) * d_ff + row] = silu_f32(g) * u;
                 }
             }
-        } else if (t_cur <= 4) {
+        } else if (MaxTile == 4 || t_cur <= 4) {
             int32_t tids[4];
 #pragma unroll
             for (int t = 0; t < 4; ++t) tids[t] = (t < t_cur) ? bucket_token_ids[s_base + t] : 0;
@@ -7629,24 +7630,26 @@ void k_moe_verify_gate_up_silu_direct(const uint8_t* __restrict__ w_gate,
                 }
             }
         } else {
-            int32_t tids[8];
+            if constexpr (MaxTile > 4) {
+                int32_t tids[8];
 #pragma unroll
-            for (int t = 0; t < 8; ++t) tids[t] = (t < t_cur) ? bucket_token_ids[s_base + t] : 0;
-            float acc_g[8], acc_u[8];
+                for (int t = 0; t < 8; ++t) tids[t] = (t < t_cur) ? bucket_token_ids[s_base + t] : 0;
+                float acc_g[8], acc_u[8];
 #pragma unroll
-            for (int t = 0; t < 8; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
-            for (int sb = sb_off; sb < num_sb; sb += 4) {
-                const size_t off = static_cast<size_t>(sb) * kChunk256Bytes;
-                dot_sb256_direct_tokens<Type, 8, true, true>(wg_row + off, x_q8, tids, lut_lds, num_blk32, sb, sub8, acc_g, t_cur);
-                dot_sb256_direct_tokens<Type, 8, true, true>(wu_row + off, x_q8, tids, lut_lds, num_blk32, sb, sub8, acc_u, t_cur);
-            }
+                for (int t = 0; t < 8; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
+                for (int sb = sb_off; sb < num_sb; sb += 4) {
+                    const size_t off = static_cast<size_t>(sb) * kChunk256Bytes;
+                    dot_sb256_direct_tokens<Type, 8, true, true>(wg_row + off, x_q8, tids, lut_lds, num_blk32, sb, sub8, acc_g, t_cur);
+                    dot_sb256_direct_tokens<Type, 8, true, true>(wu_row + off, x_q8, tids, lut_lds, num_blk32, sb, sub8, acc_u, t_cur);
+                }
 #pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                if (t >= t_cur) break;
-                const float g = subwarp_reduce_sum<32>(acc_g[t]);
-                const float u = subwarp_reduce_sum<32>(acc_u[t]);
-                if (lane == 0) {
-                    bucket_inter_f32[static_cast<size_t>(s_base + t) * d_ff + row] = silu_f32(g) * u;
+                for (int t = 0; t < 8; ++t) {
+                    if (t >= t_cur) break;
+                    const float g = subwarp_reduce_sum<32>(acc_g[t]);
+                    const float u = subwarp_reduce_sum<32>(acc_u[t]);
+                    if (lane == 0) {
+                        bucket_inter_f32[static_cast<size_t>(s_base + t) * d_ff + row] = silu_f32(g) * u;
+                    }
                 }
             }
         }
@@ -7756,27 +7759,92 @@ void k_moe_verify_gate_up_silu(const uint8_t* __restrict__ w_gate,
     }
 }
 
-// Compact active-expert batched (B<=32) verify Down Projection consuming FP32 bucket_inter_f32
-// and quantizing in-LDS with FP32 (d, s) scales (exact match to B=1 PREQ=0 k_moe_down_wsum_par8!).
-// Supports up to 8 tokens/tile with specialized zero-branch t_cur==1 / t_cur==2 / <=4 / <=8 paths!
-template <GgmlType Type>
+// Hardware FP32 global atomic add helper (single GL2C global_atomic_add_f32 on gfx1100 & gfx1201).
+__device__ __forceinline__ void fast_atomic_add_f32(float* addr, float val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    unsafeAtomicAdd(addr, val);
+#else
+    atomicAdd(addr, val);
+#endif
+}
+
+// HIP-Graph-safe vectorized float4 zero kernel for standalone quant_moe_verify_down_gather_f32(..., zero_out=true).
 __global__ __launch_bounds__(256)
-void k_moe_verify_down_f32(const uint8_t* __restrict__ w_down,
-                           const float* __restrict__ bucket_inter_f32,
-                           const int32_t* __restrict__ expert_offsets,
-                           const int32_t* __restrict__ active_experts,
-                           const int32_t* __restrict__ d_num_active,
-                           const void* __restrict__ lut_global,
-                           float* __restrict__ bucket_out,
-                           int d_model, int d_ff) {
-    constexpr int kTTile = 8;
-    constexpr int kRowsPerSub = 2; // 32 rows/CTA -> 64 CTAs/expert (2x higher CU occupancy at B=1..4!)
-    constexpr bool kUseNt = (Type == GgmlType::IQ3_XXS || Type == GgmlType::IQ3_S ||
-                             Type == GgmlType::IQ4_XS  || Type == GgmlType::IQ4_NL ||
-                             Type == GgmlType::Q4_K    || Type == GgmlType::Q5_K   ||
-                             Type == GgmlType::Q6_K    || Type == GgmlType::Q8_0);
+void k_zero_f32_vec4(float* __restrict__ ptr, size_t n_floats) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if ((n_floats & 3u) == 0u && (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+        const size_t n4 = n_floats >> 2;
+        if (tid < n4) {
+            reinterpret_cast<float4*>(ptr)[tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    } else if (tid < n_floats) {
+        ptr[tid] = 0.0f;
+    }
+}
+
+// Quantize one 32-float block across 8 consecutive lanes (q_sub8 in 0..7) into SharedXTileSoA with FP32 (d, s).
+// Bit-exact with B=1 PREQ=0 k_moe_down_wsum_par8!
+template <int XCap>
+__device__ __forceinline__ void quant_f32_blk32_to_lds(const float* __restrict__ blk_ptr,
+                                                       int q_sub8,
+                                                       SharedXTileSoA<XCap>& dst,
+                                                       int qt, int q_b) {
+    float4 fv;
+    __builtin_memcpy(&fv, blk_ptr + q_sub8 * 4, sizeof(float4));
+    float amax = fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)), fmaxf(fabsf(fv.z), fabsf(fv.w)));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float d = amax * (1.0f / 127.0f);
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q0 = __float2int_rn(fv.x * id);
+    const int q1 = __float2int_rn(fv.y * id);
+    const int q2 = __float2int_rn(fv.z * id);
+    const int q3 = __float2int_rn(fv.w * id);
+    const uint32_t packed =
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))      ) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) <<  8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    if (q_sub8 < 4) reinterpret_cast<uint32_t*>(&dst.q0[qt][q_b])[q_sub8] = packed;
+    else            reinterpret_cast<uint32_t*>(&dst.q1[qt][q_b])[q_sub8 - 4] = packed;
+    int sum_q = q0 + q1 + q2 + q3;
+    sum_q += __shfl_xor(sum_q, 4, 32);
+    sum_q += __shfl_xor(sum_q, 2, 32);
+    sum_q += __shfl_xor(sum_q, 1, 32);
+    if (q_sub8 == 0) dst.ds[qt][q_b] = make_float2(d, d * static_cast<float>(sum_q));
+}
+
+// Specialized low-VGPR d_ff==512 compact active-expert verify Down Projection (optional fused weighted scatter-add).
+// - Uses kRowsPerSub=4 (64 rows/CTA -> 32 CTAs/expert), halving redundant bucket_inter_f32 quantization.
+// - Separates MaxTile=4 (2.5 KiB LDS, <=96 VGPR target, B<=16) from MaxTile=8 (5 KiB LDS, B>16).
+// - Register-caches t_cur==1 input across all 4 rows for IQ4_XS/IQ3_XXS/IQ3_S/Q4_K/Q5_K (zero LDS reads in inner loop!).
+// - Strict MALL Non-Temporal (NonTemporal=true) weight loads protect the 96 MiB Infinity Cache.
+// - When FusedGather==true, accumulates wt*v directly into out[tok * d_model + row] via L2 FP32 atomics,
+//   eliminating the [B*top_k, d_model] bucket_out DRAM round-trip and separate moe_gather_weighted_sum launch.
+template <GgmlType Type, int MaxTile, bool FusedGather>
+__global__ __launch_bounds__(256)
+void k_moe_verify_down_f32_512(const uint8_t* __restrict__ w_down,
+                               const float* __restrict__ bucket_inter_f32,
+                               const int32_t* __restrict__ expert_offsets,
+                               const int32_t* __restrict__ bucket_token_ids,
+                               const float* __restrict__ bucket_weights,
+                               const int32_t* __restrict__ active_experts,
+                               const int32_t* __restrict__ d_num_active,
+                               const void* __restrict__ lut_global,
+                               float* __restrict__ out,
+                               int d_model) {
+    constexpr int kRowsPerSub = 4; // 64 rows/CTA -> 32 CTAs/expert (halves redundant quant vs 64 CTAs/expert!)
+    constexpr size_t kChunk256Bytes = (ggml_block_elements(Type) == 32)
+        ? (8 * ggml_block_bytes(Type)) : ggml_block_bytes(Type);
+    constexpr size_t kRowStride = 2u * kChunk256Bytes; // d_ff == 512 == 2 * 256
     constexpr int kLutCount = LutSpec<Type>::Count;
     using LutElem = typename LutSpec<Type>::Elem;
+
+    if constexpr (!FusedGather) {
+        (void)bucket_token_ids;
+        (void)bucket_weights;
+    }
 
     const int act_idx = static_cast<int>(blockIdx.y);
     if (act_idx >= d_num_active[0]) return;
@@ -7786,17 +7854,291 @@ void k_moe_verify_down_f32(const uint8_t* __restrict__ w_down,
     if (s_begin >= s_end) return;
 
     alignas(16) __shared__ LutElem lut_lds[kLutCount > 0 ? kLutCount : 1];
-    __shared__ SharedXTileSoA<kTTile> x_lds[2]; // 2 super-blocks x 8 tokens = 5,120 B LDS (1 pass for d_ff=512!)
+    __shared__ SharedXTileSoA<MaxTile> x_lds[2];
 
     if constexpr (kLutCount > 0) {
         load_lut_to_lds<LutElem, kLutCount>(lut_lds, static_cast<const LutElem*>(lut_global));
     }
 
     const int tid       = static_cast<int>(threadIdx.x);
-    const int row_local = tid >> 4;  // 0..15 (16 subwarps/CTA, 16 lanes/row matching B=1!)
-    const int sub16     = tid & 15;  // 0..15
-    const int sb_off    = sub16 >> 3;// 0 or 1
-    const int sub8      = sub16 & 7; // 0..7
+    const int row_local = tid >> 4;   // 0..15 (16 subwarps/CTA, 16 lanes/row matching B=1!)
+    const int sub16     = tid & 15;   // 0..15
+    const int sb_off    = sub16 >> 3; // 0 or 1
+    const int sub8      = sub16 & 7;  // 0..7
+    const int base_row  = static_cast<int>(blockIdx.x) * (16 * kRowsPerSub) + row_local;
+
+    const size_t exp_stride = static_cast<size_t>(d_model) * kRowStride;
+    const uint8_t* w_exp = w_down + static_cast<size_t>(e) * exp_stride;
+
+    const int q_blk  = tid >> 3;   // 0..31
+    const int q_t4   = q_blk >> 3; // 0..3
+    const int q_b    = q_blk & 7;  // 0..7
+    const int q_sub8 = tid & 7;    // 0..7
+
+    for (int s_base = s_begin; s_base < s_end; s_base += MaxTile) {
+        const int t_cur = min(MaxTile, s_end - s_base);
+
+        if (t_cur == 1) {
+            // 1-step parallel quant of BOTH sb=0 and sb=1 (threads 0..127 -> 1 float4/thread!).
+            if (tid < 128) {
+                const int sb = q_blk >> 3; // 0 or 1
+                quant_f32_blk32_to_lds(
+                    bucket_inter_f32 + static_cast<size_t>(s_base) * 512u + q_blk * 32,
+                    q_sub8, x_lds[sb], 0, q_b);
+            }
+            __syncthreads();
+
+            int32_t tok0 = 0;
+            float wt0 = 1.0f;
+            if constexpr (FusedGather) {
+                tok0 = bucket_token_ids[s_base];
+                wt0 = bucket_weights[s_base];
+            }
+
+            if constexpr (kIsIqSb256Type<Type>) {
+                const float2 ds = x_lds[sb_off].ds[0][sub8];
+                const RegQ8_1 xr{x_lds[sb_off].q0[0][sub8], x_lds[sb_off].q1[0][sub8], ds.x, ds.y};
+#pragma nounroll
+                for (int r = 0; r < kRowsPerSub; ++r) {
+                    const int row = base_row + r * 16;
+                    if (row >= d_model) break;
+                    const uint8_t* bp = w_exp + static_cast<size_t>(row) * kRowStride +
+                                        static_cast<size_t>(sb_off) * kChunk256Bytes;
+                    const float a = dot_sb256_iq_reg<Type, true>(bp, xr, lut_lds, sub8);
+                    const float v = subwarp_reduce_sum<16>(a);
+                    if (sub16 == 0) {
+                        if constexpr (FusedGather) {
+                            fast_atomic_add_f32(out + static_cast<size_t>(tok0) * d_model + row, wt0 * v);
+                        } else {
+                            out[static_cast<size_t>(s_base) * d_model + row] = v;
+                        }
+                    }
+                }
+            } else if constexpr (Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
+                const int g = sub8 >> 1;
+                const int half = sub8 & 1;
+                const uint4 u0 = (half == 0) ? x_lds[sb_off].q0[0][2 * g + 0] : x_lds[sb_off].q1[0][2 * g + 0];
+                const uint4 u1 = (half == 0) ? x_lds[sb_off].q0[0][2 * g + 1] : x_lds[sb_off].q1[0][2 * g + 1];
+                const float2 ds0 = x_lds[sb_off].ds[0][2 * g + 0];
+                const float2 ds1 = x_lds[sb_off].ds[0][2 * g + 1];
+                const float s0 = (half == 0) ? ds0.y : 0.0f;
+                const float s1 = (half == 0) ? ds1.y : 0.0f;
+#pragma nounroll
+                for (int r = 0; r < kRowsPerSub; ++r) {
+                    const int row = base_row + r * 16;
+                    if (row >= d_model) break;
+                    const uint8_t* bp = w_exp + static_cast<size_t>(row) * kRowStride +
+                                        static_cast<size_t>(sb_off) * kChunk256Bytes;
+                    const float a = dot_q45k_reg<Type, true>(bp, u0, u1, ds0.x, s0, ds1.x, s1, sub8);
+                    const float v = subwarp_reduce_sum<16>(a);
+                    if (sub16 == 0) {
+                        if constexpr (FusedGather) {
+                            fast_atomic_add_f32(out + static_cast<size_t>(tok0) * d_model + row, wt0 * v);
+                        } else {
+                            out[static_cast<size_t>(s_base) * d_model + row] = v;
+                        }
+                    }
+                }
+            } else {
+#pragma nounroll
+                for (int r = 0; r < kRowsPerSub; ++r) {
+                    const int row = base_row + r * 16;
+                    if (row >= d_model) break;
+                    const uint8_t* wd_row = w_exp + static_cast<size_t>(row) * kRowStride;
+                    float acc[1] = {0.0f};
+                    dot_chunk256_tile<Type, 1, false, true, MaxTile>(
+                        wd_row, x_lds[sb_off].q0, x_lds[sb_off].q1, x_lds[sb_off].ds,
+                        lut_lds, sb_off * 8, 16, sub8, acc, 1);
+                    const float v = subwarp_reduce_sum<16>(acc[0]);
+                    if (sub16 == 0) {
+                        if constexpr (FusedGather) {
+                            fast_atomic_add_f32(out + static_cast<size_t>(tok0) * d_model + row, wt0 * v);
+                        } else {
+                            out[static_cast<size_t>(s_base) * d_model + row] = v;
+                        }
+                    }
+                }
+            }
+        } else if (t_cur == 2) {
+            // 1-step parallel quant of BOTH tokens (qt=0..1) and BOTH superblocks (sb=0..1) across all 256 threads!
+            const int sb = tid >> 7;        // 0 or 1
+            const int qt = (tid >> 6) & 1;  // 0 or 1
+            quant_f32_blk32_to_lds(
+                bucket_inter_f32 + static_cast<size_t>(s_base + qt) * 512u + (sb * 8 + q_b) * 32,
+                q_sub8, x_lds[sb], qt, q_b);
+            __syncthreads();
+
+            int32_t tok[2] = {0, 0};
+            float wt[2] = {1.0f, 1.0f};
+            if constexpr (FusedGather) {
+                tok[0] = bucket_token_ids[s_base + 0];
+                tok[1] = bucket_token_ids[s_base + 1];
+                wt[0] = bucket_weights[s_base + 0];
+                wt[1] = bucket_weights[s_base + 1];
+            }
+#pragma nounroll
+            for (int r = 0; r < kRowsPerSub; ++r) {
+                const int row = base_row + r * 16;
+                if (row >= d_model) break;
+                const uint8_t* wd_row = w_exp + static_cast<size_t>(row) * kRowStride;
+                float acc[2] = {0.0f, 0.0f};
+                dot_chunk256_tile<Type, 2, false, true, MaxTile>(
+                    wd_row, x_lds[sb_off].q0, x_lds[sb_off].q1, x_lds[sb_off].ds,
+                    lut_lds, sb_off * 8, 16, sub8, acc, 2);
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    const float v = subwarp_reduce_sum<16>(acc[t]);
+                    if (sub16 == 0) {
+                        if constexpr (FusedGather) {
+                            fast_atomic_add_f32(out + static_cast<size_t>(tok[t]) * d_model + row, wt[t] * v);
+                        } else {
+                            out[static_cast<size_t>(s_base + t) * d_model + row] = v;
+                        }
+                    }
+                }
+            }
+        } else if (MaxTile == 4 || t_cur <= 4) {
+            if (q_t4 < t_cur) {
+#pragma unroll
+                for (int sb = 0; sb < 2; ++sb) {
+                    quant_f32_blk32_to_lds(
+                        bucket_inter_f32 + static_cast<size_t>(s_base + q_t4) * 512u + (sb * 8 + q_b) * 32,
+                        q_sub8, x_lds[sb], q_t4, q_b);
+                }
+            }
+            __syncthreads();
+
+            int32_t tok[4];
+            float wt[4];
+            if constexpr (FusedGather) {
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    tok[t] = (t < t_cur) ? bucket_token_ids[s_base + t] : 0;
+                    wt[t]  = (t < t_cur) ? bucket_weights[s_base + t] : 0.0f;
+                }
+            }
+#pragma nounroll
+            for (int r = 0; r < kRowsPerSub; ++r) {
+                const int row = base_row + r * 16;
+                if (row >= d_model) break;
+                const uint8_t* wd_row = w_exp + static_cast<size_t>(row) * kRowStride;
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                dot_chunk256_tile<Type, 4, true, true, MaxTile>(
+                    wd_row, x_lds[sb_off].q0, x_lds[sb_off].q1, x_lds[sb_off].ds,
+                    lut_lds, sb_off * 8, 16, sub8, acc, t_cur);
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t >= t_cur) break;
+                    const float v = subwarp_reduce_sum<16>(acc[t]);
+                    if (sub16 == 0) {
+                        if constexpr (FusedGather) {
+                            fast_atomic_add_f32(out + static_cast<size_t>(tok[t]) * d_model + row, wt[t] * v);
+                        } else {
+                            out[static_cast<size_t>(s_base + t) * d_model + row] = v;
+                        }
+                    }
+                }
+            }
+        } else {
+            if constexpr (MaxTile > 4) {
+                for (int t_half = 0; t_half < t_cur; t_half += 4) {
+                    const int qt = t_half + q_t4;
+                    if (qt < t_cur) {
+#pragma unroll
+                        for (int sb = 0; sb < 2; ++sb) {
+                            quant_f32_blk32_to_lds(
+                                bucket_inter_f32 + static_cast<size_t>(s_base + qt) * 512u + (sb * 8 + q_b) * 32,
+                                q_sub8, x_lds[sb], qt, q_b);
+                        }
+                    }
+                }
+                __syncthreads();
+
+                int32_t tok[MaxTile];
+                float wt[MaxTile];
+                if constexpr (FusedGather) {
+#pragma unroll
+                    for (int t = 0; t < MaxTile; ++t) {
+                        tok[t] = (t < t_cur) ? bucket_token_ids[s_base + t] : 0;
+                        wt[t]  = (t < t_cur) ? bucket_weights[s_base + t] : 0.0f;
+                    }
+                }
+#pragma nounroll
+                for (int r = 0; r < kRowsPerSub; ++r) {
+                    const int row = base_row + r * 16;
+                    if (row >= d_model) break;
+                    const uint8_t* wd_row = w_exp + static_cast<size_t>(row) * kRowStride;
+                    float acc[MaxTile];
+#pragma unroll
+                    for (int t = 0; t < MaxTile; ++t) acc[t] = 0.0f;
+                    dot_chunk256_tile<Type, MaxTile, true, true, MaxTile>(
+                        wd_row, x_lds[sb_off].q0, x_lds[sb_off].q1, x_lds[sb_off].ds,
+                        lut_lds, sb_off * 8, 16, sub8, acc, t_cur);
+#pragma unroll
+                    for (int t = 0; t < MaxTile; ++t) {
+                        if (t >= t_cur) break;
+                        const float v = subwarp_reduce_sum<16>(acc[t]);
+                        if (sub16 == 0) {
+                            if constexpr (FusedGather) {
+                                fast_atomic_add_f32(out + static_cast<size_t>(tok[t]) * d_model + row, wt[t] * v);
+                            } else {
+                                out[static_cast<size_t>(s_base + t) * d_model + row] = v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (s_base + MaxTile < s_end) __syncthreads();
+    }
+}
+
+// General fallback verify Down Projection for arbitrary d_ff != 512 or remaining GgmlTypes (kTTile=4, low VGPR).
+template <GgmlType Type, bool FusedGather>
+__global__ __launch_bounds__(256)
+void k_moe_verify_down_f32(const uint8_t* __restrict__ w_down,
+                           const float* __restrict__ bucket_inter_f32,
+                           const int32_t* __restrict__ expert_offsets,
+                           const int32_t* __restrict__ bucket_token_ids,
+                           const float* __restrict__ bucket_weights,
+                           const int32_t* __restrict__ active_experts,
+                           const int32_t* __restrict__ d_num_active,
+                           const void* __restrict__ lut_global,
+                           float* __restrict__ out,
+                           int d_model, int d_ff) {
+    constexpr int kTTile = 4;
+    constexpr int kRowsPerSub = 2; // 32 rows/CTA
+    constexpr bool kUseNt = (Type == GgmlType::IQ3_XXS || Type == GgmlType::IQ3_S ||
+                             Type == GgmlType::IQ4_XS  || Type == GgmlType::IQ4_NL ||
+                             Type == GgmlType::Q4_K    || Type == GgmlType::Q5_K   ||
+                             Type == GgmlType::Q6_K    || Type == GgmlType::Q8_0);
+    constexpr int kLutCount = LutSpec<Type>::Count;
+    using LutElem = typename LutSpec<Type>::Elem;
+
+    if constexpr (!FusedGather) {
+        (void)bucket_token_ids;
+        (void)bucket_weights;
+    }
+
+    const int act_idx = static_cast<int>(blockIdx.y);
+    if (act_idx >= d_num_active[0]) return;
+    const int e = active_experts[act_idx];
+    const int s_begin = expert_offsets[e];
+    const int s_end = expert_offsets[e + 1];
+    if (s_begin >= s_end) return;
+
+    alignas(16) __shared__ LutElem lut_lds[kLutCount > 0 ? kLutCount : 1];
+    __shared__ SharedXTileSoA<kTTile> x_lds[2]; // 2,560 B LDS
+
+    if constexpr (kLutCount > 0) {
+        load_lut_to_lds<LutElem, kLutCount>(lut_lds, static_cast<const LutElem*>(lut_global));
+    }
+
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int row_local = tid >> 4;   // 0..15
+    const int sub16     = tid & 15;   // 0..15
+    const int sb_off    = sub16 >> 3; // 0 or 1
+    const int sub8      = sub16 & 7;  // 0..7
     const int base_row  = static_cast<int>(blockIdx.x) * (16 * kRowsPerSub) + row_local;
 
     const int num_blk32 = d_ff >> 5;
@@ -7812,143 +8154,6 @@ void k_moe_verify_down_f32(const uint8_t* __restrict__ w_down,
     for (int s_base = s_begin; s_base < s_end; s_base += kTTile) {
         const int t_cur = min(kTTile, s_end - s_base);
 
-        if (num_blk32 == 16) {
-            // 1-pass d_ff=512 fast path (exact match to B=1 k_moe_down_wsum_par8!).
-            if (t_cur == 1) {
-                // Parallel 1-step quant of BOTH sb=0 and sb=1 (threads 0..127 -> 1 float4/thread!).
-                if (tid < 128) {
-                    const int sb = q_blk >> 3; // 0 or 1
-                    const int bi = q_blk;      // 0..15
-                    const float* src_p = bucket_inter_f32 + static_cast<size_t>(s_base) * 512u + bi * 32 + q_sub8 * 4;
-                    float4 fv;
-                    __builtin_memcpy(&fv, src_p, sizeof(float4));
-                    float amax = fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)), fmaxf(fabsf(fv.z), fabsf(fv.w)));
-                    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-                    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-                    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
-                    const float d = amax * (1.0f / 127.0f);
-                    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                    const int q0 = __float2int_rn(fv.x * id);
-                    const int q1 = __float2int_rn(fv.y * id);
-                    const int q2 = __float2int_rn(fv.z * id);
-                    const int q3 = __float2int_rn(fv.w * id);
-                    const uint32_t packed =
-                        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))      ) |
-                        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) <<  8) |
-                        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
-                        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
-                    if (q_sub8 < 4) reinterpret_cast<uint32_t*>(&x_lds[sb].q0[0][q_b])[q_sub8] = packed;
-                    else            reinterpret_cast<uint32_t*>(&x_lds[sb].q1[0][q_b])[q_sub8 - 4] = packed;
-                    int sum_q = q0 + q1 + q2 + q3;
-                    sum_q += __shfl_xor(sum_q, 4, 32);
-                    sum_q += __shfl_xor(sum_q, 2, 32);
-                    sum_q += __shfl_xor(sum_q, 1, 32);
-                    if (q_sub8 == 0) x_lds[sb].ds[0][q_b] = make_float2(d, d * static_cast<float>(sum_q));
-                }
-                __syncthreads();
-                for (int r = 0; r < kRowsPerSub; ++r) {
-                    const int row = base_row + r * 16;
-                    if (row >= d_model) break;
-                    const uint8_t* wd_row = w_exp + static_cast<size_t>(row) * row_stride;
-                    float acc[1] = {0.0f};
-                    dot_chunk256_tile<Type, 1, false, kUseNt, kTTile>(
-                        wd_row, x_lds[sb_off].q0, x_lds[sb_off].q1, x_lds[sb_off].ds,
-                        lut_lds, sb_off * 8, 16, sub8, acc, 1);
-                    const float v = subwarp_reduce_sum<16>(acc[0]);
-                    if (sub16 == 0) bucket_out[static_cast<size_t>(s_base) * d_model + row] = v;
-                }
-            } else {
-                for (int t_half = 0; t_half < t_cur; t_half += 4) {
-                    const int qt = t_half + q_t4;
-                    if (qt < t_cur) {
-#pragma unroll
-                        for (int sb = 0; sb < 2; ++sb) {
-                            const int bi = sb * 8 + q_b;
-                            const float* src_p = bucket_inter_f32 + static_cast<size_t>(s_base + qt) * 512u + bi * 32 + q_sub8 * 4;
-                            float4 fv;
-                            __builtin_memcpy(&fv, src_p, sizeof(float4));
-                            float amax = fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)), fmaxf(fabsf(fv.z), fabsf(fv.w)));
-                            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-                            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-                            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
-                            const float d = amax * (1.0f / 127.0f);
-                            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                            const int q0 = __float2int_rn(fv.x * id);
-                            const int q1 = __float2int_rn(fv.y * id);
-                            const int q2 = __float2int_rn(fv.z * id);
-                            const int q3 = __float2int_rn(fv.w * id);
-                            const uint32_t packed =
-                                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))      ) |
-                                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) <<  8) |
-                                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
-                                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
-                            if (q_sub8 < 4) reinterpret_cast<uint32_t*>(&x_lds[sb].q0[qt][q_b])[q_sub8] = packed;
-                            else            reinterpret_cast<uint32_t*>(&x_lds[sb].q1[qt][q_b])[q_sub8 - 4] = packed;
-                            int sum_q = q0 + q1 + q2 + q3;
-                            sum_q += __shfl_xor(sum_q, 4, 32);
-                            sum_q += __shfl_xor(sum_q, 2, 32);
-                            sum_q += __shfl_xor(sum_q, 1, 32);
-                            if (q_sub8 == 0) x_lds[sb].ds[qt][q_b] = make_float2(d, d * static_cast<float>(sum_q));
-                        }
-                    }
-                }
-                __syncthreads();
-
-                if (t_cur == 2) {
-                    for (int r = 0; r < kRowsPerSub; ++r) {
-                        const int row = base_row + r * 16;
-                        if (row >= d_model) break;
-                        const uint8_t* wd_row = w_exp + static_cast<size_t>(row) * row_stride;
-                        float acc[2] = {0.0f, 0.0f};
-                        dot_chunk256_tile<Type, 2, false, kUseNt, kTTile>(
-                            wd_row, x_lds[sb_off].q0, x_lds[sb_off].q1, x_lds[sb_off].ds,
-                            lut_lds, sb_off * 8, 16, sub8, acc, 2);
-#pragma unroll
-                        for (int t = 0; t < 2; ++t) {
-                            const float v = subwarp_reduce_sum<16>(acc[t]);
-                            if (sub16 == 0) bucket_out[static_cast<size_t>(s_base + t) * d_model + row] = v;
-                        }
-                    }
-                } else if (t_cur <= 4) {
-                    for (int r = 0; r < kRowsPerSub; ++r) {
-                        const int row = base_row + r * 16;
-                        if (row >= d_model) break;
-                        const uint8_t* wd_row = w_exp + static_cast<size_t>(row) * row_stride;
-                        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                        dot_chunk256_tile<Type, 4, true, kUseNt, kTTile>(
-                            wd_row, x_lds[sb_off].q0, x_lds[sb_off].q1, x_lds[sb_off].ds,
-                            lut_lds, sb_off * 8, 16, sub8, acc, t_cur);
-#pragma unroll
-                        for (int t = 0; t < 4; ++t) {
-                            if (t >= t_cur) break;
-                            const float v = subwarp_reduce_sum<16>(acc[t]);
-                            if (sub16 == 0) bucket_out[static_cast<size_t>(s_base + t) * d_model + row] = v;
-                        }
-                    }
-                } else {
-                    for (int r = 0; r < kRowsPerSub; ++r) {
-                        const int row = base_row + r * 16;
-                        if (row >= d_model) break;
-                        const uint8_t* wd_row = w_exp + static_cast<size_t>(row) * row_stride;
-                        float acc[kTTile];
-#pragma unroll
-                        for (int t = 0; t < kTTile; ++t) acc[t] = 0.0f;
-                        dot_chunk256_tile<Type, kTTile, true, kUseNt, kTTile>(
-                            wd_row, x_lds[sb_off].q0, x_lds[sb_off].q1, x_lds[sb_off].ds,
-                            lut_lds, sb_off * 8, 16, sub8, acc, t_cur);
-#pragma unroll
-                        for (int t = 0; t < kTTile; ++t) {
-                            if (t >= t_cur) break;
-                            const float v = subwarp_reduce_sum<16>(acc[t]);
-                            if (sub16 == 0) bucket_out[static_cast<size_t>(s_base + t) * d_model + row] = v;
-                        }
-                    }
-                }
-            }
-            if (s_base + kTTile < s_end) __syncthreads();
-            continue;
-        }
-
         float acc[kRowsPerSub][kTTile];
 #pragma unroll
         for (int r = 0; r < kRowsPerSub; ++r) {
@@ -7957,48 +8162,24 @@ void k_moe_verify_down_f32(const uint8_t* __restrict__ w_down,
         }
 
         for (int b32_0 = 0; b32_0 < num_blk32; b32_0 += 16) {
-            for (int t_half = 0; t_half < kTTile; t_half += 4) {
-                const int qt = t_half + q_t4;
 #pragma unroll
-                for (int sb = 0; sb < 2; ++sb) {
-                    const int bi = b32_0 + sb * 8 + q_b;
-                    if (qt < t_cur && bi < num_blk32) {
-                        const float* src_p = bucket_inter_f32 + static_cast<size_t>(s_base + qt) * d_ff + bi * 32 + q_sub8 * 4;
-                        float4 fv;
-                        __builtin_memcpy(&fv, src_p, sizeof(float4));
-                        float amax = fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)), fmaxf(fabsf(fv.z), fabsf(fv.w)));
-                        amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-                        amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-                        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
-                        const float d = amax * (1.0f / 127.0f);
-                        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                        const int q0 = __float2int_rn(fv.x * id);
-                        const int q1 = __float2int_rn(fv.y * id);
-                        const int q2 = __float2int_rn(fv.z * id);
-                        const int q3 = __float2int_rn(fv.w * id);
-                        const uint32_t packed =
-                            (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))      ) |
-                            (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) <<  8) |
-                            (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
-                            (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
-                        if (q_sub8 < 4) reinterpret_cast<uint32_t*>(&x_lds[sb].q0[qt][q_b])[q_sub8] = packed;
-                        else            reinterpret_cast<uint32_t*>(&x_lds[sb].q1[qt][q_b])[q_sub8 - 4] = packed;
-                        int sum_q = q0 + q1 + q2 + q3;
-                        sum_q += __shfl_xor(sum_q, 4, 32);
-                        sum_q += __shfl_xor(sum_q, 2, 32);
-                        sum_q += __shfl_xor(sum_q, 1, 32);
-                        if (q_sub8 == 0) x_lds[sb].ds[qt][q_b] = make_float2(d, d * static_cast<float>(sum_q));
-                    } else if (qt < kTTile) {
-                        if (q_sub8 < 4) reinterpret_cast<uint32_t*>(&x_lds[sb].q0[qt][q_b])[q_sub8] = 0u;
-                        else            reinterpret_cast<uint32_t*>(&x_lds[sb].q1[qt][q_b])[q_sub8 - 4] = 0u;
-                        if (q_sub8 == 0) x_lds[sb].ds[qt][q_b] = make_float2(0.0f, 0.0f);
-                    }
+            for (int sb = 0; sb < 2; ++sb) {
+                const int bi = b32_0 + sb * 8 + q_b;
+                if (q_t4 < t_cur && bi < num_blk32) {
+                    quant_f32_blk32_to_lds(
+                        bucket_inter_f32 + static_cast<size_t>(s_base + q_t4) * d_ff + bi * 32,
+                        q_sub8, x_lds[sb], q_t4, q_b);
+                } else {
+                    if (q_sub8 < 4) reinterpret_cast<uint32_t*>(&x_lds[sb].q0[q_t4][q_b])[q_sub8] = 0u;
+                    else            reinterpret_cast<uint32_t*>(&x_lds[sb].q1[q_t4][q_b])[q_sub8 - 4] = 0u;
+                    if (q_sub8 == 0) x_lds[sb].ds[q_t4][q_b] = make_float2(0.0f, 0.0f);
                 }
             }
             __syncthreads();
 
             const int sb_b32 = b32_0 + sb_off * 8;
             if (sb_b32 < num_blk32) {
+#pragma unroll
                 for (int r = 0; r < kRowsPerSub; ++r) {
                     const int row = base_row + r * 16;
                     if (row < d_model) {
@@ -8012,6 +8193,15 @@ void k_moe_verify_down_f32(const uint8_t* __restrict__ w_down,
             if (b32_0 + 16 < num_blk32) __syncthreads();
         }
 
+        int32_t tok[kTTile];
+        float wt[kTTile];
+        if constexpr (FusedGather) {
+#pragma unroll
+            for (int t = 0; t < kTTile; ++t) {
+                tok[t] = (t < t_cur) ? bucket_token_ids[s_base + t] : 0;
+                wt[t]  = (t < t_cur) ? bucket_weights[s_base + t] : 0.0f;
+            }
+        }
         for (int r = 0; r < kRowsPerSub; ++r) {
             const int row = base_row + r * 16;
             if (row >= d_model) break;
@@ -8020,7 +8210,11 @@ void k_moe_verify_down_f32(const uint8_t* __restrict__ w_down,
                 if (t >= t_cur) break;
                 const float v = subwarp_reduce_sum<16>(acc[r][t]);
                 if (sub16 == 0) {
-                    bucket_out[static_cast<size_t>(s_base + t) * d_model + row] = v;
+                    if constexpr (FusedGather) {
+                        fast_atomic_add_f32(out + static_cast<size_t>(tok[t]) * d_model + row, wt[t] * v);
+                    } else {
+                        out[static_cast<size_t>(s_base + t) * d_model + row] = v;
+                    }
                 }
             }
         }
@@ -12270,10 +12464,17 @@ void quant_moe_verify_gate_up_silu(const TensorRef& w_gate,
                       T == GgmlType::Q6_K   || T == GgmlType::Q8_0 || T == GgmlType::IQ4_NL ||
                       T == GgmlType::IQ3_XXS || T == GgmlType::IQ3_S) {
             if ((d_model % 256) == 0) {
-                hipLaunchKernelGGL((k_moe_verify_gate_up_silu_direct<T>), grid_direct, dim3(128), 0, stream,
-                                   wg, wu, x_q8, expert_offsets, bucket_token_ids,
-                                   active_experts, d_num_active, lut_ptr_for_type(T),
-                                   bucket_inter_f32, d_ff, d_model);
+                if (max_active <= 128) {
+                    hipLaunchKernelGGL((k_moe_verify_gate_up_silu_direct<T, 4>), grid_direct, dim3(128), 0, stream,
+                                       wg, wu, x_q8, expert_offsets, bucket_token_ids,
+                                       active_experts, d_num_active, lut_ptr_for_type(T),
+                                       bucket_inter_f32, d_ff, d_model);
+                } else {
+                    hipLaunchKernelGGL((k_moe_verify_gate_up_silu_direct<T, 8>), grid_direct, dim3(128), 0, stream,
+                                       wg, wu, x_q8, expert_offsets, bucket_token_ids,
+                                       active_experts, d_num_active, lut_ptr_for_type(T),
+                                       bucket_inter_f32, d_ff, d_model);
+                }
                 return;
             }
         }
@@ -12309,31 +12510,50 @@ void quant_moe_verify_gate_up_silu(const TensorRef& w_gate,
     hip_check(hipGetLastError(), "quant_moe_verify_gate_up_silu");
 }
 
-void quant_moe_verify_down_f32(const TensorRef& w_down,
-                               const float* bucket_inter_f32,
-                               const int32_t* expert_offsets,
-                               const int32_t* active_experts,
-                               const int32_t* d_num_active,
-                               float* bucket_out,
-                               int max_active,
-                               hipStream_t stream) {
-    validate_tensor_ref(w_down, "quant_moe_verify_down_f32");
-    if (!bucket_inter_f32 || !expert_offsets || !active_experts || !d_num_active || !bucket_out) {
-        throw std::invalid_argument("quant_moe_verify_down_f32: null pointer");
-    }
-    if (max_active <= 0) return;
+namespace {
+template <bool FusedGather>
+void dispatch_moe_verify_down_f32(const TensorRef& w_down,
+                                  const float* bucket_inter_f32,
+                                  const int32_t* expert_offsets,
+                                  const int32_t* bucket_token_ids,
+                                  const float* bucket_weights,
+                                  const int32_t* active_experts,
+                                  const int32_t* d_num_active,
+                                  float* out,
+                                  int max_active,
+                                  hipStream_t stream,
+                                  const char* tag) {
     const int d_model = w_down.rows;
     const int d_ff = w_down.cols;
-    if ((d_ff % 32) != 0) {
-        throw std::invalid_argument("quant_moe_verify_down_f32: d_ff must be multiple of 32");
-    }
     const auto* wd = static_cast<const uint8_t*>(w_down.ptr);
-    const dim3 grid(static_cast<unsigned>((d_model + 31) / 32), static_cast<unsigned>(max_active));
+    const dim3 grid_512(static_cast<unsigned>((d_model + 63) / 64), static_cast<unsigned>(max_active));
+    const dim3 grid_gen(static_cast<unsigned>((d_model + 31) / 32), static_cast<unsigned>(max_active));
     auto launch = [&]<GgmlType T>() {
-        hipLaunchKernelGGL((k_moe_verify_down_f32<T>), grid, dim3(256), 0, stream,
+        if constexpr (T == GgmlType::IQ4_XS  || T == GgmlType::Q4_K || T == GgmlType::Q5_K ||
+                      T == GgmlType::Q6_K    || T == GgmlType::Q8_0 || T == GgmlType::IQ4_NL ||
+                      T == GgmlType::IQ3_XXS || T == GgmlType::IQ3_S) {
+            if (d_ff == 512) {
+                if (max_active <= 128) {
+                    hipLaunchKernelGGL((k_moe_verify_down_f32_512<T, 4, FusedGather>), grid_512, dim3(256), 0, stream,
+                                       wd, bucket_inter_f32, expert_offsets,
+                                       bucket_token_ids, bucket_weights,
+                                       active_experts, d_num_active, lut_ptr_for_type(T),
+                                       out, d_model);
+                } else {
+                    hipLaunchKernelGGL((k_moe_verify_down_f32_512<T, 8, FusedGather>), grid_512, dim3(256), 0, stream,
+                                       wd, bucket_inter_f32, expert_offsets,
+                                       bucket_token_ids, bucket_weights,
+                                       active_experts, d_num_active, lut_ptr_for_type(T),
+                                       out, d_model);
+                }
+                return;
+            }
+        }
+        hipLaunchKernelGGL((k_moe_verify_down_f32<T, FusedGather>), grid_gen, dim3(256), 0, stream,
                            wd, bucket_inter_f32, expert_offsets,
+                           bucket_token_ids, bucket_weights,
                            active_experts, d_num_active, lut_ptr_for_type(T),
-                           bucket_out, d_model, d_ff);
+                           out, d_model, d_ff);
     };
     switch (w_down.dtype) {
         case GgmlType::F32:     launch.template operator()<GgmlType::F32>(); break;
@@ -12357,9 +12577,67 @@ void quant_moe_verify_down_f32(const TensorRef& w_down,
         case GgmlType::IQ4_NL:  launch.template operator()<GgmlType::IQ4_NL>(); break;
         case GgmlType::IQ4_XS:  launch.template operator()<GgmlType::IQ4_XS>(); break;
         case GgmlType::MXFP4:   launch.template operator()<GgmlType::MXFP4>(); break;
-        default: throw std::invalid_argument("quant_moe_verify_down_f32: unsupported dtype");
+        default: throw std::invalid_argument(std::string(tag) + ": unsupported dtype");
     }
-    hip_check(hipGetLastError(), "quant_moe_verify_down_f32");
+    hip_check(hipGetLastError(), tag);
+}
+} // namespace
+
+void quant_moe_verify_down_f32(const TensorRef& w_down,
+                               const float* bucket_inter_f32,
+                               const int32_t* expert_offsets,
+                               const int32_t* active_experts,
+                               const int32_t* d_num_active,
+                               float* bucket_out,
+                               int max_active,
+                               hipStream_t stream) {
+    validate_tensor_ref(w_down, "quant_moe_verify_down_f32");
+    if (!bucket_inter_f32 || !expert_offsets || !active_experts || !d_num_active || !bucket_out) {
+        throw std::invalid_argument("quant_moe_verify_down_f32: null pointer");
+    }
+    if (max_active <= 0) return;
+    if ((w_down.cols % 32) != 0) {
+        throw std::invalid_argument("quant_moe_verify_down_f32: d_ff must be multiple of 32");
+    }
+    dispatch_moe_verify_down_f32<false>(
+        w_down, bucket_inter_f32, expert_offsets,
+        nullptr, nullptr, active_experts, d_num_active,
+        bucket_out, max_active, stream, "quant_moe_verify_down_f32");
+}
+
+void quant_moe_verify_down_gather_f32(const TensorRef& w_down,
+                                      const float* bucket_inter_f32,
+                                      const int32_t* expert_offsets,
+                                      const int32_t* bucket_token_ids,
+                                      const float* bucket_weights,
+                                      const int32_t* active_experts,
+                                      const int32_t* d_num_active,
+                                      float* out,
+                                      int tokens,
+                                      int max_active,
+                                      bool zero_out,
+                                      hipStream_t stream) {
+    validate_tensor_ref(w_down, "quant_moe_verify_down_gather_f32");
+    if (!bucket_inter_f32 || !expert_offsets || !bucket_token_ids || !bucket_weights ||
+        !active_experts || !d_num_active || !out) {
+        throw std::invalid_argument("quant_moe_verify_down_gather_f32: null pointer");
+    }
+    if ((w_down.cols % 32) != 0) {
+        throw std::invalid_argument("quant_moe_verify_down_gather_f32: d_ff must be multiple of 32");
+    }
+    if (zero_out && tokens > 0) {
+        const size_t n_floats = static_cast<size_t>(tokens) * static_cast<size_t>(w_down.rows);
+        const size_t n_items = ((n_floats & 3u) == 0u && (reinterpret_cast<uintptr_t>(out) & 15u) == 0u)
+            ? (n_floats >> 2) : n_floats;
+        const dim3 zgrid(static_cast<unsigned>((n_items + 255u) / 256u));
+        hipLaunchKernelGGL(k_zero_f32_vec4, zgrid, dim3(256), 0, stream, out, n_floats);
+        hip_check(hipGetLastError(), "quant_moe_verify_down_gather_f32(zero)");
+    }
+    if (max_active <= 0 || tokens <= 0) return;
+    dispatch_moe_verify_down_f32<true>(
+        w_down, bucket_inter_f32, expert_offsets,
+        bucket_token_ids, bucket_weights, active_experts, d_num_active,
+        out, max_active, stream, "quant_moe_verify_down_gather_f32");
 }
 
 void convert_f32_to_f16_vec(const float* src, __half* dst, int n, hipStream_t stream) {

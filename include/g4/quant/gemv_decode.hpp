@@ -296,6 +296,26 @@ void quant_moe_verify_down_f32(const TensorRef& w_down,
                                int max_active,
                                hipStream_t stream = nullptr);
 
+// Fused compact active-expert batched (B<=32) verify Down Projection + weighted scatter-add:
+//   out[bucket_token_ids[s] * d_model + r] += bucket_weights[s] * dot(w_down[e, r, :], quant(bucket_inter_f32[s, :]))
+// Eliminates the [B*top_k, d_model] bucket_out DRAM round-trip and separate moe_gather_weighted_sum launch.
+// Uses strict MALL Non-Temporal weight loads across IQ3_XXS/IQ3_S/IQ4_XS/IQ4_NL/Q4_K/Q5_K/Q6_K/Q8_0
+// to preserve the Infinity Cache for HC/ShExp/GDN/QSA, and hardware FP32 L2 atomics (unsafeAtomicAdd).
+// When zero_out is false, caller guarantees out[0..tokens*d_model) was already zeroed
+// (e.g. via moe_build_buckets_gpu's zero_out_opt) or pre-populated (e.g. with shared-expert output).
+void quant_moe_verify_down_gather_f32(const TensorRef& w_down,
+                                      const float* bucket_inter_f32,
+                                      const int32_t* expert_offsets,
+                                      const int32_t* bucket_token_ids,
+                                      const float* bucket_weights,
+                                      const int32_t* active_experts,
+                                      const int32_t* d_num_active,
+                                      float* out,
+                                      int tokens,
+                                      int max_active,
+                                      bool zero_out = true,
+                                      hipStream_t stream = nullptr);
+
 // ============================================================================
 // Tier 2 FP16-X & FP16 bucket_inter Grouped WMMA Batched-MoE Prefill (ALL 21 Types)
 // Consumes pre-converted FP16 x_f16 directly (zero Q8_1->FP16 unpack) and emits

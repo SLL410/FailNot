@@ -2003,7 +2003,9 @@ void moe_build_buckets_gpu_256_kernel(const int32_t* __restrict__ top_ids,
                                       int32_t* __restrict__ active_experts_out,
                                       int32_t* __restrict__ num_active_out,
                                       int total_assignments,
-                                      int top_k) {
+                                      int top_k,
+                                      float* __restrict__ zero_out,
+                                      int zero_out_floats) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int wave = tid >> 5;
@@ -2093,6 +2095,21 @@ void moe_build_buckets_gpu_256_kernel(const int32_t* __restrict__ top_ids,
             }
             if (token_slot_to_sorted != nullptr) {
                 token_slot_to_sorted[i] = dst;
+            }
+        }
+    }
+    // Optional fused output zeroing (zero extra launch before quant_moe_verify_down_gather_f32).
+    if (zero_out != nullptr && zero_out_floats > 0) {
+        if ((zero_out_floats & 3) == 0 && (reinterpret_cast<uintptr_t>(zero_out) & 15u) == 0u) {
+            auto* __restrict__ z4 = reinterpret_cast<float4*>(zero_out);
+            const int n4 = zero_out_floats >> 2;
+            const float4 zv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int i = tid; i < n4; i += 256) {
+                z4[i] = zv;
+            }
+        } else {
+            for (int i = tid; i < zero_out_floats; i += 256) {
+                zero_out[i] = 0.0f;
             }
         }
     }
@@ -2576,7 +2593,9 @@ void moe_build_buckets_gpu(const int32_t* top_ids,
                            int top_k,
                            hipStream_t stream,
                            int32_t* active_experts_opt,
-                           int32_t* num_active_opt) {
+                           int32_t* num_active_opt,
+                           float* zero_out_opt,
+                           int zero_out_floats) {
     if (tokens <= 0) return;
     if (num_experts != 256 || top_k <= 0) {
         throw std::invalid_argument("moe_build_buckets_gpu: requires num_experts == 256 and top_k > 0");
@@ -2590,7 +2609,8 @@ void moe_build_buckets_gpu(const int32_t* top_ids,
                        top_ids, top_weights, expert_offsets,
                        sorted_token_ids, sorted_weights, token_slot_to_sorted,
                        active_experts_opt, num_active_opt,
-                       total_assignments, top_k);
+                       total_assignments, top_k,
+                       zero_out_opt, zero_out_floats);
     hip_check(hipGetLastError(), "moe_build_buckets_gpu_256");
 }
 
