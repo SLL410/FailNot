@@ -137,7 +137,7 @@ constexpr size_t qsa_prefill_workspace_bytes(int max_tokens, uint32_t max_blocks
     return scores_bytes + selected_bytes + counts_bytes;
 }
 
-// Workspace required by qsa_verify_select_and_attn_device (prefill indexer buffers + 16-split KV partials).
+// Workspace required by qsa_verify_select_and_attn_device (prefill indexer buffers + 32-split KV partials).
 constexpr size_t qsa_verify_workspace_bytes(int max_tokens, uint32_t max_blocks) noexcept {
     if (max_tokens <= 0) return 0;
     const size_t base_bytes = qsa_prefill_workspace_bytes(max_tokens, max_blocks);
@@ -146,6 +146,16 @@ constexpr size_t qsa_verify_workspace_bytes(int max_tokens, uint32_t max_blocks)
     const size_t part_ml_bytes = qsa_align_up(
         size_t(max_tokens) * size_t(kQsaNumHeads) * size_t(kQsaVerifySplits) * 2u * sizeof(float));
     return base_bytes + part_o_bytes + part_ml_bytes;
+}
+
+// Workspace required by qsa_prep_select_and_attn_decode_batch_sessions (per-session Q/gate/idx_q
+// scratch + batched verify indexer/split-K partials; requires zero memset init, 100% HIP-Graph safe).
+constexpr size_t qsa_batch_decode_workspace_bytes(int max_seqs, uint32_t max_blocks) noexcept {
+    if (max_seqs <= 0) return 0;
+    const size_t q_bytes     = qsa_align_up(size_t(max_seqs) * size_t(kQsaNumHeads) * size_t(kQsaHeadDim) * sizeof(float));
+    const size_t gate_bytes  = qsa_align_up(size_t(max_seqs) * size_t(kQsaNumHeads) * size_t(kQsaHeadDim) * sizeof(float));
+    const size_t idx_q_bytes = qsa_align_up(size_t(max_seqs) * size_t(kQsaIdxNumHeads) * size_t(kQsaIdxHeadDim) * sizeof(float));
+    return q_bytes + gate_bytes + idx_q_bytes + qsa_verify_workspace_bytes(max_seqs, max_blocks);
 }
 
 // View of one QSA layer's KV cache (either paged via 64-token page_table or linear contiguous).
@@ -527,10 +537,11 @@ void qsa_bms_prefill(
     hipStream_t stream = nullptr);
 
 // ============================================================================
-// 4. Speculative Verify (B<=8) Device-Pos Prep, Batched Indexer, Attn & Tail Rollback
+// 4. Speculative Verify (K<=16, none|hadamard) & Multi-Session Batch (B<=4)
+//    Device-Pos Prep, Batched Indexer, Attn & Tail Rollback
 // ============================================================================
 
-// Snapshot tail_k_raw[num_layers, 3, 128] (15 KiB for 10 layers) before B<=8 verify.
+// Snapshot tail_k_raw[num_layers, 3, 128] (15 KiB for 10 layers) before K<=16 verify.
 void qsa_snapshot_tails_all_layers(
     const float* tail_k_raw_base,
     size_t tail_layer_stride_floats,
@@ -551,7 +562,8 @@ void qsa_rollback_tails_all_layers_device(
     int verify_tokens,
     hipStream_t stream = nullptr);
 
-// HIP-Graph capture-safe B<=8 verify QKV prep + paged KV store + idx_q prep + idx_k_pool + stash.
+// HIP-Graph capture-safe K<=16 verify QKV prep + paged KV store + idx_q prep + idx_k_pool + stash.
+// Supports KvTransform::none and KvTransform::hadamard.
 // Reads start_pos = device_pos0[0]. Saves idx_k_raw[0..tokens-1, 128] into idx_k_raw_stash_out.
 void qsa_qkv_prep_and_store_verify_device(
     const float* q_gate_raw,
@@ -573,8 +585,9 @@ void qsa_qkv_prep_and_store_verify_device(
     int tokens,
     hipStream_t stream = nullptr);
 
-// HIP-Graph capture-safe B<=8 verify batched Lightning Indexer (reads k_pooled ONCE for all B tokens!)
-// + exact per-token top-512 + 16-split causal sparse/dense Gated GQA (+ optional fused BlockQ8_1 epilogue).
+// HIP-Graph capture-safe K<=16 verify batched Lightning Indexer (reads k_pooled ONCE for all K tokens!)
+// + exact per-token top-512 + 32-split causal sparse/dense Gated GQA (+ optional fused BlockQ8_1 epilogue).
+// Supports KvTransform::none and KvTransform::hadamard (bit-exact vs B=1 decode).
 // workspace must be sized via qsa_verify_workspace_bytes(tokens, max_blocks).
 void qsa_verify_select_and_attn_device(
     const float* q,
@@ -585,6 +598,109 @@ void qsa_verify_select_and_attn_device(
     const uint32_t* device_pos0,
     uint32_t max_blocks,
     int tokens,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    hipStream_t stream = nullptr,
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+
+// Multi-session (n_seqs in 1..4) tail snapshot across all QSA layers.
+// d_tail_prev_out: [n_seqs, num_layers, 3, 128].
+void qsa_snapshot_tails_all_layers_batch_sessions(
+    const float* tail_k_raw_base,
+    size_t tail_layer_stride_floats,
+    size_t tail_session_stride_floats,
+    const uint32_t* d_sess_ids,
+    float* d_tail_prev_out,
+    int num_layers,
+    int n_seqs,
+    hipStream_t stream = nullptr);
+
+// Multi-session (n_seqs in 1..4) GPU-side per-session tail rollback using independent d_n_accept[n_seqs].
+// d_tail_prev: [n_seqs, num_layers, 3, 128]; d_idx_k_raw_verify: [num_layers, n_seqs, verify_tokens_per_seq, 128].
+void qsa_rollback_tails_all_layers_device_batch_sessions(
+    float* tail_k_raw_base,
+    size_t tail_layer_stride_floats,
+    size_t tail_session_stride_floats,
+    const float* d_tail_prev,
+    const float* d_idx_k_raw_verify,
+    const uint32_t* d_sess_ids,
+    const uint32_t* d_pos0,
+    const int32_t* d_n_accept,
+    int num_layers,
+    int n_seqs,
+    int verify_tokens_per_seq,
+    hipStream_t stream = nullptr);
+
+// Multi-session (n_seqs in 1..4, tokens_per_seq in 1..16) HIP-Graph-safe verify QKV prep + paged KV store
+// + idx_q prep + idx_k_pool + stash. Flat [n_seqs * tokens_per_seq, ...] token layout.
+// idx_cache.tail_k_raw is the layer base for session 0; session sid tail is +sid * tail_session_stride_floats.
+// Supports KvTransform::none and KvTransform::hadamard.
+void qsa_qkv_prep_and_store_verify_device_batch_sessions(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* gate_out,
+    const QsaKvCacheView& kv_cache,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
+    float* idx_q_out,
+    const QsaIndexerCacheView& idx_cache,
+    size_t tail_session_stride_floats,
+    float* idx_k_raw_stash_out,
+    const uint32_t* d_sess_ids,
+    const uint32_t* d_pos0,
+    int n_seqs,
+    int tokens_per_seq,
+    hipStream_t stream = nullptr);
+
+// Multi-session (n_seqs in 1..4, tokens_per_seq in 1..16) HIP-Graph-safe verify batched Lightning Indexer
+// + exact per-token top-512 + 32-split causal sparse/dense Gated GQA (+ optional fused BlockQ8_1 epilogue).
+// Supports KvTransform::none and KvTransform::hadamard (bit-exact per-session vs B=1).
+// workspace must be sized via qsa_verify_workspace_bytes(n_seqs * tokens_per_seq, max_blocks).
+void qsa_verify_select_and_attn_device_batch_sessions(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const QsaKvCacheView& kv_cache,
+    const QsaIndexerCacheView& idx_cache,
+    const uint32_t* d_sess_ids,
+    const uint32_t* d_pos0,
+    uint32_t max_blocks,
+    int n_seqs,
+    int tokens_per_seq,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    hipStream_t stream = nullptr,
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+
+// Multi-session (n_seqs in 1..4) HIP-Graph-safe non-drafter QSA decode (fused prep+store+idx_k_pool
+// + batched indexer score/top-512 + 32-split Gated GQA + optional fused BlockQ8_1 epilogue).
+// Supports KvTransform::none and KvTransform::hadamard (bit-exact per-session vs B=1).
+// workspace must be sized via qsa_batch_decode_workspace_bytes(n_seqs, max_blocks).
+void qsa_prep_select_and_attn_decode_batch_sessions(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    const QsaKvCacheView& kv_cache,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
+    const QsaIndexerCacheView& idx_cache,
+    size_t tail_session_stride_floats,
+    const uint32_t* d_sess_ids,
+    const uint32_t* d_positions,
+    uint32_t max_blocks,
+    int n_seqs,
     float* out,
     void* workspace,
     size_t workspace_bytes,
