@@ -228,17 +228,12 @@ void hc_combine_and_norm_q8_1(float* res_hc_inplace,
                               const float* block_out2_opt = nullptr,
                               float* deferred_inv_rms_out_opt = nullptr);
 
-// Phase 4C 1-launch fused B=1 decode HC:
-//   [Optional Combine: res_hc += (block_out + block_out2_opt) * 2*sigmoid(inject_inout)]
-//   -> Grouped RMSNorm (+ xn_q8) -> Q8_0 hc_down (+ inject split) -> Q8_0 hc_up + sigmoid mix (+ bit-exact mixed_q8_out).
-// Eliminates 2 full kernel launch boundaries per HC block (162 launches/token across 81 HC blocks).
-//   block_out_opt:  if non-null, runs fused combine using current inject_inout before RMSNorm.
-//   block_out2_opt: optional second residual (e.g. parallel SharedExp output) summed with block_out_opt.
-//   inject_inout:   input inject for combine (if block_out_opt != nullptr) AND output inject for next block
-//                   (pass nullptr for output_hc_mix with block_out_opt == nullptr; for L39->output_hc combine,
-//                   pass inject_in_opt = prev inject and inject_out = nullptr).
-//   grid_bar:       device uint32_t[4] (>= 3 uint32_t) zero-initialized once at engine init (self-resetting for hipGraph).
-// Falls back transparently to multi-launch path if shapes/dtypes/co-residency don't match Q8_0 B=1 fast path.
+// Phase 4C/6 1-launch fused B=1,2,4 decode HC (generalized across Q8_0/Q6_K/Q5_K/Q4_K w_down
+// and Q8_0/Q6_K/Q5_K/Q4_K/BF16 w_up, packed+SoA):
+//   [Optional Combine: res_hc += (block_out + block_out2_opt) * 2*sigmoid(inject_in_opt)]
+//   -> Grouped RMSNorm (+ xn_q8) -> hc_down (+ inject split) -> hc_up + sigmoid mix (+ bit-exact mixed_q8_out).
+// Falls back transparently to weight-shared B<=32 fused multi-launch path (or QuantBlas) when
+// tokens > 4, shapes/dtypes don't match, or co-residency is unavailable.
 void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
                                      const float* block_out_opt,
                                      const float* block_out2_opt,
@@ -569,6 +564,46 @@ void ple_conv_state_commit_device(const float* normed,
                                   int channels = kHcHidden,
                                   hipStream_t stream = nullptr);
 
+// Multi-session batched PLE dilated conv1d + SiLU + res_hc add (1 launch across n_seqs sessions,
+// 1 token per session; indexes per-session conv_state via d_sess_ids[seq]).
+void ple_dilated_conv1d_silu_add_batch_sessions(const float* normed,
+                                                const float* gated,
+                                                const uint16_t* ple_conv1d_f16,
+                                                float* conv_state_base,
+                                                size_t conv_session_stride_floats,
+                                                const uint32_t* d_sess_ids,
+                                                float* res_hc_inplace,
+                                                int n_seqs,
+                                                int channels = kHcHidden,
+                                                hipStream_t stream = nullptr,
+                                                bool write_back_state = true);
+
+// Multi-session read-only verify PLE dilated conv1d + SiLU + res_hc add (flat [n_seqs, tokens_per_seq, channels],
+// conv_state untouched; 100% bit-exact with per-session sequential decode).
+void ple_dilated_conv1d_silu_add_verify_batch_sessions(const float* normed,
+                                                       const float* gated,
+                                                       const uint16_t* ple_conv1d_f16,
+                                                       const float* conv_state_base,
+                                                       size_t conv_session_stride_floats,
+                                                       const uint32_t* d_sess_ids,
+                                                       float* res_hc_inplace,
+                                                       int n_seqs,
+                                                       int tokens_per_seq,
+                                                       int channels = kHcHidden,
+                                                       hipStream_t stream = nullptr);
+
+// Multi-session deferred commit of PLE dilated conv_state by per-session d_n_accept[seq] (in 1..16)
+// from verify scratch normed[n_seqs, tokens_per_seq, channels] (HIP-Graph safe).
+void ple_conv_state_commit_device_batch_sessions(const float* normed,
+                                                 float* conv_state_base,
+                                                 size_t conv_session_stride_floats,
+                                                 const uint32_t* d_sess_ids,
+                                                 const int32_t* d_n_accept,
+                                                 int n_seqs,
+                                                 int tokens_per_seq,
+                                                 int channels = kHcHidden,
+                                                 hipStream_t stream = nullptr);
+
 // Scratch pointers for ple_forward.
 // Required capacities for `tokens`:
 //   key_proj: tokens * hc * d_model floats
@@ -693,6 +728,16 @@ constexpr size_t kGdnVerifyLayerStashFloats =
     kGdnVerifyStashQkvFloats + kGdnVerifyStashKFloats + kGdnVerifyStashVFloats +
     kGdnVerifyStashBetaFloats + kGdnVerifyStashGateFloats; // 115,200 floats = 460,800 B (450 KiB)
 
+// Generalized per-layer verify stash float count for arbitrary verify_max_tokens (e.g. 8, 16, 32, 64).
+constexpr size_t gdn_verify_layer_stash_floats(int verify_max_tokens) noexcept {
+    return static_cast<size_t>(verify_max_tokens) *
+           static_cast<size_t>(kGdnConvChannels +
+                               kGdnNumKHeads * kGdnHeadDim +
+                               kGdnNumVHeads * kGdnHeadDim +
+                               kGdnNumVHeads +
+                               kGdnNumVHeads);
+}
+
 // Read-only B<=8 verify GDN step:
 //   - Leaves conv_state and ssm_state completely untouched!
 //   - Stashes (qkv_mixed, k, v, beta, gate)[0..tokens-1] into layer_stash_out (size kGdnVerifyLayerStashFloats).
@@ -728,6 +773,52 @@ void gdn_commit_all_layers_device(float* ssm_state_base,
                                   int num_layers,
                                   int verify_tokens,
                                   hipStream_t stream = nullptr);
+
+// Multi-session read-only verify GDN step (n_seqs=1..4, tokens_per_seq=1..16, flat [n_seqs, tokens_per_seq, ...]):
+// Reads conv_state and ssm_state via d_sess_ids[seq] READ-ONLY, stashes (qkv, k, v, beta, gate)
+// at stride stash_stride_tokens (must be >= n_seqs * tokens_per_seq) inside layer_stash_out,
+// and emits gated RMSNorm out (+ optional out_q8_opt).
+void gdn_verify_step_readonly_batch_sessions(const float* qkvz,
+                                             const float* ba_raw,
+                                             const float* ssm_conv1d,
+                                             const float* ssm_a,
+                                             const float* ssm_dt_bias,
+                                             const float* ssm_norm,
+                                             const float* conv_state_layer_base,
+                                             size_t conv_session_stride_floats,
+                                             const float* ssm_state_layer_base,
+                                             const uint16_t* ssm_state_bf16_layer_base,
+                                             size_t ssm_session_stride_elems,
+                                             const uint32_t* d_sess_ids,
+                                             float* layer_stash_out,
+                                             int stash_stride_tokens,
+                                             float* q_scratch,
+                                             float* o_scratch,
+                                             float* out,
+                                             g4::quant::BlockQ8_1* out_q8_opt,
+                                             int n_seqs,
+                                             int tokens_per_seq,
+                                             float eps = kRmsEps,
+                                             hipStream_t stream = nullptr);
+
+// 2-launch batched commit across all (num_layers x n_seqs) GDN states reading per-session
+// d_n_accept[seq] (in 1..16) and per-session d_sess_ids[seq] (HIP-Graph safe).
+void gdn_commit_all_layers_device_batch_sessions(float* ssm_state_base,
+                                                 uint16_t* ssm_state_bf16_base,
+                                                 size_t ssm_layer_stride_elems,
+                                                 size_t ssm_session_stride_elems,
+                                                 float* conv_state_base,
+                                                 size_t conv_layer_stride_floats,
+                                                 size_t conv_session_stride_floats,
+                                                 const uint32_t* d_sess_ids,
+                                                 const float* d_all_layers_stash,
+                                                 size_t stash_layer_stride_floats,
+                                                 int stash_stride_tokens,
+                                                 const int32_t* d_n_accept,
+                                                 int num_layers,
+                                                 int n_seqs,
+                                                 int verify_tokens_per_seq,
+                                                 hipStream_t stream = nullptr);
 
 // Phase 5B Ultra-Prefill 1-WMMA FP16 Chunked WY Gated DeltaNet with fused sigmoid(z) Gated RMSNorm
 // epilogue and optional FP16 output emit (eliminates gdn_gated_rmsnorm launch & [T, 4096] o round-trip).
@@ -804,6 +895,28 @@ void gdn_step_forward(const float* qkvz,
                       hipStream_t stream = nullptr,
                       uint16_t* ssm_state_bf16 = nullptr);
 
+// Multi-session 1-launch fused GDN decode (T=1/seq across n_seqs sessions):
+// Indexes per-session conv_state and ssm_state (FP32 or BF16) via d_sess_ids[seq] while
+// consuming contiguous qkvz[n_seqs, 12288], ba_raw[n_seqs, 64], out[n_seqs, 4096], and scratch.
+// Bit-exact with per-session gdn_step_forward(..., n_seqs=1, tokens=1).
+void gdn_step_forward_batch_sessions(const float* qkvz,
+                                     const float* ba_raw,
+                                     const float* ssm_conv1d,
+                                     const float* ssm_a,
+                                     const float* ssm_dt_bias,
+                                     const float* ssm_norm,
+                                     float* conv_state_layer_base,
+                                     size_t conv_session_stride_floats,
+                                     float* ssm_state_layer_base,
+                                     uint16_t* ssm_state_bf16_layer_base,
+                                     size_t ssm_session_stride_elems,
+                                     const uint32_t* d_sess_ids,
+                                     float* out,
+                                     const GdnStepScratch& scratch,
+                                     int n_seqs,
+                                     float eps = kRmsEps,
+                                     hipStream_t stream = nullptr);
+
 // ============================================================================
 // 4. MoE Router, Shared Expert & Prefill Bucketing (src/models/qwen4_35b/qwen4_35b_moe.hip)
 // ============================================================================
@@ -873,14 +986,15 @@ void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
                                      bool add_residual = true,
                                      bool non_temporal = false);
 
-// Phase 4C 1-Launch Super-Fused B=1 Decode Router + Shared Expert (128 CTAs x 256T):
-//   Phase 0: F32 Router GEMV [256, 2048] + Q8_0 SharedExp gate/up+SiLU [512, 2048] + gate_scalar
+// Phase 4C/6 1-Launch Super-Fused B=1,2,4 Decode Router + Shared Expert (128 CTAs x 256T,
+// generalized across Q8_0/Q6_K/Q5_K/Q4_K shared expert weights, packed+SoA):
+//   Phase 0: F32 Router GEMV [256, 2048] + SharedExp gate/up+SiLU [512, 2048] + gate_scalar[0..B-1]
 //   Barrier: self-resetting 2-word L2 grid barrier (grid_bar[0..1], zero-initialized once)
-//   Phase 1: Q8_0 SharedExp down * gate_scalar -> shexp_out [2048] AND Router softmax+top-8+renorm
-//            overlapped on an underloaded WGP (zero serial softmax tail, eliminates 2 launches/layer!).
+//   Phase 1: SharedExp down * gate_scalar -> shexp_out [B, 2048] AND Router softmax+top-8+renorm
+//            overlapped across CTA 33 waves 0..B-1 (zero serial softmax tail!).
 // Writes shexp_out directly (add_residual=false) for zero-overhead dual-residual HC combine.
-// Falls back automatically to separate router + shared_expert_decode_fused_q8_0 if grid_bar is null
-// or the device cannot co-reside 128 x 256T CTAs.
+// Falls back automatically to weight-shared separate router + shared_expert_decode_fused_q8_0
+// when tokens > 4, grid_bar is null, or co-residency prerequisites are not met.
 void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
                                       const g4::quant::TensorRef& w_gate_shexp,
                                       const g4::quant::TensorRef& w_up_shexp,
@@ -897,7 +1011,8 @@ void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
                                       uint32_t* grid_bar,
                                       uint32_t* fallback_router_done,
                                       hipStream_t stream = nullptr,
-                                      bool non_temporal = false);
+                                      bool non_temporal = false,
+                                      int tokens = 1);
 
 // Computes per-token shared expert sigmoid scalar gate:
 //   shared_gate_out[t] = sigmoid(dot(w_gate_inp_shexp, x[t]))

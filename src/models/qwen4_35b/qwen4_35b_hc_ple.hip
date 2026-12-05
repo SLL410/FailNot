@@ -264,6 +264,240 @@ __device__ __forceinline__ void dev_load_q8_0_half_row(const uint8_t* row_ptr,
     }
 }
 
+using nt_u8_u1 = uint8_t __attribute__((aligned(1)));
+
+template <bool NonTemporal>
+__device__ __forceinline__ uint8_t dev_load_u8_nt(const uint8_t* p) {
+    if constexpr (NonTemporal) {
+        return __builtin_nontemporal_load(static_cast<const nt_u8_u1*>(p));
+    } else {
+        return *p;
+    }
+}
+
+__device__ __forceinline__ float dev_bf16_to_f32(uint16_t bits) {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16;
+    float f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+__device__ __forceinline__ float dev_dot4_bf16_u2_f4(uint2 w_bf16x4, float4 x) {
+    const float w0 = dev_bf16_to_f32(static_cast<uint16_t>(w_bf16x4.x & 0xFFFFu));
+    const float w1 = dev_bf16_to_f32(static_cast<uint16_t>(w_bf16x4.x >> 16));
+    const float w2 = dev_bf16_to_f32(static_cast<uint16_t>(w_bf16x4.y & 0xFFFFu));
+    const float w3 = dev_bf16_to_f32(static_cast<uint16_t>(w_bf16x4.y >> 16));
+    return __builtin_fmaf(w0, x.x, __builtin_fmaf(w1, x.y, __builtin_fmaf(w2, x.z, w3 * x.w)));
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ void dev_get_scale_min_k4(int j, const uint8_t* q, uint8_t& d_out, uint8_t& m_out) {
+    if (j < 4) {
+        d_out = static_cast<uint8_t>(dev_load_u8_nt<NonTemporal>(q + j) & 63u);
+        m_out = static_cast<uint8_t>(dev_load_u8_nt<NonTemporal>(q + j + 4) & 63u);
+    } else {
+        const uint8_t q4 = dev_load_u8_nt<NonTemporal>(q + j + 4);
+        const uint8_t q0 = dev_load_u8_nt<NonTemporal>(q + j - 4);
+        const uint8_t q1 = dev_load_u8_nt<NonTemporal>(q + j);
+        d_out = static_cast<uint8_t>((q4 & 0x0Fu) | ((q0 >> 6) << 4));
+        m_out = static_cast<uint8_t>((q4 >> 4)    | ((q1 >> 6) << 4));
+    }
+}
+
+__device__ __forceinline__ uint32_t dev_unpack_q6k_4x_s8(uint32_t ql_w, uint32_t qh_w, int ql_hi, int qh_shift) {
+    const uint32_t lo = ql_hi ? ((ql_w >> 4) & 0x0F0F0F0Fu) : (ql_w & 0x0F0F0F0Fu);
+    const uint32_t hi = ((qh_w >> qh_shift) & 0x03030303u) << 4;
+    const uint32_t u = lo | hi; // each byte in 0..63
+    const uint32_t neg = (~u) & 0x20202020u;
+    return (u & 0x1F1F1F1Fu) | (neg * 7u); // exact signed int8 in [-32..31]
+}
+
+__device__ __forceinline__ uint32_t dev_unpack_q5k_4x_u8(uint32_t qs_w, uint32_t qh_w, int is_hi, int bit_shift) {
+    const uint32_t lo = is_hi ? ((qs_w >> 4) & 0x0F0F0F0Fu) : (qs_w & 0x0F0F0F0Fu);
+    const uint32_t hi = ((qh_w >> bit_shift) & 0x01010101u) << 4;
+    return lo | hi; // [0..31], fits in positive int8_t for sudot4!
+}
+
+__device__ __forceinline__ uint32_t dev_unpack_q4k_4x_u8(uint32_t qs_w, int is_hi) {
+    return is_hi ? ((qs_w >> 4) & 0x0F0F0F0Fu) : (qs_w & 0x0F0F0F0Fu); // [0..15]
+}
+
+enum HcQKind : int {
+    kHcQ8_0_Packed  = 0,
+    kHcQ8_0_SoaRL   = 1,
+    kHcQ6_K_Packed  = 2,
+    kHcQ6_K_SoaRL   = 3,
+    kHcQ6_K_SoaPlan = 4,
+    kHcQ5_K_Packed  = 5,
+    kHcQ4_K_Packed  = 6,
+    kHcBf16         = 7,
+    kHcUnsupported  = -1,
+};
+
+inline int classify_hc_down_kind(const g4::quant::TensorRef& w) noexcept {
+    using g4::quant::GgmlType;
+    if (w.dtype == GgmlType::Q8_0) {
+        if ((w.cols % 32) != 0) return kHcUnsupported;
+        if (w.is_soa) return g4::quant::soa_q8_0_is_row_local(w.cols) ? kHcQ8_0_SoaRL : kHcUnsupported;
+        return kHcQ8_0_Packed;
+    }
+    if ((w.cols % 256) != 0) return kHcUnsupported;
+    if (w.dtype == GgmlType::Q6_K) {
+        if (!w.is_soa) return kHcQ6_K_Packed;
+        return g4::quant::soa_q6_K_is_row_local(w.cols) ? kHcQ6_K_SoaRL : kHcQ6_K_SoaPlan;
+    }
+    if (w.dtype == GgmlType::Q5_K && !w.is_soa) return kHcQ5_K_Packed;
+    if (w.dtype == GgmlType::Q4_K && !w.is_soa) return kHcQ4_K_Packed;
+    return kHcUnsupported;
+}
+
+inline int classify_hc_up_kind(const g4::quant::TensorRef& w) noexcept {
+    if (w.dtype == g4::quant::GgmlType::BF16 && !w.is_soa && w.cols == 256) {
+        return kHcBf16;
+    }
+    return classify_hc_down_kind(w);
+}
+
+inline bool hc_kind_has_min(int kind) noexcept {
+    return (kind == kHcQ5_K_Packed) || (kind == kHcQ4_K_Packed);
+}
+
+// Unified 16-element half-block loader for {Q8_0, Q6_K, Q5_K, Q4_K} (packed + row-local/planar SoA).
+// Produces 16 signed int8 weights in w4_out + scale wd_out + optional min-term wm_out (zero for Q8_0/Q6_K).
+// Unpacks weights ONCE outside any multi-token loop (identical 5-6 VGPR footprint across all 4 dtypes!).
+template <bool NonTemporal>
+__device__ __forceinline__ void dev_load_hc_q16(int kind,
+                                                const uint8_t* __restrict__ base,
+                                                int total_rows,
+                                                int cols,
+                                                int row,
+                                                int blk,
+                                                int sub2,
+                                                uint4& w4_out,
+                                                float& wd_out,
+                                                float& wm_out) {
+    wm_out = 0.0f;
+    if (kind == kHcQ8_0_SoaRL) {
+        const size_t row_bytes = static_cast<size_t>(cols >> 5) * sizeof(g4::quant::BlockQ8_0);
+        const uint8_t* rp = base + static_cast<size_t>(row) * row_bytes;
+        w4_out = dev_load_aligned_u4_nt<NonTemporal>(
+            reinterpret_cast<const uint4*>(rp) + static_cast<size_t>(blk) * 2u + static_cast<size_t>(sub2));
+        wd_out = dev_fp16_bits_to_f32(dev_load_aligned_u16_nt<NonTemporal>(
+            reinterpret_cast<const uint16_t*>(rp + cols) + blk));
+        return;
+    }
+    if (kind == kHcQ8_0_Packed) {
+        const size_t row_bytes = static_cast<size_t>(cols >> 5) * sizeof(g4::quant::BlockQ8_0);
+        const uint8_t* wb = base + static_cast<size_t>(row) * row_bytes +
+                            static_cast<size_t>(blk) * sizeof(g4::quant::BlockQ8_0);
+        wd_out = dev_fp16_bits_to_f32(dev_load_u16_nt<NonTemporal>(wb));
+        w4_out = dev_load_u4_nt<NonTemporal>(wb + 2 + sub2 * 16);
+        return;
+    }
+
+    const int num_sb    = cols >> 8;
+    const int sb        = blk >> 3;
+    const int blk_in_sb = blk & 7;
+
+    if (kind == kHcQ6_K_Packed || kind == kHcQ6_K_SoaRL || kind == kHcQ6_K_SoaPlan) {
+        const int sub16    = (blk_in_sb << 1) | sub2;
+        const int n_half   = blk_in_sb >> 2;
+        const int q_quad   = blk_in_sb & 3;
+        const int ql_off   = n_half * 64 + (q_quad & 1) * 32 + sub2 * 16;
+        const int qh_off   = n_half * 32 + sub2 * 16;
+        const int ql_hi    = q_quad >> 1;
+        const int qh_shift = q_quad * 2;
+
+        uint4 ql4, qh4;
+        int8_t sc;
+        uint16_t d_bits;
+        if (kind == kHcQ6_K_SoaRL) {
+            const uint8_t* rp = base + static_cast<size_t>(row) * static_cast<size_t>(num_sb) * 210u;
+            ql4 = dev_load_aligned_u4_nt<NonTemporal>(
+                reinterpret_cast<const uint4*>(rp + static_cast<size_t>(sb) * 128u + ql_off));
+            qh4 = dev_load_aligned_u4_nt<NonTemporal>(
+                reinterpret_cast<const uint4*>(rp + static_cast<size_t>(num_sb) * 128u + static_cast<size_t>(sb) * 64u + qh_off));
+            sc = static_cast<int8_t>(dev_load_u8_nt<NonTemporal>(
+                rp + static_cast<size_t>(num_sb) * 192u + static_cast<size_t>(sb) * 16u + sub16));
+            d_bits = dev_load_aligned_u16_nt<NonTemporal>(
+                reinterpret_cast<const uint16_t*>(rp + static_cast<size_t>(num_sb) * 208u) + sb);
+        } else if (kind == kHcQ6_K_SoaPlan) {
+            const size_t total_sb = static_cast<size_t>(total_rows) * static_cast<size_t>(num_sb);
+            const size_t gsb      = static_cast<size_t>(row) * static_cast<size_t>(num_sb) + static_cast<size_t>(sb);
+            ql4 = dev_load_aligned_u4_nt<NonTemporal>(
+                reinterpret_cast<const uint4*>(base + gsb * 128u + ql_off));
+            qh4 = dev_load_aligned_u4_nt<NonTemporal>(
+                reinterpret_cast<const uint4*>(base + total_sb * 128u + gsb * 64u + qh_off));
+            sc = static_cast<int8_t>(dev_load_u8_nt<NonTemporal>(
+                base + total_sb * 192u + gsb * 16u + sub16));
+            d_bits = dev_load_aligned_u16_nt<NonTemporal>(
+                reinterpret_cast<const uint16_t*>(base + total_sb * 208u) + gsb);
+        } else {
+            const uint8_t* bp = base + (static_cast<size_t>(row) * static_cast<size_t>(num_sb) + static_cast<size_t>(sb)) * 210u;
+            ql4    = dev_load_u4_nt<NonTemporal>(bp + ql_off);
+            qh4    = dev_load_u4_nt<NonTemporal>(bp + 128u + qh_off);
+            sc     = static_cast<int8_t>(dev_load_u8_nt<NonTemporal>(bp + 192u + sub16));
+            d_bits = dev_load_u16_nt<NonTemporal>(bp + 208u);
+        }
+        w4_out = make_uint4(
+            dev_unpack_q6k_4x_s8(ql4.x, qh4.x, ql_hi, qh_shift),
+            dev_unpack_q6k_4x_s8(ql4.y, qh4.y, ql_hi, qh_shift),
+            dev_unpack_q6k_4x_s8(ql4.z, qh4.z, ql_hi, qh_shift),
+            dev_unpack_q6k_4x_s8(ql4.w, qh4.w, ql_hi, qh_shift));
+        wd_out = dev_fp16_bits_to_f32(d_bits) * static_cast<float>(sc);
+        return;
+    }
+
+    const int g     = blk_in_sb >> 1;
+    const int is_hi = blk_in_sb & 1;
+    if (kind == kHcQ5_K_Packed) {
+        const uint8_t* bp = base + (static_cast<size_t>(row) * static_cast<size_t>(num_sb) + static_cast<size_t>(sb)) * 176u;
+        const float d    = dev_fp16_bits_to_f32(dev_load_u16_nt<NonTemporal>(bp + 0u));
+        const float dmin = dev_fp16_bits_to_f32(dev_load_u16_nt<NonTemporal>(bp + 2u));
+        uint8_t sc = 0u, m = 0u;
+        dev_get_scale_min_k4<NonTemporal>(blk_in_sb, bp + 4u, sc, m);
+        const uint4 qh4 = dev_load_u4_nt<NonTemporal>(bp + 16u + sub2 * 16u);
+        const uint4 qs4 = dev_load_u4_nt<NonTemporal>(bp + 48u + g * 32u + sub2 * 16u);
+        w4_out = make_uint4(
+            dev_unpack_q5k_4x_u8(qs4.x, qh4.x, is_hi, blk_in_sb),
+            dev_unpack_q5k_4x_u8(qs4.y, qh4.y, is_hi, blk_in_sb),
+            dev_unpack_q5k_4x_u8(qs4.z, qh4.z, is_hi, blk_in_sb),
+            dev_unpack_q5k_4x_u8(qs4.w, qh4.w, is_hi, blk_in_sb));
+        wd_out = d * static_cast<float>(sc);
+        wm_out = (sub2 == 0) ? (dmin * static_cast<float>(m)) : 0.0f;
+        return;
+    }
+
+    // kHcQ4_K_Packed
+    {
+        const uint8_t* bp = base + (static_cast<size_t>(row) * static_cast<size_t>(num_sb) + static_cast<size_t>(sb)) * 144u;
+        const float d    = dev_fp16_bits_to_f32(dev_load_u16_nt<NonTemporal>(bp + 0u));
+        const float dmin = dev_fp16_bits_to_f32(dev_load_u16_nt<NonTemporal>(bp + 2u));
+        uint8_t sc = 0u, m = 0u;
+        dev_get_scale_min_k4<NonTemporal>(blk_in_sb, bp + 4u, sc, m);
+        const uint4 qs4 = dev_load_u4_nt<NonTemporal>(bp + 16u + g * 32u + sub2 * 16u);
+        w4_out = make_uint4(
+            dev_unpack_q4k_4x_u8(qs4.x, is_hi),
+            dev_unpack_q4k_4x_u8(qs4.y, is_hi),
+            dev_unpack_q4k_4x_u8(qs4.z, is_hi),
+            dev_unpack_q4k_4x_u8(qs4.w, is_hi));
+        wd_out = d * static_cast<float>(sc);
+        wm_out = (sub2 == 0) ? (dmin * static_cast<float>(m)) : 0.0f;
+    }
+}
+
+__device__ __forceinline__ float dev_dot_q16_u4(uint4 wv, uint4 xv, float wd, float wm, float xd, float xs, bool has_min) {
+    int32_t id = dev_dp4a_s8(static_cast<int32_t>(wv.x), static_cast<int32_t>(xv.x), 0);
+    id = dev_dp4a_s8(static_cast<int32_t>(wv.y), static_cast<int32_t>(xv.y), id);
+    id = dev_dp4a_s8(static_cast<int32_t>(wv.z), static_cast<int32_t>(xv.z), id);
+    id = dev_dp4a_s8(static_cast<int32_t>(wv.w), static_cast<int32_t>(xv.w), id);
+    float term = __fmul_rn(wd * xd, static_cast<float>(id));
+    if (has_min) {
+        term -= wm * xs;
+    }
+    return term;
+}
+
 // Loads BlockQ8_0 FP16 scale d for a 2-lane-per-block pair (branchless NT avoids s_and_saveexec + vmcnt stalls).
 template <bool NonTemporal>
 __device__ __forceinline__ float dev_load_q8_0_d_pair(const void* p, int sub2, int lane) {
@@ -292,6 +526,7 @@ __device__ __forceinline__ float dev_silu(float x) {
 
 template <int Width>
 __device__ __forceinline__ float subwarp_reduce_sum(float v) {
+#pragma clang fp contract(off)
     if constexpr (Width >= 32) v += __shfl_xor(v, 16, 32);
     if constexpr (Width >= 16) v += __shfl_xor(v, 8, 32);
     if constexpr (Width >= 8)  v += __shfl_xor(v, 4, 32);
@@ -694,6 +929,7 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
                                       x.z * inv_rms * wv.z, x.w * inv_rms * wv.w);
         dev_store_f4(y_ptr + o, vv);
         quant_sub8_f4_to_q8_1(vv, sub8, xn_q8 + static_cast<size_t>(c) * 64u + b);
+        __threadfence();
     }
     __syncthreads();
     if (tid == 0) {
@@ -734,7 +970,7 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
         id = dev_dp4a_s8(static_cast<int32_t>(wv.y), static_cast<int32_t>(x4.y), id);
         id = dev_dp4a_s8(static_cast<int32_t>(wv.z), static_cast<int32_t>(x4.z), id);
         id = dev_dp4a_s8(static_cast<int32_t>(wv.w), static_cast<int32_t>(x4.w), id);
-        return subwarp_reduce_sum<32>((wd * xd) * static_cast<float>(id));
+        return subwarp_reduce_sum<32>(__fmul_rn(wd * xd, static_cast<float>(id)));
     };
 
     const float a0 = dot_down(w0, wd0);
@@ -755,6 +991,7 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
         s = subwarp_reduce_sum<16>(s);
         if (lane == 0) {
             lo_silu[r0 + wave] = dev_silu(0.25f * s);
+            __threadfence();
         }
     }
     if constexpr (HasInject) {
@@ -770,7 +1007,10 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
             if (wave == 0) {
                 float s = (lane < 16) ? s_down[0][lane] : 0.0f;
                 s = subwarp_reduce_sum<16>(s);
-                if (lane == 0) inject_out[c_p0] = 0.25f * s;
+                if (lane == 0) {
+                    inject_out[c_p0] = 0.25f * s;
+                    __threadfence();
+                }
             }
         }
     }
@@ -825,7 +1065,7 @@ void hc_combine_norm_mix_64x512_q8_0_kernel(float* __restrict__ res_hc,
         id = dev_dp4a_s8(static_cast<int32_t>(wv.y), static_cast<int32_t>(ux4.y), id);
         id = dev_dp4a_s8(static_cast<int32_t>(wv.z), static_cast<int32_t>(ux4.z), id);
         id = dev_dp4a_s8(static_cast<int32_t>(wv.w), static_cast<int32_t>(ux4.w), id);
-        return subwarp_reduce_sum<16>((wd * uxd) * static_cast<float>(id));
+        return subwarp_reduce_sum<16>(__fmul_rn(wd * uxd, static_cast<float>(id)));
     };
 
     const float g0 = dot_up(uw0, uwd0);
@@ -930,7 +1170,7 @@ void hc_mix_from_res_rmssq_64x512_q8_0_kernel(const float* __restrict__ res_hc,
         idot = dev_dp4a_s8(static_cast<int32_t>(wv.y), static_cast<int32_t>(x4.y), idot);
         idot = dev_dp4a_s8(static_cast<int32_t>(wv.z), static_cast<int32_t>(x4.z), idot);
         idot = dev_dp4a_s8(static_cast<int32_t>(wv.w), static_cast<int32_t>(x4.w), idot);
-        return subwarp_reduce_sum<32>((wd * xd) * static_cast<float>(idot));
+        return subwarp_reduce_sum<32>(__fmul_rn(wd * xd, static_cast<float>(idot)));
     };
 
     const float a0 = dot_down(w0, wd0);
@@ -1031,7 +1271,7 @@ void hc_mix_from_res_rmssq_64x512_q8_0_kernel(const float* __restrict__ res_hc,
         idot = dev_dp4a_s8(static_cast<int32_t>(wv.y), static_cast<int32_t>(ux4.y), idot);
         idot = dev_dp4a_s8(static_cast<int32_t>(wv.z), static_cast<int32_t>(ux4.z), idot);
         idot = dev_dp4a_s8(static_cast<int32_t>(wv.w), static_cast<int32_t>(ux4.w), idot);
-        return subwarp_reduce_sum<16>((wd * uxd) * static_cast<float>(idot));
+        return subwarp_reduce_sum<16>(__fmul_rn(wd * uxd, static_cast<float>(idot)));
     };
 
     const float g0 = dot_up(uw0, uwd0);
@@ -1075,6 +1315,519 @@ bool can_launch_hc_64x512_resident(KernelFn fn) {
         return false;
     }
     return (cus * max_blks) >= 64;
+}
+
+// Phase 6 Generalized 1-Launch Fused Decode HC for StaticB in {1, 2, 4} and ALL
+// higher-precision dtypes (w_down in {Q8_0, Q6_K, Q5_K, Q4_K}, w_up in {Q8_0, Q6_K, Q5_K, Q4_K, BF16},
+// packed or SoA). Preserves the EXACT 16-wave Phase-1 and 16-lane Phase-2 reduction trees of B=1!
+// Grid: (64), Block: (512).
+template <int StaticB, bool UpIsBf16, bool NonTemporal>
+__global__ __launch_bounds__(512)
+void hc_combine_norm_mix_64x512_gen_kernel(float* __restrict__ res_hc,
+                                           const float* __restrict__ block_out,
+                                           const float* __restrict__ block_out2,
+                                           const float* __restrict__ inject_in,
+                                           const float* __restrict__ w_norm,
+                                           const uint8_t* __restrict__ w_down,
+                                           const uint8_t* __restrict__ w_up,
+                                           float* __restrict__ xn,
+                                           g4::quant::BlockQ8_1* __restrict__ xn_q8,
+                                           float* __restrict__ lo_silu,
+                                           float* __restrict__ inject_out,
+                                           float* __restrict__ mixed_out,
+                                           g4::quant::BlockQ8_1* __restrict__ mixed_q8_out,
+                                           uint32_t* __restrict__ grid_bar,
+                                           float eps,
+                                           int down_kind,
+                                           int up_kind,
+                                           int down_rows,
+                                           bool has_combine,
+                                           bool has_bo2,
+                                           bool has_inject) {
+    const int bid  = static_cast<int>(blockIdx.x); // 0..63
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;                     // 0..15
+    const int lane = tid & 31;
+    uint32_t kgen = 0u;
+    if (tid == 0) {
+        kgen = __atomic_load_n(&grid_bar[2], __ATOMIC_ACQUIRE);
+    }
+
+    // Phase 0: 4 * StaticB CTAs (bid in 16 .. 16 + 4*StaticB - 1) perform optional combine +
+    // grouped RMSNorm + xn_q8 in parallel (up to 16 CTAs for B=4!).
+    constexpr int kP0Ctas = 4 * StaticB;
+    const int c_p0 = bid - 16;
+    if (c_p0 >= 0 && c_p0 < kP0Ctas) {
+        const int t = c_p0 >> 2;
+        const int c = c_p0 & 3;
+        const int blk_in_wave = lane >> 3;    // 0..3
+        const int sub8 = lane & 7;            // 0..7
+        const int b = wave * 4 + blk_in_wave; // 0..63
+        const int o = b * 32 + sub8 * 4;
+
+        const size_t stream_idx = static_cast<size_t>(t) * 4u + static_cast<size_t>(c);
+        float* r_ptr       = res_hc + stream_idx * 2048u;
+        const float* w_ptr = w_norm + static_cast<size_t>(c) * 2048u;
+        float* y_ptr       = xn + stream_idx * 2048u;
+
+        float4 x = dev_load_f4(r_ptr + o);
+        if (has_combine) {
+            const float w_inj = 2.0f * dev_sigmoid(inject_in[stream_idx]);
+            const size_t bo_off = static_cast<size_t>(t) * 2048u + static_cast<size_t>(o);
+            float4 bo = dev_load_f4(block_out + bo_off);
+            if (has_bo2) {
+                const float4 b2 = dev_load_f4(block_out2 + bo_off);
+                bo.x += b2.x; bo.y += b2.y; bo.z += b2.z; bo.w += b2.w;
+            }
+            x.x = __builtin_fmaf(bo.x, w_inj, x.x);
+            x.y = __builtin_fmaf(bo.y, w_inj, x.y);
+            x.z = __builtin_fmaf(bo.z, w_inj, x.z);
+            x.w = __builtin_fmaf(bo.w, w_inj, x.w);
+            dev_store_f4(r_ptr + o, x);
+        }
+
+        float sq = x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+        sq = subwarp_reduce_sum<32>(sq);
+        __shared__ float s_wsq[16];
+        if (lane == 0) s_wsq[wave] = sq;
+        __syncthreads();
+
+        float tot = (lane < 8) ? (s_wsq[lane * 2] + s_wsq[lane * 2 + 1]) : 0.0f;
+        tot = __shfl(subwarp_reduce_sum<8>(tot), 0, 32);
+        const float inv_rms = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+
+        const float4 wv = dev_load_f4(w_ptr + o);
+        const float4 vv = make_float4(x.x * inv_rms * wv.x, x.y * inv_rms * wv.y,
+                                      x.z * inv_rms * wv.z, x.w * inv_rms * wv.w);
+        dev_store_f4(y_ptr + o, vv);
+        quant_sub8_f4_to_q8_1(vv, sub8, xn_q8 + stream_idx * 64u + b);
+        __threadfence();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        if (c_p0 >= 0 && c_p0 < kP0Ctas) {
+            __threadfence();
+            atomicAdd(&grid_bar[0], 1u);
+        }
+        while (__atomic_load_n(&grid_bar[0], __ATOMIC_ACQUIRE) < static_cast<uint32_t>(kP0Ctas)) {
+            __builtin_amdgcn_s_sleep(0);
+        }
+    }
+    __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+    // Phase 1: Generalized hc_down (4 rows/CTA, 2 rows/pair to keep VGPRs low and 0 spills across B=1..4!).
+    const int sub2 = lane & 1;
+    const int blk  = wave * 16 + (lane >> 1); // 0..255
+    const bool down_has_min = (down_kind == kHcQ5_K_Packed) || (down_kind == kHcQ4_K_Packed);
+    const int r0 = bid * 4;
+
+    __shared__ float s_down[StaticB][4][16];
+    #pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        uint4 wA, wB;
+        float wdA, wmA, wdB, wmB;
+        dev_load_hc_q16<NonTemporal>(down_kind, w_down, down_rows, 8192, r0 + pair * 2 + 0, blk, sub2, wA, wdA, wmA);
+        dev_load_hc_q16<NonTemporal>(down_kind, w_down, down_rows, 8192, r0 + pair * 2 + 1, blk, sub2, wB, wdB, wmB);
+
+        #pragma unroll
+        for (int t = 0; t < StaticB; ++t) {
+            const g4::quant::BlockQ8_1* xb = xn_q8 + static_cast<size_t>(t) * 256u + blk;
+            const float xd = dev_fp16_bits_to_f32(xb->d);
+            const float xs = down_has_min ? dev_fp16_bits_to_f32(xb->s) : 0.0f;
+            const uint4 x4 = dev_load_u4(xb->qs + sub2 * 16);
+            const float pA = subwarp_reduce_sum<32>(dev_dot_q16_u4(wA, x4, wdA, wmA, xd, xs, down_has_min));
+            const float pB = subwarp_reduce_sum<32>(dev_dot_q16_u4(wB, x4, wdB, wmB, xd, xs, down_has_min));
+            if (lane == 0) {
+                s_down[t][pair * 2 + 0][wave] = pA;
+                s_down[t][pair * 2 + 1][wave] = pB;
+            }
+        }
+    }
+    __syncthreads();
+    if (wave < 4 * StaticB) {
+        const int t  = wave >> 2;
+        const int ri = wave & 3;
+        float s = (lane < 16) ? s_down[t][ri][lane] : 0.0f;
+        s = subwarp_reduce_sum<16>(s);
+        if (lane == 0) {
+            lo_silu[static_cast<size_t>(t) * 256u + static_cast<size_t>(r0 + ri)] = dev_silu(0.25f * s);
+            __threadfence();
+        }
+    }
+    if (has_inject && c_p0 >= 0 && c_p0 < 4) {
+        uint4 wi;
+        float wdi, wmi;
+        dev_load_hc_q16<NonTemporal>(down_kind, w_down, down_rows, 8192, 256 + c_p0, blk, sub2, wi, wdi, wmi);
+        __syncthreads();
+        #pragma unroll
+        for (int t = 0; t < StaticB; ++t) {
+            const g4::quant::BlockQ8_1* xb = xn_q8 + static_cast<size_t>(t) * 256u + blk;
+            const float xd = dev_fp16_bits_to_f32(xb->d);
+            const float xs = down_has_min ? dev_fp16_bits_to_f32(xb->s) : 0.0f;
+            const uint4 x4 = dev_load_u4(xb->qs + sub2 * 16);
+            const float pi = subwarp_reduce_sum<32>(dev_dot_q16_u4(wi, x4, wdi, wmi, xd, xs, down_has_min));
+            if (lane == 0) s_down[t][0][wave] = pi;
+        }
+        __syncthreads();
+        if (wave < StaticB) {
+            float s = (lane < 16) ? s_down[wave][0][lane] : 0.0f;
+            s = subwarp_reduce_sum<16>(s);
+            if (lane == 0) {
+                inject_out[static_cast<size_t>(wave) * 4u + static_cast<size_t>(c_p0)] = 0.25f * s;
+                __threadfence();
+            }
+        }
+    }
+
+    // L2 Barrier #2: synchronize lo_silu[0..StaticB-1, 0..255] across all 64 CTAs.
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const uint32_t arr = atomicAdd(&grid_bar[1], 1u) + 1u;
+        if (arr == 64u) {
+            __atomic_store_n(&grid_bar[0], 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&grid_bar[1], 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&grid_bar[2], kgen + 1u, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&grid_bar[2], __ATOMIC_ACQUIRE) == kgen) {
+                __builtin_amdgcn_s_sleep(0);
+            }
+        }
+    }
+    __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+    // Phase 2: Generalized hc_up (32 d-cols/CTA, 16 lanes/row, bit-exact c=3->2->1->0 FMA order!).
+    const int d_base = bid * 32;
+    __shared__ float s_xn[StaticB][4][32];
+    __shared__ float s_mixed[StaticB][32];
+
+    {
+        constexpr int kTotalXn = StaticB * 4 * 32;
+        for (int idx = tid; idx < kTotalXn; idx += 512) {
+            const int t_loc = idx >> 7;
+            const int c     = (idx >> 5) & 3;
+            const int dl    = idx & 31;
+            s_xn[t_loc][c][dl] = xn[(static_cast<size_t>(t_loc) * 4u + static_cast<size_t>(c)) * 2048u +
+                                    static_cast<size_t>(d_base + dl)];
+        }
+    }
+
+    const int row_in_wave = lane >> 4;
+    const int dl          = wave * 2 + row_in_wave;
+    const int d           = d_base + dl;
+
+    float mix_acc[StaticB];
+    #pragma unroll
+    for (int t = 0; t < StaticB; ++t) mix_acc[t] = 0.0f;
+
+    if constexpr (UpIsBf16) {
+        __shared__ float s_lo_f32[StaticB][256];
+        {
+            constexpr int kTotalLo4 = StaticB * 64;
+            for (int idx = tid; idx < kTotalLo4; idx += 512) {
+                const int t_loc = idx >> 6;
+                const int v4    = idx & 63;
+                const float4 lv = dev_load_f4(lo_silu + static_cast<size_t>(t_loc) * 256u + static_cast<size_t>(v4 * 4));
+                dev_store_f4(&s_lo_f32[t_loc][v4 * 4], lv);
+            }
+        }
+        __syncthreads();
+
+        const int sub16 = lane & 15;
+        #pragma unroll
+        for (int c = 3; c >= 0; --c) {
+            const uint4* wp = reinterpret_cast<const uint4*>(
+                w_up + (static_cast<size_t>(c) * 2048u + static_cast<size_t>(d)) * 512u) + sub16 * 2;
+            const uint4 bf0 = dev_load_aligned_u4_nt<NonTemporal>(wp + 0);
+            const uint4 bf1 = dev_load_aligned_u4_nt<NonTemporal>(wp + 1);
+            #pragma unroll
+            for (int t = 0; t < StaticB; ++t) {
+                const float* lp = &s_lo_f32[t][sub16 * 16];
+                float acc = dev_dot4_bf16_u2_f4(make_uint2(bf0.x, bf0.y), dev_load_f4(lp + 0));
+                acc += dev_dot4_bf16_u2_f4(make_uint2(bf0.z, bf0.w), dev_load_f4(lp + 4));
+                acc += dev_dot4_bf16_u2_f4(make_uint2(bf1.x, bf1.y), dev_load_f4(lp + 8));
+                acc += dev_dot4_bf16_u2_f4(make_uint2(bf1.z, bf1.w), dev_load_f4(lp + 12));
+                const float gc = subwarp_reduce_sum<16>(acc);
+                if ((lane & 15) == 0) {
+                    const float sig = dev_sigmoid(gc);
+                    mix_acc[t] = (c == 3) ? (s_xn[t][3][dl] * sig)
+                                          : __builtin_fmaf(s_xn[t][c][dl], sig, mix_acc[t]);
+                }
+            }
+        }
+    } else {
+        __shared__ g4::quant::LdsQ8_1 s_lo[StaticB][8];
+        {
+            const int t_loc = tid >> 6;
+            const int b     = (tid >> 3) & 7;
+            const int sub8  = tid & 7;
+            if (t_loc < StaticB) {
+                const float4 lv = dev_load_f4(lo_silu + static_cast<size_t>(t_loc) * 256u + b * 32 + sub8 * 4);
+                quant_sub8_f4_to_lds_q8_1(lv, sub8, &s_lo[t_loc][b]);
+            }
+        }
+        __syncthreads();
+
+        const int ub = (lane >> 1) & 7;
+        const bool up_has_min = (up_kind == kHcQ5_K_Packed) || (up_kind == kHcQ4_K_Packed);
+
+        // Process 2 streams per pair (c=3,2 then c=1,0) -> 2x MLP with low VGPRs and bit-exact FMA order!
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int cA = (p == 0) ? 3 : 1;
+            const int cB = (p == 0) ? 2 : 0;
+            uint4 wA, wB;
+            float wdA, wmA, wdB, wmB;
+            dev_load_hc_q16<NonTemporal>(up_kind, w_up, 8192, 256, cA * 2048 + d, ub, sub2, wA, wdA, wmA);
+            dev_load_hc_q16<NonTemporal>(up_kind, w_up, 8192, 256, cB * 2048 + d, ub, sub2, wB, wdB, wmB);
+
+            #pragma unroll
+            for (int t = 0; t < StaticB; ++t) {
+                const float uxd = s_lo[t][ub].d;
+                const float uxs = up_has_min ? s_lo[t][ub].s : 0.0f;
+                const uint4 ux4 = dev_load_u4(s_lo[t][ub].qs + sub2 * 16);
+                const float gA = subwarp_reduce_sum<16>(dev_dot_q16_u4(wA, ux4, wdA, wmA, uxd, uxs, up_has_min));
+                const float gB = subwarp_reduce_sum<16>(dev_dot_q16_u4(wB, ux4, wdB, wmB, uxd, uxs, up_has_min));
+                if ((lane & 15) == 0) {
+                    const float sA = dev_sigmoid(gA);
+                    const float sB = dev_sigmoid(gB);
+                    if (p == 0) {
+                        mix_acc[t] = __builtin_fmaf(s_xn[t][2][dl], sB, s_xn[t][3][dl] * sA);
+                    } else {
+                        mix_acc[t] = __builtin_fmaf(s_xn[t][0][dl], sB, __builtin_fmaf(s_xn[t][1][dl], sA, mix_acc[t]));
+                    }
+                }
+            }
+        }
+    }
+
+    if ((lane & 15) == 0) {
+        #pragma unroll
+        for (int t = 0; t < StaticB; ++t) {
+            const float out_val = 0.25f * mix_acc[t];
+            mixed_out[static_cast<size_t>(t) * 2048u + static_cast<size_t>(d)] = out_val;
+            if (mixed_q8_out != nullptr) {
+                s_mixed[t][dl] = out_val;
+            }
+        }
+    }
+    if (mixed_q8_out != nullptr) {
+        __syncthreads();
+        const int qt = tid >> 3;
+        const int ql = tid & 7;
+        if (qt < StaticB) {
+            const float4 mv = dev_load_f4(s_mixed[qt] + ql * 4);
+            quant_sub8_f4_to_q8_1(mv, ql, mixed_q8_out + static_cast<size_t>(qt) * 64u + static_cast<size_t>(bid));
+        }
+    }
+}
+
+// Phase 6 Generalized Single-Barrier Phase-0-Free B=1 Decode HC:
+// Supports w_down in {Q8_0, Q6_K} (zero dmin -> compatible with deferred y_q8_qs/y_q8_d!)
+// and w_up in {Q8_0, Q6_K, Q5_K, Q4_K, BF16} (packed or SoA).
+template <bool UpIsBf16, bool NonTemporal>
+__global__ __launch_bounds__(512)
+void hc_mix_from_res_rmssq_64x512_gen_kernel(const float* __restrict__ res_hc,
+                                             const float* __restrict__ partial_rms_sq_in,
+                                             const int8_t* __restrict__ y_q8_qs_in,
+                                             const float* __restrict__ y_q8_d_in,
+                                             const float* __restrict__ w_norm,
+                                             const uint8_t* __restrict__ w_down,
+                                             const uint8_t* __restrict__ w_up,
+                                             float* __restrict__ lo_silu,
+                                             float* __restrict__ inject_out,
+                                             float* __restrict__ mixed_out,
+                                             g4::quant::BlockQ8_1* __restrict__ mixed_q8_out,
+                                             uint32_t* __restrict__ grid_bar,
+                                             float eps,
+                                             int down_kind,
+                                             int up_kind,
+                                             int down_rows,
+                                             bool has_inject) {
+    const int bid  = static_cast<int>(blockIdx.x); // 0..63
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;                     // 0..15
+    const int lane = tid & 31;
+    uint32_t kgen = 0u;
+    if (tid == 0) {
+        kgen = __atomic_load_n(&grid_bar[2], __ATOMIC_ACQUIRE);
+    }
+
+    __shared__ float s_sq[2][4];
+    __shared__ float s_inv_rms[4];
+    if (wave < 2) {
+        const float4 psq = dev_load_f4(partial_rms_sq_in + static_cast<size_t>(tid) * 4u);
+        const float wsq0 = subwarp_reduce_sum<32>(psq.x);
+        const float wsq1 = subwarp_reduce_sum<32>(psq.y);
+        const float wsq2 = subwarp_reduce_sum<32>(psq.z);
+        const float wsq3 = subwarp_reduce_sum<32>(psq.w);
+        if (lane == 0) {
+            s_sq[wave][0] = wsq0;
+            s_sq[wave][1] = wsq1;
+            s_sq[wave][2] = wsq2;
+            s_sq[wave][3] = wsq3;
+        }
+    }
+
+    const int sub2 = lane & 1;
+    const int blk  = wave * 16 + (lane >> 1);
+    const float xd = y_q8_d_in[blk];
+    const uint4 x4 = dev_load_u4(reinterpret_cast<const uint8_t*>(y_q8_qs_in) +
+                                 static_cast<size_t>(blk) * 32u + static_cast<size_t>(sub2) * 16u);
+    const int r0 = bid * 4;
+
+    __shared__ float s_down[4][16];
+    #pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        uint4 wA, wB;
+        float wdA, wmA, wdB, wmB;
+        dev_load_hc_q16<NonTemporal>(down_kind, w_down, down_rows, 8192, r0 + pair * 2 + 0, blk, sub2, wA, wdA, wmA);
+        dev_load_hc_q16<NonTemporal>(down_kind, w_down, down_rows, 8192, r0 + pair * 2 + 1, blk, sub2, wB, wdB, wmB);
+        const float pA = subwarp_reduce_sum<32>(dev_dot_q16_u4(wA, x4, wdA, 0.0f, xd, 0.0f, false));
+        const float pB = subwarp_reduce_sum<32>(dev_dot_q16_u4(wB, x4, wdB, 0.0f, xd, 0.0f, false));
+        if (lane == 0) {
+            s_down[pair * 2 + 0][wave] = pA;
+            s_down[pair * 2 + 1][wave] = pB;
+        }
+    }
+    __syncthreads();
+    if (wave < 4) {
+        const int c_l = (lane < 16) ? (lane >> 2) : 0;
+        const float ir = rsqrtf((s_sq[0][c_l] + s_sq[1][c_l]) * (1.0f / 2048.0f) + eps);
+        if (wave == 0 && (lane & 3) == 0 && lane < 16) {
+            s_inv_rms[c_l] = ir;
+        }
+        float s = (lane < 16) ? (s_down[wave][lane] * ir) : 0.0f;
+        s = subwarp_reduce_sum<16>(s);
+        if (lane == 0) {
+            lo_silu[r0 + wave] = dev_silu(0.25f * s);
+            __threadfence();
+        }
+    }
+    const int c_p0 = bid - 16;
+    if (has_inject && c_p0 >= 0 && c_p0 < 4) {
+        uint4 wi;
+        float wdi, wmi;
+        dev_load_hc_q16<NonTemporal>(down_kind, w_down, down_rows, 8192, 256 + c_p0, blk, sub2, wi, wdi, wmi);
+        const float ai = subwarp_reduce_sum<32>(dev_dot_q16_u4(wi, x4, wdi, 0.0f, xd, 0.0f, false));
+        __syncthreads();
+        if (lane == 0) s_down[0][wave] = ai;
+        __syncthreads();
+        if (wave == 0) {
+            const int c_l = (lane < 16) ? (lane >> 2) : 0;
+            float s = (lane < 16) ? (s_down[0][lane] * s_inv_rms[c_l]) : 0.0f;
+            s = subwarp_reduce_sum<16>(s);
+            if (lane == 0) {
+                inject_out[c_p0] = 0.25f * s;
+                __threadfence();
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const uint32_t arr = atomicAdd(&grid_bar[1], 1u) + 1u;
+        if (arr == 64u) {
+            __atomic_store_n(&grid_bar[1], 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&grid_bar[2], kgen + 1u, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&grid_bar[2], __ATOMIC_ACQUIRE) == kgen) {
+                __builtin_amdgcn_s_sleep(0);
+            }
+        }
+    }
+    __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+    const int row_in_wave = lane >> 4;
+    const int dl          = wave * 2 + row_in_wave;
+    const int d           = bid * 32 + dl;
+    float mix_acc = 0.0f;
+
+    if constexpr (UpIsBf16) {
+        __shared__ float s_lo_f32[256];
+        if (tid < 64) {
+            dev_store_f4(&s_lo_f32[tid * 4], dev_load_f4(lo_silu + tid * 4));
+        }
+        __syncthreads();
+        const int sub16 = lane & 15;
+        const float* lp = &s_lo_f32[sub16 * 16];
+        const float4 l0 = dev_load_f4(lp + 0), l1 = dev_load_f4(lp + 4);
+        const float4 l2 = dev_load_f4(lp + 8), l3 = dev_load_f4(lp + 12);
+        #pragma unroll
+        for (int c = 3; c >= 0; --c) {
+            const uint4* wp = reinterpret_cast<const uint4*>(
+                w_up + (static_cast<size_t>(c) * 2048u + static_cast<size_t>(d)) * 512u) + sub16 * 2;
+            const uint4 bf0 = dev_load_aligned_u4_nt<NonTemporal>(wp + 0);
+            const uint4 bf1 = dev_load_aligned_u4_nt<NonTemporal>(wp + 1);
+            float acc = dev_dot4_bf16_u2_f4(make_uint2(bf0.x, bf0.y), l0);
+            acc += dev_dot4_bf16_u2_f4(make_uint2(bf0.z, bf0.w), l1);
+            acc += dev_dot4_bf16_u2_f4(make_uint2(bf1.x, bf1.y), l2);
+            acc += dev_dot4_bf16_u2_f4(make_uint2(bf1.z, bf1.w), l3);
+            const float gc = subwarp_reduce_sum<16>(acc);
+            if ((lane & 15) == 0) {
+                const float xnc = (res_hc[static_cast<size_t>(c) * 2048u + d] * s_inv_rms[c]) *
+                                  w_norm[static_cast<size_t>(c) * 2048u + d];
+                mix_acc = (c == 3) ? (xnc * dev_sigmoid(gc))
+                                   : __builtin_fmaf(xnc, dev_sigmoid(gc), mix_acc);
+            }
+        }
+    } else {
+        __shared__ g4::quant::LdsQ8_1 s_lo[8];
+        if (tid < 64) {
+            const int b    = tid >> 3;
+            const int sub8 = tid & 7;
+            quant_sub8_f4_to_lds_q8_1(dev_load_f4(lo_silu + b * 32 + sub8 * 4), sub8, &s_lo[b]);
+        }
+        __syncthreads();
+
+        const int ub = (lane >> 1) & 7;
+        const bool up_has_min = (up_kind == kHcQ5_K_Packed) || (up_kind == kHcQ4_K_Packed);
+        const float uxd = s_lo[ub].d;
+        const float uxs = up_has_min ? s_lo[ub].s : 0.0f;
+        const uint4 ux4 = dev_load_u4(s_lo[ub].qs + sub2 * 16);
+
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int cA = (p == 0) ? 3 : 1;
+            const int cB = (p == 0) ? 2 : 0;
+            uint4 wA, wB;
+            float wdA, wmA, wdB, wmB;
+            dev_load_hc_q16<NonTemporal>(up_kind, w_up, 8192, 256, cA * 2048 + d, ub, sub2, wA, wdA, wmA);
+            dev_load_hc_q16<NonTemporal>(up_kind, w_up, 8192, 256, cB * 2048 + d, ub, sub2, wB, wdB, wmB);
+            const float gA = subwarp_reduce_sum<16>(dev_dot_q16_u4(wA, ux4, wdA, wmA, uxd, uxs, up_has_min));
+            const float gB = subwarp_reduce_sum<16>(dev_dot_q16_u4(wB, ux4, wdB, wmB, uxd, uxs, up_has_min));
+            if ((lane & 15) == 0) {
+                const float xnA = (res_hc[static_cast<size_t>(cA) * 2048u + d] * s_inv_rms[cA]) *
+                                  w_norm[static_cast<size_t>(cA) * 2048u + d];
+                const float xnB = (res_hc[static_cast<size_t>(cB) * 2048u + d] * s_inv_rms[cB]) *
+                                  w_norm[static_cast<size_t>(cB) * 2048u + d];
+                if (p == 0) {
+                    mix_acc = __builtin_fmaf(xnB, dev_sigmoid(gB), xnA * dev_sigmoid(gA));
+                } else {
+                    mix_acc = __builtin_fmaf(xnB, dev_sigmoid(gB), __builtin_fmaf(xnA, dev_sigmoid(gA), mix_acc));
+                }
+            }
+        }
+    }
+
+    __shared__ float s_mixed[32];
+    if ((lane & 15) == 0) {
+        const float out_val = 0.25f * mix_acc;
+        mixed_out[d] = out_val;
+        if (mixed_q8_out != nullptr) {
+            s_mixed[dl] = out_val;
+        }
+    }
+    if (mixed_q8_out != nullptr) {
+        __syncthreads();
+        if (tid < 8) {
+            quant_sub8_f4_to_q8_1(dev_load_f4(s_mixed + tid * 4), tid, mixed_q8_out + bid);
+        }
+    }
 }
 
 // Generic grouped RMSNorm for arbitrary d_model.
@@ -1379,6 +2132,296 @@ void hc_up_sigmoid_mix_q8_0_32d_b8_kernel(const uint8_t* __restrict__ w_up_q8_0,
         if (qt < kTileB) {
             const int t = t_base + qt;
             if (StaticB > 0 || t < runtime_batch) {
+                const float4 mv = dev_load_f4(s_mixed[qt] + ql * 4);
+                quant_sub8_f4_to_q8_1(
+                    mv, ql,
+                    mixed_q8_out + static_cast<size_t>(t) * static_cast<size_t>(d_model >> 5) + blockIdx.x);
+            }
+        }
+    }
+}
+
+// Phase 6 Generalized Tiled B=1..32 16-Wave hc_down_inject + (1/hc) scale + SiLU + inject split.
+// Supports {Q8_0, Q6_K, Q5_K, Q4_K} (packed + SoA) with IDENTICAL 16-wave reduction tree across B=1..32!
+// Grid: (rows, ceil(tokens / kTileB)), Block: 512 (16 waves).
+template <int StaticTileB, bool NonTemporal, bool DeferredRms>
+__global__ __launch_bounds__(512)
+void hc_down_inject_silu_gen_b_kernel(const uint8_t* __restrict__ w_down,
+                                      const g4::quant::BlockQ8_1* __restrict__ xn_q8,
+                                      const float* __restrict__ deferred_inv_rms,
+                                      float* __restrict__ lo_silu_out,
+                                      float* __restrict__ inject_out,
+                                      int rows,
+                                      int num_blocks,
+                                      int low_rank,
+                                      int hc,
+                                      int tokens,
+                                      int down_kind) {
+    constexpr int kTileB = (StaticTileB > 0) ? StaticTileB : 8;
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    const int t_base = static_cast<int>(blockIdx.y) * kTileB;
+    if (t_base >= tokens) return;
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int wave    = tid >> 5; // 0..15
+    const int lane    = tid & 31;
+    const int blk_off = wave * 16 + (lane >> 1);
+    const int sub2    = lane & 1;
+    const int cols    = num_blocks * 32;
+    const bool has_min = (!DeferredRms) && ((down_kind == kHcQ5_K_Packed) || (down_kind == kHcQ4_K_Packed));
+
+    __shared__ float s_wave[kTileB][16];
+
+    if (num_blocks == 256) {
+        uint4 w4;
+        float wd, wm;
+        dev_load_hc_q16<NonTemporal>(down_kind, w_down, rows, 8192, row, blk_off, sub2, w4, wd, wm);
+
+        #pragma unroll
+        for (int tl = 0; tl < kTileB; ++tl) {
+            const int t = t_base + tl;
+            if (StaticTileB > 0 || t < tokens) {
+                const g4::quant::BlockQ8_1* xb = xn_q8 + static_cast<size_t>(t) * 256u + blk_off;
+                float xd;
+                if constexpr (DeferredRms) {
+                    __builtin_memcpy(&xd, &xb->d, sizeof(float));
+                } else {
+                    xd = dev_fp16_bits_to_f32(xb->d);
+                }
+                const float xs = has_min ? dev_fp16_bits_to_f32(xb->s) : 0.0f;
+                const uint4 x4 = dev_load_u4(xb->qs + sub2 * 16);
+                const float wsum = subwarp_reduce_sum<32>(dev_dot_q16_u4(w4, x4, wd, wm, xd, xs, has_min));
+                if (lane == 0) s_wave[tl][wave] = wsum;
+            }
+        }
+    } else {
+        float acc[kTileB];
+        #pragma unroll
+        for (int tl = 0; tl < kTileB; ++tl) acc[tl] = 0.0f;
+
+        for (int b = blk_off; b < num_blocks; b += 256) {
+            uint4 w4;
+            float wd, wm;
+            dev_load_hc_q16<NonTemporal>(down_kind, w_down, rows, cols, row, b, sub2, w4, wd, wm);
+
+            #pragma unroll
+            for (int tl = 0; tl < kTileB; ++tl) {
+                const int t = t_base + tl;
+                if (StaticTileB > 0 || t < tokens) {
+                    const g4::quant::BlockQ8_1* xb = xn_q8 + static_cast<size_t>(t) * static_cast<size_t>(num_blocks) + b;
+                    float xd;
+                    if constexpr (DeferredRms) {
+                        __builtin_memcpy(&xd, &xb->d, sizeof(float));
+                    } else {
+                        xd = dev_fp16_bits_to_f32(xb->d);
+                    }
+                    const float xs = has_min ? dev_fp16_bits_to_f32(xb->s) : 0.0f;
+                    const uint4 x4 = dev_load_u4(xb->qs + sub2 * 16);
+                    acc[tl] += dev_dot_q16_u4(w4, x4, wd, wm, xd, xs, has_min);
+                }
+            }
+        }
+        #pragma unroll
+        for (int tl = 0; tl < kTileB; ++tl) {
+            const int t = t_base + tl;
+            if (StaticTileB > 0 || t < tokens) {
+                const float wsum = subwarp_reduce_sum<32>(acc[tl]);
+                if (lane == 0) s_wave[tl][wave] = wsum;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (wave < kTileB) {
+        const int t = t_base + wave;
+        if (StaticTileB > 0 || t < tokens) {
+            float sum = 0.0f;
+            if (lane < 16) {
+                sum = s_wave[wave][lane];
+                if constexpr (DeferredRms) {
+                    sum *= deferred_inv_rms[static_cast<size_t>(t) * 4u + static_cast<size_t>(lane >> 2)];
+                }
+            }
+            sum = subwarp_reduce_sum<16>(sum);
+            if (lane == 0) {
+                const float scaled = (hc == 4) ? (0.25f * sum) : (sum / static_cast<float>(hc));
+                if (row < low_rank) {
+                    lo_silu_out[static_cast<size_t>(t) * static_cast<size_t>(low_rank) + row] = dev_silu(scaled);
+                } else if (inject_out != nullptr) {
+                    const int c = row - low_rank;
+                    if (c < hc) {
+                        inject_out[static_cast<size_t>(t) * static_cast<size_t>(hc) + c] = scaled;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Phase 6 Generalized Tiled B=1..32 16-Lane/Row hc_up + sigmoid + stream mean (+ optional BlockQ8_1).
+// Supports {Q8_0, Q6_K, Q5_K, Q4_K, BF16} (packed + SoA) with IDENTICAL 16-lane reduction across B=1..32!
+// Grid: (d_model / 32, ceil(tokens / kTileB)), Block: 512.
+template <bool UpIsBf16, bool NonTemporal, int StaticTileB>
+__global__ __launch_bounds__(512)
+void hc_up_sigmoid_mix_32d_gen_b_kernel(const uint8_t* __restrict__ w_up,
+                                        const float* __restrict__ lo_silu,
+                                        const float* __restrict__ xn,
+                                        float* __restrict__ mixed_out,
+                                        g4::quant::BlockQ8_1* __restrict__ mixed_q8_out,
+                                        int d_model,
+                                        int tokens,
+                                        int up_kind) {
+    constexpr int kTileB = (StaticTileB > 0) ? StaticTileB : 4;
+    const int t_base = static_cast<int>(blockIdx.y) * kTileB;
+    if (t_base >= tokens) return;
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int wave   = tid >> 5; // 0..15
+    const int lane   = tid & 31;
+    const int d_base = static_cast<int>(blockIdx.x) * 32;
+
+    __shared__ float s_xn[kTileB][4][32];
+    __shared__ float s_mixed[kTileB][32];
+
+    {
+        constexpr int kTotalXn = kTileB * 4 * 32;
+        for (int idx = tid; idx < kTotalXn; idx += 512) {
+            const int tl = idx >> 7;
+            const int c  = (idx >> 5) & 3;
+            const int dl = idx & 31;
+            const int t  = t_base + tl;
+            if (StaticTileB > 0 || t < tokens) {
+                s_xn[tl][c][dl] = xn[(static_cast<size_t>(t) * 4u + static_cast<size_t>(c)) * static_cast<size_t>(d_model) +
+                                     static_cast<size_t>(d_base + dl)];
+            }
+        }
+    }
+
+    const int row_in_wave = lane >> 4;
+    const int dl          = wave * 2 + row_in_wave;
+    const int d           = d_base + dl;
+    const int total_rows  = 4 * d_model;
+
+    float mix_acc[kTileB];
+    #pragma unroll
+    for (int tl = 0; tl < kTileB; ++tl) mix_acc[tl] = 0.0f;
+
+    if constexpr (UpIsBf16) {
+        __shared__ float s_lo_f32[kTileB][256];
+        {
+            constexpr int kTotalLo4 = kTileB * 64;
+            for (int idx = tid; idx < kTotalLo4; idx += 512) {
+                const int tl = idx >> 6;
+                const int v4 = idx & 63;
+                const int t  = t_base + tl;
+                if (StaticTileB > 0 || t < tokens) {
+                    dev_store_f4(&s_lo_f32[tl][v4 * 4],
+                                 dev_load_f4(lo_silu + static_cast<size_t>(t) * 256u + static_cast<size_t>(v4 * 4)));
+                }
+            }
+        }
+        __syncthreads();
+
+        const int sub16 = lane & 15;
+        #pragma unroll
+        for (int c = 3; c >= 0; --c) {
+            const uint4* wp = reinterpret_cast<const uint4*>(
+                w_up + (static_cast<size_t>(c) * static_cast<size_t>(d_model) + static_cast<size_t>(d)) * 512u) + sub16 * 2;
+            const uint4 bf0 = dev_load_aligned_u4_nt<NonTemporal>(wp + 0);
+            const uint4 bf1 = dev_load_aligned_u4_nt<NonTemporal>(wp + 1);
+            #pragma unroll
+            for (int tl = 0; tl < kTileB; ++tl) {
+                const int t = t_base + tl;
+                if (StaticTileB > 0 || t < tokens) {
+                    const float* lp = &s_lo_f32[tl][sub16 * 16];
+                    float acc = dev_dot4_bf16_u2_f4(make_uint2(bf0.x, bf0.y), dev_load_f4(lp + 0));
+                    acc += dev_dot4_bf16_u2_f4(make_uint2(bf0.z, bf0.w), dev_load_f4(lp + 4));
+                    acc += dev_dot4_bf16_u2_f4(make_uint2(bf1.x, bf1.y), dev_load_f4(lp + 8));
+                    acc += dev_dot4_bf16_u2_f4(make_uint2(bf1.z, bf1.w), dev_load_f4(lp + 12));
+                    const float gc = subwarp_reduce_sum<16>(acc);
+                    if ((lane & 15) == 0) {
+                        const float sig = dev_sigmoid(gc);
+                        mix_acc[tl] = (c == 3) ? (s_xn[tl][3][dl] * sig)
+                                               : __builtin_fmaf(s_xn[tl][c][dl], sig, mix_acc[tl]);
+                    }
+                }
+            }
+        }
+    } else {
+        __shared__ g4::quant::LdsQ8_1 s_lo[kTileB][8];
+        {
+            const int tl   = tid >> 6;
+            const int b    = (tid >> 3) & 7;
+            const int sub8 = tid & 7;
+            if (tl < kTileB) {
+                const int t = t_base + tl;
+                if (StaticTileB > 0 || t < tokens) {
+                    quant_sub8_f4_to_lds_q8_1(
+                        dev_load_f4(lo_silu + static_cast<size_t>(t) * 256u + b * 32 + sub8 * 4),
+                        sub8, &s_lo[tl][b]);
+                }
+            }
+        }
+        __syncthreads();
+
+        const int ub   = (lane >> 1) & 7;
+        const int sub2 = lane & 1;
+        const bool up_has_min = (up_kind == kHcQ5_K_Packed) || (up_kind == kHcQ4_K_Packed);
+
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int cA = (p == 0) ? 3 : 1;
+            const int cB = (p == 0) ? 2 : 0;
+            uint4 wA, wB;
+            float wdA, wmA, wdB, wmB;
+            dev_load_hc_q16<NonTemporal>(up_kind, w_up, total_rows, 256, cA * d_model + d, ub, sub2, wA, wdA, wmA);
+            dev_load_hc_q16<NonTemporal>(up_kind, w_up, total_rows, 256, cB * d_model + d, ub, sub2, wB, wdB, wmB);
+
+            #pragma unroll
+            for (int tl = 0; tl < kTileB; ++tl) {
+                const int t = t_base + tl;
+                if (StaticTileB > 0 || t < tokens) {
+                    const float uxd = s_lo[tl][ub].d;
+                    const float uxs = up_has_min ? s_lo[tl][ub].s : 0.0f;
+                    const uint4 ux4 = dev_load_u4(s_lo[tl][ub].qs + sub2 * 16);
+                    const float gA = subwarp_reduce_sum<16>(dev_dot_q16_u4(wA, ux4, wdA, wmA, uxd, uxs, up_has_min));
+                    const float gB = subwarp_reduce_sum<16>(dev_dot_q16_u4(wB, ux4, wdB, wmB, uxd, uxs, up_has_min));
+                    if ((lane & 15) == 0) {
+                        const float sA = dev_sigmoid(gA);
+                        const float sB = dev_sigmoid(gB);
+                        if (p == 0) {
+                            mix_acc[tl] = __builtin_fmaf(s_xn[tl][2][dl], sB, s_xn[tl][3][dl] * sA);
+                        } else {
+                            mix_acc[tl] = __builtin_fmaf(s_xn[tl][0][dl], sB, __builtin_fmaf(s_xn[tl][1][dl], sA, mix_acc[tl]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ((lane & 15) == 0) {
+        #pragma unroll
+        for (int tl = 0; tl < kTileB; ++tl) {
+            const int t = t_base + tl;
+            if (StaticTileB > 0 || t < tokens) {
+                const float out_val = 0.25f * mix_acc[tl];
+                mixed_out[static_cast<size_t>(t) * static_cast<size_t>(d_model) + static_cast<size_t>(d)] = out_val;
+                if (mixed_q8_out != nullptr) {
+                    s_mixed[tl][dl] = out_val;
+                }
+            }
+        }
+    }
+
+    if (mixed_q8_out != nullptr) {
+        __syncthreads();
+        const int qt = tid >> 3;
+        const int ql = tid & 7;
+        if (qt < kTileB) {
+            const int t = t_base + qt;
+            if (StaticTileB > 0 || t < tokens) {
                 const float4 mv = dev_load_f4(s_mixed[qt] + ql * 4);
                 quant_sub8_f4_to_q8_1(
                     mv, ql,
@@ -2430,6 +3473,130 @@ void ple_conv_state_commit_device_kernel(const float* __restrict__ normed,
     conv_state[8u * cs + ch] = h8;
 }
 
+// Multi-session batched PLE dilated conv1d + SiLU + res_hc add (T=1 decode or T>1 read-only verify).
+// Grid: ((channels + 255) / 256, n_seqs), Block: 256.
+template <bool WriteBackState>
+__global__ __launch_bounds__(256)
+void ple_dilated_conv1d_silu_add_batch_sessions_kernel(const float* __restrict__ normed,
+                                                       const float* __restrict__ gated,
+                                                       const uint16_t* __restrict__ ple_conv1d_f16,
+                                                       float* __restrict__ conv_state_base,
+                                                       size_t conv_session_stride_floats,
+                                                       const uint32_t* __restrict__ d_sess_ids,
+                                                       float* __restrict__ res_hc_inplace,
+                                                       int tokens_per_seq,
+                                                       int channels) {
+    const int ch = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (ch >= channels) return;
+    const int seq = static_cast<int>(blockIdx.y);
+    const uint32_t sid = d_sess_ids[seq];
+
+    const size_t cs = static_cast<size_t>(channels);
+    const uint16_t* w_ptr = ple_conv1d_f16 + static_cast<size_t>(ch) * 4u;
+    const float w0 = dev_fp16_bits_to_f32(w_ptr[0]);
+    const float w1 = dev_fp16_bits_to_f32(w_ptr[1]);
+    const float w2 = dev_fp16_bits_to_f32(w_ptr[2]);
+    const float w3 = dev_fp16_bits_to_f32(w_ptr[3]);
+
+    float* conv_state = conv_state_base + static_cast<size_t>(sid) * conv_session_stride_floats;
+    float h0 = conv_state[0u * cs + ch];
+    float h1 = conv_state[1u * cs + ch];
+    float h2 = conv_state[2u * cs + ch];
+    float h3 = conv_state[3u * cs + ch];
+    float h4 = conv_state[4u * cs + ch];
+    float h5 = conv_state[5u * cs + ch];
+    float h6 = conv_state[6u * cs + ch];
+    float h7 = conv_state[7u * cs + ch];
+    float h8 = conv_state[8u * cs + ch];
+
+    const size_t seq_base = static_cast<size_t>(seq) * static_cast<size_t>(tokens_per_seq);
+    for (int t = 0; t < tokens_per_seq; ++t) {
+        const size_t idx = (seq_base + static_cast<size_t>(t)) * cs + static_cast<size_t>(ch);
+        const float x_cur = normed[idx];
+        const float conv = w0 * h0 + w1 * h3 + w2 * h6 + w3 * x_cur;
+        res_hc_inplace[idx] += gated[idx] + dev_silu(conv);
+
+        h0 = h1; h1 = h2; h2 = h3;
+        h3 = h4; h4 = h5; h5 = h6;
+        h6 = h7; h7 = h8; h8 = x_cur;
+    }
+
+    if constexpr (WriteBackState) {
+        conv_state[0u * cs + ch] = h0;
+        conv_state[1u * cs + ch] = h1;
+        conv_state[2u * cs + ch] = h2;
+        conv_state[3u * cs + ch] = h3;
+        conv_state[4u * cs + ch] = h4;
+        conv_state[5u * cs + ch] = h5;
+        conv_state[6u * cs + ch] = h6;
+        conv_state[7u * cs + ch] = h7;
+        conv_state[8u * cs + ch] = h8;
+    }
+}
+
+// Multi-session deferred commit of PLE 9-token conv_state by per-session n = d_n_accept[seq] (in 1..16).
+// Grid: ((channels + 255) / 256, n_seqs), Block: 256.
+__global__ __launch_bounds__(256)
+void ple_conv_state_commit_device_batch_sessions_kernel(const float* __restrict__ normed,
+                                                        float* __restrict__ conv_state_base,
+                                                        size_t conv_session_stride_floats,
+                                                        const uint32_t* __restrict__ d_sess_ids,
+                                                        const int32_t* __restrict__ d_n_accept,
+                                                        int tokens_per_seq,
+                                                        int channels) {
+    const int ch = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (ch >= channels) return;
+    const int seq = static_cast<int>(blockIdx.y);
+    int n = d_n_accept[seq];
+    if (n <= 0) return;
+    if (n > tokens_per_seq) n = tokens_per_seq;
+
+    const uint32_t sid = d_sess_ids[seq];
+    const size_t cs = static_cast<size_t>(channels);
+    float* conv_state = conv_state_base + static_cast<size_t>(sid) * conv_session_stride_floats;
+
+    float h0 = conv_state[0u * cs + ch];
+    float h1 = conv_state[1u * cs + ch];
+    float h2 = conv_state[2u * cs + ch];
+    float h3 = conv_state[3u * cs + ch];
+    float h4 = conv_state[4u * cs + ch];
+    float h5 = conv_state[5u * cs + ch];
+    float h6 = conv_state[6u * cs + ch];
+    float h7 = conv_state[7u * cs + ch];
+    float h8 = conv_state[8u * cs + ch];
+
+    const size_t seq_base = static_cast<size_t>(seq) * static_cast<size_t>(tokens_per_seq);
+    for (int t = 0; t < n; ++t) {
+        const float x_cur = normed[(seq_base + static_cast<size_t>(t)) * cs + static_cast<size_t>(ch)];
+        h0 = h1; h1 = h2; h2 = h3;
+        h3 = h4; h4 = h5; h5 = h6;
+        h6 = h7; h7 = h8; h8 = x_cur;
+    }
+
+    conv_state[0u * cs + ch] = h0;
+    conv_state[1u * cs + ch] = h1;
+    conv_state[2u * cs + ch] = h2;
+    conv_state[3u * cs + ch] = h3;
+    conv_state[4u * cs + ch] = h4;
+    conv_state[5u * cs + ch] = h5;
+    conv_state[6u * cs + ch] = h6;
+    conv_state[7u * cs + ch] = h7;
+    conv_state[8u * cs + ch] = h8;
+}
+
+inline bool hc_can_fuse_down(int tokens,
+                             g4::quant::QuantBlas* blas,
+                             g4::quant::GemvActMode mode,
+                             const g4::quant::TensorRef& w_down,
+                             const g4::quant::BlockQ8_1* xn_q8,
+                             int hc_dim) noexcept {
+    return ((tokens == 1) || (tokens <= 32 && blas == nullptr)) &&
+           (mode == g4::quant::GemvActMode::q8_1_dp4a) &&
+           (classify_hc_down_kind(w_down) != kHcUnsupported) &&
+           (xn_q8 != nullptr) &&
+           ((hc_dim % 32) == 0);
+}
+
 } // namespace
 
 // ============================================================================
@@ -2534,99 +3701,62 @@ void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
         throw std::invalid_argument("hc_mix_from_norm_forward: w_up shape mismatch");
     }
 
-    const bool use_fused_b8 = (tokens == 1) || (tokens <= 8 && blas == nullptr);
+    const bool use_fused_b = (tokens == 1) || (tokens <= 32 && blas == nullptr);
+    const int down_kind = classify_hc_down_kind(w_down_or_down_inject);
+    const int up_kind   = classify_hc_up_kind(w_up);
 
-    const bool can_fuse_down_q8 =
-        use_fused_b8 &&
-        (mode == g4::quant::GemvActMode::q8_1_dp4a) &&
-        (w_down_or_down_inject.dtype == g4::quant::GgmlType::Q8_0) &&
-        (scratch.xn_q8 != nullptr) &&
-        ((hc_dim % 32) == 0);
+    const bool can_fuse_down =
+        hc_can_fuse_down(tokens, blas, mode, w_down_or_down_inject, scratch.xn_q8, hc_dim);
 
-    const bool can_fuse_up_q8 =
-        use_fused_b8 &&
+    const bool can_fuse_up =
+        use_fused_b &&
         (mode == g4::quant::GemvActMode::q8_1_dp4a) &&
-        (w_up.dtype == g4::quant::GgmlType::Q8_0) &&
+        (up_kind != kHcUnsupported) &&
         (hc == 4) &&
-        (low_rank == 256);
+        (low_rank == 256) &&
+        ((d_model % 32 == 0) || (w_up.dtype == g4::quant::GgmlType::Q8_0));
 
     // Down (+ inject) projection + 1/hc scale + SiLU(lo) + inject split.
-    if (can_fuse_down_q8) {
+    // Always uses 16-wave 512T reduction tree across B=1..32 for bit-exact parity with 1-launch HC!
+    if (can_fuse_down) {
         const int num_blocks = hc_dim / 32;
-        const bool down_soa = w_down_or_down_inject.is_soa && g4::quant::soa_q8_0_is_row_local(hc_dim);
-        if (tokens == 1) {
-            auto launch_down = [&]<bool NT, bool SOA>() {
-                hipLaunchKernelGGL((hc_down_inject_silu_q8_0_1pass_kernel<NT, SOA>),
-                                   dim3(static_cast<unsigned>(w_down_or_down_inject.rows), 1u),
-                                   dim3(256), 0, stream,
-                                   w_down_or_down_inject.expert_ptr(0),
-                                   scratch.xn_q8,
-                                   scratch.lo_silu,
-                                   inject_out,
-                                   w_down_or_down_inject.rows,
-                                   num_blocks,
-                                   low_rank,
-                                   hc);
-            };
-            if (non_temporal) {
-                if (down_soa) launch_down.template operator()<true, true>();
-                else          launch_down.template operator()<true, false>();
-            } else {
-                if (down_soa) launch_down.template operator()<false, true>();
-                else          launch_down.template operator()<false, false>();
-            }
-        } else {
-            const bool use_def = (deferred_inv_rms_opt != nullptr && hc == 4 && num_blocks == 256);
-            auto launch_down_b8 = [&]<bool NT, bool SOA, bool DEF>() {
-                if (tokens == 8) {
-                    hipLaunchKernelGGL((hc_down_inject_silu_q8_0_b8_kernel<NT, SOA, 8, DEF>),
-                                       dim3(static_cast<unsigned>(w_down_or_down_inject.rows)),
-                                       dim3(512), 0, stream,
-                                       w_down_or_down_inject.expert_ptr(0),
-                                       scratch.xn_q8,
-                                       deferred_inv_rms_opt,
-                                       scratch.lo_silu,
-                                       inject_out,
-                                       w_down_or_down_inject.rows,
-                                       num_blocks,
-                                       low_rank,
-                                       hc,
-                                       8);
-                } else {
-                    hipLaunchKernelGGL((hc_down_inject_silu_q8_0_b8_kernel<NT, SOA, 0, DEF>),
-                                       dim3(static_cast<unsigned>(w_down_or_down_inject.rows)),
-                                       dim3(512), 0, stream,
-                                       w_down_or_down_inject.expert_ptr(0),
-                                       scratch.xn_q8,
-                                       deferred_inv_rms_opt,
-                                       scratch.lo_silu,
-                                       inject_out,
-                                       w_down_or_down_inject.rows,
-                                       num_blocks,
-                                       low_rank,
-                                       hc,
-                                       tokens);
-                }
-            };
+        const bool use_def = (deferred_inv_rms_opt != nullptr && hc == 4 && num_blocks == 256 &&
+                              !hc_kind_has_min(down_kind));
+        const int tile_b = (tokens == 1) ? 1 : ((tokens == 2) ? 2 : ((tokens == 4) ? 4 : 8));
+        const unsigned grid_y = static_cast<unsigned>((tokens + tile_b - 1) / tile_b);
+        const bool eff_nt = non_temporal && (grid_y == 1u);
+
+        auto launch_down_gen = [&]<int TB, bool NT, bool DEF>() {
+            hipLaunchKernelGGL((hc_down_inject_silu_gen_b_kernel<TB, NT, DEF>),
+                               dim3(static_cast<unsigned>(w_down_or_down_inject.rows), grid_y),
+                               dim3(512u), 0, stream,
+                               w_down_or_down_inject.expert_ptr(0),
+                               scratch.xn_q8,
+                               deferred_inv_rms_opt,
+                               scratch.lo_silu,
+                               inject_out,
+                               w_down_or_down_inject.rows,
+                               num_blocks,
+                               low_rank,
+                               hc,
+                               tokens,
+                               down_kind);
+        };
+        auto dispatch_down_nt_def = [&]<int TB>() {
             if (use_def) {
-                if (non_temporal) {
-                    if (down_soa) launch_down_b8.template operator()<true, true, true>();
-                    else          launch_down_b8.template operator()<true, false, true>();
-                } else {
-                    if (down_soa) launch_down_b8.template operator()<false, true, true>();
-                    else          launch_down_b8.template operator()<false, false, true>();
-                }
+                if (eff_nt) launch_down_gen.template operator()<TB, true, true>();
+                else        launch_down_gen.template operator()<TB, false, true>();
             } else {
-                if (non_temporal) {
-                    if (down_soa) launch_down_b8.template operator()<true, true, false>();
-                    else          launch_down_b8.template operator()<true, false, false>();
-                } else {
-                    if (down_soa) launch_down_b8.template operator()<false, true, false>();
-                    else          launch_down_b8.template operator()<false, false, false>();
-                }
+                if (eff_nt) launch_down_gen.template operator()<TB, true, false>();
+                else        launch_down_gen.template operator()<TB, false, false>();
             }
-        }
-        hip_check(hipGetLastError(), "hc_down_inject_silu_q8_0_1pass");
+        };
+        if (tokens == 1)               dispatch_down_nt_def.template operator()<1>();
+        else if (tokens == 2)          dispatch_down_nt_def.template operator()<2>();
+        else if (tokens == 4)          dispatch_down_nt_def.template operator()<4>();
+        else if ((tokens % 8) == 0)    dispatch_down_nt_def.template operator()<8>();
+        else                           dispatch_down_nt_def.template operator()<0>();
+        hip_check(hipGetLastError(), "hc_down_inject_silu_gen_b");
     } else {
         if (blas != nullptr && tokens > 4) {
             blas->enqueue(w_down_or_down_inject, scratch.xn, scratch.lo_inject, tokens, stream);
@@ -2639,65 +3769,42 @@ void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
     }
 
     // Up projection + sigmoid + stream mean (+ optional BlockQ8_1 epilogue emit).
-    if (can_fuse_up_q8) {
-        const bool up_soa = w_up.is_soa && g4::quant::soa_q8_0_is_row_local(low_rank);
+    if (can_fuse_up) {
         if ((d_model % 32) == 0) {
-            if (tokens == 1) {
-                auto launch_up32 = [&]<bool NT, bool SOA>() {
-                    hipLaunchKernelGGL((hc_up_sigmoid_mix_q8_0_32d_kernel<NT, SOA>),
-                                       dim3(static_cast<unsigned>(d_model / 32), 1u),
-                                       dim3(512), 0, stream,
-                                       w_up.expert_ptr(0),
-                                       scratch.lo_silu,
-                                       scratch.xn,
-                                       mixed_out,
-                                       mixed_q8_out,
-                                       d_model);
-                };
-                if (non_temporal) {
-                    if (up_soa) launch_up32.template operator()<true, true>();
-                    else        launch_up32.template operator()<true, false>();
-                } else {
-                    if (up_soa) launch_up32.template operator()<false, true>();
-                    else        launch_up32.template operator()<false, false>();
-                }
+            const bool up_bf16 = (up_kind == kHcBf16);
+            const int tile_b = (tokens == 1) ? 1 : ((tokens == 2) ? 2 : 4);
+            const unsigned grid_y = static_cast<unsigned>((tokens + tile_b - 1) / tile_b);
+            const bool eff_nt = non_temporal && (grid_y == 1u);
+
+            auto launch_up_gen = [&]<bool BF16, bool NT, int TB>() {
+                hipLaunchKernelGGL((hc_up_sigmoid_mix_32d_gen_b_kernel<BF16, NT, TB>),
+                                   dim3(static_cast<unsigned>(d_model / 32), grid_y),
+                                   dim3(512u), 0, stream,
+                                   w_up.expert_ptr(0),
+                                   scratch.lo_silu,
+                                   scratch.xn,
+                                   mixed_out,
+                                   mixed_q8_out,
+                                   d_model,
+                                   tokens,
+                                   up_kind);
+            };
+            auto dispatch_up_tb = [&]<bool BF16, bool NT>() {
+                if (tokens == 1)               launch_up_gen.template operator()<BF16, NT, 1>();
+                else if (tokens == 2)          launch_up_gen.template operator()<BF16, NT, 2>();
+                else if ((tokens % 4) == 0)    launch_up_gen.template operator()<BF16, NT, 4>();
+                else                           launch_up_gen.template operator()<BF16, NT, 0>();
+            };
+            if (up_bf16) {
+                if (eff_nt) dispatch_up_tb.template operator()<true, true>();
+                else        dispatch_up_tb.template operator()<true, false>();
             } else {
-                auto launch_up32_b8 = [&]<bool NT, bool SOA>() {
-                    if (tokens == 8) {
-                        // 128 CTAs (64 d-tiles x 2 token-halves) saturating all 96 CUs; keep NT=false so the 2 halves share w_up in L2/MALL!
-                        hipLaunchKernelGGL((hc_up_sigmoid_mix_q8_0_32d_b8_kernel<false, SOA, 8>),
-                                           dim3(static_cast<unsigned>(d_model / 32), 2u),
-                                           dim3(512), 0, stream,
-                                           w_up.expert_ptr(0),
-                                           scratch.lo_silu,
-                                           scratch.xn,
-                                           mixed_out,
-                                           mixed_q8_out,
-                                           d_model,
-                                           8);
-                    } else {
-                        hipLaunchKernelGGL((hc_up_sigmoid_mix_q8_0_32d_b8_kernel<NT, SOA, 0>),
-                                           dim3(static_cast<unsigned>(d_model / 32), 1u),
-                                           dim3(512), 0, stream,
-                                           w_up.expert_ptr(0),
-                                           scratch.lo_silu,
-                                           scratch.xn,
-                                           mixed_out,
-                                           mixed_q8_out,
-                                           d_model,
-                                           tokens);
-                    }
-                };
-                if (non_temporal) {
-                    if (up_soa) launch_up32_b8.template operator()<true, true>();
-                    else        launch_up32_b8.template operator()<true, false>();
-                } else {
-                    if (up_soa) launch_up32_b8.template operator()<false, true>();
-                    else        launch_up32_b8.template operator()<false, false>();
-                }
+                if (eff_nt) dispatch_up_tb.template operator()<false, true>();
+                else        dispatch_up_tb.template operator()<false, false>();
             }
-            hip_check(hipGetLastError(), "hc_up_sigmoid_mix_q8_0_32d");
+            hip_check(hipGetLastError(), "hc_up_sigmoid_mix_32d_gen_b");
         } else {
+            const bool up_soa = w_up.is_soa && g4::quant::soa_q8_0_is_row_local(low_rank);
             const int blocks_x = (d_model + 7) / 8;
             auto launch_up8 = [&]<bool NT, bool SOA>() {
                 hipLaunchKernelGGL((hc_up_sigmoid_mix_q8_0_8d_kernel<NT, SOA>),
@@ -2754,15 +3861,11 @@ void hc_mix_forward(const float* res_hc,
                     bool non_temporal) {
     if (tokens <= 0) return;
     const int hc_dim = hc * d_model;
-    const bool can_fuse_down_q8 =
-        ((tokens == 1) || (tokens <= 8 && blas == nullptr)) &&
-        (mode == g4::quant::GemvActMode::q8_1_dp4a) &&
-        (w_down_or_down_inject.dtype == g4::quant::GgmlType::Q8_0) &&
-        (scratch.xn_q8 != nullptr) &&
-        ((hc_dim % 32) == 0);
+    const bool can_fuse_down =
+        hc_can_fuse_down(tokens, blas, mode, w_down_or_down_inject, scratch.xn_q8, hc_dim);
 
     hc_grouped_rmsnorm(res_hc, w_norm, scratch.xn,
-                       can_fuse_down_q8 ? scratch.xn_q8 : nullptr,
+                       can_fuse_down ? scratch.xn_q8 : nullptr,
                        tokens, hc, d_model, eps, stream);
 
     hc_mix_from_norm_forward(w_down_or_down_inject, w_up, mixed_out, inject_out,
@@ -2912,26 +4015,32 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
         throw std::invalid_argument("hc_combine_norm_mix_decode_q8_0: w_up shape mismatch");
     }
 
-    const bool can_1launch =
-        (tokens == 1) &&
+    const int down_kind = classify_hc_down_kind(w_down_or_down_inject);
+    const int up_kind   = classify_hc_up_kind(w_up);
+
+    const bool can_1launch_base =
         (hc == 4) &&
         (d_model == 2048) &&
         (low_rank == 256) &&
         (mode == g4::quant::GemvActMode::q8_1_dp4a) &&
-        (w_down_or_down_inject.dtype == g4::quant::GgmlType::Q8_0) &&
-        (w_up.dtype == g4::quant::GgmlType::Q8_0) &&
+        (down_kind != kHcUnsupported) &&
+        (up_kind != kHcUnsupported) &&
         (scratch.xn != nullptr) &&
         (scratch.xn_q8 != nullptr) &&
         (scratch.lo_silu != nullptr) &&
         (grid_bar != nullptr) &&
         (!has_combine || inject_in_opt != nullptr);
 
-    const bool both_soa = w_down_or_down_inject.is_soa && w_up.is_soa &&
+    const bool both_q8_same_layout =
+        (w_down_or_down_inject.dtype == g4::quant::GgmlType::Q8_0) &&
+        (w_up.dtype == g4::quant::GgmlType::Q8_0) &&
+        (w_down_or_down_inject.is_soa == w_up.is_soa);
+    const bool both_soa = both_q8_same_layout && w_down_or_down_inject.is_soa &&
                           g4::quant::soa_q8_0_is_row_local(hc_dim) &&
                           g4::quant::soa_q8_0_is_row_local(low_rank);
-    const bool same_layout = (w_down_or_down_inject.is_soa == w_up.is_soa);
 
-    if (can_1launch && same_layout) {
+    // 1. Preserve hyper-tuned B=1 Q8_0 x Q8_0 1-launch kernel (0% regression!).
+    if (can_1launch_base && tokens == 1 && both_q8_same_layout) {
         static const bool resident_ok_nt0 = can_launch_hc_64x512_resident(
             hc_combine_norm_mix_64x512_q8_0_kernel<true, true, true, false, false>);
         static const bool resident_ok_nt1 = can_launch_hc_64x512_resident(
@@ -2982,10 +4091,41 @@ void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
         }
     }
 
-    // Transparent fallback for B>1, non-Q8_0, fp32_ref, or non-resident devices.
-    const bool use_xn_q8 = (tokens <= 4) && (mode == g4::quant::GemvActMode::q8_1_dp4a) &&
-                           (w_down_or_down_inject.dtype == g4::quant::GgmlType::Q8_0) &&
-                           (scratch.xn_q8 != nullptr) && ((hc_dim % 32) == 0);
+    // 2. Generalized 1-launch 64x512 for B in {1, 2, 4} across ALL {Q8_0, Q6_K, Q5_K, Q4_K} x {Q8_0, Q6_K, Q5_K, Q4_K, BF16}!
+    if (can_1launch_base && (tokens == 1 || tokens == 2 || tokens == 4)) {
+        const bool up_bf16 = (up_kind == kHcBf16);
+        auto try_launch_gen = [&]<int SB, bool BF16, bool NT>() -> bool {
+            static const bool ok = can_launch_hc_64x512_resident(
+                hc_combine_norm_mix_64x512_gen_kernel<SB, BF16, NT>);
+            if (!ok) return false;
+            hipLaunchKernelGGL((hc_combine_norm_mix_64x512_gen_kernel<SB, BF16, NT>),
+                               dim3(64u), dim3(512u), 0, stream,
+                               res_hc_inplace, block_out_opt, block_out2_opt, inject_in_opt, w_norm,
+                               w_down_or_down_inject.expert_ptr(0), w_up.expert_ptr(0),
+                               scratch.xn, scratch.xn_q8, scratch.lo_silu, inject_out,
+                               mixed_out, mixed_q8_out, grid_bar, eps,
+                               down_kind, up_kind, w_down_or_down_inject.rows,
+                               has_combine, has_bo2, has_inject);
+            hip_check(hipGetLastError(), "hc_combine_norm_mix_64x512_gen");
+            return true;
+        };
+        auto dispatch_gen = [&]<int SB>() -> bool {
+            if (up_bf16) {
+                return non_temporal ? try_launch_gen.template operator()<SB, true, true>()
+                                    : try_launch_gen.template operator()<SB, true, false>();
+            }
+            return non_temporal ? try_launch_gen.template operator()<SB, false, true>()
+                                : try_launch_gen.template operator()<SB, false, false>();
+        };
+        bool launched = false;
+        if (tokens == 1)      launched = dispatch_gen.template operator()<1>();
+        else if (tokens == 2) launched = dispatch_gen.template operator()<2>();
+        else if (tokens == 4) launched = dispatch_gen.template operator()<4>();
+        if (launched) return;
+    }
+
+    // Transparent fallback for B>4 (weight-shared fused up to B=32!), fp32_ref, or non-resident devices.
+    const bool use_xn_q8 = hc_can_fuse_down(tokens, blas, mode, w_down_or_down_inject, scratch.xn_q8, hc_dim);
     if (has_combine) {
         hc_combine_and_norm_q8_1(res_hc_inplace, block_out_opt, inject_in_opt, w_norm,
                                  scratch.xn, use_xn_q8 ? scratch.xn_q8 : nullptr,
@@ -3032,26 +4172,33 @@ void hc_mix_from_res_rmssq_decode_q8_0(const float* res_hc,
         throw std::invalid_argument("hc_mix_from_res_rmssq_decode_q8_0: w_up shape mismatch");
     }
 
-    const bool can_1launch =
+    const int down_kind = classify_hc_down_kind(w_down_or_down_inject);
+    const int up_kind   = classify_hc_up_kind(w_up);
+
+    const bool can_1launch_base =
         (tokens == 1) &&
         (hc == 4) &&
         (d_model == 2048) &&
         (low_rank == 256) &&
         (mode == g4::quant::GemvActMode::q8_1_dp4a) &&
-        (w_down_or_down_inject.dtype == g4::quant::GgmlType::Q8_0) &&
-        (w_up.dtype == g4::quant::GgmlType::Q8_0) &&
+        (down_kind != kHcUnsupported) &&
+        (!hc_kind_has_min(down_kind)) &&
+        (up_kind != kHcUnsupported) &&
         (partial_rms_sq_in != nullptr) &&
         (y_q8_qs_in != nullptr) &&
         (y_q8_d_in != nullptr) &&
         (scratch.lo_silu != nullptr) &&
         (grid_bar != nullptr);
 
-    const bool both_soa = w_down_or_down_inject.is_soa && w_up.is_soa &&
+    const bool both_q8_same_layout =
+        (w_down_or_down_inject.dtype == g4::quant::GgmlType::Q8_0) &&
+        (w_up.dtype == g4::quant::GgmlType::Q8_0) &&
+        (w_down_or_down_inject.is_soa == w_up.is_soa);
+    const bool both_soa = both_q8_same_layout && w_down_or_down_inject.is_soa &&
                           g4::quant::soa_q8_0_is_row_local(hc_dim) &&
                           g4::quant::soa_q8_0_is_row_local(low_rank);
-    const bool same_layout = (w_down_or_down_inject.is_soa == w_up.is_soa);
 
-    if (can_1launch && same_layout) {
+    if (can_1launch_base && both_q8_same_layout) {
         static const bool resident_ok_nt0 = can_launch_hc_64x512_resident(
             hc_mix_from_res_rmssq_64x512_q8_0_kernel<true, false, false>);
         static const bool resident_ok_nt1 = can_launch_hc_64x512_resident(
@@ -3090,7 +4237,31 @@ void hc_mix_from_res_rmssq_decode_q8_0(const float* res_hc,
         }
     }
 
-    // Transparent fallback for B>1, non-Q8_0, fp32_ref, or non-resident devices.
+    if (can_1launch_base) {
+        const bool up_bf16 = (up_kind == kHcBf16);
+        auto try_launch_rmssq = [&]<bool BF16, bool NT>() -> bool {
+            static const bool ok = can_launch_hc_64x512_resident(
+                hc_mix_from_res_rmssq_64x512_gen_kernel<BF16, NT>);
+            if (!ok) return false;
+            hipLaunchKernelGGL((hc_mix_from_res_rmssq_64x512_gen_kernel<BF16, NT>),
+                               dim3(64u), dim3(512u), 0, stream,
+                               res_hc, partial_rms_sq_in, y_q8_qs_in, y_q8_d_in, w_norm,
+                               w_down_or_down_inject.expert_ptr(0), w_up.expert_ptr(0),
+                               scratch.lo_silu, inject_out,
+                               mixed_out, mixed_q8_out, grid_bar, eps,
+                               down_kind, up_kind, w_down_or_down_inject.rows, has_inject);
+            hip_check(hipGetLastError(), "hc_mix_from_res_rmssq_64x512_gen");
+            return true;
+        };
+        const bool launched = up_bf16
+            ? (non_temporal ? try_launch_rmssq.template operator()<true, true>()
+                            : try_launch_rmssq.template operator()<true, false>())
+            : (non_temporal ? try_launch_rmssq.template operator()<false, true>()
+                            : try_launch_rmssq.template operator()<false, false>());
+        if (launched) return;
+    }
+
+    // Transparent fallback for B>1, Q4_K/Q5_K w_down, fp32_ref, or non-resident devices.
     hc_mix_forward(res_hc, w_norm, w_down_or_down_inject, w_up, mixed_out, inject_out,
                    scratch, tokens, hc, d_model, low_rank, eps, stream, blas, mode, mixed_q8_out, non_temporal);
 }
@@ -4064,6 +5235,71 @@ void ple_conv_state_commit_device(const float* normed,
     hipLaunchKernelGGL(ple_conv_state_commit_device_kernel, dim3(blocks), dim3(256), 0, stream,
                        normed, conv_state, d_n_accept, channels);
     hip_check(hipGetLastError(), "ple_conv_state_commit_device");
+}
+
+void ple_dilated_conv1d_silu_add_batch_sessions(const float* normed,
+                                                const float* gated,
+                                                const uint16_t* ple_conv1d_f16,
+                                                float* conv_state_base,
+                                                size_t conv_session_stride_floats,
+                                                const uint32_t* d_sess_ids,
+                                                float* res_hc_inplace,
+                                                int n_seqs,
+                                                int channels,
+                                                hipStream_t stream,
+                                                bool write_back_state) {
+    if (n_seqs <= 0 || channels <= 0) return;
+    const unsigned blocks = static_cast<unsigned>((channels + 255) / 256);
+    if (write_back_state) {
+        hipLaunchKernelGGL((ple_dilated_conv1d_silu_add_batch_sessions_kernel<true>),
+                           dim3(blocks, static_cast<unsigned>(n_seqs)), dim3(256u), 0, stream,
+                           normed, gated, ple_conv1d_f16, conv_state_base,
+                           conv_session_stride_floats, d_sess_ids, res_hc_inplace, 1, channels);
+    } else {
+        hipLaunchKernelGGL((ple_dilated_conv1d_silu_add_batch_sessions_kernel<false>),
+                           dim3(blocks, static_cast<unsigned>(n_seqs)), dim3(256u), 0, stream,
+                           normed, gated, ple_conv1d_f16, conv_state_base,
+                           conv_session_stride_floats, d_sess_ids, res_hc_inplace, 1, channels);
+    }
+    hip_check(hipGetLastError(), "ple_dilated_conv1d_silu_add_batch_sessions");
+}
+
+void ple_dilated_conv1d_silu_add_verify_batch_sessions(const float* normed,
+                                                       const float* gated,
+                                                       const uint16_t* ple_conv1d_f16,
+                                                       const float* conv_state_base,
+                                                       size_t conv_session_stride_floats,
+                                                       const uint32_t* d_sess_ids,
+                                                       float* res_hc_inplace,
+                                                       int n_seqs,
+                                                       int tokens_per_seq,
+                                                       int channels,
+                                                       hipStream_t stream) {
+    if (n_seqs <= 0 || tokens_per_seq <= 0 || channels <= 0) return;
+    const unsigned blocks = static_cast<unsigned>((channels + 255) / 256);
+    hipLaunchKernelGGL((ple_dilated_conv1d_silu_add_batch_sessions_kernel<false>),
+                       dim3(blocks, static_cast<unsigned>(n_seqs)), dim3(256u), 0, stream,
+                       normed, gated, ple_conv1d_f16, const_cast<float*>(conv_state_base),
+                       conv_session_stride_floats, d_sess_ids, res_hc_inplace, tokens_per_seq, channels);
+    hip_check(hipGetLastError(), "ple_dilated_conv1d_silu_add_verify_batch_sessions");
+}
+
+void ple_conv_state_commit_device_batch_sessions(const float* normed,
+                                                 float* conv_state_base,
+                                                 size_t conv_session_stride_floats,
+                                                 const uint32_t* d_sess_ids,
+                                                 const int32_t* d_n_accept,
+                                                 int n_seqs,
+                                                 int tokens_per_seq,
+                                                 int channels,
+                                                 hipStream_t stream) {
+    if (n_seqs <= 0 || tokens_per_seq <= 0 || channels <= 0) return;
+    const unsigned blocks = static_cast<unsigned>((channels + 255) / 256);
+    hipLaunchKernelGGL(ple_conv_state_commit_device_batch_sessions_kernel,
+                       dim3(blocks, static_cast<unsigned>(n_seqs)), dim3(256u), 0, stream,
+                       normed, conv_state_base, conv_session_stride_floats,
+                       d_sess_ids, d_n_accept, tokens_per_seq, channels);
+    hip_check(hipGetLastError(), "ple_conv_state_commit_device_batch_sessions");
 }
 
 void ple_forward(const float* emb,
