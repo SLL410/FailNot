@@ -62,6 +62,12 @@ struct TeacherForcedLimits {
 struct ProbeArgs {
     std::string model_path = "qwen4/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf";
     std::string dflash2_model_path;
+    std::string lora_path;
+    std::optional<float> lora_scale;
+    std::optional<bool> dflash2_tree;
+    std::optional<std::string> dflash2_p_min;
+    std::optional<std::string> dflash2_tree_nodes;
+    bool batch_reference_b1 = false;
     std::string ref_dir = "/home/user/.gemini/antigravity/brain/3d641f7c-153d-40c6-be94-27b6e5f71528/scratch/qwen4_gate0";
     std::string mode = "parity"; // parity | bench | audit | determinism | teacher-forced | dflash2-parity | dflash2-bench | batch-bench | dflash2-batch-parity | dflash2-batch-bench | all
     int dflash2_steps = 256;
@@ -151,6 +157,34 @@ ProbeArgs parse_args(int argc, char** argv) {
         };
         if (k == "--model") a.model_path = need();
         else if (k == "--dflash2-model") a.dflash2_model_path = need();
+        else if (k == "--lora") a.lora_path = need();
+        else if (k == "--lora-scale") {
+            const std::string input = need();
+            float scale = 0.0f;
+            const auto end = input.data() + input.size();
+            const auto [ptr, ec] = std::from_chars(input.data(), end, scale);
+            if (ec != std::errc{} || ptr != end || !std::isfinite(scale)) {
+                throw std::invalid_argument("--lora-scale must be finite");
+            }
+            a.lora_scale = scale;
+        } else if (k == "--dflash2-tree") {
+            const std::string input = need();
+            if (input != "0" && input != "1") throw std::invalid_argument("--dflash2-tree must be 0 or 1");
+            a.dflash2_tree = (input == "1");
+        } else if (k == "--dflash2-p-min") {
+            const std::string input = need();
+            if (parse_limit(k, input) > 1.0) throw std::invalid_argument("--dflash2-p-min must be in [0,1]");
+            a.dflash2_p_min = input;
+        } else if (k == "--dflash2-tree-nodes") {
+            const std::string input = need();
+            unsigned nodes = 0;
+            const auto end = input.data() + input.size();
+            const auto [ptr, ec] = std::from_chars(input.data(), end, nodes);
+            if (ec != std::errc{} || ptr != end || nodes < 2 || nodes > 16) {
+                throw std::invalid_argument("--dflash2-tree-nodes must be in 2..16");
+            }
+            a.dflash2_tree_nodes = input;
+        } else if (k == "--batch-reference-b1") a.batch_reference_b1 = true;
         else if (k == "--dflash2-steps") a.dflash2_steps = std::stoi(need());
         else if (k == "--sessions") a.sessions = static_cast<uint32_t>(std::stoul(need()));
         else if (k == "--dflash2-long-ctx") a.dflash2_long_ctx = static_cast<size_t>(std::stoull(need()));
@@ -200,6 +234,12 @@ ProbeArgs parse_args(int argc, char** argv) {
                 << "usage: precision_qwen4_probe [options]\n"
                 << "  --model <path>              Qwen4-35B shard-1 GGUF path\n"
                 << "  --dflash2-model <path>      Optional DFlash 2 draft GGUF path\n"
+                << "  --dflash2-tree 0|1          Enable greedy selector mini-tree\n"
+                << "  --dflash2-p-min <0..1>      Per-round selector pruning threshold\n"
+                << "  --dflash2-tree-nodes <2..16> Maximum tree nodes including the anchor\n"
+                << "  --batch-reference-b1       Compare batch draft output against per-session native B=1\n"
+                << "  --lora <path>               Optional native Qwen4 GGUF LoRA adapter\n"
+                << "  --lora-scale <float>        Adapter scale (default: 1)\n"
                 << "  --dflash2-steps <N>         Tokens to generate per session in dflash2/batch modes (default: 256)\n"
                 << "  --sessions <1..4>           Concurrent sessions for batch-bench / dflash2-batch-* (default: 1)\n"
                 << "  --dflash2-long-ctx <N>      Target prompt length for LongCtx workload (default: 5120; e.g. 16384)\n"
@@ -249,6 +289,25 @@ ProbeArgs parse_args(int argc, char** argv) {
         a.mode != "all") {
         throw std::invalid_argument("unsupported --mode: " + a.mode);
     }
+    if (!a.lora_path.empty() && a.mode == "audit") {
+        throw std::invalid_argument("--lora is not supported by the audit baseline");
+    }
+    if (a.lora_scale && a.lora_path.empty()) {
+        throw std::invalid_argument("--lora-scale requires --lora");
+    }
+    if ((a.dflash2_tree || a.dflash2_p_min || a.dflash2_tree_nodes) && a.dflash2_model_path.empty()) {
+        throw std::invalid_argument("DFlash 2 selector options require --dflash2-model");
+    }
+    if (a.batch_reference_b1 && a.mode != "dflash2-batch-parity") {
+        throw std::invalid_argument("--batch-reference-b1 requires --mode dflash2-batch-parity");
+    }
+    if (a.dflash2_steps <= 0 || a.bench_trials <= 0) {
+        throw std::invalid_argument("--dflash2-steps and --bench-trials must be positive");
+    }
+    if (a.dflash2_workload != "all" && a.dflash2_workload != "code" &&
+        a.dflash2_workload != "enko" && a.dflash2_workload != "longctx") {
+        throw std::invalid_argument("unsupported --dflash2-workload: " + a.dflash2_workload);
+    }
     if (a.sessions < 1u || a.sessions > 4u) {
         throw std::invalid_argument("--sessions must be in 1..4");
     }
@@ -277,6 +336,29 @@ ProbeArgs parse_args(int argc, char** argv) {
         if (std::filesystem::exists(fallback)) a.model_path = fallback;
     }
     return a;
+}
+
+bool configure_probe_dflash2(const ProbeArgs& args) {
+    const auto set = [](const char* name, const char* value) {
+        if (::setenv(name, value, 1) != 0) {
+            throw std::runtime_error(std::string("cannot set ") + name);
+        }
+    };
+    if (args.dflash2_tree) set("G4_DFLASH2_TREE", *args.dflash2_tree ? "1" : "0");
+    if (args.dflash2_p_min) set("G4_DFLASH2_P_MIN", args.dflash2_p_min->c_str());
+    if (args.dflash2_tree_nodes) set("G4_DFLASH2_TREE_NODES", args.dflash2_tree_nodes->c_str());
+
+    const char* tree = std::getenv("G4_DFLASH2_TREE");
+    const char* p_min = std::getenv("G4_DFLASH2_P_MIN");
+    const char* nodes = std::getenv("G4_DFLASH2_TREE_NODES");
+    if (!args.dflash2_model_path.empty()) {
+        std::printf("[DFlash2-Selector] tree=%s p_min=%s max_nodes=%s\n",
+                    tree ? tree : "default", p_min ? p_min : "default",
+                    nodes ? nodes : "default");
+    }
+    const std::string_view enabled = tree ? tree : "";
+    return (!enabled.empty() && enabled != "0" && enabled != "false" && enabled != "off") ||
+           (p_min && *p_min && parse_limit("G4_DFLASH2_P_MIN", p_min) > 0.0);
 }
 
 template <typename T>
@@ -1480,6 +1562,18 @@ std::vector<DFlash2Workload> build_dflash2_workloads(const g4::Tokenizer& tok,
     };
 }
 
+std::vector<DFlash2Workload> select_dflash2_workloads(const g4::Tokenizer& tokenizer, const ProbeArgs& args) {
+    auto workloads = build_dflash2_workloads(tokenizer, args.dflash2_long_ctx, args.effort);
+    if (args.dflash2_workload != "all") {
+        std::erase_if(workloads, [&](const DFlash2Workload& workload) {
+            return !((args.dflash2_workload == "code" && workload.name == "Code") ||
+                     (args.dflash2_workload == "enko" && workload.name == "EN->KO") ||
+                     (args.dflash2_workload == "longctx" && workload.name == "LongCtx"));
+        });
+    }
+    return workloads;
+}
+
 std::vector<uint32_t> generate_exact_n_burst(g4::Model& model, std::span<const uint32_t> prompt, int n_tokens,
                                              double& out_decode_sec,
                                              uint64_t& out_rounds,
@@ -1493,7 +1587,7 @@ std::vector<uint32_t> generate_exact_n_burst(g4::Model& model, std::span<const u
     out.push_back(tok);
     const auto st0 = model.mtp_stats();
     const auto t0 = std::chrono::steady_clock::now();
-    while (static_cast<int>(out.size()) < n_tokens) {
+    while (static_cast<int>(out.size()) < n_tokens && !model.is_stop(tok)) {
         const uint32_t max_rem = static_cast<uint32_t>(n_tokens - static_cast<int>(out.size()));
         const auto burst = model.step_burst(0, tok, max_rem);
         if (burst.empty()) break;
@@ -1501,11 +1595,6 @@ std::vector<uint32_t> generate_exact_n_burst(g4::Model& model, std::span<const u
             out.push_back(bt);
             tok = bt;
             if (static_cast<int>(out.size()) >= n_tokens) break;
-        }
-        // Keep exact N-token fixed-length parity even if EOS occurs (do not break early when comparing vs step()).
-        if (model.is_stop(tok) && static_cast<int>(out.size()) < n_tokens) {
-            // Note: step_burst stops on EOS by contract; both step() and step_burst() stop at the same EOS in parity test.
-            break;
         }
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -1518,11 +1607,11 @@ std::vector<uint32_t> generate_exact_n_burst(g4::Model& model, std::span<const u
     return out;
 }
 
-bool run_dflash2_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) {
+bool run_dflash2_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a, bool greedy_only) {
     if (a.dflash2_model_path.empty()) {
         throw std::invalid_argument("--mode dflash2-parity requires --dflash2-model <path>");
     }
-    const auto workloads = build_dflash2_workloads(tok, 4200u, a.effort);
+    const auto workloads = select_dflash2_workloads(tok, a);
     std::vector<std::vector<uint32_t>> ref_outputs;
     std::vector<double> ref_secs;
     ref_outputs.reserve(workloads.size());
@@ -1574,7 +1663,9 @@ bool run_dflash2_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeA
                 first_diff = static_cast<int>(i);
             }
         }
-        const bool pass = (ref.size() == got.size()) && (exact == ref.size());
+        const bool stopped = !ref.empty() && model.is_stop(ref.back());
+        const bool complete = stopped || ref.size() == static_cast<size_t>(a.dflash2_steps);
+        const bool pass = complete && ref.size() == got.size() && exact == ref.size();
         const double tau = (rounds > 0) ? (static_cast<double>(emitted) / static_cast<double>(rounds)) : 0.0;
         const double acc_pct = (drafted > 0) ? (100.0 * static_cast<double>(accepted) / static_cast<double>(drafted)) : 0.0;
         const double tps = (got.size() > 1u && sec > 0.0) ? (static_cast<double>(got.size() - 1u) / sec) : 0.0;
@@ -1583,6 +1674,7 @@ bool run_dflash2_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeA
                     pass ? "PASS" : "FAIL",
                     w.name.c_str(), w.prompt.size(), exact, ref.size(), got.size(),
                     tau, acc_pct, static_cast<unsigned long long>(rounds), tps);
+        if (stopped) std::printf(" stop=EOS");
         if (first_diff >= 0) {
             std::printf(" first_diff@%d(ref=%u,got=%u)", first_diff, ref[first_diff], got[first_diff]);
             // Diagnostic: inspect B=1 target logit margin between ref and got at first_diff.
@@ -1602,8 +1694,8 @@ bool run_dflash2_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeA
         all_pass = all_pass && pass;
     }
 
-    // 3. Non-greedy rejection sampling smoke test (temperature=0.6, top_p=0.95).
-    {
+    // The pruned and tree selectors are verified with greedy sampling.
+    if (!greedy_only) {
         g4::SamplingOptions ng{};
         ng.greedy = false;
         ng.temperature = 0.6f;
@@ -1636,16 +1728,7 @@ void run_dflash2_bench(g4::Model& model, const g4::Tokenizer& tok, const ProbeAr
         g4::GgufReader df_reader(a.dflash2_model_path);
         model.attach_mtp(df_reader);
     }
-    const auto all_w = build_dflash2_workloads(tok, a.dflash2_long_ctx, a.effort);
-    std::vector<DFlash2Workload> workloads;
-    for (const auto& w : all_w) {
-        if (a.dflash2_workload == "all" ||
-            (a.dflash2_workload == "code" && w.name == "Code") ||
-            (a.dflash2_workload == "enko" && w.name == "EN->KO") ||
-            (a.dflash2_workload == "longctx" && w.name == "LongCtx")) {
-            workloads.push_back(w);
-        }
-    }
+    const auto workloads = select_dflash2_workloads(tok, a);
     for (const auto& w : workloads) {
         // Warmup (also captures verify + commit HIP Graphs)
         {
@@ -1843,14 +1926,14 @@ void run_batch_bench(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs
     }
 }
 
-bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) {
+bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a, bool greedy_only) {
     if (a.dflash2_model_path.empty()) {
         throw std::invalid_argument("--mode dflash2-batch-parity requires --dflash2-model <path>");
     }
     const uint32_t S = a.sessions;
     const auto workloads = build_multibatch_workloads(tok, a.dflash2_long_ctx, a.dflash2_workload, a.effort);
 
-    // 1. Collect exact non-drafter reference outputs (generate_batch BEFORE attaching DFlash 2).
+    // Collect non-drafter reference outputs before attaching the draft.'
     std::vector<std::vector<g4::GenerationResult>> ref_all;
     ref_all.reserve(workloads.size());
     for (const auto& w : workloads) {
@@ -1858,7 +1941,15 @@ bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const 
         for (uint32_t s = 0; s < S; ++s) {
             reqs.push_back(g4::GenerationRequest{s, w.prompts[s], static_cast<uint32_t>(a.dflash2_steps)});
         }
-        const auto res = model.generate_batch(reqs);
+        std::vector<g4::GenerationResult> res;
+        if (a.batch_reference_b1) {
+            res.reserve(S);
+            for (const auto& req : reqs) {
+                res.push_back(model.generate(req.session, req.prompt, req.max_output));
+            }
+        } else {
+            res = model.generate_batch(reqs);
+        }
         size_t total_toks = 0;
         double max_sec = 0.0;
         for (uint32_t s = 0; s < S; ++s) {
@@ -1866,8 +1957,11 @@ bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const 
             max_sec = std::max(max_sec, res[s].decode_seconds);
         }
         const double tps = (max_sec > 0.0) ? (static_cast<double>(total_toks) / max_sec) : 0.0;
-        std::printf("[DFlash2-Batch-Ref B=%u %-7s P=%zu] dec_toks=%zu agg=%.2f tok/s\n",
-                    S, w.name.c_str(), w.prompts[0].size(), total_toks, tps);
+        std::printf("[DFlash2-Batch-Ref B=%u reference=%s %-7s P=%zu] dec_toks=%zu",
+                    S, a.batch_reference_b1 ? "native-b1" : "native-batch",
+                    w.name.c_str(), w.prompts[0].size(), total_toks);
+        if (!a.batch_reference_b1) std::printf(" agg=%.2f tok/s", tps);
+        std::printf("\n");
         ref_all.push_back(res);
     }
 
@@ -1904,10 +1998,13 @@ bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const 
                 if (rtok[i] == gtok[i]) ++exact;
                 else if (first_diff < 0) first_diff = static_cast<int>(i);
             }
-            const bool spass = (rtok.size() == gtok.size()) && (exact == rtok.size());
+            const bool complete = refs[s].stopped_eos || rtok.size() == static_cast<size_t>(a.dflash2_steps);
+            const bool spass = complete && rtok.size() == gtok.size() && exact == rtok.size() &&
+                refs[s].stopped_eos == got[s].stopped_eos;
             w_pass = w_pass && spass;
             std::printf("  [%s] sess=%u match=%zu/%zu (got=%zu)",
                         spass ? "PASS" : "FAIL", s, exact, rtok.size(), gtok.size());
+            if (refs[s].stopped_eos) std::printf(" stop=EOS");
             if (first_diff >= 0) {
                 std::printf(" first_diff@%d(ref=%u,got=%u)", first_diff, rtok[first_diff], gtok[first_diff]);
             }
@@ -1922,8 +2019,8 @@ bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const 
         all_pass = all_pass && w_pass;
     }
 
-    // 3. Non-greedy rejection sampling multi-session smoke test.
-    if (!workloads.empty()) {
+    // The pruned and tree selectors are verified with greedy sampling.
+    if (!greedy_only && !workloads.empty()) {
         g4::SamplingOptions ng{};
         ng.greedy = false;
         ng.temperature = 0.6f;
@@ -1958,6 +2055,7 @@ bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const 
 int main(int argc, char** argv) {
     try {
         const ProbeArgs a = parse_args(argc, argv);
+        const bool greedy_only = configure_probe_dflash2(a);
         const bool teacher_forced = a.mode == "teacher-forced" || a.mode == "all";
         auto fixture = teacher_forced ? load_teacher_forced_fixture(a) : TeacherForcedFixture{};
         const bool check_determinism = a.mode == "all" || a.mode == "determinism";
@@ -2036,6 +2134,8 @@ int main(int argc, char** argv) {
         opt.ple_cache_mib = a.ple_cache_mib;
         opt.auto_offload = false;
         opt.sampling.greedy = true;
+        opt.lora_path = a.lora_path;
+        opt.lora_scale = a.lora_scale.value_or(1.0f);
         if (!a.dflash2_model_path.empty() && a.mode != "dflash2-parity" && a.mode != "dflash2-batch-parity") {
             opt.dflash2_model_path = a.dflash2_model_path;
         }
@@ -2077,7 +2177,7 @@ int main(int argc, char** argv) {
             run_bench(model, a);
         }
         if (a.mode == "dflash2-parity") {
-            all_ok = run_dflash2_parity(model, tok, a) && all_ok;
+            all_ok = run_dflash2_parity(model, tok, a, greedy_only) && all_ok;
         }
         if (a.mode == "dflash2-bench") {
             run_dflash2_bench(model, tok, a);
@@ -2086,7 +2186,7 @@ int main(int argc, char** argv) {
             run_batch_bench(model, tok, a, /*with_dflash2=*/false);
         }
         if (a.mode == "dflash2-batch-parity") {
-            all_ok = run_dflash2_batch_parity(model, tok, a) && all_ok;
+            all_ok = run_dflash2_batch_parity(model, tok, a, greedy_only) && all_ok;
         }
         if (a.mode == "dflash2-batch-bench") {
             run_batch_bench(model, tok, a, /*with_dflash2=*/true);

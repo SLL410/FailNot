@@ -2,6 +2,7 @@
 #include "g4/models/qwen4_dflash2.hpp"
 #include "g4/decode_control.hpp"
 #include "g4/fast_misc.hpp"
+#include "g4/lora.hpp"
 #include "g4/quant/dequant_fp16.hpp"
 #include "g4/quant/gemv_decode.hpp"
 #include "g4/quant/lut_tables.hpp"
@@ -1856,6 +1857,19 @@ DFlash2CpuVerifyResult dflash2_verify_logits_cpu(
 // Complete Qwen4-35B-A3B Native GPU Engine
 // ============================================================================
 
+constexpr int kOutputLoraRows = static_cast<int>(kDFlash2MaxBatchTokens);
+
+const LoraPair& qwen4_lora_output(const LoraFile& adapter) {
+    adapter.validate_supported_tensors({"output.weight"});
+    const LoraPair* pair = adapter.find_pair("output.weight");
+    if (!pair) throw std::invalid_argument("Qwen4 LoRA requires an output.weight pair");
+    pair->validate_base_shape(kH, kVocab);
+    if (pair->active() && pair->rank_pad() > 256) {
+        throw std::invalid_argument("Qwen4 output LoRA requires padded rank <= 256");
+    }
+    return *pair;
+}
+
 class Qwen4_35B_Engine final : public IModelEngine {
 public:
     Qwen4_35B_Engine(const GgufReader& r, ModelOptions o)
@@ -1966,6 +1980,14 @@ public:
 
         // Upload Shard 1 weights via streamed 64 MiB pinned staging + drop_tensor_cache.
         upload_weights(r);
+        if (!options_.lora_path.empty()) {
+            const LoraFile adapter(options_.lora_path, options_.lora_scale, "qwen4exp");
+            const auto& pair = qwen4_lora_output(adapter);
+            if (pair.active()) {
+                output_lora_ = LoraDevicePair(pair);
+                output_lora_z_ = DevBuffer(pair.z_bytes(kOutputLoraRows));
+            }
+        }
 
         // Allocate per-session recurrent GDN + PLE + QSA tail state and full-attention KV/indexer caches.
         allocate_state_and_kv();
@@ -3957,6 +3979,26 @@ private:
             df_str.c_str());
     }
 
+    quant::LoraOutputEpilogue project_output_lora(const float* x_f32, int rows, hipStream_t stream) const {
+        if (!output_lora_.active()) return {};
+        auto* z = static_cast<float*>(output_lora_z_.p);
+        lora_project_a(output_lora_, x_f32, z, rows, stream);
+        return output_lora_.epilogue(z);
+    }
+
+    void apply_output_lora(const float* x_f32, float* logits, int rows, hipStream_t stream) const {
+        const auto lora = project_output_lora(x_f32, rows, stream);
+        if (lora.lora_b) lora_add_b(output_lora_, lora.z, logits, rows, stream);
+    }
+
+    void decode_lm_head_argmax(const float* x_f32, const quant::BlockQ8_1* x_q8,
+                               int32_t* ids, void* workspace, int rows) const {
+        const auto lora = project_output_lora(x_f32, rows, stream_.s);
+        quant::quant_gemv_decode_lm_head_q8_1_argmax(
+            w_output_, x_q8, ids, workspace, rows, stream_.s, use_mall_nt_,
+            lora.lora_b ? &lora : nullptr);
+    }
+
     void decode_lm_head(const float* x_f32,
                         const quant::BlockQ8_1* x_q8,
                         float* logits_out,
@@ -3973,6 +4015,7 @@ private:
         } else {
             decode_linear_maybe_q8(w_output_, x_f32, x_q8, logits_out, B, false);
         }
+        apply_output_lora(x_f32, logits_out, B, stream_.s);
     }
 
     struct FfnHandoff {
@@ -4694,8 +4737,7 @@ private:
             d_mixed_, nullptr, decode_hc_scratch(), hc_bar, B, kHcCount, kH, kHcLowRank,
             kRmsEpsF, stream_.s, nullptr, act_mode_, use_q8 ? d_mixed_q8_ : nullptr, use_mall_nt_);
         if (fast_argmax) {
-            quant::quant_gemv_decode_lm_head_q8_1_argmax(
-                w_output_, d_mixed_q8_, d_next_, d_sample_ws_, B, stream_.s, use_mall_nt_);
+            decode_lm_head_argmax(d_mixed_, d_mixed_q8_, d_next_, d_sample_ws_, B);
         } else {
             decode_lm_head(d_mixed_, use_q8 ? d_mixed_q8_ : nullptr, d_logits_, B);
             launch_sampling(B, any_pen, all_greedy, d_positions_, 0u);
@@ -6137,6 +6179,7 @@ private:
         } else {
             decode_linear_maybe_q8(w_output_, x_f32, x_q8, logits_out, B, false);
         }
+        apply_output_lora(x_f32, logits_out, B, stream_.s);
     }
 
     uint64_t start_ple_fetch_verify(const int32_t* row_ids, int B, float* h_ple_out) {
@@ -6607,8 +6650,7 @@ private:
                 kRmsEpsF, stream_.s, nullptr, act_mode_, use_q8 ? dv_mixed_q8_ : nullptr, use_mall_nt_);
             if (want_argmax && is_lm_head_fused_argmax_supported() && V >= 1 && V <= 32 &&
                 dv_sample_ws_bytes_ >= static_cast<size_t>(V) * 192u * (sizeof(float) + sizeof(int32_t))) {
-                quant::quant_gemv_decode_lm_head_q8_1_argmax(
-                    w_output_, dv_mixed_q8_, dv_next_, dv_sample_ws_, V, stream_.s, use_mall_nt_);
+                decode_lm_head_argmax(dv_mixed_, dv_mixed_q8_, dv_next_, dv_sample_ws_, V);
             } else {
                 decode_lm_head_verify(dv_mixed_, use_q8 ? dv_mixed_q8_ : nullptr, dv_logits_, V);
                 if (want_argmax) {
@@ -6834,6 +6876,7 @@ private:
             } else {
                 quant::quant_gemv_decode(w_output_, d_hidden, d_logits_out, n_rows, s, false, act_mode_);
             }
+            apply_output_lora(d_hidden, d_logits_out, n_rows, s);
         };
     }
 
@@ -6841,18 +6884,20 @@ private:
         const float lscale = static_cast<float>(dflash2_->inspection().logit_scale);
         return [this, lscale](const float* d_hidden, int n_rows, int32_t* d_cand_ids, float* d_unary_vals, hipStream_t s) {
             quant::quant_q8_1_vec(d_hidden, dv_draft_lm_q8_, n_rows, static_cast<int>(kH), s);
+            const auto lora = project_output_lora(d_hidden, n_rows, s);
             quant::quant_gemv_decode_lm_head_q8_1_topk16(
                 w_output_, dv_draft_lm_q8_, d_cand_ids, d_unary_vals,
-                dv_draft_topk_ws_, n_rows, lscale, s, use_mall_nt_);
+                dv_draft_topk_ws_, n_rows, lscale, s, use_mall_nt_, lora.lora_b ? &lora : nullptr);
         };
     }
 
     DFlash2LmHeadTopKQ8Fn make_dflash2_lm_head_topk_q8_fn() {
         const float lscale = static_cast<float>(dflash2_->inspection().logit_scale);
-        return [this, lscale](const float* /*d_hidden_f32*/, const quant::BlockQ8_1* d_hidden_q8, int n_rows, int32_t* d_cand_ids, float* d_unary_vals, hipStream_t s) {
+        return [this, lscale](const float* d_hidden_f32, const quant::BlockQ8_1* d_hidden_q8, int n_rows, int32_t* d_cand_ids, float* d_unary_vals, hipStream_t s) {
+            const auto lora = project_output_lora(d_hidden_f32, n_rows, s);
             quant::quant_gemv_decode_lm_head_q8_1_topk16(
                 w_output_, d_hidden_q8, d_cand_ids, d_unary_vals,
-                dv_draft_topk_ws_, n_rows, lscale, s, use_mall_nt_);
+                dv_draft_topk_ws_, n_rows, lscale, s, use_mall_nt_, lora.lora_b ? &lora : nullptr);
         };
     }
 
@@ -8276,6 +8321,8 @@ private:
     quant::TensorRef w_output_hc_down_{};
     quant::TensorRef w_output_hc_up_{};
     quant::TensorRef w_output_{};
+    LoraDevicePair output_lora_;
+    DevBuffer output_lora_z_;
     std::array<LayerWeightsQwen4, kTrunkLayers> layers_{};
 
     // PLE Host Streaming & Optional Bounded Cache
@@ -9010,6 +9057,14 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
         out.mtp_scratch_bytes = plus64(
             times64(uint64_t(o.sessions), df_insp.kv_bytes_per_session),
             df_arena.total_bytes);
+    }
+    if (!o.lora_path.empty()) {
+        const LoraFile adapter(o.lora_path, o.lora_scale, "qwen4exp");
+        const auto& pair = qwen4_lora_output(adapter);
+        if (pair.active()) {
+            out.weight_bytes = plus64(out.weight_bytes, pair.device_bytes());
+            out.workspace_bytes = plus64(out.workspace_bytes, pair.z_bytes(kOutputLoraRows));
+        }
     }
     (void)out.total_bytes();
     return out;
