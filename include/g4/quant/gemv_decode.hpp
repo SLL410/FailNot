@@ -245,6 +245,32 @@ void quant_moe_prefill_down(const TensorRef& w_down,
                             int scatter_tokens = 0,
                             bool zero_scatter_out = false);
 
+// Compact active-expert low-batch (B<=8) verify MoE:
+//   - Launches only grid.y = max_active (<= total_assignments, e.g. 64 instead of 256) and early-exits
+//     when blockIdx.y >= *d_num_active.
+//   - Uses TTile=4 with uniform CTA active_t early-break (zero wasted dp4a for cnt=1..2 experts!).
+//   - Keeps intermediate in FP32 and quantizes down inputs in-LDS with FP32 (d, s) scales, matching
+//     B=1 PREQ=0 k_moe_down_wsum_par8 precision exactly (zero FP16 BlockQ8_1 scale truncation!).
+void quant_moe_verify_gate_up_silu(const TensorRef& w_gate,
+                                   const TensorRef& w_up,
+                                   const BlockQ8_1* x_q8,
+                                   const int32_t* expert_offsets,
+                                   const int32_t* bucket_token_ids,
+                                   const int32_t* active_experts,
+                                   const int32_t* d_num_active,
+                                   float* bucket_inter_f32,
+                                   int max_active,
+                                   hipStream_t stream = nullptr);
+
+void quant_moe_verify_down_f32(const TensorRef& w_down,
+                               const float* bucket_inter_f32,
+                               const int32_t* expert_offsets,
+                               const int32_t* active_experts,
+                               const int32_t* d_num_active,
+                               float* bucket_out,
+                               int max_active,
+                               hipStream_t stream = nullptr);
+
 // ============================================================================
 // Tier 2 FP16-X & FP16 bucket_inter Grouped WMMA Batched-MoE Prefill (ALL 21 Types)
 // Consumes pre-converted FP16 x_f16 directly (zero Q8_1->FP16 unpack) and emits
@@ -394,5 +420,29 @@ void quant_moe_down_weighted_sum_q8_1_nt(const TensorRef& w_down,
                                          bool non_temporal,
                                          hipStream_t stream = nullptr,
                                          bool add_residual = false);
+
+// Fused Q6_K SoA LM-head projection + exact descending top-16 selection for DFlash 2 draft (B <= 7).
+// Stages x_q8[batch, 64] in LDS once per CTA and never materializes the [batch, vocab] logit matrix.
+// `workspace` must hold >= batch * 192 * 16 * (sizeof(float) + sizeof(int32_t)) bytes (172,032 B for B=7).
+void quant_gemv_decode_q6_K_soa_q8_1_topk16(const TensorRef& w_soa,
+                                            const BlockQ8_1* x_q8,
+                                            int32_t* cand_ids_out,
+                                            float* unary_vals_out,
+                                            void* workspace,
+                                            int batch,
+                                            float logit_scale,
+                                            hipStream_t stream = nullptr,
+                                            bool non_temporal = false);
+
+// Fused Q6_K SoA LM-head projection + exact finite-checked greedy argmax for speculative verify (B <= 8).
+// Stages x_q8[batch, 64] in LDS once per CTA and never materializes the [batch, vocab] logit matrix.
+// `workspace` must hold >= batch * 192 * (sizeof(float) + sizeof(int32_t)) bytes (12,288 B for B=8).
+void quant_gemv_decode_q6_K_soa_q8_1_argmax(const TensorRef& w_soa,
+                                            const BlockQ8_1* x_q8,
+                                            int32_t* out_ids,
+                                            void* workspace,
+                                            int batch,
+                                            hipStream_t stream = nullptr,
+                                            bool non_temporal = false);
 
 } // namespace g4::quant

@@ -697,6 +697,9 @@ ModelInspection inspect_model(const GgufReader& r,const ModelOptions& o) {
         throw std::logic_error("Qwen4-35B-A3B MoE engine is not enabled in this build (rebuild with -DG4_ENABLE_QWEN4_35B=ON)");
 #endif
     }
+    if(!o.dflash2_model_path.empty()) {
+        throw std::invalid_argument("dflash2_model_path is only supported on Qwen4-35B-A3B");
+    }
     if(is_gemma4_31b(r)) {
 #ifdef G4_HAS_GEMMA4_31B
         return inspect_gemma4_31b(r,o);
@@ -6642,6 +6645,9 @@ std::unique_ptr<IModelEngine> make_model_engine(const GgufReader& r,ModelOptions
 #else
         throw std::logic_error("Qwen4-35B-A3B MoE engine is not enabled in this build (rebuild with -DG4_ENABLE_QWEN4_35B=ON)");
 #endif
+    }
+    if(!o.dflash2_model_path.empty()) {
+        throw std::invalid_argument("dflash2_model_path is only supported on Qwen4-35B-A3B");
     }
     if(is_gemma4_31b(r)) {
 #ifdef G4_HAS_GEMMA4_31B

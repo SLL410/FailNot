@@ -15,6 +15,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -107,6 +109,36 @@ __device__ __forceinline__ void wave32_store_q8_1_block(float val,
     dst_blk->qs[lane] = static_cast<int8_t>(q);
     const int32_t sum_q = wave32_sum_i32(q);
     if (lane == 0) {
+        const __half dh = __float2half(d);
+        const __half sh = __float2half(d * static_cast<float>(sum_q));
+        __builtin_memcpy(&dst_blk->d, &dh, sizeof(uint16_t));
+        __builtin_memcpy(&dst_blk->s, &sh, sizeof(uint16_t));
+    }
+}
+
+// Quantizes one 32-element block held across 8 consecutive lanes (4 floats/lane) into BlockQ8_1.
+__device__ __forceinline__ void sub8_store_q8_1_block(float v0, float v1, float v2, float v3,
+                                                      int sub8,
+                                                      quant::BlockQ8_1* dst_blk) {
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float d = amax * (1.0f / 127.0f);
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int32_t q0 = __float2int_rn(v0 * id);
+    const int32_t q1 = __float2int_rn(v1 * id);
+    const int32_t q2 = __float2int_rn(v2 * id);
+    const int32_t q3 = __float2int_rn(v3 * id);
+    dst_blk->qs[sub8 * 4 + 0] = static_cast<int8_t>(q0);
+    dst_blk->qs[sub8 * 4 + 1] = static_cast<int8_t>(q1);
+    dst_blk->qs[sub8 * 4 + 2] = static_cast<int8_t>(q2);
+    dst_blk->qs[sub8 * 4 + 3] = static_cast<int8_t>(q3);
+    int32_t sum_q = q0 + q1 + q2 + q3;
+    sum_q += __shfl_xor(sum_q, 4, 32);
+    sum_q += __shfl_xor(sum_q, 2, 32);
+    sum_q += __shfl_xor(sum_q, 1, 32);
+    if (sub8 == 0) {
         const __half dh = __float2half(d);
         const __half sh = __float2half(d * static_cast<float>(sum_q));
         __builtin_memcpy(&dst_blk->d, &dh, sizeof(uint16_t));
@@ -308,7 +340,8 @@ void k_dflash2_kv_inject_ring(const float* __restrict__ k_raw,
                               int kv_heads,
                               int sliding_window,
                               float rms_eps,
-                              float log2_theta_scale) {
+                              float log2_theta_scale,
+                              const DFlash2InjectDeviceParams* __restrict__ d_params) {
     // Grid: (n_tokens), Block: (kv_heads * 32) = 64 threads for kv_heads=2
     const int t = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -316,7 +349,8 @@ void k_dflash2_kv_inject_ring(const float* __restrict__ k_raw,
     const int lane = tid & 31;
     if (kv_h >= kv_heads) return;
 
-    const int pos = pos_start + t;
+    const int eff_pos_start = (d_params != nullptr) ? d_params->pos_start : pos_start;
+    const int pos = eff_pos_start + t;
     const int ring_slot = pos % sliding_window;
 
     const size_t src_off = (static_cast<size_t>(t) * kv_heads + kv_h) * 128u;
@@ -354,7 +388,8 @@ void k_dflash2_qk_norm_rope(float* __restrict__ q_blk,
                             int q_heads,
                             int kv_heads,
                             float rms_eps,
-                            float log2_theta_scale) {
+                            float log2_theta_scale,
+                            const DFlash2DraftDeviceParams* __restrict__ d_params) {
     // Grid: ((q_heads + kv_heads + 1) / 2, n_tokens), Block: 64 (2 waves, 1 head per wave)
     const int t = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -363,7 +398,8 @@ void k_dflash2_qk_norm_rope(float* __restrict__ q_blk,
     const int total_heads = q_heads + kv_heads;
     if (head_global >= total_heads) return;
 
-    const int pos = pos_start + t;
+    const int eff_pos_start = (d_params != nullptr) ? d_params->pos_start : pos_start;
+    const int pos = eff_pos_start + t;
     const bool is_q = (head_global < q_heads);
     const int h = is_q ? head_global : (head_global - q_heads);
     float* ptr = is_q
@@ -518,6 +554,190 @@ void k_dflash2_causal_swa_attn(const float* __restrict__ q_blk,
         float4* out_ptr = reinterpret_cast<float4*>(
             out + (static_cast<size_t>(t) * q_heads + q_h) * 128u);
         out_ptr[lane] = make_float4(o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
+    }
+}
+
+// High-BW GQA-8 KV-shared Split-KV (S=8) Causal SWA Attention:
+//   Grid: (kv_heads=2, n_tokens=B, kDFlash2AttnSplits=8), Block: 256 (8 waves = 8 Q heads per KV head!).
+//   All 8 Q heads share 1 cooperative 8-token KV tile load into 4 KiB LDS (8x less KV DRAM traffic!).
+//   Split 0 appends ephemeral FP32 block KV [0..t] directly with zero FP16 truncation.
+__global__ __launch_bounds__(256)
+void k_dflash2_causal_swa_attn_split_gqa8(const float* __restrict__ q_blk,
+                                          const float* __restrict__ k_blk,
+                                          const float* __restrict__ v_blk,
+                                          const __half* __restrict__ k_ring,
+                                          const __half* __restrict__ v_ring,
+                                          float* __restrict__ split_m,
+                                          float* __restrict__ split_l,
+                                          float* __restrict__ split_o,
+                                          int pos_start,
+                                          int ctx_pos_begin,
+                                          int q_heads,
+                                          int kv_heads,
+                                          int sliding_window,
+                                          const DFlash2DraftDeviceParams* __restrict__ d_params) {
+    const int kv_h  = static_cast<int>(blockIdx.x);
+    const int t     = static_cast<int>(blockIdx.y);
+    const int split = static_cast<int>(blockIdx.z);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int wave  = tid >> 5; // 0..7 (8 Q heads per KV head)
+    const int lane  = tid & 31; // 4 contiguous dims/lane
+    const int q_h   = kv_h * 8 + wave;
+
+    const int eff_pos_start = (d_params != nullptr) ? d_params->pos_start : pos_start;
+    const int eff_ctx_begin = (d_params != nullptr) ? d_params->ctx_pos_begin : ctx_pos_begin;
+
+    const int pos_q   = eff_pos_start + t;
+    const int swa_min = pos_q - (sliding_window - 1);
+    const int k_min   = (swa_min > eff_ctx_begin) ? swa_min : eff_ctx_begin;
+    const int n_cached = (eff_pos_start > k_min) ? (eff_pos_start - k_min) : 0;
+
+    const int chunk = (n_cached + kDFlash2AttnSplits - 1) / kDFlash2AttnSplits;
+    const int c_beg = k_min + split * chunk;
+    const int c_end = (c_beg + chunk < eff_pos_start) ? (c_beg + chunk) : eff_pos_start;
+
+    const size_t split_idx = (static_cast<size_t>(t) * q_heads + q_h) * kDFlash2AttnSplits + split;
+
+    if (c_beg >= c_end && split != 0) {
+        if (lane == 0) {
+            split_m[split_idx] = -INFINITY;
+            split_l[split_idx] = 0.0f;
+        }
+        return;
+    }
+
+    constexpr float kScale = 0.08838834764831844f; // 1.0 / sqrt(128.0)
+    const float4 qv = reinterpret_cast<const float4*>(
+        q_blk + (static_cast<size_t>(t) * q_heads + q_h) * 128u)[lane];
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    __shared__ uint2 s_k[8][32]; // 2 KiB LDS (0 bank conflicts: lane reads col=lane)
+    __shared__ uint2 s_v[8][32]; // 2 KiB LDS
+
+    const __half* k_ring_h = k_ring + static_cast<size_t>(kv_h) * sliding_window * 128u;
+    const __half* v_ring_h = v_ring + static_cast<size_t>(kv_h) * sliding_window * 128u;
+    const bool pow2_win = (sliding_window & (sliding_window - 1)) == 0;
+    const int win_mask = sliding_window - 1;
+
+    for (int p_base = c_beg; p_base < c_end; p_base += 8) {
+        const int tile_n = (p_base + 8 <= c_end) ? 8 : (c_end - p_base);
+        if (wave < tile_n) {
+            const int p = p_base + wave;
+            const int slot = pow2_win ? (p & win_mask) : (p % sliding_window);
+            const size_t off = static_cast<size_t>(slot) * 128u + lane * 4;
+            s_k[wave][lane] = *reinterpret_cast<const uint2*>(k_ring_h + off);
+            s_v[wave][lane] = *reinterpret_cast<const uint2*>(v_ring_h + off);
+        }
+        __syncthreads();
+
+        for (int u = 0; u < tile_n; ++u) {
+            const uint2 kh_raw = s_k[u][lane];
+            const __half2 kh0 = *reinterpret_cast<const __half2*>(&kh_raw.x);
+            const __half2 kh1 = *reinterpret_cast<const __half2*>(&kh_raw.y);
+            const float2 kf0 = __half22float2(kh0);
+            const float2 kf1 = __half22float2(kh1);
+
+            const float dot = qv.x * kf0.x + qv.y * kf0.y + qv.z * kf1.x + qv.w * kf1.y;
+            const float score = wave32_sum(dot) * kScale;
+
+            const uint2 vh_raw = s_v[u][lane];
+            const __half2 vh0 = *reinterpret_cast<const __half2*>(&vh_raw.x);
+            const __half2 vh1 = *reinterpret_cast<const __half2*>(&vh_raw.y);
+            const float2 vf0 = __half22float2(vh0);
+            const float2 vf1 = __half22float2(vh1);
+
+            const float m_new = fmaxf(m_i, score);
+            const float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+            const float beta  = expf(score - m_new);
+            l_i = __builtin_fmaf(l_i, alpha, beta);
+            a0  = __builtin_fmaf(a0, alpha, beta * vf0.x);
+            a1  = __builtin_fmaf(a1, alpha, beta * vf0.y);
+            a2  = __builtin_fmaf(a2, alpha, beta * vf1.x);
+            a3  = __builtin_fmaf(a3, alpha, beta * vf1.y);
+            m_i = m_new;
+        }
+        if (p_base + 8 < c_end) __syncthreads();
+    }
+
+    if (split == 0) {
+        for (int j = 0; j <= t; ++j) {
+            const size_t blk_off = (static_cast<size_t>(j) * kv_heads + kv_h) * 128u;
+            const float4 kv = reinterpret_cast<const float4*>(k_blk + blk_off)[lane];
+            const float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+            const float score = wave32_sum(dot) * kScale;
+
+            const float4 vv = reinterpret_cast<const float4*>(v_blk + blk_off)[lane];
+            const float m_new = fmaxf(m_i, score);
+            const float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+            const float beta  = expf(score - m_new);
+            l_i = __builtin_fmaf(l_i, alpha, beta);
+            a0  = __builtin_fmaf(a0, alpha, beta * vv.x);
+            a1  = __builtin_fmaf(a1, alpha, beta * vv.y);
+            a2  = __builtin_fmaf(a2, alpha, beta * vv.z);
+            a3  = __builtin_fmaf(a3, alpha, beta * vv.w);
+            m_i = m_new;
+        }
+    }
+
+    if (lane == 0) {
+        split_m[split_idx] = m_i;
+        split_l[split_idx] = l_i;
+    }
+    reinterpret_cast<float4*>(split_o + split_idx * 128u)[lane] = make_float4(a0, a1, a2, a3);
+}
+
+template <bool EmitQ8>
+__global__ __launch_bounds__(32)
+void k_dflash2_causal_swa_attn_reduce(const float* __restrict__ split_m,
+                                      const float* __restrict__ split_l,
+                                      const float* __restrict__ split_o,
+                                      float* __restrict__ out,
+                                      quant::BlockQ8_1* __restrict__ out_q8,
+                                      int q_heads) {
+    const int q_h  = static_cast<int>(blockIdx.x);
+    const int t    = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x);
+
+    const size_t base_idx = (static_cast<size_t>(t) * q_heads + q_h) * kDFlash2AttnSplits;
+    float sm[kDFlash2AttnSplits];
+    float sl[kDFlash2AttnSplits];
+    float m_all = -INFINITY;
+    #pragma unroll
+    for (int s = 0; s < kDFlash2AttnSplits; ++s) {
+        sm[s] = split_m[base_idx + s];
+        sl[s] = split_l[base_idx + s];
+        if (sl[s] > 0.0f) m_all = fmaxf(m_all, sm[s]);
+    }
+
+    float l_all = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < kDFlash2AttnSplits; ++s) {
+        if (sl[s] > 0.0f) {
+            const float w = expf(sm[s] - m_all);
+            l_all = __builtin_fmaf(sl[s], w, l_all);
+            const float4 ov = reinterpret_cast<const float4*>(split_o + (base_idx + s) * 128u)[lane];
+            o0 = __builtin_fmaf(ov.x, w, o0);
+            o1 = __builtin_fmaf(ov.y, w, o1);
+            o2 = __builtin_fmaf(ov.z, w, o2);
+            o3 = __builtin_fmaf(ov.w, w, o3);
+        }
+    }
+    const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    o0 *= inv_l; o1 *= inv_l; o2 *= inv_l; o3 *= inv_l;
+
+    if (out != nullptr) {
+        reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * q_heads + q_h) * 128u)[lane] =
+            make_float4(o0, o1, o2, o3);
+    }
+    if constexpr (EmitQ8) {
+        const int sub8 = lane & 7;
+        const int blk  = lane >> 3; // 0..3 (4 BlockQ8_1 per 128-dim head)
+        const size_t q8_idx = (static_cast<size_t>(t) * q_heads + q_h) * 4u + static_cast<size_t>(blk);
+        sub8_store_q8_1_block(o0, o1, o2, o3, sub8, out_q8 + q8_idx);
     }
 }
 
@@ -881,6 +1101,87 @@ void k_dflash2_ffn_gate_up_q8_0_b8(const uint8_t* __restrict__ w_gate,
     }
 }
 
+// 32-row/CTA fused FFN gate + up + SiLU*mul + in-LDS BlockQ8_1 emission (B=8, Q8_0).
+// Grid: (rows / 32 = 192 CTAs = exact 2x96 CUs!), Block: 256 (8 waves x 4 row passes = 32 rows).
+// Eliminates FP32 [8, 6144] DRAM round-trip and all 5 quant_q8_1_vec launches per draft round!
+template <bool RowLocalSoA>
+__global__ __launch_bounds__(256)
+void k_dflash2_ffn_gate_up_q8_0_b8_emit_q8(const uint8_t* __restrict__ w_gate,
+                                           const uint8_t* __restrict__ w_up,
+                                           const quant::BlockQ8_1* __restrict__ x_q8,
+                                           float* __restrict__ out_f32_opt,
+                                           quant::BlockQ8_1* __restrict__ out_q8,
+                                           int rows,
+                                           int cols) {
+    constexpr int kB = 8;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5; // 0..7
+    const int lane = tid & 31;
+    const int base_row = static_cast<int>(blockIdx.x) * 32;
+
+    const int num_blk32 = cols >> 5;
+    const size_t row_stride = static_cast<size_t>(num_blk32) * sizeof(quant::BlockQ8_0);
+    const int sub2 = lane & 1;
+    const int blk_off = lane >> 1;
+
+    __shared__ float s_inter[kB][32]; // 1 KiB LDS
+
+    for (int rp = 0; rp < 4; ++rp) {
+        const int r_local = rp * 8 + wave;
+        const int row = base_row + r_local;
+        const uint8_t* g_ptr = w_gate + static_cast<size_t>(row) * row_stride;
+        const uint8_t* u_ptr = w_up   + static_cast<size_t>(row) * row_stride;
+
+        float acc_g[kB];
+        float acc_u[kB];
+        #pragma unroll
+        for (int b = 0; b < kB; ++b) { acc_g[b] = 0.0f; acc_u[b] = 0.0f; }
+
+        for (int bi = blk_off; bi < num_blk32; bi += 16) {
+            int32_t g0, g1, g2, g3; float gd;
+            load_half_blk32_q8_0<RowLocalSoA>(g_ptr, cols, bi, sub2, g0, g1, g2, g3, gd);
+            int32_t p0, p1, p2, p3; float pd;
+            load_half_blk32_q8_0<RowLocalSoA>(u_ptr, cols, bi, sub2, p0, p1, p2, p3, pd);
+
+            #pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                int32_t x0, x1, x2, x3; float dx;
+                load_half_blk32_q8_1(x_q8 + static_cast<size_t>(b) * num_blk32 + bi,
+                                     sub2, x0, x1, x2, x3, dx);
+                int32_t dg = 0;
+                dg = dev_dp4a_s8(g0, x0, dg); dg = dev_dp4a_s8(g1, x1, dg);
+                dg = dev_dp4a_s8(g2, x2, dg); dg = dev_dp4a_s8(g3, x3, dg);
+                acc_g[b] = __builtin_fmaf(gd * dx, static_cast<float>(dg), acc_g[b]);
+
+                int32_t du = 0;
+                du = dev_dp4a_s8(p0, x0, du); du = dev_dp4a_s8(p1, x1, du);
+                du = dev_dp4a_s8(p2, x2, du); du = dev_dp4a_s8(p3, x3, du);
+                acc_u[b] = __builtin_fmaf(pd * dx, static_cast<float>(du), acc_u[b]);
+            }
+        }
+
+        #pragma unroll
+        for (int b = 0; b < kB; ++b) {
+            const float sg = wave32_sum(acc_g[b]);
+            const float su = wave32_sum(acc_u[b]);
+            if (lane == 0) {
+                const float val = dev_silu(sg) * su;
+                s_inter[b][r_local] = val;
+                if (out_f32_opt != nullptr) {
+                    out_f32_opt[static_cast<size_t>(b) * rows + row] = val;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // All 8 waves quantize their respective batch row b = wave (32 elements -> 1 BlockQ8_1)!
+    const int blk_idx = static_cast<int>(blockIdx.x);
+    const int num_out_blk = rows >> 5;
+    wave32_store_q8_1_block(s_inter[wave][lane], lane,
+                            out_q8 + static_cast<size_t>(wave) * num_out_blk + blk_idx);
+}
+
 // Fused FFN gate + up + SiLU*mul (B<=8) for BF16
 template <int StaticB>
 __global__ __launch_bounds__(128)
@@ -1204,11 +1505,17 @@ void k_dflash2_selector_walk(int anchor_token_id,
                              int rank,
                              int greedy,
                              float temperature,
-                             uint64_t rng_seed) {
+                             uint64_t rng_seed,
+                             const DFlash2DraftDeviceParams* __restrict__ d_params) {
     // 1 CTA of 256 threads (8 waves of 32). Supports rank <= 256, top_k <= 16.
     const int tid = static_cast<int>(threadIdx.x);
     const int wave = tid >> 5;
     const int lane = tid & 31;
+
+    const int eff_anchor = (d_params != nullptr) ? d_params->anchor_token_id : anchor_token_id;
+    const int eff_greedy = (d_params != nullptr) ? d_params->greedy : greedy;
+    const float eff_in_temp = (d_params != nullptr) ? d_params->temperature : temperature;
+    const uint64_t eff_seed = (d_params != nullptr) ? d_params->rng_seed : rng_seed;
 
     __shared__ float s_cond[256];
     __shared__ float s_score[16];
@@ -1218,12 +1525,12 @@ void k_dflash2_selector_walk(int anchor_token_id,
     __shared__ int32_t s_prev_id;
 
     if (tid == 0) {
-        s_prev_id = anchor_token_id;
+        s_prev_id = eff_anchor;
     }
     __syncthreads();
 
-    const bool do_sample = (!greedy) && (temperature > 0.0f);
-    const float eff_temp = do_sample ? temperature : 1.0f;
+    const bool do_sample = (!eff_greedy) && (eff_in_temp > 0.0f);
+    const float eff_temp = do_sample ? eff_in_temp : 1.0f;
 
     for (int s = 0; s < n_draft; ++s) {
         const int prev_id = s_prev_id;
@@ -1291,7 +1598,7 @@ void k_dflash2_selector_walk(int anchor_token_id,
                         s_sorted_idx[j + 1] = key_k;
                     }
 
-                    double u = splitmix64_uniform01(rng_seed, s);
+                    double u = splitmix64_uniform01(eff_seed, s);
                     for (int i = 0; i < top_k; ++i) {
                         const int32_t k = s_sorted_idx[i];
                         u -= static_cast<double>(s_probs[k]);
@@ -1315,10 +1622,14 @@ __global__ __launch_bounds__(32)
 void k_dflash2_fill_block_tokens(uint32_t* __restrict__ d_tokens,
                                  uint32_t anchor_token_id,
                                  uint32_t mask_token_id,
-                                 int block_size) {
+                                 int block_size,
+                                 const DFlash2DraftDeviceParams* __restrict__ d_params) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < block_size) {
-        d_tokens[tid] = (tid == 0) ? anchor_token_id : mask_token_id;
+        const uint32_t eff_anchor = (d_params != nullptr)
+            ? static_cast<uint32_t>(d_params->anchor_token_id)
+            : anchor_token_id;
+        d_tokens[tid] = (tid == 0) ? eff_anchor : mask_token_id;
     }
 }
 
@@ -1446,15 +1757,16 @@ void kv_inject_ring(const float* k_raw,
                     int sliding_window,
                     float rms_eps,
                     double rope_freq_base,
-                    hipStream_t stream) {
+                    hipStream_t stream,
+                    const DFlash2InjectDeviceParams* d_params_opt) {
     require(k_raw && v_raw && k_norm_w && k_ring && v_ring, "kv_inject_ring: null pointer");
-    require(n_tokens > 0 && pos_start >= 0 && kv_heads > 0 && kv_heads <= 2 &&
+    require(n_tokens > 0 && (d_params_opt != nullptr || pos_start >= 0) && kv_heads > 0 && kv_heads <= 2 &&
             head_dim == 128 && sliding_window > 0, "kv_inject_ring: invalid arguments");
     const float log2_theta_scale = static_cast<float>((-2.0 / 128.0) * std::log2(rope_freq_base));
     hipLaunchKernelGGL(k_dflash2_kv_inject_ring,
                        dim3(static_cast<unsigned>(n_tokens)), dim3(64), 0, stream,
                        k_raw, v_raw, k_norm_w, k_ring, v_ring,
-                       pos_start, kv_heads, sliding_window, rms_eps, log2_theta_scale);
+                       pos_start, kv_heads, sliding_window, rms_eps, log2_theta_scale, d_params_opt);
     hip_check(hipGetLastError(), "kv_inject_ring");
 }
 
@@ -1469,16 +1781,17 @@ void qk_norm_rope(float* q_blk,
                   int head_dim,
                   float rms_eps,
                   double rope_freq_base,
-                  hipStream_t stream) {
+                  hipStream_t stream,
+                  const DFlash2DraftDeviceParams* d_params_opt) {
     require(q_blk && k_blk && q_norm_w && k_norm_w, "qk_norm_rope: null pointer");
-    require(n_tokens > 0 && pos_start >= 0 && q_heads > 0 && kv_heads > 0 && head_dim == 128,
+    require(n_tokens > 0 && (d_params_opt != nullptr || pos_start >= 0) && q_heads > 0 && kv_heads > 0 && head_dim == 128,
             "qk_norm_rope: invalid arguments");
     const float log2_theta_scale = static_cast<float>((-2.0 / 128.0) * std::log2(rope_freq_base));
     const dim3 grid(static_cast<unsigned>((q_heads + kv_heads + 1) / 2),
                     static_cast<unsigned>(n_tokens));
     hipLaunchKernelGGL(k_dflash2_qk_norm_rope, grid, dim3(64), 0, stream,
                        q_blk, k_blk, q_norm_w, k_norm_w,
-                       pos_start, q_heads, kv_heads, rms_eps, log2_theta_scale);
+                       pos_start, q_heads, kv_heads, rms_eps, log2_theta_scale, d_params_opt);
     hip_check(hipGetLastError(), "qk_norm_rope");
 }
 
@@ -1505,6 +1818,50 @@ void causal_swa_attn(const float* q_blk,
                        q_blk, k_blk, v_blk, k_ring, v_ring, out,
                        pos_start, ctx_pos_begin, q_heads, kv_heads, sliding_window);
     hip_check(hipGetLastError(), "causal_swa_attn");
+}
+
+void causal_swa_attn_split_gqa8(const float* q_blk,
+                                const float* k_blk,
+                                const float* v_blk,
+                                const __half* k_ring,
+                                const __half* v_ring,
+                                float* split_m,
+                                float* split_l,
+                                float* split_o,
+                                float* out,
+                                quant::BlockQ8_1* out_q8_opt,
+                                int n_tokens,
+                                int pos_start,
+                                int ctx_pos_begin,
+                                int q_heads,
+                                int kv_heads,
+                                int head_dim,
+                                int sliding_window,
+                                hipStream_t stream,
+                                const DFlash2DraftDeviceParams* d_params_opt) {
+    require(q_blk && k_blk && v_blk && k_ring && v_ring && split_m && split_l && split_o && (out || out_q8_opt),
+            "causal_swa_attn_split_gqa8: null pointer");
+    require(n_tokens > 0 && (d_params_opt != nullptr || (pos_start >= 0 && ctx_pos_begin >= 0)) &&
+            q_heads == kv_heads * 8 && kv_heads > 0 && head_dim == 128 && sliding_window > 0,
+            "causal_swa_attn_split_gqa8: invalid arguments");
+    const dim3 grid_split(static_cast<unsigned>(kv_heads),
+                          static_cast<unsigned>(n_tokens),
+                          static_cast<unsigned>(kDFlash2AttnSplits));
+    hipLaunchKernelGGL(k_dflash2_causal_swa_attn_split_gqa8, grid_split, dim3(256), 0, stream,
+                       q_blk, k_blk, v_blk, k_ring, v_ring,
+                       split_m, split_l, split_o,
+                       pos_start, ctx_pos_begin, q_heads, kv_heads, sliding_window, d_params_opt);
+    hip_check(hipGetLastError(), "causal_swa_attn_split_gqa8");
+
+    const dim3 grid_red(static_cast<unsigned>(q_heads), static_cast<unsigned>(n_tokens));
+    if (out_q8_opt != nullptr) {
+        hipLaunchKernelGGL((k_dflash2_causal_swa_attn_reduce<true>), grid_red, dim3(32), 0, stream,
+                           split_m, split_l, split_o, out, out_q8_opt, q_heads);
+    } else {
+        hipLaunchKernelGGL((k_dflash2_causal_swa_attn_reduce<false>), grid_red, dim3(32), 0, stream,
+                           split_m, split_l, split_o, out, nullptr, q_heads);
+    }
+    hip_check(hipGetLastError(), "causal_swa_attn_reduce");
 }
 
 void gemv_b8(const quant::TensorRef& w,
@@ -1654,18 +2011,32 @@ void gemv_ffn_gate_up_silu_b8(const quant::TensorRef& w_gate,
                               const quant::BlockQ8_1* x_q8,
                               float* out,
                               int batch,
-                              hipStream_t stream) {
+                              hipStream_t stream,
+                              quant::BlockQ8_1* out_q8_opt) {
     quant::validate_tensor_ref(w_gate, "dflash2::gemv_ffn_gate_up_silu_b8(gate)");
     quant::validate_tensor_ref(w_up, "dflash2::gemv_ffn_gate_up_silu_b8(up)");
     require(w_gate.dtype == w_up.dtype && w_gate.rows == w_up.rows && w_gate.cols == w_up.cols,
             "gemv_ffn_gate_up_silu_b8: weight shape/dtype mismatch");
-    require(out != nullptr && batch >= 1 && batch <= 8, "gemv_ffn_gate_up_silu_b8: invalid args");
+    require((out != nullptr || out_q8_opt != nullptr) && batch >= 1 && batch <= 8,
+            "gemv_ffn_gate_up_silu_b8: invalid args");
 
-    const dim3 grid(static_cast<unsigned>((w_gate.rows + 3) / 4));
     if (w_gate.dtype == quant::GgmlType::Q8_0) {
         require(x_q8 != nullptr, "gemv_ffn_gate_up_silu_b8(Q8_0): null x_q8");
         const auto* pg = static_cast<const uint8_t*>(w_gate.ptr);
         const auto* pu = static_cast<const uint8_t*>(w_up.ptr);
+        if (out_q8_opt != nullptr && batch == 8 && (w_gate.rows % 32) == 0) {
+            const dim3 grid32(static_cast<unsigned>(w_gate.rows / 32));
+            if (is_row_local_soa) {
+                hipLaunchKernelGGL((k_dflash2_ffn_gate_up_q8_0_b8_emit_q8<true>), grid32, dim3(256), 0, stream,
+                                   pg, pu, x_q8, out, out_q8_opt, w_gate.rows, w_gate.cols);
+            } else {
+                hipLaunchKernelGGL((k_dflash2_ffn_gate_up_q8_0_b8_emit_q8<false>), grid32, dim3(256), 0, stream,
+                                   pg, pu, x_q8, out, out_q8_opt, w_gate.rows, w_gate.cols);
+            }
+            hip_check(hipGetLastError(), "gemv_ffn_gate_up_silu_b8_emit_q8");
+            return;
+        }
+        const dim3 grid(static_cast<unsigned>((w_gate.rows + 3) / 4));
         if (is_row_local_soa) {
             if (batch == 8) {
                 hipLaunchKernelGGL((k_dflash2_ffn_gate_up_q8_0_b8<true, 8>), grid, dim3(128), 0, stream,
@@ -1684,6 +2055,7 @@ void gemv_ffn_gate_up_silu_b8(const quant::TensorRef& w_gate,
             }
         }
     } else if (w_gate.dtype == quant::GgmlType::BF16) {
+        const dim3 grid(static_cast<unsigned>((w_gate.rows + 3) / 4));
         require(x_f32 != nullptr && (w_gate.cols % 8) == 0, "gemv_ffn_gate_up_silu_b8(BF16): invalid args");
         const auto* pg = static_cast<const uint16_t*>(w_gate.ptr);
         const auto* pu = static_cast<const uint16_t*>(w_up.ptr);
@@ -1738,7 +2110,8 @@ void selector_walk(int anchor_token_id,
                    bool greedy,
                    float temperature,
                    uint64_t rng_seed,
-                   hipStream_t stream) {
+                   hipStream_t stream,
+                   const DFlash2DraftDeviceParams* d_params_opt) {
     quant::validate_tensor_ref(selector_predecessor, "dflash2::selector_walk(pred)");
     quant::validate_tensor_ref(selector_successor, "dflash2::selector_walk(succ)");
     require(cand_ids && unary_vals && gate && draft_tokens_out, "selector_walk: null pointer");
@@ -1748,7 +2121,7 @@ void selector_walk(int anchor_token_id,
             "selector_walk: codebook mismatch");
     require(n_draft > 0 && top_k >= 1 && top_k <= 16 && rank >= 32 && rank <= 256,
             "selector_walk: invalid n_draft/top_k/rank");
-    require(anchor_token_id >= 0 && anchor_token_id < selector_predecessor.rows,
+    require(d_params_opt != nullptr || (anchor_token_id >= 0 && anchor_token_id < selector_predecessor.rows),
             "selector_walk: anchor_token_id out of range");
 
     const auto* pred_p = static_cast<const uint8_t*>(selector_predecessor.ptr);
@@ -1757,12 +2130,12 @@ void selector_walk(int anchor_token_id,
         hipLaunchKernelGGL((k_dflash2_selector_walk<true>), dim3(1), dim3(256), 0, stream,
                            anchor_token_id, cand_ids, unary_vals, gate, pred_p, succ_p,
                            draft_tokens_out, draft_probs_opt,
-                           n_draft, top_k, rank, greedy ? 1 : 0, temperature, rng_seed);
+                           n_draft, top_k, rank, greedy ? 1 : 0, temperature, rng_seed, d_params_opt);
     } else if (selector_predecessor.dtype == quant::GgmlType::BF16) {
         hipLaunchKernelGGL((k_dflash2_selector_walk<false>), dim3(1), dim3(256), 0, stream,
                            anchor_token_id, cand_ids, unary_vals, gate, pred_p, succ_p,
                            draft_tokens_out, draft_probs_opt,
-                           n_draft, top_k, rank, greedy ? 1 : 0, temperature, rng_seed);
+                           n_draft, top_k, rank, greedy ? 1 : 0, temperature, rng_seed, d_params_opt);
     } else {
         throw std::invalid_argument("dflash2::selector_walk: only Q8_0 and BF16 codebooks supported");
     }
@@ -1773,11 +2146,12 @@ void fill_block_tokens(uint32_t* d_tokens,
                        uint32_t anchor_token_id,
                        uint32_t mask_token_id,
                        int block_size,
-                       hipStream_t stream) {
+                       hipStream_t stream,
+                       const DFlash2DraftDeviceParams* d_params_opt) {
     require(d_tokens != nullptr && block_size > 0 && block_size <= 32,
             "fill_block_tokens: invalid args");
     hipLaunchKernelGGL(k_dflash2_fill_block_tokens, dim3(1), dim3(32), 0, stream,
-                       d_tokens, anchor_token_id, mask_token_id, block_size);
+                       d_tokens, anchor_token_id, mask_token_id, block_size, d_params_opt);
     hip_check(hipGetLastError(), "fill_block_tokens");
 }
 

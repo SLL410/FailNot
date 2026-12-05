@@ -183,7 +183,19 @@ void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
                               g4::quant::QuantBlas* blas = nullptr,
                               g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
                               g4::quant::BlockQ8_1* mixed_q8_out = nullptr,
-                              bool non_temporal = false);
+                              bool non_temporal = false,
+                              const float* deferred_inv_rms_opt = nullptr);
+
+// Capture exact unweighted 4-stream HC mean into aux_hidden for DFlash 2 target features:
+//   aux_hidden[t * aux_row_stride + aux_col_offset + d] = 0.25f * sum_{c=0..3} res_hc[t, c, d].
+void hc_capture_stream_mean(const float* res_hc,
+                            float* aux_hidden,
+                            int tokens,
+                            int aux_row_stride,
+                            int aux_col_offset,
+                            int hc = kHcCount,
+                            int d_model = kHidden,
+                            hipStream_t stream = nullptr);
 
 // In-place Hyper-Connection residual scatter-add:
 //   res_hc[t, c, d] += (block_out[t, d] + block_out2_opt[t, d]) * (2.0f * sigmoid(inject[t, c]))
@@ -213,7 +225,8 @@ void hc_combine_and_norm_q8_1(float* res_hc_inplace,
                               int d_model = kHidden,
                               float eps = kRmsEps,
                               hipStream_t stream = nullptr,
-                              const float* block_out2_opt = nullptr);
+                              const float* block_out2_opt = nullptr,
+                              float* deferred_inv_rms_out_opt = nullptr);
 
 // Phase 4C 1-launch fused B=1 decode HC:
 //   [Optional Combine: res_hc += (block_out + block_out2_opt) * 2*sigmoid(inject_inout)]
@@ -545,7 +558,16 @@ void ple_dilated_conv1d_silu_add(const float* normed,
                                  float* res_hc_inplace,
                                  int tokens,
                                  int channels = kHcHidden,
-                                 hipStream_t stream = nullptr);
+                                 hipStream_t stream = nullptr,
+                                 bool write_back_state = true);
+
+// Deferred commit of PLE dilated conv_state by n_accept = d_n_accept[0] (in 1..8) steps
+// from verify scratch normed[0..n_accept-1, channels] (HIP-Graph safe, runs on aux_stream_).
+void ple_conv_state_commit_device(const float* normed,
+                                  float* conv_state,
+                                  const int32_t* d_n_accept,
+                                  int channels = kHcHidden,
+                                  hipStream_t stream = nullptr);
 
 // Scratch pointers for ple_forward.
 // Required capacities for `tokens`:
@@ -586,7 +608,8 @@ void ple_forward(const float* emb,
                  float eps = kRmsEps,
                  hipStream_t stream = nullptr,
                  g4::quant::QuantBlas* blas = nullptr,
-                 g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a);
+                 g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
+                 bool write_back_state = true);
 
 // ============================================================================
 // 3. Gated DeltaNet (src/models/qwen4_35b/qwen4_35b_gdn.hip)
@@ -656,7 +679,55 @@ void gdn_gated_rmsnorm(const float* o,
                        int tokens,
                        float eps = kRmsEps,
                        hipStream_t stream = nullptr,
-                       __half* out_f16_opt = nullptr);
+                       __half* out_f16_opt = nullptr,
+                       g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+
+// Shared verify stash layout per GDN layer (max B = 8, 450 KiB/layer -> 13.18 MiB across 30L).
+constexpr int    kGdnVerifyMaxBatch         = 8;
+constexpr size_t kGdnVerifyStashQkvFloats   = size_t(kGdnVerifyMaxBatch) * kGdnConvChannels;               // 65,536
+constexpr size_t kGdnVerifyStashKFloats     = size_t(kGdnVerifyMaxBatch) * kGdnNumKHeads * kGdnHeadDim;    // 16,384
+constexpr size_t kGdnVerifyStashVFloats     = size_t(kGdnVerifyMaxBatch) * kGdnNumVHeads * kGdnHeadDim;    // 32,768
+constexpr size_t kGdnVerifyStashBetaFloats  = size_t(kGdnVerifyMaxBatch) * kGdnNumVHeads;                  //    256
+constexpr size_t kGdnVerifyStashGateFloats  = size_t(kGdnVerifyMaxBatch) * kGdnNumVHeads;                  //    256
+constexpr size_t kGdnVerifyLayerStashFloats =
+    kGdnVerifyStashQkvFloats + kGdnVerifyStashKFloats + kGdnVerifyStashVFloats +
+    kGdnVerifyStashBetaFloats + kGdnVerifyStashGateFloats; // 115,200 floats = 460,800 B (450 KiB)
+
+// Read-only B<=8 verify GDN step:
+//   - Leaves conv_state and ssm_state completely untouched!
+//   - Stashes (qkv_mixed, k, v, beta, gate)[0..tokens-1] into layer_stash_out (size kGdnVerifyLayerStashFloats).
+//   - Computes gated RMSNorm output (+ optional out_q8_opt) ready for ssm_out GEMV.
+void gdn_verify_step_readonly(const float* qkvz,
+                              const float* ba_raw,
+                              const float* ssm_conv1d,
+                              const float* ssm_a,
+                              const float* ssm_dt_bias,
+                              const float* ssm_norm,
+                              const float* conv_state_readonly,
+                              const float* ssm_state_readonly,
+                              const uint16_t* ssm_state_bf16_readonly,
+                              float* layer_stash_out,
+                              float* q_scratch,
+                              float* o_scratch,
+                              float* out,
+                              g4::quant::BlockQ8_1* out_q8_opt,
+                              int tokens,
+                              float eps = kRmsEps,
+                              hipStream_t stream = nullptr);
+
+// 2-launch batched commit across all num_layers (30) GDN layers on aux_stream_:
+// Advances ssm_state (FP32 or BF16) and conv_state by n_accept = d_n_accept[0] (in 1..8) steps
+// using the stashed (qkv_mixed, k, v, beta, gate) from d_all_layers_stash (HIP-Graph safe).
+void gdn_commit_all_layers_device(float* ssm_state_base,
+                                  uint16_t* ssm_state_bf16_base,
+                                  size_t ssm_layer_stride_elems,
+                                  float* conv_state_base,
+                                  size_t conv_layer_stride_floats,
+                                  const float* d_all_layers_stash,
+                                  const int32_t* d_n_accept,
+                                  int num_layers,
+                                  int verify_tokens,
+                                  hipStream_t stream = nullptr);
 
 // Phase 5B Ultra-Prefill 1-WMMA FP16 Chunked WY Gated DeltaNet with fused sigmoid(z) Gated RMSNorm
 // epilogue and optional FP16 output emit (eliminates gdn_gated_rmsnorm launch & [T, 4096] o round-trip).
@@ -910,7 +981,9 @@ void moe_build_buckets_gpu(const int32_t* top_ids,
                            int tokens,
                            int num_experts = kMoeNumExperts,
                            int top_k = kMoeTopK,
-                           hipStream_t stream = nullptr);
+                           hipStream_t stream = nullptr,
+                           int32_t* active_experts_opt = nullptr,
+                           int32_t* num_active_opt = nullptr);
 
 // GPU gather of input rows for bucketed prefill MoE:
 //   x_gathered[s, d] = x[sorted_token_ids[s], d]  for s in [0, total_assignments)

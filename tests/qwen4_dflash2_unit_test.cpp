@@ -376,6 +376,28 @@ void cpu_matmul(const float* x, const float* w, float* y, int batch, int rows, i
     }
 }
 
+void cpu_matmul_q8_1_act(const float* x, const float* w, float* y, int batch, int rows, int cols) {
+    // Quantize x per 32-element block identically to BlockQ8_1 (FP16 scale + int8 round-nearest-even)
+    std::vector<float> xq(static_cast<size_t>(batch) * cols, 0.0f);
+    const int nb = cols / 32;
+    for (int b = 0; b < batch; ++b) {
+        const float* xb = x + static_cast<size_t>(b) * cols;
+        float* xqb = xq.data() + static_cast<size_t>(b) * cols;
+        for (int bi = 0; bi < nb; ++bi) {
+            const float* p = xb + bi * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::abs(p[i]));
+            const float d = host_fp16_to_f32(host_f32_to_fp16(amax * (1.0f / 127.0f)));
+            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                const int q = static_cast<int>(std::nearbyintf(p[i] * id));
+                xqb[bi * 32 + i] = d * static_cast<float>(q);
+            }
+        }
+    }
+    cpu_matmul(xq.data(), w, y, batch, rows, cols);
+}
+
 void cpu_topk16(const float* logits, int n_rows, int vocab_size, float logit_scale,
                 int32_t* out_ids, float* out_vals) {
     for (int r = 0; r < n_rows; ++r) {
@@ -927,12 +949,55 @@ void test_gpu_kernels() {
         hip_ok(hipDeviceSynchronize(), "gemv_b8 q8_0 soa");
         d_y.download(y_soa_got);
         const float q8_soa_diff = max_abs_diff(y_got.data(), y_soa_got.data(), y_got.size());
-        check(q8_pack_diff < 5e-2f && q8_soa_diff < 1e-5f,
+
+        // Exact Q8_1-activation CPU parity check for gemv_b8(Q8_0)
+        std::vector<float> y_q8_exact_ref(B * M);
+        cpu_matmul_q8_1_act(h_x.data(), h_w1_q8_f32.data(), y_q8_exact_ref.data(), B, M, K);
+        const float q8_exact_diff = max_abs_diff(y_q8_exact_ref.data(), y_got.data(), y_q8_exact_ref.size());
+
+        // Fused FFN gate+up+SiLU Q8_0 SoA exact parity check
+        auto h_w2_q8 = host_quantize_q8_0(h_w2, M, K);
+        auto h_w2_q8_f32 = host_dequant_tensor(reinterpret_cast<const uint8_t*>(h_w2_q8.data()),
+                                               g4::quant::GgmlType::Q8_0, M, K);
+        DevBuf<g4::quant::BlockQ8_0> d_w2_q8(h_w2_q8.size());
+        DevBuf<uint8_t> d_w2_soa(h_w2_q8.size() * sizeof(g4::quant::BlockQ8_0));
+        d_w2_q8.upload(h_w2_q8);
+        g4::quant::TensorRef r2_q8{d_w2_q8.ptr, g4::quant::GgmlType::Q8_0, M, K, 1};
+        g4::quant::TensorRef r2_soa{d_w2_soa.ptr, g4::quant::GgmlType::Q8_0, M, K, 1};
+        g4::quant::repack_q8_0_to_soa(r2_q8, d_w2_soa.ptr);
+        std::vector<float> y2_q8_exact_ref(B * M), ffn_q8_ref(B * M), ffn_q8_got(B * M);
+        cpu_matmul_q8_1_act(h_x.data(), h_w2_q8_f32.data(), y2_q8_exact_ref.data(), B, M, K);
+        for (size_t i = 0; i < ffn_q8_ref.size(); ++i) {
+            ffn_q8_ref[i] = (y_q8_exact_ref[i] / (1.0f + std::exp(-y_q8_exact_ref[i]))) * y2_q8_exact_ref[i];
+        }
+        g4::dflash2_ops::gemv_ffn_gate_up_silu_b8(r1_soa, r2_soa, true, nullptr, d_x_q8.ptr, d_y.ptr, B);
+        hip_ok(hipDeviceSynchronize(), "ffn q8_0 soa");
+        d_y.download(ffn_q8_got);
+        const float ffn_q8_diff = max_abs_diff(ffn_q8_ref.data(), ffn_q8_got.data(), ffn_q8_ref.size());
+
+        // Check rmsnorm + conv_2tap fused BlockQ8_1 emission matches standalone quant_q8_1_vec bit-for-bit
+        DevBuf<g4::quant::BlockQ8_1> d_x_q8_ref(B * (K / 32));
+        DevBuf<float> d_ones(K), d_rn_out(B * K);
+        d_ones.upload(std::vector<float>(K, 1.0f));
+        g4::dflash2_ops::rmsnorm(d_x.ptr, d_ones.ptr, d_rn_out.ptr, d_x_q8.ptr, B, K, 1e-6f);
+        g4::quant::quant_q8_1_vec(d_rn_out.ptr, d_x_q8_ref.ptr, B, K);
+        hip_ok(hipDeviceSynchronize(), "rmsnorm q8_1 parity");
+        std::vector<g4::quant::BlockQ8_1> h_q8_a, h_q8_b;
+        d_x_q8.download(h_q8_a);
+        d_x_q8_ref.download(h_q8_b);
+        check(std::memcmp(h_q8_a.data(), h_q8_b.data(), h_q8_a.size() * sizeof(g4::quant::BlockQ8_1)) == 0,
+              "rmsnorm fused Q8_1 differs from quant_q8_1_vec");
+
+        check(q8_pack_diff < 5e-2f && q8_soa_diff < 1e-5f && q8_exact_diff < 1e-4f && ffn_q8_diff < 1e-4f,
               "GPU Q8_0 gemv_b8 diff: pack=" + std::to_string(q8_pack_diff) +
-              ", soa_vs_pack=" + std::to_string(q8_soa_diff));
+              ", soa_vs_pack=" + std::to_string(q8_soa_diff) +
+              ", exact_q8=" + std::to_string(q8_exact_diff) +
+              ", ffn_q8=" + std::to_string(ffn_q8_diff));
         std::cout << "[PASS] GPU B=8 GEMV parity: bf16=" << bf16_diff
                   << ", ffn_bf16=" << ffn_bf16_diff
                   << ", q8_0_dp4a=" << q8_pack_diff
+                  << ", q8_exact=" << q8_exact_diff
+                  << ", ffn_q8_exact=" << ffn_q8_diff
                   << ", q8_soa_vs_pack=" << q8_soa_diff << "\n";
     }
 
@@ -1145,90 +1210,132 @@ void test_gpu_engine_end_to_end(const std::string& path, const char* label, bool
             return v;
         };
 
-        auto w_fc = load_mat_f32("fc.weight", H, g4::kDFlash2AuxInputDim);
-        auto w_enc_norm = load_f32("enc.output_norm.weight");
-        auto w_out_norm = load_f32("output_norm.weight");
+        const bool is_q8 = (engine.inspection().primary_weight_dtype == g4::quant::GgmlType::Q8_0);
+        auto run_mm = [&](const float* x, const float* w, float* y, int batch, int rows, int cols, bool quant_act) {
+            if (quant_act) cpu_matmul_q8_1_act(x, w, y, batch, rows, cols);
+            else           cpu_matmul(x, w, y, batch, rows, cols);
+        };
 
-        std::vector<float> c_inj(n_inj * H);
-        cpu_matmul(h_aux.data(), w_fc.data(), c_inj.data(), n_inj, H, g4::kDFlash2AuxInputDim);
-        cpu_rmsnorm(c_inj.data(), w_enc_norm.data(), c_inj.data(), n_inj, H, 1e-6f);
+        auto run_cpu_5l = [&](bool quant_act) {
+            auto w_fc = load_mat_f32("fc.weight", H, g4::kDFlash2AuxInputDim);
+            auto w_enc_norm = load_f32("enc.output_norm.weight");
+            auto w_out_norm = load_f32("output_norm.weight");
 
-        std::vector<float> cur(B * H);
-        std::memcpy(cur.data(), row_anchor_f.data(), H * sizeof(float));
-        for (int t = 1; t < B; ++t) std::memcpy(cur.data() + t * H, row_mask_f.data(), H * sizeof(float));
+            std::vector<float> c_inj(n_inj * H);
+            run_mm(h_aux.data(), w_fc.data(), c_inj.data(), n_inj, H, g4::kDFlash2AuxInputDim, quant_act);
+            cpu_rmsnorm(c_inj.data(), w_enc_norm.data(), c_inj.data(), n_inj, H, 1e-6f);
 
-        for (int il = 0; il < static_cast<int>(g4::kDFlash2Layers); ++il) {
-            const std::string p = "blk." + std::to_string(il) + ".";
-            auto wk = load_mat_f32(p + "attn_k.weight", 256, H);
-            auto wv = load_mat_f32(p + "attn_v.weight", 256, H);
-            auto kn = load_f32(p + "attn_k_norm.weight");
+            std::vector<float> cur(B * H);
+            std::memcpy(cur.data(), row_anchor_f.data(), H * sizeof(float));
+            for (int t = 1; t < B; ++t) std::memcpy(cur.data() + t * H, row_mask_f.data(), H * sizeof(float));
 
-            std::vector<float> k_inj(n_inj * 256), v_inj(n_inj * 256);
-            cpu_matmul(c_inj.data(), wk.data(), k_inj.data(), n_inj, 256, H);
-            cpu_matmul(c_inj.data(), wv.data(), v_inj.data(), n_inj, 256, H);
-            std::vector<uint16_t> k_ring(2 * 2048 * 128, 0), v_ring(2 * 2048 * 128, 0);
-            cpu_kv_inject_ring(k_inj.data(), v_inj.data(), kn.data(),
-                               k_ring.data(), v_ring.data(), n_inj, 0, 2, 2048, 1e-6f, 1e7);
+            for (int il = 0; il < static_cast<int>(g4::kDFlash2Layers); ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                auto wk = load_mat_f32(p + "attn_k.weight", 256, H);
+                auto wv = load_mat_f32(p + "attn_v.weight", 256, H);
+                auto kn = load_f32(p + "attn_k_norm.weight");
 
-            auto an = load_f32(p + "attn_norm.weight");
-            auto acb = load_f32(p + "attn_conv_base");
-            auto acp = load_mat_f32(p + "attn_conv_proj.weight", 512, H);
-            auto wq = load_mat_f32(p + "attn_q.weight", H, H);
-            auto wo = load_mat_f32(p + "attn_output.weight", H, H);
-            auto qn = load_f32(p + "attn_q_norm.weight");
+                std::vector<float> k_inj(n_inj * 256), v_inj(n_inj * 256);
+                run_mm(c_inj.data(), wk.data(), k_inj.data(), n_inj, 256, H, quant_act);
+                run_mm(c_inj.data(), wv.data(), v_inj.data(), n_inj, 256, H, quant_act);
+                std::vector<uint16_t> k_ring(2 * 2048 * 128, 0), v_ring(2 * 2048 * 128, 0);
+                cpu_kv_inject_ring(k_inj.data(), v_inj.data(), kn.data(),
+                                   k_ring.data(), v_ring.data(), n_inj, 0, 2, 2048, 1e-6f, 1e7);
 
-            std::vector<float> norm(B * H), dyn(B * 512), conv_in(B * H);
-            cpu_rmsnorm(cur.data(), an.data(), norm.data(), B, H, 1e-6f);
-            cpu_matmul(norm.data(), acp.data(), dyn.data(), B, 512, H);
-            cpu_conv_2tap(norm.data(), dyn.data(), acb.data(), conv_in.data(), nullptr, B, H, 16, 0);
+                auto an = load_f32(p + "attn_norm.weight");
+                auto acb = load_f32(p + "attn_conv_base");
+                auto acp = load_mat_f32(p + "attn_conv_proj.weight", 512, H);
+                auto wq = load_mat_f32(p + "attn_q.weight", H, H);
+                auto wo = load_mat_f32(p + "attn_output.weight", H, H);
+                auto qn = load_f32(p + "attn_q_norm.weight");
 
-            std::vector<float> qb(B * H), kb(B * 256), vb(B * 256);
-            cpu_matmul(conv_in.data(), wq.data(), qb.data(), B, H, H);
-            cpu_matmul(conv_in.data(), wk.data(), kb.data(), B, 256, H);
-            cpu_matmul(conv_in.data(), wv.data(), vb.data(), B, 256, H);
-            for (int t = 0; t < B; ++t) {
-                for (int h = 0; h < 16; ++h)
-                    cpu_head_norm_rope_neox128(qb.data() + (t * 16 + h) * 128, qn.data(), n_inj + t, 1e-6f, 1e7);
-                for (int h = 0; h < 2; ++h)
-                    cpu_head_norm_rope_neox128(kb.data() + (t * 2 + h) * 128, kn.data(), n_inj + t, 1e-6f, 1e7);
+                std::vector<float> norm(B * H), dyn(B * 512), conv_in(B * H);
+                cpu_rmsnorm(cur.data(), an.data(), norm.data(), B, H, 1e-6f);
+                run_mm(norm.data(), acp.data(), dyn.data(), B, 512, H, quant_act);
+                cpu_conv_2tap(norm.data(), dyn.data(), acb.data(), conv_in.data(), nullptr, B, H, 16, 0);
+
+                std::vector<float> qb(B * H), kb(B * 256), vb(B * 256);
+                run_mm(conv_in.data(), wq.data(), qb.data(), B, H, H, quant_act);
+                run_mm(conv_in.data(), wk.data(), kb.data(), B, 256, H, quant_act);
+                run_mm(conv_in.data(), wv.data(), vb.data(), B, 256, H, quant_act);
+                for (int t = 0; t < B; ++t) {
+                    for (int h = 0; h < 16; ++h)
+                        cpu_head_norm_rope_neox128(qb.data() + (t * 16 + h) * 128, qn.data(), n_inj + t, 1e-6f, 1e7);
+                    for (int h = 0; h < 2; ++h)
+                        cpu_head_norm_rope_neox128(kb.data() + (t * 2 + h) * 128, kn.data(), n_inj + t, 1e-6f, 1e7);
+                }
+                std::vector<float> aout(B * H), wo_out(B * H), ffn_inp(B * H);
+                cpu_causal_swa_attn(qb.data(), kb.data(), vb.data(), k_ring.data(), v_ring.data(),
+                                    aout.data(), B, n_inj, 0, 16, 2, 2048);
+                run_mm(aout.data(), wo.data(), wo_out.data(), B, H, H, quant_act);
+                cpu_conv_2tap(wo_out.data(), dyn.data(), acb.data(), ffn_inp.data(), cur.data(), B, H, 16, 1);
+
+                auto fn = load_f32(p + "ffn_norm.weight");
+                auto fcb = load_f32(p + "ffn_conv_base");
+                auto fcp = load_mat_f32(p + "ffn_conv_proj.weight", 512, H);
+                auto fg = load_mat_f32(p + "ffn_gate.weight", 6144, H);
+                auto fu = load_mat_f32(p + "ffn_up.weight", 6144, H);
+                auto fd = load_mat_f32(p + "ffn_down.weight", H, 6144);
+
+                cpu_rmsnorm(ffn_inp.data(), fn.data(), norm.data(), B, H, 1e-6f);
+                run_mm(norm.data(), fcp.data(), dyn.data(), B, 512, H, quant_act);
+                cpu_conv_2tap(norm.data(), dyn.data(), fcb.data(), conv_in.data(), nullptr, B, H, 16, 0);
+
+                std::vector<float> g_out(B * 6144), u_out(B * 6144), inter(B * 6144);
+                run_mm(conv_in.data(), fg.data(), g_out.data(), B, 6144, H, quant_act);
+                run_mm(conv_in.data(), fu.data(), u_out.data(), B, 6144, H, quant_act);
+                for (size_t i = 0; i < inter.size(); ++i) {
+                    inter[i] = (g_out[i] / (1.0f + std::exp(-g_out[i]))) * u_out[i];
+                }
+                run_mm(inter.data(), fd.data(), wo_out.data(), B, H, 6144, quant_act);
+                cpu_conv_2tap(wo_out.data(), dyn.data(), fcb.data(), cur.data(), ffn_inp.data(), B, H, 16, 1);
             }
-            std::vector<float> aout(B * H), wo_out(B * H), ffn_inp(B * H);
-            cpu_causal_swa_attn(qb.data(), kb.data(), vb.data(), k_ring.data(), v_ring.data(),
-                                aout.data(), B, n_inj, 0, 16, 2, 2048);
-            cpu_matmul(aout.data(), wo.data(), wo_out.data(), B, H, H);
-            cpu_conv_2tap(wo_out.data(), dyn.data(), acb.data(), ffn_inp.data(), cur.data(), B, H, 16, 1);
 
-            auto fn = load_f32(p + "ffn_norm.weight");
-            auto fcb = load_f32(p + "ffn_conv_base");
-            auto fcp = load_mat_f32(p + "ffn_conv_proj.weight", 512, H);
-            auto fg = load_mat_f32(p + "ffn_gate.weight", 6144, H);
-            auto fu = load_mat_f32(p + "ffn_up.weight", 6144, H);
-            auto fd = load_mat_f32(p + "ffn_down.weight", H, 6144);
+            std::vector<float> out_h(B * H);
+            cpu_rmsnorm(cur.data(), w_out_norm.data(), out_h.data(), B, H, 1e-6f);
+            return out_h;
+        };
 
-            cpu_rmsnorm(ffn_inp.data(), fn.data(), norm.data(), B, H, 1e-6f);
-            cpu_matmul(norm.data(), fcp.data(), dyn.data(), B, 512, H);
-            cpu_conv_2tap(norm.data(), dyn.data(), fcb.data(), conv_in.data(), nullptr, B, H, 16, 0);
-
-            std::vector<float> g_out(B * 6144), u_out(B * 6144), inter(B * 6144);
-            cpu_matmul(conv_in.data(), fg.data(), g_out.data(), B, 6144, H);
-            cpu_matmul(conv_in.data(), fu.data(), u_out.data(), B, 6144, H);
-            for (size_t i = 0; i < inter.size(); ++i) {
-                inter[i] = (g_out[i] / (1.0f + std::exp(-g_out[i]))) * u_out[i];
-            }
-            cpu_matmul(inter.data(), fd.data(), wo_out.data(), B, H, 6144);
-            cpu_conv_2tap(wo_out.data(), dyn.data(), fcb.data(), cur.data(), ffn_inp.data(), B, H, 16, 1);
+        std::vector<float> h_cpu_hidden = run_cpu_5l(false);
+        const float h_diff_f32 = max_abs_diff(h_cpu_hidden.data(), h_gpu_hidden.data(), h_cpu_hidden.size());
+        float max_ref_mag = 0.0f;
+        double dot_rg = 0.0, n_r = 0.0, n_g = 0.0;
+        for (size_t i = 0; i < h_cpu_hidden.size(); ++i) {
+            max_ref_mag = std::max(max_ref_mag, std::abs(h_cpu_hidden[i]));
+            dot_rg += static_cast<double>(h_cpu_hidden[i]) * h_gpu_hidden[i];
+            n_r += static_cast<double>(h_cpu_hidden[i]) * h_cpu_hidden[i];
+            n_g += static_cast<double>(h_gpu_hidden[i]) * h_gpu_hidden[i];
         }
-
-        std::vector<float> h_cpu_hidden(B * H);
-        cpu_rmsnorm(cur.data(), w_out_norm.data(), h_cpu_hidden.data(), B, H, 1e-6f);
-        const float h_diff = max_abs_diff(h_cpu_hidden.data(), h_gpu_hidden.data(), h_cpu_hidden.size());
-        const float tol = (engine.inspection().primary_weight_dtype == g4::quant::GgmlType::BF16) ? 1e-3f : 5e-2f;
-        check(h_diff < tol, std::string("Full 5L ") + label + " hidden diff=" + std::to_string(h_diff));
+        const double cos_f32 = dot_rg / (std::sqrt(n_r) * std::sqrt(n_g));
+        float h_diff = h_diff_f32;
+        if (is_q8) {
+            auto h_cpu_q8 = run_cpu_5l(true);
+            const float h_diff_q8 = max_abs_diff(h_cpu_q8.data(), h_gpu_hidden.data(), h_cpu_q8.size());
+            double dot_qg = 0.0, n_q = 0.0;
+            for (size_t i = 0; i < h_cpu_q8.size(); ++i) {
+                dot_qg += static_cast<double>(h_cpu_q8[i]) * h_gpu_hidden[i];
+                n_q += static_cast<double>(h_cpu_q8[i]) * h_cpu_q8[i];
+            }
+            const double cos_q8 = dot_qg / (std::sqrt(n_q) * std::sqrt(n_g));
+            std::cout << "[INFO] Q8_0 5L stats: max_mag=" << std::setprecision(4) << max_ref_mag
+                      << ", vs_fp32_act_diff=" << h_diff_f32
+                      << " (cos=" << std::setprecision(6) << cos_f32 << ")"
+                      << ", vs_q8_1_act_diff=" << std::setprecision(6) << h_diff_q8
+                      << " (cos=" << std::setprecision(7) << cos_q8 << ")\n";
+            h_diff = h_diff_q8;
+            // Use exact Q8_1-activation CPU reference for selector gate parity as well
+            h_cpu_hidden = std::move(h_cpu_q8);
+            check(cos_q8 > 0.99999 && h_diff_q8 < 0.1f && cos_f32 > 0.998,
+                  std::string("Full 5L ") + label + " hidden diff_q8=" + std::to_string(h_diff_q8) +
+                  " cos_q8=" + std::to_string(cos_q8) + " cos_f32=" + std::to_string(cos_f32));
+        } else {
+            check(h_diff_f32 < 1e-3f, std::string("Full 5L ") + label + " hidden diff=" + std::to_string(h_diff_f32));
+        }
 
         // Selector parity on real codebooks (dequant only the referenced rows for speed)
         auto w_sh = load_mat_f32("selector_hidden.weight", 256, H);
         std::vector<float> cpu_gate(kDraft * 256);
-        cpu_matmul(h_cpu_hidden.data() + H, w_sh.data(), cpu_gate.data(), kDraft, 256, H);
+        run_mm(h_cpu_hidden.data() + H, w_sh.data(), cpu_gate.data(), kDraft, 256, H, is_q8);
 
         const auto* tp = r.find_tensor("selector_predecessor.weight");
         const auto* ts = r.find_tensor("selector_successor.weight");

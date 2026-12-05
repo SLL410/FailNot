@@ -1,4 +1,5 @@
 #include "g4/models/qwen4_35b.hpp"
+#include "g4/models/qwen4_dflash2.hpp"
 #include "g4/decode_control.hpp"
 #include "g4/fast_misc.hpp"
 #include "g4/quant/dequant_fp16.hpp"
@@ -34,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -271,6 +273,7 @@ struct DecodeArenaLayout {
     uint64_t o_res_hc = 0;
     uint64_t o_hc_xn = 0;
     uint64_t o_hc_xn_q8 = 0;
+    uint64_t o_hc_inv_rms = 0;
     uint64_t o_hc_lo_inject = 0;
     uint64_t o_hc_lo_silu = 0;
     uint64_t o_hc_gate = 0;
@@ -1325,6 +1328,390 @@ struct Qwen4ProfileStats {
     }
 };
 
+struct DFlash2VerifyArenaLayout {
+    uint64_t o_tokens = 0;
+    uint64_t o_pos0 = 0;
+    uint64_t o_n_accept = 0;
+    uint64_t o_next = 0;
+    uint64_t o_draft_tokens = 0;
+    uint64_t o_draft_probs = 0;
+    uint64_t o_draft_lm_q8 = 0;
+    uint64_t o_draft_topk_ws = 0;
+    uint64_t o_embed = 0;
+    uint64_t o_res_hc = 0;
+    uint64_t o_hc_xn = 0;
+    uint64_t o_hc_xn_q8 = 0;
+    uint64_t o_hc_inv_rms = 0;
+    uint64_t o_hc_lo_inject = 0;
+    uint64_t o_hc_lo_silu = 0;
+    uint64_t o_hc_gate = 0;
+    uint64_t o_hc_inject = 0;
+    uint64_t o_mixed = 0;
+    uint64_t o_mixed_q8 = 0;
+    uint64_t o_block_out = 0;
+    uint64_t o_ple_emb = 0;
+    uint64_t o_ple_key = 0;
+    uint64_t o_ple_val = 0;
+    uint64_t o_ple_gated = 0;
+    uint64_t o_ple_normed = 0;
+    uint64_t o_qkvz = 0;
+    uint64_t o_ba = 0;
+    uint64_t o_gdn_q = 0;
+    uint64_t o_gdn_o = 0;
+    uint64_t o_gdn_out = 0;
+    uint64_t o_gdn_out_q8 = 0;
+    uint64_t o_gdn_stash = 0;
+    uint64_t o_qsa_k = 0;
+    uint64_t o_qsa_v = 0;
+    uint64_t o_qsa_q = 0;
+    uint64_t o_qsa_gate = 0;
+    uint64_t o_qsa_idx_q_raw = 0;
+    uint64_t o_qsa_idx_k_raw = 0;
+    uint64_t o_qsa_idx_q = 0;
+    uint64_t o_qsa_attn_out = 0;
+    uint64_t o_attn_out_q8 = 0;
+    uint64_t o_qsa_tail_prev = 0;
+    uint64_t o_qsa_idx_k_verify = 0;
+    uint64_t o_qsa_ws = 0;
+    uint64_t o_router_logits = 0;
+    uint64_t o_top_ids = 0;
+    uint64_t o_top_weights = 0;
+    uint64_t o_expert_offsets = 0;
+    uint64_t o_sorted_tok = 0;
+    uint64_t o_slot_to_sorted = 0;
+    uint64_t o_active_experts = 0;
+    uint64_t o_num_active = 0;
+    uint64_t o_moe_inter_f32 = 0;
+    uint64_t o_moe_inter_q8 = 0;
+    uint64_t o_moe_down_out = 0;
+    uint64_t o_shexp_gate_scalar = 0;
+    uint64_t o_shexp_hidden = 0;
+    uint64_t o_shexp_down_out = 0;
+    uint64_t o_aux_hidden = 0;
+    uint64_t o_logits = 0;
+    uint64_t o_sample_ws = 0;
+    uint64_t o_pf_aux = 0;
+    size_t qsa_ws_bytes = 0;
+    size_t sample_ws_bytes = 0;
+    uint32_t pf_aux_cap = 0;
+    uint64_t total_bytes = 0;
+};
+
+DFlash2VerifyArenaLayout compute_dflash2_verify_arena_layout(const ModelOptions& o) {
+    DFlash2VerifyArenaLayout L{};
+    constexpr uint64_t B = kDFlash2BlockSize;      // 8
+    constexpr uint64_t D = kDFlash2DraftTokens;    // 7
+    constexpr uint64_t Ktop = kDFlash2SelectorTopK; // 16
+    constexpr uint64_t Assign = B * kExpertsUsed;  // 64
+    const uint32_t max_blocks = (o.context + kCompressRatio - 1u) / kCompressRatio;
+    L.qsa_ws_bytes = qwen4::qsa_verify_workspace_bytes(static_cast<int>(B), max_blocks);
+    L.sample_ws_bytes = std::max(
+        gpu::argmax_fast_workspace_bytes(static_cast<int>(kVocab), static_cast<int>(B)),
+        gpu::sample_fast_workspace_bytes(static_cast<int>(kVocab), static_cast<int>(B)));
+    L.pf_aux_cap = (o.prefill_backend != PrefillBackend::sequential)
+        ? std::min<uint32_t>(std::max<uint32_t>(1u, o.prefill_chunk), kDFlash2SlidingWindow)
+        : 1u;
+
+    uint64_t off = 0;
+    auto alloc = [&](uint64_t n) -> uint64_t {
+        const uint64_t cur = off;
+        off = plus64(off, aligned256(n));
+        return cur;
+    };
+    L.o_tokens           = alloc(B * sizeof(uint32_t));
+    L.o_pos0             = alloc(sizeof(uint32_t));
+    L.o_n_accept         = alloc(sizeof(int32_t));
+    L.o_next             = alloc(B * sizeof(int32_t));
+    L.o_draft_tokens     = alloc(D * sizeof(int32_t));
+    L.o_draft_probs      = alloc(D * Ktop * sizeof(float));
+    L.o_draft_lm_q8      = alloc(D * (kH / 32u) * sizeof(quant::BlockQ8_1));
+    L.o_draft_topk_ws    = alloc(D * 192u * Ktop * (sizeof(float) + sizeof(int32_t)));
+    L.o_embed            = alloc(B * kH * sizeof(float));
+    L.o_res_hc           = alloc(B * kHcDim * sizeof(float));
+    L.o_hc_xn            = alloc(B * kHcDim * sizeof(float));
+    L.o_hc_xn_q8         = alloc(B * (kHcDim / 32u) * sizeof(quant::BlockQ8_1));
+    L.o_hc_inv_rms       = alloc(B * kHcCount * sizeof(float));
+    L.o_hc_lo_inject     = alloc(B * (kHcLowRank + kHcCount) * sizeof(float));
+    L.o_hc_lo_silu       = alloc(B * kHcLowRank * sizeof(float));
+    L.o_hc_gate          = alloc(B * kHcDim * sizeof(float));
+    L.o_hc_inject        = alloc(B * kHcCount * sizeof(float));
+    L.o_mixed            = alloc(B * kH * sizeof(float));
+    L.o_mixed_q8         = alloc(B * (kH / 32u) * sizeof(quant::BlockQ8_1));
+    L.o_block_out        = alloc(B * kH * sizeof(float));
+    L.o_ple_emb          = alloc(B * kH * sizeof(float));
+    L.o_ple_key          = alloc(B * kHcDim * sizeof(float));
+    L.o_ple_val          = alloc(B * kH * sizeof(float));
+    L.o_ple_gated        = alloc(B * kHcDim * sizeof(float));
+    L.o_ple_normed       = alloc(B * kHcDim * sizeof(float));
+    L.o_qkvz             = alloc(B * 12288ull * sizeof(float));
+    L.o_ba               = alloc(B * 64ull * sizeof(float));
+    L.o_gdn_q            = alloc(B * 2048ull * sizeof(float));
+    L.o_gdn_o            = alloc(B * 4096ull * sizeof(float));
+    L.o_gdn_out          = alloc(B * 4096ull * sizeof(float));
+    L.o_gdn_out_q8       = alloc(B * (4096ull / 32ull) * sizeof(quant::BlockQ8_1));
+    L.o_gdn_stash        = alloc(uint64_t(kRecurrentLayers) * qwen4::kGdnVerifyLayerStashFloats * sizeof(float));
+    L.o_qsa_k            = alloc(B * 512ull * sizeof(float));
+    L.o_qsa_v            = alloc(B * 512ull * sizeof(float));
+    L.o_qsa_q            = alloc(B * 4096ull * sizeof(float));
+    L.o_qsa_gate         = alloc(B * 4096ull * sizeof(float));
+    L.o_qsa_idx_q_raw    = alloc(B * 512ull * sizeof(float));
+    L.o_qsa_idx_k_raw    = alloc(B * 128ull * sizeof(float));
+    L.o_qsa_idx_q        = alloc(B * 512ull * sizeof(float));
+    L.o_qsa_attn_out     = alloc(B * 4096ull * sizeof(float));
+    L.o_attn_out_q8      = alloc(B * (4096ull / 32ull) * sizeof(quant::BlockQ8_1));
+    L.o_qsa_tail_prev    = alloc(uint64_t(kFullAttnLayers) * 3ull * 128ull * sizeof(float));
+    L.o_qsa_idx_k_verify = alloc(uint64_t(kFullAttnLayers) * B * 128ull * sizeof(float));
+    L.o_qsa_ws           = alloc(std::max<uint64_t>(256ull, L.qsa_ws_bytes));
+    L.o_router_logits    = alloc(B * kExperts * sizeof(float));
+    L.o_top_ids          = alloc(Assign * sizeof(int32_t));
+    L.o_top_weights      = alloc(Assign * sizeof(float));
+    L.o_expert_offsets   = alloc((kExperts + 1u) * sizeof(int32_t));
+    L.o_sorted_tok       = alloc(Assign * sizeof(int32_t));
+    L.o_slot_to_sorted   = alloc(Assign * sizeof(int32_t));
+    L.o_active_experts   = alloc(kExperts * sizeof(int32_t));
+    L.o_num_active       = alloc(sizeof(int32_t));
+    L.o_moe_inter_f32    = alloc(Assign * kExpertFfn * sizeof(float));
+    L.o_moe_inter_q8     = alloc(Assign * (kExpertFfn / 32u) * sizeof(quant::BlockQ8_1));
+    L.o_moe_down_out     = alloc(Assign * kH * sizeof(float));
+    L.o_shexp_gate_scalar = alloc(B * sizeof(float));
+    L.o_shexp_hidden     = alloc(B * kSharedExpertFfn * sizeof(float));
+    L.o_shexp_down_out   = alloc(B * kH * sizeof(float));
+    L.o_aux_hidden       = alloc(B * kDFlash2AuxInputDim * sizeof(float));
+    L.o_logits           = alloc(B * kVocab * sizeof(float));
+    L.o_sample_ws        = alloc(std::max<uint64_t>(256ull, L.sample_ws_bytes));
+    L.o_pf_aux           = alloc(uint64_t(L.pf_aux_cap) * kDFlash2AuxInputDim * sizeof(float));
+    L.total_bytes        = off;
+    return L;
+}
+
+// Exact lossless CPU target distribution + speculative rejection sampling for DFlash 2
+// when non-greedy sampling or logit penalties are active (matches speculative.cpp:1608-1646).
+struct DFlash2CpuVerifyResult {
+    std::vector<uint32_t> emitted;
+    uint32_t accepted_drafts = 0;
+    bool stopped_eos = false;
+};
+
+template <class IsStopFn>
+DFlash2CpuVerifyResult dflash2_verify_logits_cpu(
+    const float* logits_all, // [verify_B, kVocab]
+    uint32_t verify_B,
+    const uint32_t* verify_tokens, // [0]=anchor, [1..k_drafted]=drafts
+    uint32_t k_drafted,
+    uint32_t max_remaining,
+    const int32_t* cand_ids,    // [7, 16]
+    const float* draft_probs,   // [7, 16]
+    const SamplingOptions& opt,
+    const std::vector<uint32_t>& initial_recent,
+    IsStopFn&& is_stop_fn,
+    uint64_t pos0) {
+    DFlash2CpuVerifyResult res{};
+    res.emitted.reserve(std::min<uint32_t>(verify_B, max_remaining));
+
+    std::vector<uint32_t> history = initial_recent;
+    std::vector<float> row_work(kVocab);
+    std::vector<float> target_p(kVocab);
+    std::vector<std::pair<float, uint32_t>> cand;
+    cand.reserve(kVocab);
+
+    auto apply_penalties_to_row = [&](const float* src_row, std::vector<float>& dst_row) {
+        std::memcpy(dst_row.data(), src_row, size_t(kVocab) * sizeof(float));
+        for (uint32_t v = 0; v < kVocab; ++v) {
+            if (!std::isfinite(dst_row[v])) {
+                throw std::runtime_error("nonfinite Qwen4-35B DFlash 2 verify logits");
+            }
+        }
+        if (!opt.has_penalties() || history.empty()) return;
+        const size_t win = (opt.repeat_last_n > 0u)
+            ? std::min<size_t>(history.size(), opt.repeat_last_n)
+            : history.size();
+        std::unordered_map<uint32_t, uint32_t> counts;
+        counts.reserve(win);
+        for (size_t i = history.size() - win; i < history.size(); ++i) {
+            counts[history[i]] += 1u;
+        }
+        uint32_t n = 0;
+        for (const auto& [tid, cnt] : counts) {
+            if (n >= kMaxPenaltyTokens) break;
+            if (tid < kVocab) {
+                float x = dst_row[tid];
+                if (opt.repeat_penalty != 1.0f) {
+                    x = (x > 0.0f) ? (x / opt.repeat_penalty) : (x * opt.repeat_penalty);
+                }
+                if (opt.presence_penalty != 0.0f) x -= opt.presence_penalty;
+                if (opt.frequency_penalty != 0.0f) x -= opt.frequency_penalty * static_cast<float>(cnt);
+                dst_row[tid] = x;
+            }
+            ++n;
+        }
+    };
+
+    auto compute_target_probs = [&](const std::vector<float>& logits_row, std::vector<float>& probs_out) {
+        std::fill(probs_out.begin(), probs_out.end(), 0.0f);
+        if (opt.is_greedy()) {
+            uint32_t best = 0;
+            float best_v = logits_row[0];
+            for (uint32_t v = 1; v < kVocab; ++v) {
+                if (logits_row[v] > best_v) {
+                    best_v = logits_row[v];
+                    best = v;
+                }
+            }
+            probs_out[best] = 1.0f;
+            return best;
+        }
+        const float inv_t = 1.0f / std::max(opt.temperature, 1e-6f);
+        float max_l = -std::numeric_limits<float>::infinity();
+        for (uint32_t v = 0; v < kVocab; ++v) {
+            if (logits_row[v] > max_l) max_l = logits_row[v];
+        }
+        cand.clear();
+        const float min_p_thresh = (opt.min_p > 0.0f) ? (std::log(opt.min_p) / inv_t + max_l) : -std::numeric_limits<float>::infinity();
+        for (uint32_t v = 0; v < kVocab; ++v) {
+            if (logits_row[v] >= min_p_thresh) {
+                cand.emplace_back(logits_row[v], v);
+            }
+        }
+        if (cand.empty()) {
+            uint32_t best = 0;
+            for (uint32_t v = 1; v < kVocab; ++v) {
+                if (logits_row[v] > logits_row[best]) best = v;
+            }
+            cand.emplace_back(logits_row[best], best);
+        }
+        auto cmp = [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        };
+        if (opt.top_k > 0 && static_cast<size_t>(opt.top_k) < cand.size()) {
+            std::nth_element(cand.begin(), cand.begin() + opt.top_k, cand.end(), cmp);
+            cand.resize(static_cast<size_t>(opt.top_k));
+        }
+        std::sort(cand.begin(), cand.end(), cmp);
+        double sum = 0.0;
+        for (auto& [val, id] : cand) {
+            val = std::exp((val - max_l) * inv_t);
+            sum += static_cast<double>(val);
+        }
+        const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 0.0;
+        for (auto& [val, id] : cand) {
+            val = static_cast<float>(static_cast<double>(val) * inv_sum);
+        }
+        if (opt.top_p > 0.0f && opt.top_p < 1.0f && cand.size() > 1u) {
+            double cum = 0.0;
+            size_t keep = 0;
+            for (size_t i = 0; i < cand.size(); ++i) {
+                cum += static_cast<double>(cand[i].first);
+                keep = i + 1u;
+                if (cum >= static_cast<double>(opt.top_p)) break;
+            }
+            cand.resize(keep);
+            double s2 = 0.0;
+            for (const auto& [val, id] : cand) s2 += static_cast<double>(val);
+            const double inv2 = (s2 > 0.0) ? (1.0 / s2) : 0.0;
+            for (auto& [val, id] : cand) val = static_cast<float>(static_cast<double>(val) * inv2);
+        }
+        for (const auto& [val, id] : cand) {
+            probs_out[id] = val;
+        }
+        return cand[0].second;
+    };
+
+    auto sample_from_probs = [](const std::vector<float>& probs, std::mt19937_64& rng) -> uint32_t {
+        double sum = 0.0;
+        for (uint32_t v = 0; v < kVocab; ++v) sum += static_cast<double>(probs[v]);
+        if (!(sum > 0.0)) return 0u;
+        std::uniform_real_distribution<double> udist(0.0, sum);
+        const double r = udist(rng);
+        double cum = 0.0;
+        uint32_t last_nz = 0u;
+        for (uint32_t v = 0; v < kVocab; ++v) {
+            if (probs[v] > 0.0f) {
+                last_nz = v;
+                cum += static_cast<double>(probs[v]);
+                if (cum >= r) return v;
+            }
+        }
+        return last_nz;
+    };
+
+    const uint32_t check_n = std::min<uint32_t>(k_drafted, (max_remaining > 0u) ? (max_remaining - 1u) : 0u);
+    for (uint32_t i = 0; i < check_n; ++i) {
+        history.push_back(verify_tokens[i]);
+        apply_penalties_to_row(logits_all + size_t(i) * kVocab, row_work);
+        const uint32_t top1 = compute_target_probs(row_work, target_p);
+        const uint32_t d_tok = verify_tokens[i + 1u];
+
+        if (opt.is_greedy()) {
+            res.emitted.push_back(top1);
+            if (is_stop_fn(top1)) {
+                res.stopped_eos = true;
+                return res;
+            }
+            if (top1 == d_tok) {
+                ++res.accepted_drafts;
+                continue;
+            }
+            return res;
+        }
+
+        // Stochastic rejection sampling against sparse top-16 DFlash 2 draft distribution.
+        float q_d = 0.0f;
+        const int32_t* c_row = cand_ids + size_t(i) * kDFlash2SelectorTopK;
+        const float* p_row = draft_probs + size_t(i) * kDFlash2SelectorTopK;
+        for (uint32_t k = 0; k < kDFlash2SelectorTopK; ++k) {
+            if (c_row[k] == static_cast<int32_t>(d_tok)) {
+                q_d = std::max(0.0f, p_row[k]);
+                break;
+            }
+        }
+        const float p_d = (d_tok < kVocab) ? target_p[d_tok] : 0.0f;
+        std::mt19937_64 rng(opt.seed ^ ((pos0 + i) * 0x9e3779b97f4a7c15ull) ^ 0xD1A542u);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        const bool accept = (q_d > 0.0f) && (p_d >= q_d || u01(rng) * static_cast<double>(q_d) <= static_cast<double>(p_d));
+        if (accept) {
+            res.emitted.push_back(d_tok);
+            ++res.accepted_drafts;
+            if (is_stop_fn(d_tok)) {
+                res.stopped_eos = true;
+                return res;
+            }
+        } else {
+            // Sample correction token from residual distribution r(v) = max(0, p(v) - q(v)).
+            std::vector<float> residual = target_p;
+            for (uint32_t k = 0; k < kDFlash2SelectorTopK; ++k) {
+                const int32_t cid = c_row[k];
+                if (cid >= 0 && static_cast<uint32_t>(cid) < kVocab) {
+                    residual[static_cast<uint32_t>(cid)] = std::max(0.0f, residual[static_cast<uint32_t>(cid)] - std::max(0.0f, p_row[k]));
+                }
+            }
+            double rem_sum = 0.0;
+            for (uint32_t v = 0; v < kVocab; ++v) rem_sum += static_cast<double>(residual[v]);
+            const uint32_t corr = (rem_sum > 1e-12)
+                ? sample_from_probs(residual, rng)
+                : sample_from_probs(target_p, rng);
+            res.emitted.push_back(corr);
+            if (is_stop_fn(corr)) res.stopped_eos = true;
+            return res;
+        }
+    }
+
+    // All check_n drafts accepted (or check_n == 0): emit bonus token from row `check_n`.
+    if (res.emitted.size() < max_remaining && check_n < verify_B) {
+        history.push_back(verify_tokens[check_n]);
+        apply_penalties_to_row(logits_all + size_t(check_n) * kVocab, row_work);
+        const uint32_t top1 = compute_target_probs(row_work, target_p);
+        uint32_t bonus = top1;
+        if (!opt.is_greedy()) {
+            std::mt19937_64 rng(opt.seed ^ ((pos0 + check_n) * 0x9e3779b97f4a7c15ull) ^ 0xB0405u);
+            bonus = sample_from_probs(target_p, rng);
+        }
+        res.emitted.push_back(bonus);
+        if (is_stop_fn(bonus)) res.stopped_eos = true;
+    }
+    return res;
+}
+
 // ============================================================================
 // Complete Qwen4-35B-A3B Native GPU Engine
 // ============================================================================
@@ -1447,6 +1834,12 @@ public:
             reset_session_buffers(s);
         }
         hip_check(hipStreamSynchronize(stream_.s), "init sync");
+
+        dflash2_profile_enabled_ = env_flag_qwen4("G4_DFLASH2_PROFILE", false);
+        if (!options_.dflash2_model_path.empty()) {
+            GgufReader df_reader(options_.dflash2_model_path);
+            attach_dflash2_impl(df_reader);
+        }
         healthy_.store(true, std::memory_order_release);
     }
 
@@ -1461,6 +1854,7 @@ public:
         if (aux_stream_.s) (void)hipStreamSynchronize(aux_stream_.s);
         if (ple_h2d_stream_.s) (void)hipStreamSynchronize(ple_h2d_stream_.s);
         dump_profile_if_requested();
+        dump_dflash2_profile_if_requested();
     }
 
     const ModelInspection& inspection() const override { return inspection_; }
@@ -1504,6 +1898,7 @@ public:
     void reset(uint32_t session) override {
         require_healthy();
         if (session >= options_.sessions) throw std::out_of_range("session ID");
+        flush_dflash2_async();
         hip_check(hipStreamSynchronize(stream_.s), "reset sync");
         release_session_pages(session);
         reset_session_buffers(session);
@@ -1511,9 +1906,47 @@ public:
         failed_sessions_[session] = false;
         recent_tokens_[session].clear();
         ple_hist_[session].reset();
+        if (dflash2_) {
+            dflash2_->reset_session(static_cast<int>(session));
+            pending_draft_[session].clear();
+        }
         valid_logits_ = false;
         batch_rows_ = 0u;
         hip_check(hipStreamSynchronize(stream_.s), "reset post-sync");
+    }
+
+    void attach_mtp(const GgufReader& mtp_gguf, const MtpOptions& opts = {}) override {
+        (void)opts;
+        require_healthy();
+        if (!is_dflash2_model(mtp_gguf)) {
+            throw std::invalid_argument(
+                "Qwen4-35B-A3B only supports DFlash 2 draft checkpoints (general.architecture='dflash' + selector_hidden.weight)");
+        }
+        flush_dflash2_async();
+        hip_check(hipStreamSynchronize(stream_.s), "attach_dflash2 pre-sync");
+        attach_dflash2_impl(mtp_gguf);
+    }
+
+    bool has_mtp() const noexcept override { return dflash2_ != nullptr; }
+
+    MtpStats mtp_stats() const override {
+        MtpStats s{};
+        if (!dflash2_) return s;
+        s.attached = true;
+        s.draft_tokens = kDFlash2DraftTokens;
+        s.weight_bytes = inspection_.mtp_weight_bytes;
+        s.scratch_bytes = inspection_.mtp_scratch_bytes;
+        s.rounds = dflash2_rounds_;
+        s.drafted_tokens = dflash2_drafted_;
+        s.accepted_tokens = dflash2_accepted_;
+        s.emitted_tokens = dflash2_emitted_;
+        s.acceptance_rate = (dflash2_drafted_ > 0u)
+            ? static_cast<double>(dflash2_accepted_) / static_cast<double>(dflash2_drafted_)
+            : 0.0;
+        s.avg_tokens_per_round = (dflash2_rounds_ > 0u)
+            ? static_cast<double>(dflash2_emitted_) / static_cast<double>(dflash2_rounds_)
+            : 0.0;
+        return s;
     }
 
     uint32_t local_cache_capacity() const override { return 0u; }
@@ -1554,11 +1987,26 @@ public:
 
     uint32_t step(uint32_t session, uint32_t token) override {
         require_healthy();
+        flush_dflash2_async();
+        if (dflash2_ && session < pending_draft_.size()) pending_draft_[session].clear();
         return run_decode_single(session, token, /*want_sample=*/true);
+    }
+
+    std::vector<uint32_t> step_burst(uint32_t session, uint32_t token, uint32_t max_remaining) override {
+        require_healthy();
+        if (max_remaining == 0u) return {};
+        if (!dflash2_) return {step(session, token)};
+        return run_dflash2_step_burst(session, token, max_remaining);
     }
 
     std::vector<uint32_t> step_batch(std::span<const DecodeInput> inputs) override {
         require_healthy();
+        flush_dflash2_async();
+        if (dflash2_) {
+            for (const auto& in : inputs) {
+                if (in.session < pending_draft_.size()) pending_draft_[in.session].clear();
+            }
+        }
         if (inputs.empty() || inputs.size() > options_.sessions) {
             throw std::invalid_argument("step_batch size must be in 1..sessions");
         }
@@ -1674,6 +2122,8 @@ public:
 
     std::vector<uint32_t> decode_fixed(uint32_t session, uint32_t input_token, uint32_t steps) override {
         require_healthy();
+        flush_dflash2_async();
+        if (dflash2_ && session < pending_draft_.size()) pending_draft_[session].clear();
         if (session >= options_.sessions) throw std::out_of_range("session ID");
         if (steps == 0u) throw std::invalid_argument("decode_fixed requires steps > 0");
         if (failed_sessions_[session]) throw std::logic_error("reset failed session before decode");
@@ -1765,11 +2215,27 @@ public:
             return result;
         }
         while (result.tokens.size() < max_output) {
-            token = step(session, token);
-            result.tokens.push_back(token);
-            if (is_stop(token)) {
-                result.stopped_eos = true;
-                break;
+            if (dflash2_) {
+                const uint32_t max_rem = max_output - static_cast<uint32_t>(result.tokens.size());
+                const auto burst = step_burst(session, token, max_rem);
+                if (burst.empty()) break;
+                for (uint32_t bt : burst) {
+                    result.tokens.push_back(bt);
+                    token = bt;
+                    if (is_stop(bt)) {
+                        result.stopped_eos = true;
+                        break;
+                    }
+                    if (result.tokens.size() >= max_output) break;
+                }
+                if (result.stopped_eos) break;
+            } else {
+                token = step(session, token);
+                result.tokens.push_back(token);
+                if (is_stop(token)) {
+                    result.stopped_eos = true;
+                    break;
+                }
             }
         }
         result.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
@@ -1778,6 +2244,9 @@ public:
 
     std::vector<GenerationResult> generate_batch(std::span<const GenerationRequest> requests) override {
         require_healthy();
+        if (requests.size() == 1u && dflash2_ != nullptr) {
+            return {generate(requests[0].session, requests[0].prompt, requests[0].max_output)};
+        }
         if (requests.empty() || requests.size() > options_.sessions) {
             throw std::invalid_argument("generation batch exceeds configured sessions");
         }
@@ -1858,6 +2327,8 @@ public:
 
     std::vector<float> forward_logits(uint32_t session, uint32_t token) override {
         require_healthy();
+        flush_dflash2_async();
+        if (dflash2_ && session < pending_draft_.size()) pending_draft_[session].clear();
         (void)run_decode_single(session, token, /*want_sample=*/false);
         return logits();
     }
@@ -2038,7 +2509,8 @@ private:
             const bool is_output = (t.name == "output.weight");
             const bool is_embd = (t.name == "token_embd.weight");
             const int cols = is_2d ? static_cast<int>(t.dimensions[0]) : 0;
-            const bool want_q6k_dense_soa = use_dense_soa_ && env_flag_qwen4("G4_QWEN4_Q6K_SOA", false);
+            const bool want_q6k_dense_soa = use_dense_soa_ &&
+                env_flag_qwen4("G4_QWEN4_Q6K_SOA", !options_.dflash2_model_path.empty());
             const bool is_beta_alpha = (t.name.find("ssm_beta_alpha") != std::string::npos);
             const bool repack_q6k_soa =
                 is_2d && !is_embd &&
@@ -2631,6 +3103,30 @@ private:
         hip_check(hipMemcpyAsync(d_page_table_ + size_t(session) * page_table_stride_,
                                  row, size_t(page_table_stride_) * sizeof(int32_t),
                                  hipMemcpyHostToDevice, stream_.s), "clear page table");
+    }
+
+    void release_trailing_kv_pages(uint32_t session, uint32_t new_pos) {
+        if (!paged_kv_) return;
+        const size_t keep_pages = kv_pages_for_tokens(new_pos);
+        auto& pages = session_pages_[session];
+        if (pages.size() <= keep_pages) return;
+        if (kv_transform_has_bms(options_.kv_transform)) {
+            const int32_t* dev_row = d_page_table_ + size_t(session) * page_table_stride_ + keep_pages;
+            const uint32_t n_drop = static_cast<uint32_t>(pages.size() - keep_pages);
+            for (uint32_t fa = 0; fa < kFullAttnLayers; ++fa) {
+                qwen4::qsa_bms_clear_session_sealed(paged_bms_sealed_[fa], dev_row, n_drop, stream_.s);
+            }
+        }
+        int32_t* row = h_page_table_.data() + size_t(session) * page_table_stride_;
+        const size_t old_n = pages.size();
+        for (size_t lp = old_n; lp > keep_pages; --lp) {
+            free_kv_pages_.push_back(pages.back());
+            pages.pop_back();
+            row[lp - 1u] = -1;
+        }
+        hip_check(hipMemcpyAsync(d_page_table_ + size_t(session) * page_table_stride_ + keep_pages,
+                                 row + keep_pages, (old_n - keep_pages) * sizeof(int32_t),
+                                 hipMemcpyHostToDevice, stream_.s), "release trailing pages");
     }
 
     void ensure_kv_pages_batch(std::span<const std::pair<uint32_t, uint32_t>> reqs) {
@@ -3308,6 +3804,7 @@ private:
                                            use_mall_nt_ && lw.attn_output.dtype == quant::GgmlType::Q8_0);
                 }
             });
+
             attn_epi_done = use_attn_o_epi;
         }
 
@@ -3547,6 +4044,9 @@ private:
         for (auto& g : graph_a_) g.reset();
         graph_b_.clear();
         graph_unified_.clear();
+        for (auto& g : verify_graph_a_) g.reset();
+        verify_graph_b_.clear();
+        for (auto& g : commit_graph_) g.reset();
     }
 
     static uint32_t make_graph_b_key(uint32_t session, bool want_logits, bool want_sample,
@@ -4520,6 +5020,8 @@ private:
         if (!raw_logits.empty() && raw_logits.size() != kVocab) {
             throw std::invalid_argument("prefill raw_logits must match vocabulary size");
         }
+        flush_dflash2_async();
+        if (dflash2_ && session < pending_draft_.size()) pending_draft_[session].clear();
         const uint32_t start = positions_[session];
         validate_request(options_.context - start, tokens, 0, kVocab);
 
@@ -4533,18 +5035,29 @@ private:
         if (options_.prefill_backend == PrefillBackend::sequential || tokens.size() == 1u) {
             std::vector<float> host_row;
             if (sink) host_row.resize(kVocab);
+            const size_t df_tail_start = (dflash2_ && tokens.size() > kDFlash2SlidingWindow)
+                ? (tokens.size() - kDFlash2SlidingWindow)
+                : 0u;
             for (size_t i = 0; i < tokens.size(); ++i) {
                 const bool is_last = (i + 1u == tokens.size());
                 const bool need_logits = is_last || (sink != nullptr);
+                const bool capture_df = (dflash2_ != nullptr && i >= df_tail_start);
+                auto run_one = [&](bool want_logits_step) {
+                    if (capture_df) {
+                        (void)run_verify_single_and_capture(session, tokens[i], /*want_sample=*/false, want_logits_step);
+                    } else {
+                        (void)run_decode_single(session, tokens[i], /*want_sample=*/false, want_logits_step);
+                    }
+                };
                 if (!need_logits) {
-                    (void)run_decode_single(session, tokens[i], /*want_sample=*/false, /*want_logits=*/false);
+                    run_one(false);
                 } else if (sink != nullptr && !is_last) {
-                    (void)run_decode_single(session, tokens[i], /*want_sample=*/false, /*want_logits=*/true);
+                    run_one(true);
                     hip_check(hipMemcpy(host_row.data(), d_logits_, size_t(kVocab) * sizeof(float),
                                         hipMemcpyDeviceToHost), "sink logits D2H");
                     (*sink)(host_row);
                 } else {
-                    (void)run_decode_single(session, tokens[i], /*want_sample=*/false, /*want_logits=*/true);
+                    run_one(true);
                     if (sink != nullptr) {
                         hip_check(hipMemcpy(host_row.data(), d_logits_, size_t(kVocab) * sizeof(float),
                                             hipMemcpyDeviceToHost), "sink last logits D2H");
@@ -4652,10 +5165,38 @@ private:
                 });
                 hip_check(hipEventRecord(ev_ple_consumed_.e, stream_.s), "record ple_consumed");
                 prev_ple_consumed_pending = true;
+                const size_t df_tail_start = (dflash2_ && tokens.size() > kDFlash2SlidingWindow)
+                    ? (tokens.size() - kDFlash2SlidingWindow)
+                    : 0u;
+                const bool df_capture_chunk =
+                    (dflash2_ != nullptr) && (cursor + static_cast<size_t>(T) > df_tail_start);
+                const size_t df_cap_off = (df_capture_chunk && df_tail_start > cursor)
+                    ? (df_tail_start - cursor)
+                    : 0u;
+                const int df_n_cap = df_capture_chunk ? (T - static_cast<int>(df_cap_off)) : 0;
+
                 for (uint32_t l = 1u; l < kTrunkLayers; ++l) {
+                    if (df_capture_chunk && l >= 20u && l <= 36u && ((l - 20u) & 3u) == 0u) {
+                        const int k_idx = static_cast<int>((l - 20u) >> 2u);
+                        qwen4::hc_capture_stream_mean(
+                            pf_res_hc_ + df_cap_off * kHcDim,
+                            dv_pf_aux_,
+                            df_n_cap,
+                            static_cast<int>(kDFlash2AuxInputDim),
+                            k_idx * static_cast<int>(kH),
+                            kHcCount, kH, stream_.s);
+                    }
                     const bool attn_norm_ready = (l > 1u);
                     const float* next_norm = (l + 1u < kTrunkLayers) ? layers_[l + 1u].hc_attn_norm : nullptr;
                     run_prefill_layer(l, session, chunk_pos, T, attn_norm_ready, next_norm);
+                }
+                if (df_capture_chunk && df_n_cap > 0) {
+                    dflash2_->inject_target_hidden(
+                        static_cast<int>(session),
+                        dv_pf_aux_,
+                        df_n_cap,
+                        static_cast<int>(chunk_pos + static_cast<uint32_t>(df_cap_off)),
+                        stream_.s);
                 }
 
                 // Output HC + LM Head (unified single-row path guarantees prefill() == prefill_with_logits() bit-exactness)
@@ -4753,6 +5294,1122 @@ private:
             (void)hipStreamSynchronize(aux_stream_.s);
             throw;
         }
+    }
+
+    // ========================================================================
+    // DFlash 2 Speculative Decode (B=8 Verify + Overlapped Deferred Commit)
+    // ========================================================================
+
+    struct PendingDFlash2Draft {
+        bool valid = false;
+        uint32_t anchor_token = 0;
+        uint32_t pos0 = 0;
+        bool greedy = true;
+        float temperature = 0.0f;
+        void clear() noexcept { valid = false; }
+    };
+
+    void attach_dflash2_impl(const GgufReader& r) {
+        DFlash2Options df_opts{};
+        df_opts.max_sessions = static_cast<int>(options_.sessions);
+        df_opts.shared_blas = quant_blas_.get();
+        auto df = std::make_unique<DFlash2Engine>(r, df_opts);
+
+        const DFlash2VerifyArenaLayout L = compute_dflash2_verify_arena_layout(options_);
+        DevBuffer arena(L.total_bytes);
+        auto* base = static_cast<uint8_t*>(arena.p);
+        auto ptr_at = [&](uint64_t o) -> void* { return base + o; };
+
+        dv_qsa_ws_bytes_      = L.qsa_ws_bytes;
+        dv_sample_ws_bytes_   = L.sample_ws_bytes;
+        dv_pf_aux_cap_        = L.pf_aux_cap;
+        dv_tokens_            = static_cast<uint32_t*>(ptr_at(L.o_tokens));
+        dv_pos0_              = static_cast<uint32_t*>(ptr_at(L.o_pos0));
+        dv_n_accept_          = static_cast<int32_t*>(ptr_at(L.o_n_accept));
+        dv_next_              = static_cast<int32_t*>(ptr_at(L.o_next));
+        dv_draft_tokens_      = static_cast<int32_t*>(ptr_at(L.o_draft_tokens));
+        dv_draft_probs_       = static_cast<float*>(ptr_at(L.o_draft_probs));
+        dv_draft_lm_q8_       = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_draft_lm_q8));
+        dv_draft_topk_ws_     = ptr_at(L.o_draft_topk_ws);
+        dv_embed_             = static_cast<float*>(ptr_at(L.o_embed));
+        dv_res_hc_            = static_cast<float*>(ptr_at(L.o_res_hc));
+        dv_hc_xn_             = static_cast<float*>(ptr_at(L.o_hc_xn));
+        dv_hc_xn_q8_          = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_hc_xn_q8));
+        dv_hc_inv_rms_        = static_cast<float*>(ptr_at(L.o_hc_inv_rms));
+        dv_hc_lo_inject_      = static_cast<float*>(ptr_at(L.o_hc_lo_inject));
+        dv_hc_lo_silu_        = static_cast<float*>(ptr_at(L.o_hc_lo_silu));
+        dv_hc_gate_           = static_cast<float*>(ptr_at(L.o_hc_gate));
+        dv_hc_inject_         = static_cast<float*>(ptr_at(L.o_hc_inject));
+        dv_mixed_             = static_cast<float*>(ptr_at(L.o_mixed));
+        dv_mixed_q8_          = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_mixed_q8));
+        dv_block_out_         = static_cast<float*>(ptr_at(L.o_block_out));
+        dv_ple_emb_           = static_cast<float*>(ptr_at(L.o_ple_emb));
+        dv_ple_key_           = static_cast<float*>(ptr_at(L.o_ple_key));
+        dv_ple_val_           = static_cast<float*>(ptr_at(L.o_ple_val));
+        dv_ple_gated_         = static_cast<float*>(ptr_at(L.o_ple_gated));
+        dv_ple_normed_        = static_cast<float*>(ptr_at(L.o_ple_normed));
+        dv_qkvz_              = static_cast<float*>(ptr_at(L.o_qkvz));
+        dv_ba_                = static_cast<float*>(ptr_at(L.o_ba));
+        dv_gdn_q_             = static_cast<float*>(ptr_at(L.o_gdn_q));
+        dv_gdn_o_             = static_cast<float*>(ptr_at(L.o_gdn_o));
+        dv_gdn_out_           = static_cast<float*>(ptr_at(L.o_gdn_out));
+        dv_gdn_out_q8_        = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_gdn_out_q8));
+        dv_gdn_stash_         = static_cast<float*>(ptr_at(L.o_gdn_stash));
+        dv_qsa_k_             = static_cast<float*>(ptr_at(L.o_qsa_k));
+        dv_qsa_v_             = static_cast<float*>(ptr_at(L.o_qsa_v));
+        dv_qsa_q_             = static_cast<float*>(ptr_at(L.o_qsa_q));
+        dv_qsa_gate_          = static_cast<float*>(ptr_at(L.o_qsa_gate));
+        dv_qsa_idx_q_raw_     = static_cast<float*>(ptr_at(L.o_qsa_idx_q_raw));
+        dv_qsa_idx_k_raw_     = static_cast<float*>(ptr_at(L.o_qsa_idx_k_raw));
+        dv_qsa_idx_q_         = static_cast<float*>(ptr_at(L.o_qsa_idx_q));
+        dv_qsa_attn_out_      = static_cast<float*>(ptr_at(L.o_qsa_attn_out));
+        dv_attn_out_q8_       = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_attn_out_q8));
+        dv_qsa_tail_prev_     = static_cast<float*>(ptr_at(L.o_qsa_tail_prev));
+        dv_qsa_idx_k_verify_  = static_cast<float*>(ptr_at(L.o_qsa_idx_k_verify));
+        dv_qsa_ws_            = ptr_at(L.o_qsa_ws);
+        dv_router_logits_     = static_cast<float*>(ptr_at(L.o_router_logits));
+        dv_top_ids_           = static_cast<int32_t*>(ptr_at(L.o_top_ids));
+        dv_top_weights_       = static_cast<float*>(ptr_at(L.o_top_weights));
+        dv_expert_offsets_    = static_cast<int32_t*>(ptr_at(L.o_expert_offsets));
+        dv_sorted_tok_        = static_cast<int32_t*>(ptr_at(L.o_sorted_tok));
+        dv_slot_to_sorted_    = static_cast<int32_t*>(ptr_at(L.o_slot_to_sorted));
+        dv_active_experts_    = static_cast<int32_t*>(ptr_at(L.o_active_experts));
+        dv_num_active_        = static_cast<int32_t*>(ptr_at(L.o_num_active));
+        dv_moe_inter_f32_     = static_cast<float*>(ptr_at(L.o_moe_inter_f32));
+        dv_moe_inter_q8_      = static_cast<quant::BlockQ8_1*>(ptr_at(L.o_moe_inter_q8));
+        dv_moe_down_out_      = static_cast<float*>(ptr_at(L.o_moe_down_out));
+        dv_shexp_gate_scalar_ = static_cast<float*>(ptr_at(L.o_shexp_gate_scalar));
+        dv_shexp_hidden_      = static_cast<float*>(ptr_at(L.o_shexp_hidden));
+        dv_shexp_down_out_    = static_cast<float*>(ptr_at(L.o_shexp_down_out));
+        dv_aux_hidden_        = static_cast<float*>(ptr_at(L.o_aux_hidden));
+        dv_logits_            = static_cast<float*>(ptr_at(L.o_logits));
+        dv_sample_ws_         = ptr_at(L.o_sample_ws);
+        dv_pf_aux_            = static_cast<float*>(ptr_at(L.o_pf_aux));
+
+        constexpr uint64_t B = kDFlash2BlockSize;
+        constexpr uint64_t D = kDFlash2DraftTokens;
+        constexpr uint64_t Ktop = kDFlash2SelectorTopK;
+        uint64_t hoff = 0;
+        auto halloc = [&](uint64_t n) -> uint64_t {
+            const uint64_t cur = hoff;
+            hoff = plus64(hoff, aligned256(n));
+            return cur;
+        };
+        const uint64_t ho_tok    = halloc(B * sizeof(uint32_t));
+        const uint64_t ho_pos0   = halloc(sizeof(uint32_t));
+        const uint64_t ho_nacc   = halloc(sizeof(int32_t));
+        const uint64_t ho_next   = halloc(B * sizeof(int32_t));
+        const uint64_t ho_draft  = halloc(D * sizeof(int32_t));
+        const uint64_t ho_cands  = halloc(D * Ktop * sizeof(int32_t));
+        const uint64_t ho_probs  = halloc(D * Ktop * sizeof(float));
+        const uint64_t ho_ple    = halloc(B * kH * sizeof(float));
+        PinnedBuffer pinned(hoff);
+        auto* hbase = static_cast<uint8_t*>(pinned.p);
+        hv_tokens_       = reinterpret_cast<uint32_t*>(hbase + ho_tok);
+        hv_pos0_         = reinterpret_cast<uint32_t*>(hbase + ho_pos0);
+        hv_n_accept_     = reinterpret_cast<int32_t*>(hbase + ho_nacc);
+        hv_next_         = reinterpret_cast<int32_t*>(hbase + ho_next);
+        hv_draft_tokens_ = reinterpret_cast<int32_t*>(hbase + ho_draft);
+        hv_cand_ids_     = reinterpret_cast<int32_t*>(hbase + ho_cands);
+        hv_draft_probs_  = reinterpret_cast<float*>(hbase + ho_probs);
+        hv_ple_emb_      = reinterpret_cast<float*>(hbase + ho_ple);
+
+        if (!ev_commit_done_.e)      ev_commit_done_.create(hipEventDisableTiming);
+        if (!ev_verify_done_.e)      ev_verify_done_.create(hipEventDisableTiming);
+        if (!ev_draft_done_.e)       ev_draft_done_.create(hipEventDisableTiming);
+        if (!ev_df_verify_start_.e)  ev_df_verify_start_.create(hipEventDefault);
+        if (!ev_df_verify_end_.e)    ev_df_verify_end_.create(hipEventDefault);
+        if (!ev_df_draft_start_.e)   ev_df_draft_start_.create(hipEventDefault);
+        if (!ev_df_draft_end_.e)     ev_df_draft_end_.create(hipEventDefault);
+
+        dflash2_verify_arena_ = std::move(arena);
+        dflash2_pinned_ = std::move(pinned);
+        dflash2_ = std::move(df);
+        pending_draft_.assign(options_.sessions, PendingDFlash2Draft{});
+        dflash2_commit_pending_ = false;
+        dflash2_draft_pending_ = false;
+        dflash2_draft_ev_armed_ = false;
+        dflash2_rounds_ = 0;
+        dflash2_drafted_ = 0;
+        dflash2_accepted_ = 0;
+        dflash2_emitted_ = 0;
+        dflash2_sum_verify_ms_ = 0.0;
+        dflash2_sum_draft_ms_ = 0.0;
+        dflash2_sum_round_ms_ = 0.0;
+
+        inspection_.mtp_weight_bytes = dflash2_->inspection().total_weight_bytes;
+        inspection_.mtp_scratch_bytes = plus64(
+            times64(uint64_t(options_.sessions), dflash2_->inspection().kv_bytes_per_session),
+            L.total_bytes);
+        invalidate_graphs();
+    }
+
+    void flush_dflash2_async() {
+        if (!dflash2_) return;
+        if (dflash2_commit_pending_) {
+            hip_check(hipEventSynchronize(ev_commit_done_.e), "flush dflash2 commit");
+            dflash2_commit_pending_ = false;
+        }
+        if (dflash2_draft_pending_) {
+            hip_check(hipEventSynchronize(ev_draft_done_.e), "flush dflash2 draft");
+            if (dflash2_draft_ev_armed_ && dflash2_profile_enabled_) {
+                float ms = 0.0f;
+                if (hipEventElapsedTime(&ms, ev_df_draft_start_.e, ev_df_draft_end_.e) == hipSuccess) {
+                    dflash2_sum_draft_ms_ += static_cast<double>(ms);
+                }
+                dflash2_draft_ev_armed_ = false;
+            }
+            dflash2_draft_pending_ = false;
+        }
+    }
+
+    qwen4::HcMixScratch verify_hc_scratch() const noexcept {
+        return qwen4::HcMixScratch{dv_hc_xn_, dv_hc_xn_q8_, dv_hc_lo_inject_, dv_hc_lo_silu_, dv_hc_gate_};
+    }
+
+    qwen4::PleForwardScratch verify_ple_scratch() const noexcept {
+        return qwen4::PleForwardScratch{dv_ple_key_, dv_ple_val_, dv_ple_gated_, dv_ple_normed_};
+    }
+
+    void decode_lm_head_verify(const float* x_f32, const quant::BlockQ8_1* x_q8, float* logits_out, int B) const {
+        if (w_output_is_soa_) {
+            const quant::BlockQ8_1* q8_ptr = x_q8;
+            if (q8_ptr == nullptr) {
+                quant::quant_q8_1_vec(x_f32, dv_mixed_q8_, B, int(kH), stream_.s);
+                q8_ptr = dv_mixed_q8_;
+            }
+            quant::quant_gemv_decode_q6_K_soa_q8_1(
+                w_output_, q8_ptr, logits_out, B, stream_.s, false, 0, false);
+        } else {
+            decode_linear_maybe_q8(w_output_, x_f32, x_q8, logits_out, B, false);
+        }
+    }
+
+    uint64_t start_ple_fetch_verify(const int32_t* row_ids, int B, float* h_ple_out) {
+        const size_t total = static_cast<size_t>(B) * kPleNumHeads;
+        pf_ple_sorted_u64_.resize(total);
+        for (size_t i = 0; i < total; ++i) {
+            pf_ple_sorted_u64_[i] =
+                (static_cast<uint64_t>(static_cast<uint32_t>(row_ids[i])) << 32u) |
+                static_cast<uint64_t>(static_cast<uint32_t>(i));
+        }
+        std::sort(pf_ple_sorted_u64_.begin(), pf_ple_sorted_u64_.end());
+
+        pf_ple_unique_ids_.clear();
+        pf_ple_unique_group_off_.clear();
+        for (size_t i = 0; i < total; ) {
+            const int32_t rid = static_cast<int32_t>(pf_ple_sorted_u64_[i] >> 32u);
+            pf_ple_unique_ids_.push_back(rid);
+            pf_ple_unique_group_off_.push_back(static_cast<uint32_t>(i));
+            while (i < total && static_cast<int32_t>(pf_ple_sorted_u64_[i] >> 32u) == rid) ++i;
+        }
+        pf_ple_unique_group_off_.push_back(static_cast<uint32_t>(total));
+
+        const size_t U = pf_ple_unique_ids_.size();
+        ple_miss_jobs_.clear();
+        if (ple_cache_.enabled()) {
+            uint8_t raw[qwen4::kPleMaxReadBytes];
+            float tmp[qwen4::kPleHeadDim];
+            for (size_t u = 0; u < U; ++u) {
+                const int32_t rid = pf_ple_unique_ids_[u];
+                if (ple_cache_.lookup(ple_cache_key(rid), raw)) {
+                    qwen4::dequant_ple_row_f32(ple_dtype_, raw, rid, tmp);
+                    const uint32_t begin = pf_ple_unique_group_off_[u];
+                    const uint32_t end = pf_ple_unique_group_off_[u + 1u];
+                    for (uint32_t idx = begin; idx < end; ++idx) {
+                        const uint32_t flat_slot = static_cast<uint32_t>(pf_ple_sorted_u64_[idx] & 0xFFFFFFFFull);
+                        std::memcpy(h_ple_out + static_cast<size_t>(flat_slot) * qwen4::kPleHeadDim,
+                                    tmp, qwen4::kPleHeadDim * sizeof(float));
+                    }
+                } else {
+                    ple_miss_jobs_.push_back(AsyncPlePool::MissJob{rid, static_cast<int32_t>(u)});
+                }
+            }
+        } else {
+            ple_miss_jobs_.reserve(U);
+            for (size_t u = 0; u < U; ++u) {
+                ple_miss_jobs_.push_back(AsyncPlePool::MissJob{pf_ple_unique_ids_[u], static_cast<int32_t>(u)});
+            }
+        }
+        if (ple_miss_jobs_.empty()) return 0;
+        ple_miss_raw_.resize(ple_miss_jobs_.size() * ple_read_bytes_);
+        AsyncPlePool::JobDesc desc{};
+        desc.jobs = ple_miss_jobs_.data();
+        desc.n_jobs = ple_miss_jobs_.size();
+        desc.raw_out = ple_miss_raw_.data();
+        desc.scatter_sorted_u64 = pf_ple_sorted_u64_.data();
+        desc.scatter_group_off = pf_ple_unique_group_off_.data();
+        desc.scatter_f32_dst = h_ple_out;
+        return ple_pool_->submit_async(desc);
+    }
+
+    void finish_ple_fetch_and_h2d_verify(uint64_t ple_gen, int B, const float* h_ple_out, float* d_ple_out) {
+        if (ple_gen != 0) {
+            ple_pool_->wait_done(ple_gen);
+            if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
+                for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
+                    ple_cache_.insert(ple_cache_key(ple_miss_jobs_[i].row_id),
+                                      ple_miss_raw_.data() + i * ple_read_bytes_);
+                }
+            }
+        }
+        hip_check(hipMemcpyAsync(d_ple_out, h_ple_out, size_t(B) * kH * sizeof(float),
+                                 hipMemcpyHostToDevice, ple_h2d_stream_.s), "PLE verify H2D");
+        hip_check(hipEventRecord(ev_ple_h2d_done_.e, ple_h2d_stream_.s), "record verify ple_h2d_done");
+    }
+
+    void emit_verify_layer(uint32_t l, uint32_t session, int B,
+                           bool attn_norm_ready, const float* next_hc_norm_opt) {
+        const auto& lw = layers_[l];
+        const auto hc_sc = verify_hc_scratch();
+        const bool use_q8 = (act_mode_ == quant::GemvActMode::q8_1_dp4a);
+        quant::BlockQ8_1* mixed_q8_opt = use_q8 ? dv_mixed_q8_ : nullptr;
+        quant::BlockQ8_1* xn_q8_opt = use_q8 ? hc_sc.xn_q8 : nullptr;
+
+        // Capture unweighted 4-stream mean at entry to target_layers = [20, 24, 28, 32, 36].
+        if (l >= 20u && l <= 36u && ((l - 20u) & 3u) == 0u) {
+            const int k_idx = static_cast<int>((l - 20u) >> 2u);
+            qwen4::hc_capture_stream_mean(
+                dv_res_hc_, dv_aux_hidden_, B,
+                static_cast<int>(kDFlash2AuxInputDim), k_idx * static_cast<int>(kH),
+                kHcCount, kH, stream_.s);
+        }
+
+        const bool use_def_hc = use_hc_epilogue_ && use_hc_1launch_ && use_q8 && (B >= 2);
+        float* def_inv_rms = use_def_hc ? dv_hc_inv_rms_ : nullptr;
+
+        // 1. Attention HC mix (single-weight-read B<=8 dp4a)
+        if (attn_norm_ready) {
+            qwen4::hc_mix_from_norm_forward(lw.hc_attn_down_inject, lw.hc_attn_up,
+                                            dv_mixed_, dv_hc_inject_, hc_sc, B, kHcCount, kH, kHcLowRank,
+                                            stream_.s, nullptr, act_mode_, mixed_q8_opt, use_mall_nt_, def_inv_rms);
+        } else {
+            qwen4::hc_mix_forward(dv_res_hc_, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
+                                  dv_mixed_, dv_hc_inject_, hc_sc, B, kHcCount, kH, kHcLowRank,
+                                  kRmsEpsF, stream_.s, nullptr, act_mode_, mixed_q8_opt, use_mall_nt_);
+        }
+
+        // 2. Token mixer: read-only GDN (30L) or verify QSA + batched indexer (10L)
+        if (!lw.is_full_attn) {
+            const uint32_t ridx = recurrent_layer_index(l);
+            const bool want_gdn_q8 = use_q8 && is_quantized_dtype(lw.ssm_out.dtype);
+            if (use_q8 &&
+                lw.attn_qkv_gate.dtype == quant::GgmlType::Q6_K &&
+                lw.ssm_beta_alpha.dtype == quant::GgmlType::Q8_0 &&
+                (lw.attn_qkv_gate.is_soa == lw.ssm_beta_alpha.is_soa)) {
+                quant::quant_gemv_decode_q6_K_q8_0_pair_q8_1(
+                    lw.attn_qkv_gate, lw.ssm_beta_alpha, dv_mixed_q8_, dv_qkvz_, dv_ba_, B, stream_.s, false);
+            } else {
+                decode_linear_maybe_q8(lw.attn_qkv_gate, dv_mixed_, mixed_q8_opt, dv_qkvz_, B, false);
+                decode_linear_maybe_q8(lw.ssm_beta_alpha, dv_mixed_, mixed_q8_opt, dv_ba_, B,
+                                       use_mall_nt_ && lw.ssm_beta_alpha.dtype == quant::GgmlType::Q8_0);
+            }
+            float* layer_stash = dv_gdn_stash_ + size_t(ridx) * qwen4::kGdnVerifyLayerStashFloats;
+            qwen4::gdn_verify_step_readonly(
+                dv_qkvz_, dv_ba_, lw.ssm_conv1d, lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                session_gdn_conv(session, ridx),
+                session_gdn_ssm(session, ridx),
+                session_gdn_ssm_bf16(session, ridx),
+                layer_stash, dv_gdn_q_, dv_gdn_o_,
+                dv_gdn_out_, want_gdn_q8 ? dv_gdn_out_q8_ : nullptr,
+                B, kRmsEpsF, stream_.s);
+            decode_linear_maybe_q8(lw.ssm_out, dv_gdn_out_,
+                                   want_gdn_q8 ? dv_gdn_out_q8_ : nullptr, dv_block_out_, B,
+                                   use_mall_nt_ && lw.ssm_out.dtype == quant::GgmlType::Q8_0);
+        } else {
+            const uint32_t fa = full_attn_layer_index(l);
+            const auto kv_view = make_kv_view(session, fa);
+            const auto idx_view = make_idx_view(session, fa);
+            const bool want_attn_q8 = use_q8 && is_quantized_dtype(lw.attn_output.dtype);
+            const bool can_qsa_qkv = use_q8 &&
+                lw.attn_q.dtype == quant::GgmlType::Q8_0 &&
+                lw.attn_k.dtype == quant::GgmlType::Q8_0 &&
+                lw.attn_v.dtype == quant::GgmlType::Q8_0 &&
+                lw.attn_q.is_soa == lw.attn_k.is_soa &&
+                lw.attn_q.is_soa == lw.attn_v.is_soa &&
+                lw.attn_q.cols == lw.attn_k.cols &&
+                lw.attn_q.cols == lw.attn_v.cols;
+            const bool can_idx_bf16 =
+                lw.indexer_q_proj.dtype == quant::GgmlType::BF16 &&
+                lw.indexer_k_proj.dtype == quant::GgmlType::BF16 &&
+                lw.indexer_q_proj.cols == lw.indexer_k_proj.cols &&
+                (lw.indexer_q_proj.cols % 8) == 0;
+            if (can_qsa_qkv && can_idx_bf16 && lw.attn_q.cols == lw.indexer_q_proj.cols && (lw.attn_q.cols % 32) == 0) {
+                qwen4::qsa_qkv_and_idx_decode_q8_0_bf16(
+                    lw.attn_q, lw.attn_k, lw.attn_v,
+                    lw.indexer_q_proj, lw.indexer_k_proj,
+                    dv_mixed_, dv_mixed_q8_,
+                    dv_qkvz_, dv_qsa_k_, dv_qsa_v_,
+                    dv_qsa_idx_q_raw_, dv_qsa_idx_k_raw_, B, stream_.s);
+            } else {
+                decode_linear_maybe_q8(lw.attn_q, dv_mixed_, mixed_q8_opt, dv_qkvz_, B);
+                decode_linear_maybe_q8(lw.attn_k, dv_mixed_, mixed_q8_opt, dv_qsa_k_, B);
+                decode_linear_maybe_q8(lw.attn_v, dv_mixed_, mixed_q8_opt, dv_qsa_v_, B);
+                decode_linear_maybe_q8(lw.indexer_q_proj, dv_mixed_, mixed_q8_opt, dv_qsa_idx_q_raw_, B);
+                decode_linear_maybe_q8(lw.indexer_k_proj, dv_mixed_, mixed_q8_opt, dv_qsa_idx_k_raw_, B);
+            }
+            float* idx_k_stash = dv_qsa_idx_k_verify_ + size_t(fa) * kDFlash2BlockSize * kIdxKeyDim;
+            qwen4::qsa_qkv_prep_and_store_verify_device(
+                dv_qkvz_, dv_qsa_k_, dv_qsa_v_, lw.attn_q_norm, lw.attn_k_norm,
+                dv_qsa_q_, dv_qsa_gate_, kv_view,
+                dv_qsa_idx_q_raw_, dv_qsa_idx_k_raw_, lw.indexer_q_norm, lw.indexer_k_norm,
+                dv_qsa_idx_q_, idx_view, idx_k_stash, dv_pos0_, B, stream_.s);
+            qwen4::qsa_verify_select_and_attn_device(
+                dv_qsa_q_, dv_qsa_gate_, dv_qsa_idx_q_, kv_view, idx_view,
+                dv_pos0_, max_blocks_, B, dv_qsa_attn_out_,
+                dv_qsa_ws_, dv_qsa_ws_bytes_, stream_.s,
+                want_attn_q8 ? dv_attn_out_q8_ : nullptr);
+            decode_linear_maybe_q8(lw.attn_output, dv_qsa_attn_out_,
+                                   want_attn_q8 ? dv_attn_out_q8_ : nullptr, dv_block_out_, B,
+                                   use_mall_nt_ && lw.attn_output.dtype == quant::GgmlType::Q8_0);
+
+        }
+
+        // 3. FFN HC combine + norm + mix
+        qwen4::hc_combine_and_norm_q8_1(dv_res_hc_, dv_block_out_, dv_hc_inject_,
+                                        lw.hc_ffn_norm, hc_sc.xn, xn_q8_opt,
+                                        B, kHcCount, kH, kRmsEpsF, stream_.s, nullptr, def_inv_rms);
+        qwen4::hc_mix_from_norm_forward(lw.hc_ffn_down_inject, lw.hc_ffn_up,
+                                        dv_mixed_, dv_hc_inject_, hc_sc, B, kHcCount, kH, kHcLowRank,
+                                        stream_.s, nullptr, act_mode_, mixed_q8_opt, use_mall_nt_, def_inv_rms);
+
+        // 4-6. Concurrent SharedExp (aux_stream_) || Router + GPU-Bucketed Q8_1 MoE (stream_)
+        const bool can_shexp_q8 = use_q8 &&
+            lw.ffn_gate_shexp.dtype == quant::GgmlType::Q8_0 &&
+            lw.ffn_up_shexp.dtype == quant::GgmlType::Q8_0 &&
+            lw.ffn_down_shexp.dtype == quant::GgmlType::Q8_0 &&
+            lw.ffn_gate_shexp.is_soa == lw.ffn_up_shexp.is_soa &&
+            lw.ffn_gate_shexp.is_soa == lw.ffn_down_shexp.is_soa;
+        const bool concurrent_shexp = use_concurrent_ && can_shexp_q8;
+        const float* ffn_bo2_opt = nullptr;
+        if (concurrent_shexp) {
+            hip_check(hipEventRecord(ev_fork_.e, stream_.s), "verify ffn fork");
+            hip_check(hipStreamWaitEvent(aux_stream_.s, ev_fork_.e, 0), "verify ffn aux wait");
+            qwen4::shared_expert_decode_fused_q8_0(
+                lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
+                lw.ffn_gate_inp_shexp, dv_mixed_, dv_mixed_q8_,
+                dv_shexp_down_out_, dv_shexp_gate_scalar_, dv_shexp_hidden_,
+                B, aux_stream_.s, /*add_residual=*/false, use_mall_nt_);
+            hip_check(hipEventRecord(ev_join_.e, aux_stream_.s), "verify ffn join rec");
+            ffn_bo2_opt = dv_shexp_down_out_;
+        }
+
+        if (lw.ffn_gate_inp.dtype == quant::GgmlType::F32 &&
+            lw.ffn_gate_inp.rows == int(kExperts) &&
+            lw.ffn_gate_inp.cols == int(kH)) {
+            qwen4::moe_router_f32_fused_decode(
+                static_cast<const float*>(lw.ffn_gate_inp.ptr), dv_mixed_,
+                dv_top_ids_, dv_top_weights_, dv_router_logits_,
+                B, kExperts, kH, kExpertsUsed, stream_.s, d_router_done_cnt_, use_mall_nt_);
+        } else {
+            quant::quant_gemv_decode(lw.ffn_gate_inp, dv_mixed_, dv_router_logits_, B, stream_.s, false, act_mode_);
+            qwen4::moe_router_softmax_topk(dv_router_logits_, dv_top_ids_, dv_top_weights_, B, kExperts, kExpertsUsed, stream_.s);
+        }
+
+        // GPU-bucketed unique-expert Q8_1 dp4a MoE (reads each active expert ONCE across all B tokens!)
+        const bool can_bucket_q8 = use_q8 &&
+            lw.ffn_gate_exps.dtype == lw.ffn_up_exps.dtype &&
+            is_quantized_dtype(lw.ffn_gate_exps.dtype) &&
+            is_quantized_dtype(lw.ffn_down_exps.dtype);
+        if (can_bucket_q8 && B >= 2) {
+            const int total_assign = B * static_cast<int>(kExpertsUsed);
+            const int max_active = std::min<int>(total_assign, static_cast<int>(kExperts));
+            qwen4::moe_build_buckets_gpu(
+                dv_top_ids_, dv_top_weights_, dv_expert_offsets_, dv_sorted_tok_,
+                nullptr, dv_slot_to_sorted_,
+                B, kExperts, kExpertsUsed, stream_.s,
+                dv_active_experts_, dv_num_active_);
+            quant::quant_moe_verify_gate_up_silu(
+                lw.ffn_gate_exps, lw.ffn_up_exps, dv_mixed_q8_,
+                dv_expert_offsets_, dv_sorted_tok_,
+                dv_active_experts_, dv_num_active_,
+                dv_moe_inter_f32_, max_active, stream_.s);
+            quant::quant_moe_verify_down_f32(
+                lw.ffn_down_exps, dv_moe_inter_f32_, dv_expert_offsets_,
+                dv_active_experts_, dv_num_active_,
+                dv_moe_down_out_, max_active, stream_.s);
+            qwen4::moe_gather_weighted_sum(
+                dv_moe_down_out_, dv_slot_to_sorted_, dv_top_weights_,
+                dv_block_out_, B, kExpertsUsed, kH, stream_.s);
+        } else {
+            const bool gate_up_nt = moe_use_nt(lw.ffn_gate_exps.dtype);
+            const bool down_nt = moe_use_nt(lw.ffn_down_exps.dtype);
+            if (use_q8 && lw.ffn_gate_exps.dtype == lw.ffn_up_exps.dtype && is_quantized_dtype(lw.ffn_gate_exps.dtype)) {
+                quant::quant_moe_gate_up_silu_q8_1_nt(
+                    lw.ffn_gate_exps, lw.ffn_up_exps, dv_mixed_q8_, dv_top_ids_,
+                    dv_moe_down_out_, B, kExpertsUsed, gate_up_nt, stream_.s);
+            } else {
+                quant::quant_moe_gate_up_silu(
+                    lw.ffn_gate_exps, lw.ffn_up_exps, dv_mixed_, dv_top_ids_,
+                    dv_moe_down_out_, B, kExpertsUsed, stream_.s, act_mode_);
+            }
+            quant::quant_moe_down_weighted_sum(
+                lw.ffn_down_exps, dv_moe_down_out_, dv_top_ids_, dv_top_weights_,
+                dv_block_out_, B, kExpertsUsed, stream_.s, false, act_mode_, down_nt);
+        }
+
+        if (concurrent_shexp) {
+            hip_check(hipStreamWaitEvent(stream_.s, ev_join_.e, 0), "verify ffn join wait");
+        } else if (can_shexp_q8) {
+            qwen4::shared_expert_decode_fused_q8_0(
+                lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
+                lw.ffn_gate_inp_shexp, dv_mixed_, dv_mixed_q8_,
+                dv_block_out_, dv_shexp_gate_scalar_, dv_shexp_hidden_,
+                B, stream_.s, /*add_residual=*/true, use_mall_nt_);
+        } else {
+            qwen4::SharedExpertScratch ssc{};
+            ssc.gate_scalar = dv_shexp_gate_scalar_;
+            ssc.hidden = dv_shexp_hidden_;
+            ssc.gate_proj = dv_moe_down_out_;
+            ssc.up_proj = dv_moe_down_out_ + size_t(B) * kSharedExpertFfn;
+            ssc.down_out = dv_shexp_down_out_;
+            qwen4::shared_expert_gate_swiglu_add(
+                lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
+                lw.ffn_gate_inp_shexp, dv_mixed_, dv_block_out_,
+                ssc, B, stream_.s, nullptr, act_mode_);
+        }
+
+        if (next_hc_norm_opt != nullptr) {
+            qwen4::hc_combine_and_norm_q8_1(dv_res_hc_, dv_block_out_, dv_hc_inject_,
+                                            next_hc_norm_opt, hc_sc.xn, xn_q8_opt,
+                                            B, kHcCount, kH, kRmsEpsF, stream_.s, ffn_bo2_opt, def_inv_rms);
+        } else {
+            qwen4::hc_combine_inplace(dv_res_hc_, dv_block_out_, dv_hc_inject_,
+                                      B, kHcCount, kH, stream_.s, ffn_bo2_opt);
+        }
+    }
+
+    void emit_verify_part_a(uint32_t session, int B) {
+        qwen4::qsa_snapshot_tails_all_layers(
+            session_qsa_tail(session, 0), qsa_tail_layer_bytes_ / sizeof(float),
+            dv_qsa_tail_prev_, static_cast<int>(kFullAttnLayers), stream_.s);
+        quant::quant_embed_lookup(w_token_embd_, dv_tokens_, dv_embed_, B, 1.0f, stream_.s);
+        qwen4::hc_init_from_embed(dv_embed_, dv_res_hc_, B, kHcCount, kH, stream_.s);
+        emit_verify_layer(0u, session, B, /*attn_norm_ready=*/false, /*next_hc_norm_opt=*/nullptr);
+    }
+
+    void emit_verify_part_b(uint32_t session, int B, bool want_logits, bool want_argmax) {
+        const auto& l1 = layers_[kPleLayer];
+        qwen4::ple_forward(dv_ple_emb_, l1.ple_key, l1.ple_value,
+                           l1.ple_norm_key, l1.ple_norm_query, l1.ple_norm_conv,
+                           l1.ple_conv1d_f16, session_ple_conv(session), dv_res_hc_,
+                           verify_ple_scratch(), B, kHcCount, kH, kRmsEpsF,
+                           stream_.s, nullptr, act_mode_, /*write_back_state=*/false);
+        for (uint32_t l = 1u; l < kTrunkLayers; ++l) {
+            const bool attn_norm_ready = (l > 1u);
+            const float* next_norm = (l + 1u < kTrunkLayers)
+                ? layers_[l + 1u].hc_attn_norm
+                : (want_logits ? w_output_hc_norm_ : nullptr);
+            emit_verify_layer(l, session, B, attn_norm_ready, next_norm);
+        }
+        if (want_logits) {
+            const bool use_q8 = (act_mode_ == quant::GemvActMode::q8_1_dp4a);
+            const bool use_def_hc = use_hc_epilogue_ && use_hc_1launch_ && use_q8 && (B >= 2);
+            qwen4::hc_mix_from_norm_forward(w_output_hc_down_, w_output_hc_up_,
+                                            dv_mixed_, nullptr, verify_hc_scratch(), B, kHcCount, kH, kHcLowRank,
+                                            stream_.s, nullptr, act_mode_, use_q8 ? dv_mixed_q8_ : nullptr,
+                                            use_mall_nt_, use_def_hc ? dv_hc_inv_rms_ : nullptr);
+            if (want_argmax && w_output_is_soa_ && use_q8 && B >= 2 && B <= 8 &&
+                dv_sample_ws_bytes_ >= static_cast<size_t>(B) * 192u * (sizeof(float) + sizeof(int32_t))) {
+                quant::quant_gemv_decode_q6_K_soa_q8_1_argmax(
+                    w_output_, dv_mixed_q8_, dv_next_, dv_sample_ws_, B, stream_.s, use_mall_nt_);
+            } else {
+                decode_lm_head_verify(dv_mixed_, use_q8 ? dv_mixed_q8_ : nullptr, dv_logits_, B);
+                if (want_argmax) {
+                    gpu::argmax_batch_fast_checked(dv_logits_, static_cast<int>(kVocab), dv_next_, B,
+                                                   dv_sample_ws_, dv_sample_ws_bytes_, nullptr, 0.0f, stream_.s);
+                }
+            }
+        }
+    }
+
+    void launch_or_capture_verify_a(uint32_t session, int B) {
+        if (!use_graph_ || B != static_cast<int>(kDFlash2BlockSize)) {
+            emit_verify_part_a(session, B);
+            return;
+        }
+        auto& g = verify_graph_a_[session];
+        if (!g.exec) {
+            hipGraph_t raw = nullptr;
+            hip_check(hipStreamBeginCapture(stream_.s, hipStreamCaptureModeThreadLocal), "begin capture verify A");
+            emit_verify_part_a(session, B);
+            hip_check(hipStreamEndCapture(stream_.s, &raw), "end capture verify A");
+            hipGraphExec_t exec = nullptr;
+            const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(raw);
+            hip_check(inst_err, "instantiate verify graph A");
+            g.exec = exec;
+        }
+        hip_check(hipGraphLaunch(g.exec, stream_.s), "launch verify graph A");
+    }
+
+    void launch_or_capture_verify_b(uint32_t session, int B, bool want_logits, bool want_argmax) {
+        if (!use_graph_ || B != static_cast<int>(kDFlash2BlockSize)) {
+            emit_verify_part_b(session, B, want_logits, want_argmax);
+            return;
+        }
+        const uint32_t key = (session << 2u) | (want_logits ? 2u : 0u) | (want_argmax ? 1u : 0u);
+        auto& g = verify_graph_b_[key];
+        if (!g.exec) {
+            hipGraph_t raw = nullptr;
+            hip_check(hipStreamBeginCapture(stream_.s, hipStreamCaptureModeThreadLocal), "begin capture verify B");
+            emit_verify_part_b(session, B, want_logits, want_argmax);
+            hip_check(hipStreamEndCapture(stream_.s, &raw), "end capture verify B");
+            hipGraphExec_t exec = nullptr;
+            const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(raw);
+            hip_check(inst_err, "instantiate verify graph B");
+            g.exec = exec;
+        }
+        hip_check(hipGraphLaunch(g.exec, stream_.s), "launch verify graph B");
+    }
+
+    void emit_deferred_commit_on_aux(uint32_t session, int verify_B) {
+        const size_t gdn_elem_bytes = use_gdn_state_bf16_ ? sizeof(uint16_t) : sizeof(float);
+        const size_t gdn_stride_bytes = gdn_s_layer_bytes_ + gdn_conv_layer_bytes_;
+        qwen4::gdn_commit_all_layers_device(
+            session_gdn_ssm(session, 0),
+            session_gdn_ssm_bf16(session, 0),
+            gdn_stride_bytes / gdn_elem_bytes,
+            session_gdn_conv(session, 0),
+            gdn_stride_bytes / sizeof(float),
+            dv_gdn_stash_,
+            dv_n_accept_,
+            static_cast<int>(kRecurrentLayers),
+            verify_B,
+            aux_stream_.s);
+        qwen4::ple_conv_state_commit_device(
+            dv_ple_normed_,
+            session_ple_conv(session),
+            dv_n_accept_,
+            static_cast<int>(kHcDim),
+            aux_stream_.s);
+        qwen4::qsa_rollback_tails_all_layers_device(
+            session_qsa_tail(session, 0),
+            qsa_tail_layer_bytes_ / sizeof(float),
+            dv_qsa_tail_prev_,
+            dv_qsa_idx_k_verify_,
+            dv_pos0_,
+            dv_n_accept_,
+            static_cast<int>(kFullAttnLayers),
+            static_cast<int>(kDFlash2BlockSize),
+            aux_stream_.s);
+    }
+
+    void launch_deferred_commit_async(uint32_t session, int verify_B, int n_accept) {
+        hv_n_accept_[0] = static_cast<int32_t>(n_accept);
+        hip_check(hipStreamWaitEvent(aux_stream_.s, ev_verify_done_.e, 0), "commit wait verify");
+        hip_check(hipMemcpyAsync(dv_n_accept_, hv_n_accept_, sizeof(int32_t),
+                                 hipMemcpyHostToDevice, aux_stream_.s), "commit n_accept H2D");
+        if (use_graph_ && verify_B == static_cast<int>(kDFlash2BlockSize)) {
+            auto& g = commit_graph_[session];
+            if (!g.exec) {
+                hipGraph_t raw = nullptr;
+                hip_check(hipStreamBeginCapture(aux_stream_.s, hipStreamCaptureModeThreadLocal), "begin capture commit");
+                emit_deferred_commit_on_aux(session, verify_B);
+                hip_check(hipStreamEndCapture(aux_stream_.s, &raw), "end capture commit");
+                hipGraphExec_t exec = nullptr;
+                const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
+                (void)hipGraphDestroy(raw);
+                hip_check(inst_err, "instantiate commit graph");
+                g.exec = exec;
+            }
+            hip_check(hipGraphLaunch(g.exec, aux_stream_.s), "launch commit graph");
+        } else {
+            emit_deferred_commit_on_aux(session, verify_B);
+        }
+        hip_check(hipEventRecord(ev_commit_done_.e, aux_stream_.s), "record commit_done");
+        dflash2_commit_pending_ = true;
+    }
+
+    DFlash2LmHeadFn make_dflash2_lm_head_fn() {
+        return [this](const float* d_hidden, int n_rows, float* d_logits_out, hipStream_t s) {
+            if (w_output_is_soa_) {
+                quant::quant_q8_1_vec(d_hidden, dv_draft_lm_q8_, n_rows, static_cast<int>(kH), s);
+                quant::quant_gemv_decode_q6_K_soa_q8_1(
+                    w_output_, dv_draft_lm_q8_, d_logits_out, n_rows, s, false, 0, false);
+            } else if (act_mode_ == quant::GemvActMode::q8_1_dp4a && is_quantized_dtype(w_output_.dtype)) {
+                quant::quant_q8_1_vec(d_hidden, dv_draft_lm_q8_, n_rows, static_cast<int>(kH), s);
+                quant::quant_gemv_decode_q8_1(w_output_, dv_draft_lm_q8_, d_logits_out, n_rows, s, false, 0, false);
+            } else {
+                quant::quant_gemv_decode(w_output_, d_hidden, d_logits_out, n_rows, s, false, act_mode_);
+            }
+        };
+    }
+
+    DFlash2LmHeadTopKFn make_dflash2_lm_head_topk_fn() {
+        const float lscale = static_cast<float>(dflash2_->inspection().logit_scale);
+        return [this, lscale](const float* d_hidden, int n_rows, int32_t* d_cand_ids, float* d_unary_vals, hipStream_t s) {
+            quant::quant_q8_1_vec(d_hidden, dv_draft_lm_q8_, n_rows, static_cast<int>(kH), s);
+            quant::quant_gemv_decode_q6_K_soa_q8_1_topk16(
+                w_output_, dv_draft_lm_q8_, d_cand_ids, d_unary_vals,
+                dv_draft_topk_ws_, n_rows, lscale, s, use_mall_nt_);
+        };
+    }
+
+    DFlash2LmHeadTopKQ8Fn make_dflash2_lm_head_topk_q8_fn() {
+        const float lscale = static_cast<float>(dflash2_->inspection().logit_scale);
+        return [this, lscale](const quant::BlockQ8_1* d_hidden_q8, int n_rows, int32_t* d_cand_ids, float* d_unary_vals, hipStream_t s) {
+            quant::quant_gemv_decode_q6_K_soa_q8_1_topk16(
+                w_output_, d_hidden_q8, d_cand_ids, d_unary_vals,
+                dv_draft_topk_ws_, n_rows, lscale, s, use_mall_nt_);
+        };
+    }
+
+    uint32_t run_verify_single_and_capture(uint32_t session, uint32_t token,
+                                           bool want_sample, bool want_logits) {
+        if (session >= options_.sessions) throw std::out_of_range("session ID");
+        if (failed_sessions_[session]) throw std::logic_error("reset failed session before decode");
+        if (token >= kVocab) throw std::invalid_argument("token ID outside vocabulary");
+        const uint32_t pos0 = positions_[session];
+        if (pos0 >= options_.context) throw std::invalid_argument("session exceeded configured context");
+
+        flush_dflash2_async();
+        pending_draft_[session].clear();
+        const std::pair<uint32_t, uint32_t> page_req{session, pos0 + 1u};
+        ensure_kv_pages_batch(std::span(&page_req, 1));
+
+        const qwen4::PleTokenHistory saved_hist = ple_hist_[session];
+        qwen4::PleTokenHistory tmp_hist = saved_hist;
+        int32_t row_ids[kPleNumHeads]{};
+        const int32_t tok_i32 = static_cast<int32_t>(token);
+        qwen4::compute_ple_row_ids(&tok_i32, 1, tmp_hist, ple_cfg_, row_ids);
+
+        valid_logits_ = false;
+        batch_rows_ = 0u;
+        PleDrainGuard ple_guard;
+        try {
+            const uint64_t ple_gen = start_ple_fetch_verify(row_ids, 1, hv_ple_emb_);
+            if (ple_gen != 0) ple_guard.arm(ple_pool_.get(), ple_gen);
+
+            hv_tokens_[0] = token;
+            hv_pos0_[0] = pos0;
+            hip_check(hipMemcpyAsync(dv_tokens_, hv_tokens_, sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_.s), "df single tok H2D");
+            hip_check(hipMemcpyAsync(dv_pos0_, hv_pos0_, sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_.s), "df single pos H2D");
+
+            emit_verify_part_a(session, 1);
+            finish_ple_fetch_and_h2d_verify(ple_gen, 1, hv_ple_emb_, dv_ple_emb_);
+            ple_guard.disarm();
+            hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "df single wait ple");
+
+            emit_verify_part_b(session, 1, want_logits, /*want_argmax=*/false);
+            if (want_logits) {
+                hip_check(hipMemcpyAsync(d_logits_, dv_logits_, size_t(kVocab) * sizeof(float),
+                                         hipMemcpyDeviceToDevice, stream_.s), "df single logits copy");
+                hip_check(hipMemcpyAsync(d_mixed_, dv_mixed_, size_t(kH) * sizeof(float),
+                                         hipMemcpyDeviceToDevice, stream_.s), "df single hidden copy");
+            }
+            hip_check(hipEventRecord(ev_verify_done_.e, stream_.s), "df single verify done");
+
+            // Commit 1 step on aux_stream_ and inject 1 token into DFlash 2 KV ring on stream_.
+            launch_deferred_commit_async(session, 1, 1);
+            dflash2_->inject_target_hidden(static_cast<int>(session), dv_aux_hidden_, 1, static_cast<int>(pos0), stream_.s);
+
+            uint32_t chosen_u32 = 0u;
+            record_recent_token(session, token);
+            if (want_logits && want_sample) {
+                const bool greedy = session_sampling_[session].is_greedy();
+                const auto& sopt = session_sampling_[session];
+                const bool any_pen = (!greedy || sopt.has_penalties())
+                    ? prepare_sampling_rows(std::span<const uint32_t>(&session, 1))
+                    : false;
+                launch_sampling(1, any_pen, greedy, nullptr, pos0);
+                h_next_[0] = -1;
+                hip_check(hipMemcpyAsync(h_next_, d_next_, sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, stream_.s), "df single next D2H");
+            }
+            hip_check(hipStreamSynchronize(stream_.s), "df single sync");
+            flush_dflash2_async();
+
+            if (want_logits && want_sample) {
+                const int32_t chosen = h_next_[0];
+                if (chosen < 0 || chosen >= int32_t(kVocab)) {
+                    throw std::runtime_error("nonfinite Qwen4-35B single verify logits");
+                }
+                chosen_u32 = static_cast<uint32_t>(chosen);
+            }
+
+            ple_hist_[session] = tmp_hist;
+            positions_[session] = pos0 + 1u;
+            if (want_logits) {
+                valid_logits_ = true;
+                batch_rows_ = 1u;
+            }
+            return chosen_u32;
+        } catch (...) {
+            ple_hist_[session] = saved_hist;
+            failed_sessions_[session] = true;
+            (void)hipStreamSynchronize(stream_.s);
+            (void)hipStreamSynchronize(aux_stream_.s);
+            throw;
+        }
+    }
+
+    std::vector<uint32_t> run_dflash2_step_burst(uint32_t session, uint32_t token, uint32_t max_remaining) {
+        if (session >= options_.sessions) throw std::out_of_range("session ID");
+        if (failed_sessions_[session]) throw std::logic_error("reset failed session before decode");
+        if (token >= kVocab) throw std::invalid_argument("token ID outside vocabulary");
+        const uint32_t pos0 = positions_[session];
+        if (pos0 >= options_.context) throw std::invalid_argument("session exceeded configured context");
+
+        const uint32_t ctx_rem = options_.context - pos0;
+        if (max_remaining == 1u || ctx_rem < 2u) {
+            return {run_verify_single_and_capture(session, token, /*want_sample=*/true, /*want_logits=*/true)};
+        }
+
+        const auto round_t0 = dflash2_profile_enabled_
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
+
+        const SamplingOptions& sopt = session_sampling_[session];
+        const bool want_greedy = sopt.is_greedy();
+        const float want_temp = want_greedy ? 0.0f : sopt.temperature;
+        const bool fast_greedy = want_greedy && !sopt.has_penalties();
+        const int verify_B = static_cast<int>(std::min<uint32_t>(kDFlash2BlockSize, ctx_rem));
+        const uint32_t k_drafted = static_cast<uint32_t>(verify_B - 1);
+
+        // 1. Obtain 7 draft tokens (HIT overlapped pre-draft from previous round, or run draft now).
+        auto& pend = pending_draft_[session];
+        const bool draft_hit = pend.valid &&
+            pend.anchor_token == token &&
+            pend.pos0 == pos0 &&
+            pend.greedy == want_greedy &&
+            (want_greedy || pend.temperature == want_temp);
+        pend.clear();
+
+        if (draft_hit) {
+            if (dflash2_draft_pending_) {
+                hip_check(hipEventSynchronize(ev_draft_done_.e), "sync pre-draft");
+                if (dflash2_draft_ev_armed_ && dflash2_profile_enabled_) {
+                    float ms = 0.0f;
+                    if (hipEventElapsedTime(&ms, ev_df_draft_start_.e, ev_df_draft_end_.e) == hipSuccess) {
+                        dflash2_sum_draft_ms_ += static_cast<double>(ms);
+                    }
+                    dflash2_draft_ev_armed_ = false;
+                }
+                dflash2_draft_pending_ = false;
+            }
+        } else {
+            flush_dflash2_async();
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_draft_start_.e, stream_.s), "df draft start");
+            }
+            const uint64_t draft_seed = sopt.seed ^ (uint64_t(pos0) * 0x9e3779b97f4a7c15ull);
+            if (w_output_is_soa_ && w_output_.dtype == quant::GgmlType::Q6_K && w_output_.cols == int(kH)) {
+                dflash2_->draft_block(
+                    static_cast<int>(session),
+                    static_cast<int>(token),
+                    static_cast<int>(pos0),
+                    w_token_embd_,
+                    make_dflash2_lm_head_topk_q8_fn(),
+                    dv_draft_tokens_,
+                    want_greedy ? nullptr : dv_draft_probs_,
+                    want_greedy,
+                    want_temp,
+                    draft_seed,
+                    stream_.s);
+            } else {
+                dflash2_->draft_block(
+                    static_cast<int>(session),
+                    static_cast<int>(token),
+                    static_cast<int>(pos0),
+                    w_token_embd_,
+                    make_dflash2_lm_head_fn(),
+                    dv_draft_tokens_,
+                    want_greedy ? nullptr : dv_draft_probs_,
+                    want_greedy,
+                    want_temp,
+                    draft_seed,
+                    stream_.s);
+            }
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_draft_end_.e, stream_.s), "df draft end");
+            }
+            hip_check(hipMemcpyAsync(hv_draft_tokens_, dv_draft_tokens_,
+                                     kDFlash2DraftTokens * sizeof(int32_t),
+                                     hipMemcpyDeviceToHost, stream_.s), "draft tokens D2H");
+            if (!want_greedy) {
+                hip_check(hipMemcpyAsync(hv_cand_ids_, dflash2_->last_cand_ids_device(),
+                                         kDFlash2DraftTokens * kDFlash2SelectorTopK * sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, stream_.s), "draft cands D2H");
+                hip_check(hipMemcpyAsync(hv_draft_probs_, dv_draft_probs_,
+                                         kDFlash2DraftTokens * kDFlash2SelectorTopK * sizeof(float),
+                                         hipMemcpyDeviceToHost, stream_.s), "draft probs D2H");
+            }
+            hip_check(hipStreamSynchronize(stream_.s), "cold draft sync");
+            if (dflash2_profile_enabled_) {
+                float ms = 0.0f;
+                if (hipEventElapsedTime(&ms, ev_df_draft_start_.e, ev_df_draft_end_.e) == hipSuccess) {
+                    dflash2_sum_draft_ms_ += static_cast<double>(ms);
+                }
+            }
+        }
+
+        // Snapshot drafted tokens & distributions onto host stack before launching next overlapped draft.
+        std::array<uint32_t, kDFlash2BlockSize> verify_tokens{};
+        verify_tokens[0] = token;
+        for (uint32_t i = 0; i < k_drafted; ++i) {
+            const int32_t dt = hv_draft_tokens_[i];
+            verify_tokens[i + 1u] = (dt >= 0 && static_cast<uint32_t>(dt) < kVocab)
+                ? static_cast<uint32_t>(dt)
+                : 0u;
+        }
+        std::array<int32_t, kDFlash2DraftTokens * kDFlash2SelectorTopK> local_cands{};
+        std::array<float, kDFlash2DraftTokens * kDFlash2SelectorTopK> local_probs{};
+        if (!want_greedy) {
+            std::memcpy(local_cands.data(), hv_cand_ids_, local_cands.size() * sizeof(int32_t));
+            std::memcpy(local_probs.data(), hv_draft_probs_, local_probs.size() * sizeof(float));
+        }
+
+        // 2. Ensure KV pages for [pos0 .. pos0 + verify_B - 1] and kick off parallel B=8 PLE fetch.
+        const std::pair<uint32_t, uint32_t> page_req{session, pos0 + static_cast<uint32_t>(verify_B)};
+        ensure_kv_pages_batch(std::span(&page_req, 1));
+
+        const qwen4::PleTokenHistory saved_hist = ple_hist_[session];
+        qwen4::PleTokenHistory tmp_hist = saved_hist;
+        std::array<int32_t, kDFlash2BlockSize> tok_i32{};
+        for (int b = 0; b < verify_B; ++b) tok_i32[b] = static_cast<int32_t>(verify_tokens[b]);
+        std::array<int32_t, kDFlash2BlockSize * kPleNumHeads> row_ids{};
+        qwen4::compute_ple_row_ids(tok_i32.data(), verify_B, tmp_hist, ple_cfg_, row_ids.data());
+
+        valid_logits_ = false;
+        batch_rows_ = 0u;
+        PleDrainGuard ple_guard;
+        try {
+            const uint64_t ple_gen = start_ple_fetch_verify(row_ids.data(), verify_B, hv_ple_emb_);
+            if (ple_gen != 0) ple_guard.arm(ple_pool_.get(), ple_gen);
+
+            // GPU-side join with previous round's aux_stream_ commit (0 host stall!).
+            if (dflash2_commit_pending_) {
+                hip_check(hipStreamWaitEvent(stream_.s, ev_commit_done_.e, 0), "verify wait prev commit");
+            }
+
+            for (int b = 0; b < verify_B; ++b) hv_tokens_[b] = verify_tokens[b];
+            hv_pos0_[0] = pos0;
+            hip_check(hipMemcpyAsync(dv_tokens_, hv_tokens_, size_t(verify_B) * sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_.s), "verify tokens H2D");
+            hip_check(hipMemcpyAsync(dv_pos0_, hv_pos0_, sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_.s), "verify pos0 H2D");
+
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_verify_start_.e, stream_.s), "df verify start");
+            }
+            launch_or_capture_verify_a(session, verify_B);
+
+            finish_ple_fetch_and_h2d_verify(ple_gen, verify_B, hv_ple_emb_, dv_ple_emb_);
+            ple_guard.disarm();
+            hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "verify wait ple h2d");
+
+            launch_or_capture_verify_b(session, verify_B, /*want_logits=*/true, /*want_argmax=*/fast_greedy);
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_verify_end_.e, stream_.s), "df verify end");
+            }
+            hip_check(hipEventRecord(ev_verify_done_.e, stream_.s), "record verify_done");
+
+            if (fast_greedy) {
+                for (int b = 0; b < verify_B; ++b) hv_next_[b] = -1;
+                hip_check(hipMemcpyAsync(hv_next_, dv_next_, size_t(verify_B) * sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, stream_.s), "verify argmax D2H");
+            } else {
+                if (!hv_verify_logits_buf_.p) {
+                    hv_verify_logits_buf_ = PinnedBuffer(uint64_t(kDFlash2BlockSize) * kVocab * sizeof(float));
+                }
+                hip_check(hipMemcpyAsync(hv_verify_logits_buf_.p, dv_logits_,
+                                         size_t(verify_B) * kVocab * sizeof(float),
+                                         hipMemcpyDeviceToHost, stream_.s), "verify logits D2H");
+            }
+            hip_check(hipStreamSynchronize(stream_.s), "verify sync");
+            // Since stream_ waited on ev_commit_done_ before verify ran, any previous commit is now complete.
+            dflash2_commit_pending_ = false;
+
+            if (dflash2_profile_enabled_) {
+                float ms = 0.0f;
+                if (hipEventElapsedTime(&ms, ev_df_verify_start_.e, ev_df_verify_end_.e) == hipSuccess) {
+                    dflash2_sum_verify_ms_ += static_cast<double>(ms);
+                }
+            }
+
+            // 3. Acceptance decision (100% lossless greedy or exact rejection sampling).
+            std::vector<uint32_t> emitted;
+            uint32_t accepted_drafts = 0;
+            bool stopped_eos = false;
+
+            if (fast_greedy) {
+                emitted.reserve(std::min<uint32_t>(static_cast<uint32_t>(verify_B), max_remaining));
+                for (int b = 0; b < verify_B; ++b) {
+                    if (hv_next_[b] < 0 || hv_next_[b] >= static_cast<int32_t>(kVocab)) {
+                        throw std::runtime_error("nonfinite Qwen4-35B DFlash 2 verify logits");
+                    }
+                }
+                const uint32_t check_n = std::min<uint32_t>(k_drafted, max_remaining - 1u);
+                bool all_matched = true;
+                for (uint32_t i = 0; i < check_n; ++i) {
+                    const uint32_t t_i = static_cast<uint32_t>(hv_next_[i]);
+                    emitted.push_back(t_i);
+                    if (is_stop(t_i)) {
+                        stopped_eos = true;
+                        all_matched = false;
+                        break;
+                    }
+                    if (t_i == verify_tokens[i + 1u]) {
+                        ++accepted_drafts;
+                    } else {
+                        all_matched = false;
+                        break;
+                    }
+                }
+                if (all_matched && emitted.size() < max_remaining && check_n < static_cast<uint32_t>(verify_B)) {
+                    const uint32_t bonus = static_cast<uint32_t>(hv_next_[check_n]);
+                    emitted.push_back(bonus);
+                    if (is_stop(bonus)) stopped_eos = true;
+                }
+            } else {
+                const auto cpu_res = dflash2_verify_logits_cpu(
+                    static_cast<const float*>(hv_verify_logits_buf_.p),
+                    static_cast<uint32_t>(verify_B),
+                    verify_tokens.data(),
+                    k_drafted,
+                    max_remaining,
+                    local_cands.data(),
+                    local_probs.data(),
+                    sopt,
+                    recent_tokens_[session],
+                    [this](uint32_t tok) { return is_stop(tok); },
+                    pos0);
+                emitted = std::move(cpu_res.emitted);
+                accepted_drafts = cpu_res.accepted_drafts;
+                stopped_eos = cpu_res.stopped_eos;
+            }
+
+            const uint32_t n_accept = static_cast<uint32_t>(emitted.size());
+            const uint32_t new_pos = pos0 + n_accept;
+
+            // 4. Advance host PLE history, recent_tokens, position, and trim any excess paged KV.
+            qwen4::PleTokenHistory next_hist = saved_hist;
+            for (uint32_t i = 0; i < n_accept; ++i) {
+                next_hist.prev2 = next_hist.prev1;
+                next_hist.prev1 = static_cast<int32_t>(verify_tokens[i]);
+                record_recent_token(session, verify_tokens[i]);
+            }
+            ple_hist_[session] = next_hist;
+            positions_[session] = new_pos;
+            release_trailing_kv_pages(session, new_pos);
+
+            dflash2_rounds_ += 1u;
+            dflash2_drafted_ += std::min<uint32_t>(k_drafted, max_remaining - 1u);
+            dflash2_accepted_ += accepted_drafts;
+            dflash2_emitted_ += n_accept;
+
+            // 5. OVERLAPPED Deferred Commit (aux_stream_) || DFlash 2 Inject + Pre-Draft (stream_)!
+            launch_deferred_commit_async(session, verify_B, static_cast<int>(n_accept));
+
+            const bool do_predraft = !stopped_eos &&
+                (n_accept < max_remaining) &&
+                (new_pos + kDFlash2BlockSize <= options_.context);
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_draft_start_.e, stream_.s), "df next draft start");
+            }
+            dflash2_->inject_target_hidden(
+                static_cast<int>(session), dv_aux_hidden_,
+                static_cast<int>(n_accept), static_cast<int>(pos0), stream_.s);
+            if (do_predraft) {
+                const uint32_t next_anchor = emitted.back();
+                const uint64_t next_seed = sopt.seed ^ (uint64_t(new_pos) * 0x9e3779b97f4a7c15ull);
+                if (w_output_is_soa_ && w_output_.dtype == quant::GgmlType::Q6_K && w_output_.cols == int(kH)) {
+                    dflash2_->draft_block(
+                        static_cast<int>(session),
+                        static_cast<int>(next_anchor),
+                        static_cast<int>(new_pos),
+                        w_token_embd_,
+                        make_dflash2_lm_head_topk_q8_fn(),
+                        dv_draft_tokens_,
+                        want_greedy ? nullptr : dv_draft_probs_,
+                        want_greedy,
+                        want_temp,
+                        next_seed,
+                        stream_.s);
+                } else {
+                    dflash2_->draft_block(
+                        static_cast<int>(session),
+                        static_cast<int>(next_anchor),
+                        static_cast<int>(new_pos),
+                        w_token_embd_,
+                        make_dflash2_lm_head_fn(),
+                        dv_draft_tokens_,
+                        want_greedy ? nullptr : dv_draft_probs_,
+                        want_greedy,
+                        want_temp,
+                        next_seed,
+                        stream_.s);
+                }
+                if (dflash2_profile_enabled_) {
+                    hip_check(hipEventRecord(ev_df_draft_end_.e, stream_.s), "df next draft end");
+                    dflash2_draft_ev_armed_ = true;
+                }
+                hip_check(hipMemcpyAsync(hv_draft_tokens_, dv_draft_tokens_,
+                                         kDFlash2DraftTokens * sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, stream_.s), "predraft tokens D2H");
+                if (!want_greedy) {
+                    hip_check(hipMemcpyAsync(hv_cand_ids_, dflash2_->last_cand_ids_device(),
+                                             kDFlash2DraftTokens * kDFlash2SelectorTopK * sizeof(int32_t),
+                                             hipMemcpyDeviceToHost, stream_.s), "predraft cands D2H");
+                    hip_check(hipMemcpyAsync(hv_draft_probs_, dv_draft_probs_,
+                                             kDFlash2DraftTokens * kDFlash2SelectorTopK * sizeof(float),
+                                             hipMemcpyDeviceToHost, stream_.s), "predraft probs D2H");
+                }
+                hip_check(hipEventRecord(ev_draft_done_.e, stream_.s), "record predraft done");
+                dflash2_draft_pending_ = true;
+                pend.valid = true;
+                pend.anchor_token = next_anchor;
+                pend.pos0 = new_pos;
+                pend.greedy = want_greedy;
+                pend.temperature = want_temp;
+            } else {
+                if (dflash2_profile_enabled_) {
+                    hip_check(hipEventRecord(ev_df_draft_end_.e, stream_.s), "df inject end");
+                    dflash2_draft_ev_armed_ = true;
+                }
+                hip_check(hipEventRecord(ev_draft_done_.e, stream_.s), "record inject done");
+                dflash2_draft_pending_ = true;
+            }
+
+            if (dflash2_profile_enabled_) {
+                const auto round_t1 = std::chrono::steady_clock::now();
+                dflash2_sum_round_ms_ += std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
+            }
+            return emitted;
+        } catch (...) {
+            ple_hist_[session] = saved_hist;
+            failed_sessions_[session] = true;
+            dflash2_commit_pending_ = false;
+            dflash2_draft_pending_ = false;
+            dflash2_draft_ev_armed_ = false;
+            (void)hipStreamSynchronize(stream_.s);
+            (void)hipStreamSynchronize(aux_stream_.s);
+            throw;
+        }
+    }
+
+    void dump_dflash2_profile_if_requested() const {
+        if (!dflash2_profile_enabled_ || dflash2_rounds_ == 0u) return;
+        const double r = static_cast<double>(dflash2_rounds_);
+        const double tau = static_cast<double>(dflash2_emitted_) / r;
+        const double acc = (dflash2_drafted_ > 0u)
+            ? (100.0 * static_cast<double>(dflash2_accepted_) / static_cast<double>(dflash2_drafted_))
+            : 0.0;
+        const double t_ver = dflash2_sum_verify_ms_ / r;
+        const double t_drf = dflash2_sum_draft_ms_ / r;
+        const double t_rnd = dflash2_sum_round_ms_ / r;
+        const double tps = (t_rnd > 0.0) ? (tau * 1000.0 / t_rnd) : 0.0;
+        std::fprintf(
+            stderr,
+            "[Qwen4-DFlash2-Profile] rounds=%llu emitted=%llu tau=%.3f accept=%.1f%% "
+            "T_verify=%.3f ms T_draft=%.3f ms T_round=%.3f ms => %.1f tok/s\n",
+            static_cast<unsigned long long>(dflash2_rounds_),
+            static_cast<unsigned long long>(dflash2_emitted_),
+            tau, acc, t_ver, t_drf, t_rnd, tps);
     }
 
     // ========================================================================
@@ -5113,6 +6770,107 @@ private:
     std::array<HipGraphExecGuard, kMaxSessions> graph_a_{};
     std::unordered_map<uint32_t, HipGraphExecGuard> graph_b_{};
     std::unordered_map<uint32_t, HipGraphExecGuard> graph_unified_{};
+
+    // Opt-in DFlash 2 Speculative Engine & B=8 Verify / Overlapped Commit State (null / 0 B when OFF)
+    std::unique_ptr<DFlash2Engine> dflash2_;
+    DevBuffer dflash2_verify_arena_;
+    PinnedBuffer dflash2_pinned_;
+    PinnedBuffer hv_verify_logits_buf_;
+    HipEventGuard ev_commit_done_;
+    HipEventGuard ev_verify_done_;
+    HipEventGuard ev_draft_done_;
+    HipEventGuard ev_df_verify_start_;
+    HipEventGuard ev_df_verify_end_;
+    HipEventGuard ev_df_draft_start_;
+    HipEventGuard ev_df_draft_end_;
+    std::array<HipGraphExecGuard, kMaxSessions> verify_graph_a_{};
+    std::unordered_map<uint32_t, HipGraphExecGuard> verify_graph_b_{};
+    std::array<HipGraphExecGuard, kMaxSessions> commit_graph_{};
+    std::vector<PendingDFlash2Draft> pending_draft_;
+    bool dflash2_commit_pending_ = false;
+    bool dflash2_draft_pending_ = false;
+    bool dflash2_draft_ev_armed_ = false;
+    bool dflash2_profile_enabled_ = false;
+    size_t dv_qsa_ws_bytes_ = 0;
+    size_t dv_sample_ws_bytes_ = 0;
+    uint32_t dv_pf_aux_cap_ = 0;
+    uint32_t* dv_tokens_ = nullptr;
+    uint32_t* dv_pos0_ = nullptr;
+    int32_t* dv_n_accept_ = nullptr;
+    int32_t* dv_next_ = nullptr;
+    int32_t* dv_draft_tokens_ = nullptr;
+    float* dv_draft_probs_ = nullptr;
+    quant::BlockQ8_1* dv_draft_lm_q8_ = nullptr;
+    void* dv_draft_topk_ws_ = nullptr;
+    float* dv_embed_ = nullptr;
+    float* dv_res_hc_ = nullptr;
+    float* dv_hc_xn_ = nullptr;
+    quant::BlockQ8_1* dv_hc_xn_q8_ = nullptr;
+    float* dv_hc_inv_rms_ = nullptr;
+    float* dv_hc_lo_inject_ = nullptr;
+    float* dv_hc_lo_silu_ = nullptr;
+    float* dv_hc_gate_ = nullptr;
+    float* dv_hc_inject_ = nullptr;
+    float* dv_mixed_ = nullptr;
+    quant::BlockQ8_1* dv_mixed_q8_ = nullptr;
+    float* dv_block_out_ = nullptr;
+    float* dv_ple_emb_ = nullptr;
+    float* dv_ple_key_ = nullptr;
+    float* dv_ple_val_ = nullptr;
+    float* dv_ple_gated_ = nullptr;
+    float* dv_ple_normed_ = nullptr;
+    float* dv_qkvz_ = nullptr;
+    float* dv_ba_ = nullptr;
+    float* dv_gdn_q_ = nullptr;
+    float* dv_gdn_o_ = nullptr;
+    float* dv_gdn_out_ = nullptr;
+    quant::BlockQ8_1* dv_gdn_out_q8_ = nullptr;
+    float* dv_gdn_stash_ = nullptr;
+    float* dv_qsa_k_ = nullptr;
+    float* dv_qsa_v_ = nullptr;
+    float* dv_qsa_q_ = nullptr;
+    float* dv_qsa_gate_ = nullptr;
+    float* dv_qsa_idx_q_raw_ = nullptr;
+    float* dv_qsa_idx_k_raw_ = nullptr;
+    float* dv_qsa_idx_q_ = nullptr;
+    float* dv_qsa_attn_out_ = nullptr;
+    quant::BlockQ8_1* dv_attn_out_q8_ = nullptr;
+    float* dv_qsa_tail_prev_ = nullptr;
+    float* dv_qsa_idx_k_verify_ = nullptr;
+    void* dv_qsa_ws_ = nullptr;
+    float* dv_router_logits_ = nullptr;
+    int32_t* dv_top_ids_ = nullptr;
+    float* dv_top_weights_ = nullptr;
+    int32_t* dv_expert_offsets_ = nullptr;
+    int32_t* dv_sorted_tok_ = nullptr;
+    int32_t* dv_slot_to_sorted_ = nullptr;
+    int32_t* dv_active_experts_ = nullptr;
+    int32_t* dv_num_active_ = nullptr;
+    float* dv_moe_inter_f32_ = nullptr;
+    quant::BlockQ8_1* dv_moe_inter_q8_ = nullptr;
+    float* dv_moe_down_out_ = nullptr;
+    float* dv_shexp_gate_scalar_ = nullptr;
+    float* dv_shexp_hidden_ = nullptr;
+    float* dv_shexp_down_out_ = nullptr;
+    float* dv_aux_hidden_ = nullptr;
+    float* dv_logits_ = nullptr;
+    void* dv_sample_ws_ = nullptr;
+    float* dv_pf_aux_ = nullptr;
+    uint32_t* hv_tokens_ = nullptr;
+    uint32_t* hv_pos0_ = nullptr;
+    int32_t* hv_n_accept_ = nullptr;
+    int32_t* hv_next_ = nullptr;
+    int32_t* hv_draft_tokens_ = nullptr;
+    int32_t* hv_cand_ids_ = nullptr;
+    float* hv_draft_probs_ = nullptr;
+    float* hv_ple_emb_ = nullptr;
+    uint64_t dflash2_rounds_ = 0;
+    uint64_t dflash2_drafted_ = 0;
+    uint64_t dflash2_accepted_ = 0;
+    uint64_t dflash2_emitted_ = 0;
+    double dflash2_sum_verify_ms_ = 0.0;
+    double dflash2_sum_draft_ms_ = 0.0;
+    double dflash2_sum_round_ms_ = 0.0;
 
     // Session state
     std::vector<uint32_t> positions_;
@@ -5496,6 +7254,14 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
         out.workspace_bytes = plus64(out.workspace_bytes, pf_layout.total_bytes);
         out.workspace_bytes = plus64(out.workspace_bytes, quant::QuantBlas::workspace_bytes);
     }
+    if (!o.dflash2_model_path.empty()) {
+        const auto df_insp = inspect_dflash2(o.dflash2_model_path);
+        const auto df_arena = compute_dflash2_verify_arena_layout(o);
+        out.mtp_weight_bytes = df_insp.total_weight_bytes;
+        out.mtp_scratch_bytes = plus64(
+            times64(uint64_t(o.sessions), df_insp.kv_bytes_per_session),
+            df_arena.total_bytes);
+    }
     (void)out.total_bytes();
     return out;
 }
@@ -5512,7 +7278,9 @@ uint32_t recommend_paged_kv_pool_tokens_qwen4(const GgufReader& r,
     probe.kv_pool_tokens = 1u; // Guaranteed global_kv_pages == 1
     const auto base = inspect_qwen4_35b(r, probe);
     const uint64_t per_page_bytes = full_attn_and_indexer_bytes_per_page(probe);
-    const uint64_t fixed_bytes = base.total_bytes() - per_page_bytes;
+    const uint64_t fixed_bytes = plus64(
+        base.total_bytes() - per_page_bytes,
+        plus64(base.mtp_weight_bytes, base.mtp_scratch_bytes));
     if (available_bytes <= fixed_bytes || available_bytes - fixed_bytes < per_page_bytes) {
         throw std::runtime_error("insufficient device memory for even 1 paged Qwen4-35B full-attention KV page");
     }

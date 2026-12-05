@@ -131,6 +131,15 @@ using DFlash2LmHeadTopKFn = std::function<void(
     float* d_unary_vals,
     hipStream_t stream)>;
 
+// Optional fused target LM head + top-16 callback consuming pre-quantized BlockQ8_1 hidden states
+// (eliminates redundant FP32 -> BlockQ8_1 quantization of output_norm rows t = 1..7).
+using DFlash2LmHeadTopKQ8Fn = std::function<void(
+    const quant::BlockQ8_1* d_hidden_q8,
+    int n_rows,
+    int32_t* d_cand_ids,
+    float* d_unary_vals,
+    hipStream_t stream)>;
+
 class DFlash2Engine {
 public:
     explicit DFlash2Engine(const GgufReader& r, const DFlash2Options& opts = {});
@@ -207,6 +216,20 @@ public:
                      uint64_t rng_seed,
                      hipStream_t stream = nullptr);
 
+    // Overload accepting a fused target LM head + top-16 callback consuming pre-quantized BlockQ8_1
+    // directly from output_norm (zero extra quant_q8_1_vec launch + full HIP Graph capture!).
+    void draft_block(int session,
+                     int anchor_token_id,
+                     int pos_start,
+                     const quant::TensorRef& target_tok_embd,
+                     const DFlash2LmHeadTopKQ8Fn& lm_head_topk_q8_fn,
+                     int* d_draft_tokens_out,
+                     float* d_draft_probs_opt,
+                     bool greedy,
+                     float temperature,
+                     uint64_t rng_seed,
+                     hipStream_t stream = nullptr);
+
     // Device pointer to the most recent top-16 candidate IDs [7, 16] (int32) written by draft_block
     // (corresponds 1:1 with d_draft_probs_opt[7, 16] for non-greedy target rejection sampling).
     const int32_t* last_cand_ids_device() const noexcept;
@@ -224,6 +247,24 @@ private:
 // ============================================================================
 
 namespace dflash2_ops {
+
+// Device-side dynamic parameters enabling 100% static-grid HIP Graph capture of draft_block & inject.
+struct alignas(16) DFlash2DraftDeviceParams {
+    int32_t  anchor_token_id;
+    int32_t  pos_start;
+    int32_t  ctx_pos_begin;
+    int32_t  greedy;
+    float    temperature;
+    uint32_t _pad;
+    uint64_t rng_seed;
+};
+
+struct alignas(8) DFlash2InjectDeviceParams {
+    int32_t pos_start;
+    int32_t _pad;
+};
+
+constexpr int kDFlash2AttnSplits = 8;
 
 // Standard RMSNorm: out[t, d] = x[t, d] * rsqrt(mean(x[t]^2) + eps) * w[d].
 // When out_q8_opt != nullptr (requires cols % 32 == 0), also quantizes out to BlockQ8_1 in-register.
@@ -268,7 +309,8 @@ void kv_inject_ring(const float* k_raw,
                     int sliding_window,
                     float rms_eps,
                     double rope_freq_base,
-                    hipStream_t stream = nullptr);
+                    hipStream_t stream = nullptr,
+                    const DFlash2InjectDeviceParams* d_params_opt = nullptr);
 
 // In-place headwise RMSNorm + NeoX-128 RoPE on block Q [B, q_heads, D] and K [B, kv_heads, D].
 void qk_norm_rope(float* q_blk,
@@ -282,7 +324,8 @@ void qk_norm_rope(float* q_blk,
                   int head_dim,
                   float rms_eps,
                   double rope_freq_base,
-                  hipStream_t stream = nullptr);
+                  hipStream_t stream = nullptr,
+                  const DFlash2DraftDeviceParams* d_params_opt = nullptr);
 
 // Causal sliding-window attention for B<=8 draft block:
 //   Query t in [0..B-1] at pos_q = pos_start + t attends to:
@@ -302,6 +345,30 @@ void causal_swa_attn(const float* q_blk,
                      int head_dim,
                      int sliding_window,
                      hipStream_t stream = nullptr);
+
+// High-BW GQA-8 KV-shared Split-KV (S=8) causal SWA attention with optional fused BlockQ8_1 emission
+// and device-side parameter struct for HIP Graph capture.
+// split_m / split_l: [n_tokens * q_heads * kDFlash2AttnSplits] FP32
+// split_o:           [n_tokens * q_heads * kDFlash2AttnSplits * 128] FP32
+void causal_swa_attn_split_gqa8(const float* q_blk,
+                                const float* k_blk,
+                                const float* v_blk,
+                                const __half* k_ring,
+                                const __half* v_ring,
+                                float* split_m,
+                                float* split_l,
+                                float* split_o,
+                                float* out,
+                                quant::BlockQ8_1* out_q8_opt,
+                                int n_tokens,
+                                int pos_start,
+                                int ctx_pos_begin,
+                                int q_heads,
+                                int kv_heads,
+                                int head_dim,
+                                int sliding_window,
+                                hipStream_t stream = nullptr,
+                                const DFlash2DraftDeviceParams* d_params_opt = nullptr);
 
 // High-BW B<=8 single-weight-read GEMV: y[B, M] = x[B, K] @ W[M, K]^T.
 // Supports:
@@ -342,6 +409,8 @@ void gemv_kv_b8(const quant::TensorRef& w_k,
 
 // High-BW B<=8 fused FFN gate + up + SiLU*mul:
 //   out[b, r] = silu(dot(w_gate[r], x[b])) * dot(w_up[r], x[b]).
+// When out_q8_opt != nullptr (Q8_0 weights, rows % 32 == 0, batch == 8), emits BlockQ8_1 directly
+// from 32-row/CTA LDS epilogue (eliminates FP32 intermediate write + quant_q8_1_vec launch!).
 void gemv_ffn_gate_up_silu_b8(const quant::TensorRef& w_gate,
                               const quant::TensorRef& w_up,
                               bool is_row_local_soa,
@@ -349,7 +418,8 @@ void gemv_ffn_gate_up_silu_b8(const quant::TensorRef& w_gate,
                               const quant::BlockQ8_1* x_q8,
                               float* out,
                               int batch,
-                              hipStream_t stream = nullptr);
+                              hipStream_t stream = nullptr,
+                              quant::BlockQ8_1* out_q8_opt = nullptr);
 
 // Exact per-row Top-16 extraction on logits[n_rows, vocab_size] FP32 (multiplied by logit_scale).
 // Writes descending top-16 cand_ids[n_rows, 16] and unary_vals[n_rows, 16].
@@ -382,14 +452,16 @@ void selector_walk(int anchor_token_id,
                    bool greedy,
                    float temperature,
                    uint64_t rng_seed,
-                   hipStream_t stream = nullptr);
+                   hipStream_t stream = nullptr,
+                   const DFlash2DraftDeviceParams* d_params_opt = nullptr);
 
 // Writes [anchor_token_id, mask_token_id, ..., mask_token_id] (length = block_size) on device.
 void fill_block_tokens(uint32_t* d_tokens,
                        uint32_t anchor_token_id,
                        uint32_t mask_token_id,
                        int block_size,
-                       hipStream_t stream = nullptr);
+                       hipStream_t stream = nullptr,
+                       const DFlash2DraftDeviceParams* d_params_opt = nullptr);
 
 } // namespace dflash2_ops
 

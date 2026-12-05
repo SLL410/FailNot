@@ -2227,6 +2227,7 @@ void print_help() {
         << "  --kv-pool-tokens N|auto      Shared global KV pool size (implies --paged-kv)\n"
         << "  --no-keqv-kv                 Disable single-tensor k_eq_v global KV sharing (dual K/V fallback)\n"
         << "  --mtp-model PATH|NAME|auto   Optional Gemma 4 26B/31B MTP assistant GGUF (path, name/stem, or auto)\n"
+        << "  --dflash2-model PATH         Optional Qwen4-35B-A3B DFlash 2 draft GGUF (omitted = OFF, zero overhead)\n"
         << "  --mtp-draft-tokens 1..15     Speculative tokens per MTP round (26B: 1..7 default 4; 31B: 1..15 default 6)\n"
         << "  --mtp-min-prob F             Early-stop MTP drafting below max draft prob F in [0,1] (default: 0.0)\n"
         << "  --no-mtp-graph               Disable HIP Graph capture for MTP draft passes\n"
@@ -2324,6 +2325,7 @@ int main(int argc, char** argv) {
             else if (a == "--list-gpus") list_gpus = true;
             else if (a == "--model" || a == "-m") cfg.model_path = value();
             else if (a == "--mtp-model") cfg.mtp_model_path = value();
+            else if (a == "--dflash2-model") cfg.model_opts.dflash2_model_path = value();
             else if (a == "--mtp-draft-tokens") {
                 const uint32_t k = parse_u32(value());
                 if (k < 1u || k > 15u) throw std::invalid_argument("--mtp-draft-tokens must be 1..15");

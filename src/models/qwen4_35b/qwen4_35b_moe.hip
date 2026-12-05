@@ -550,6 +550,335 @@ void moe_router_f32_fused_256_kernel(const float* __restrict__ w_router_f32,
     }
 }
 
+// Single-weight-read B<=8 F32 router GEMV + fused wave32 softmax+top8+renorm!
+// Reads [256, 2048] ONCE across all B tokens. When done_counter != nullptr, the 256th CTA
+// runs wave32_softmax_top8_renorm in parallel across waves 0..B-1 (0 extra launches, bit-exact with B=1!).
+// Grid: (256 experts), Block: 256 (8 waves/expert).
+template <bool NonTemporal = false, int StaticB = 8>
+__global__ __launch_bounds__(256)
+void moe_router_f32_b8_kernel(const float* __restrict__ w_router_f32,
+                              const float* __restrict__ x,
+                              float* __restrict__ logits_scratch,
+                              int32_t* __restrict__ top_ids,
+                              float* __restrict__ top_weights,
+                              uint32_t* __restrict__ done_counter,
+                              int d_vec4,
+                              int runtime_batch) {
+    constexpr int kB = (StaticB > 0) ? StaticB : 8;
+    const int e    = static_cast<int>(blockIdx.x); // 0..255
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5; // 0..7 (8 waves, bit-exact with B=1 moe_router_and_shexp!)
+    const int lane = tid & 31;
+
+    const float4* wr = reinterpret_cast<const float4*>(w_router_f32) +
+                       static_cast<size_t>(e) * static_cast<size_t>(d_vec4);
+
+    float acc[kB];
+    #pragma unroll
+    for (int t = 0; t < kB; ++t) acc[t] = 0.0f;
+
+    if (d_vec4 == 512) {
+        const float4 a0 = dev_load_aligned_f4_nt<NonTemporal>(wr + tid);
+        const float4 a1 = dev_load_aligned_f4_nt<NonTemporal>(wr + tid + 256);
+        #pragma unroll
+        for (int t = 0; t < kB; ++t) {
+            if (StaticB > 0 || t < runtime_batch) {
+                const float4* x4 = reinterpret_cast<const float4*>(x) + static_cast<size_t>(t) * 512u;
+                const float4 x0 = x4[tid];
+                const float4 x1 = x4[tid + 256];
+                acc[t] = a0.x * x0.x + a0.y * x0.y + a0.z * x0.z + a0.w * x0.w
+                       + a1.x * x1.x + a1.y * x1.y + a1.z * x1.z + a1.w * x1.w;
+            }
+        }
+    } else {
+        for (int i = tid; i < d_vec4; i += 256) {
+            const float4 vv = dev_load_aligned_f4_nt<NonTemporal>(wr + i);
+            #pragma unroll
+            for (int t = 0; t < kB; ++t) {
+                if (StaticB > 0 || t < runtime_batch) {
+                    const float4* x4 = reinterpret_cast<const float4*>(x) +
+                                       static_cast<size_t>(t) * static_cast<size_t>(d_vec4);
+                    const float4 xv = x4[i];
+                    acc[t] += vv.x * xv.x + vv.y * xv.y + vv.z * xv.z + vv.w * xv.w;
+                }
+            }
+        }
+    }
+
+    __shared__ float s_wave[kB][8];
+    #pragma unroll
+    for (int t = 0; t < kB; ++t) {
+        if (StaticB > 0 || t < runtime_batch) {
+            const float wsum = subwarp_reduce_sum<32>(acc[t]);
+            if (lane == 0) s_wave[t][wave] = wsum;
+        }
+    }
+    __syncthreads();
+
+    if (wave < kB && (StaticB > 0 || wave < runtime_batch)) {
+        float s = (lane < 8) ? s_wave[wave][lane] : 0.0f;
+        s = subwarp_reduce_sum<8>(s);
+        if (lane == 0) {
+            logits_scratch[static_cast<size_t>(wave) * 256u + static_cast<size_t>(e)] = s;
+        }
+    }
+
+    if (done_counter != nullptr) {
+        __shared__ int s_is_last;
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t prev = atomicAdd(&done_counter[0], 1u);
+            if (prev == 255u) {
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                done_counter[0] = 0u;
+                s_is_last = 1;
+            } else {
+                s_is_last = 0;
+            }
+        }
+        __syncthreads();
+        if (s_is_last != 0 && wave < kB && (StaticB > 0 || wave < runtime_batch)) {
+            wave32_softmax_top8_renorm(logits_scratch + static_cast<size_t>(wave) * 256u,
+                                       top_ids + static_cast<size_t>(wave) * 8u,
+                                       top_weights + static_cast<size_t>(wave) * 8u,
+                                       lane);
+        }
+    }
+}
+
+// Single-weight-read B<=8 Q8_0 Shared Expert gate+up+SiLU + gate_scalar (1x weight read for K=2048!).
+// Grid: (d_ff / 2), Block: 128.
+template <bool NonTemporal = false, bool SoaWeights = false, int StaticB = 8>
+__global__ __launch_bounds__(128)
+void shexp_gate_up_silu_q8_0_b8_kernel(const uint8_t* __restrict__ w_gate_q8_0,
+                                       const uint8_t* __restrict__ w_up_q8_0,
+                                       const float* __restrict__ w_gate_inp_shexp,
+                                       const float* __restrict__ x_f32,
+                                       const g4::quant::BlockQ8_1* __restrict__ x_q8,
+                                       float* __restrict__ gate_scalar_out,
+                                       float* __restrict__ hidden_out,
+                                       int d_ff,
+                                       int num_blocks,
+                                       int runtime_batch) {
+    constexpr int kB = (StaticB > 0) ? StaticB : 8;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5; // 0..3
+    const int lane = tid & 31;
+    const int r0   = static_cast<int>(blockIdx.x) * 2;
+    const int r1   = r0 + 1;
+
+    __shared__ float s_wave[4][4];
+
+    // CTA 0 computes gate_scalar[0..B-1] reading w_gate_inp_shexp ONCE (8-wave reduction, bit-exact with B=1!).
+    if (blockIdx.x == 0) {
+        const int d_vec4 = num_blocks * 8;
+        const float4* wg4 = reinterpret_cast<const float4*>(w_gate_inp_shexp);
+        __shared__ float s_g8[8];
+        if (d_vec4 == 512) {
+            const float4 g0_lo = wg4[tid];
+            const float4 g1_lo = wg4[tid + 256];
+            const float4 g0_hi = wg4[tid + 128];
+            const float4 g1_hi = wg4[tid + 384];
+            #pragma unroll
+            for (int t = 0; t < kB; ++t) {
+                if (StaticB > 0 || t < runtime_batch) {
+                    const float4* xt4 = reinterpret_cast<const float4*>(
+                        x_f32 + static_cast<size_t>(t) * 2048u);
+                    const float4 x0_lo = xt4[tid],       x1_lo = xt4[tid + 256];
+                    const float4 x0_hi = xt4[tid + 128], x1_hi = xt4[tid + 384];
+                    float s_lo = g0_lo.x * x0_lo.x + g0_lo.y * x0_lo.y + g0_lo.z * x0_lo.z + g0_lo.w * x0_lo.w
+                               + g1_lo.x * x1_lo.x + g1_lo.y * x1_lo.y + g1_lo.z * x1_lo.z + g1_lo.w * x1_lo.w;
+                    float s_hi = g0_hi.x * x0_hi.x + g0_hi.y * x0_hi.y + g0_hi.z * x0_hi.z + g0_hi.w * x0_hi.w
+                               + g1_hi.x * x1_hi.x + g1_hi.y * x1_hi.y + g1_hi.z * x1_hi.z + g1_hi.w * x1_hi.w;
+                    s_lo = subwarp_reduce_sum<32>(s_lo);
+                    s_hi = subwarp_reduce_sum<32>(s_hi);
+                    if (lane == 0) {
+                        s_g8[wave]     = s_lo;
+                        s_g8[wave + 4] = s_hi;
+                    }
+                    __syncthreads();
+                    if (wave == 0) {
+                        float tot = (lane < 8) ? s_g8[lane] : 0.0f;
+                        tot = subwarp_reduce_sum<8>(tot);
+                        if (lane == 0) gate_scalar_out[t] = dev_sigmoid(tot);
+                    }
+                    __syncthreads();
+                }
+            }
+        } else {
+            float sc_acc[kB];
+            #pragma unroll
+            for (int t = 0; t < kB; ++t) sc_acc[t] = 0.0f;
+            for (int i = tid; i < d_vec4; i += 128) {
+                const float4 wv = wg4[i];
+                #pragma unroll
+                for (int t = 0; t < kB; ++t) {
+                    if (StaticB > 0 || t < runtime_batch) {
+                        const float4* xt4 = reinterpret_cast<const float4*>(
+                            x_f32 + static_cast<size_t>(t) * static_cast<size_t>(num_blocks * 32));
+                        const float4 xv = xt4[i];
+                        sc_acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < kB; ++t) {
+                if (StaticB > 0 || t < runtime_batch) {
+                    const float ws = subwarp_reduce_sum<32>(sc_acc[t]);
+                    if (lane == 0) s_wave[0][wave] = ws;
+                    __syncthreads();
+                    if (tid == 0) {
+                        const float tot = (s_wave[0][0] + s_wave[0][1]) + (s_wave[0][2] + s_wave[0][3]);
+                        gate_scalar_out[t] = dev_sigmoid(tot);
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+
+    const size_t row_bytes = static_cast<size_t>(num_blocks) * sizeof(g4::quant::BlockQ8_0);
+    const uint8_t* wg_r0 = w_gate_q8_0 + static_cast<size_t>(r0) * row_bytes;
+    const uint8_t* wu_r0 = w_up_q8_0   + static_cast<size_t>(r0) * row_bytes;
+    const uint8_t* wg_r1 = (r1 < d_ff) ? (w_gate_q8_0 + static_cast<size_t>(r1) * row_bytes) : wg_r0;
+    const uint8_t* wu_r1 = (r1 < d_ff) ? (w_up_q8_0   + static_cast<size_t>(r1) * row_bytes) : wu_r0;
+
+    const int blk_off = wave * 16 + (lane >> 1);
+    const int sub2    = lane & 1;
+
+    // For d_model=2048 (num_blocks=64), 128 threads cover ALL 64 blocks in 1 iteration!
+    float wd_g0, wd_u0, wd_g1, wd_u1;
+    uint4 w_g0, w_u0, w_g1, w_u1;
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(wg_r0, num_blocks * 32, blk_off, sub2, wd_g0, w_g0);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(wu_r0, num_blocks * 32, blk_off, sub2, wd_u0, w_u0);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(wg_r1, num_blocks * 32, blk_off, sub2, wd_g1, w_g1);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(wu_r1, num_blocks * 32, blk_off, sub2, wd_u1, w_u1);
+
+    #pragma unroll
+    for (int t = 0; t < kB; ++t) {
+        if (StaticB > 0 || t < runtime_batch) {
+            const g4::quant::BlockQ8_1* xb =
+                x_q8 + static_cast<size_t>(t) * static_cast<size_t>(num_blocks) + blk_off;
+            const float xd = dev_fp16_bits_to_f32(xb->d);
+            const uint4 x4 = dev_load_u4(xb->qs + sub2 * 16);
+
+            auto dp = [&](uint4 w4, float wd) -> float {
+                int32_t idot = dev_dp4a_s8(static_cast<int32_t>(w4.x), static_cast<int32_t>(x4.x), 0);
+                idot = dev_dp4a_s8(static_cast<int32_t>(w4.y), static_cast<int32_t>(x4.y), idot);
+                idot = dev_dp4a_s8(static_cast<int32_t>(w4.z), static_cast<int32_t>(x4.z), idot);
+                idot = dev_dp4a_s8(static_cast<int32_t>(w4.w), static_cast<int32_t>(x4.w), idot);
+                return subwarp_reduce_sum<32>((wd * xd) * static_cast<float>(idot));
+            };
+
+            const float g0 = dp(w_g0, wd_g0);
+            const float u0 = dp(w_u0, wd_u0);
+            const float g1 = (r1 < d_ff) ? dp(w_g1, wd_g1) : 0.0f;
+            const float u1 = (r1 < d_ff) ? dp(w_u1, wd_u1) : 0.0f;
+
+            if (lane == 0) {
+                s_wave[0][wave] = g0;
+                s_wave[1][wave] = u0;
+                s_wave[2][wave] = g1;
+                s_wave[3][wave] = u1;
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                const float gv0 = (s_wave[0][0] + s_wave[0][1]) + (s_wave[0][2] + s_wave[0][3]);
+                const float uv0 = (s_wave[1][0] + s_wave[1][1]) + (s_wave[1][2] + s_wave[1][3]);
+                hidden_out[static_cast<size_t>(t) * static_cast<size_t>(d_ff) + r0] = dev_silu(gv0) * uv0;
+            } else if (tid == 1 && r1 < d_ff) {
+                const float gv1 = (s_wave[2][0] + s_wave[2][1]) + (s_wave[2][2] + s_wave[2][3]);
+                const float uv1 = (s_wave[3][0] + s_wave[3][1]) + (s_wave[3][2] + s_wave[3][3]);
+                hidden_out[static_cast<size_t>(t) * static_cast<size_t>(d_ff) + r1] = dev_silu(gv1) * uv1;
+            }
+            if (t + 1 < kB) __syncthreads();
+        }
+    }
+}
+
+// Single-weight-read B<=8 Q8_0 Shared Expert down * gate_scalar (+ optional residual add).
+// Stages hidden[0..B-1, 512] -> s_h[8][16] (5 KiB LDS), loads w_down ONCE into registers!
+// Grid: ((d_model + 7) / 8), Block: 128.
+template <bool AddResidual, bool NonTemporal = false, bool SoaWeights = false, int StaticB = 8>
+__global__ __launch_bounds__(128)
+void shexp_down_add_q8_0_b8_kernel(const uint8_t* __restrict__ w_down_q8_0,
+                                   const float* __restrict__ hidden,
+                                   const float* __restrict__ gate_scalar,
+                                   float* __restrict__ moe_out_inplace,
+                                   int d_model,
+                                   int num_blocks,
+                                   int runtime_batch) {
+    constexpr int kB = (StaticB > 0) ? StaticB : 8;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5; // 0..3
+    const int lane = tid & 31;
+
+    __shared__ g4::quant::LdsQ8_1 s_h[kB][16];
+    {
+        const int grp  = tid >> 3; // 0..15
+        const int sub8 = tid & 7;  // 0..7
+        if (grp < num_blocks) {
+            #pragma unroll
+            for (int t = 0; t < kB; ++t) {
+                if (StaticB > 0 || t < runtime_batch) {
+                    const float* h_t = hidden + static_cast<size_t>(t) * static_cast<size_t>(num_blocks * 32);
+                    const float4 hv = dev_load_f4(h_t + grp * 32 + sub8 * 4);
+                    quant_sub8_f4_to_lds_q8_1(hv, sub8, &s_h[t][grp]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int r0 = static_cast<int>(blockIdx.x) * 8 + wave * 2;
+    const int r1 = r0 + 1;
+    if (r0 >= d_model) return;
+
+    const int blk  = lane >> 1; // 0..15
+    const int sub2 = lane & 1;  // 0 or 1
+    const size_t row_bytes = static_cast<size_t>(num_blocks) * sizeof(g4::quant::BlockQ8_0);
+
+    const uint8_t* wr0 = w_down_q8_0 + static_cast<size_t>(r0) * row_bytes;
+    const uint8_t* wr1 = (r1 < d_model) ? (wr0 + row_bytes) : wr0;
+    float wd0, wd1;
+    uint4 w40, w41;
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(wr0, num_blocks * 32, blk, sub2, wd0, w40);
+    dev_load_q8_0_half_row<NonTemporal, SoaWeights>(wr1, num_blocks * 32, blk, sub2, wd1, w41);
+
+    #pragma unroll
+    for (int t = 0; t < kB; ++t) {
+        if (StaticB > 0 || t < runtime_batch) {
+            const float xd = s_h[t][blk].d;
+            const uint4 x4 = dev_load_u4(s_h[t][blk].qs + sub2 * 16);
+
+            auto dot_w = [&](uint4 w4, float wd) -> float {
+                int32_t idot = dev_dp4a_s8(static_cast<int32_t>(w4.x), static_cast<int32_t>(x4.x), 0);
+                idot = dev_dp4a_s8(static_cast<int32_t>(w4.y), static_cast<int32_t>(x4.y), idot);
+                idot = dev_dp4a_s8(static_cast<int32_t>(w4.z), static_cast<int32_t>(x4.z), idot);
+                idot = dev_dp4a_s8(static_cast<int32_t>(w4.w), static_cast<int32_t>(x4.w), idot);
+                return (wd * xd) * static_cast<float>(idot);
+            };
+
+            const float p0 = subwarp_reduce_sum<32>(dot_w(w40, wd0));
+            const float p1 = (r1 < d_model) ? subwarp_reduce_sum<32>(dot_w(w41, wd1)) : 0.0f;
+
+            if (lane == 0) {
+                const float g_sc = gate_scalar[t];
+                float* out_t = moe_out_inplace + static_cast<size_t>(t) * static_cast<size_t>(d_model);
+                if constexpr (AddResidual) {
+                    out_t[r0] = __builtin_fmaf(g_sc, p0, out_t[r0]);
+                    if (r1 < d_model) out_t[r1] = __builtin_fmaf(g_sc, p1, out_t[r1]);
+                } else {
+                    out_t[r0] = g_sc * p0;
+                    if (r1 < d_model) out_t[r1] = g_sc * p1;
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Kernel 2b & 2c: High-BW 2-Launch Fused Q8_0 Shared Expert Decode
 //   Kernel 2b: Fused gate_shexp [512, 2048] + up_shexp [512, 2048] + SiLU*up
@@ -1115,14 +1444,37 @@ void moe_gather_weighted_sum_vec4_kernel(const float* __restrict__ expert_outs,
     const float* w_t = top_weights + static_cast<size_t>(t) * top_k;
 
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int k = 0; k < top_k; ++k) {
-        const float w = w_t[k];
-        const int32_t s = slot_map[k];
-        const float4 ev = e4[static_cast<size_t>(s) * d_vec4 + v];
-        acc.x += w * ev.x;
-        acc.y += w * ev.y;
-        acc.z += w * ev.z;
-        acc.w += w * ev.w;
+    if (top_k == 8) {
+#pragma clang fp contract(off)
+        // Balanced pair reduction matching B=1 k_moe_down_wsum_par8 (no FMA contraction!):
+        //   ((w0*e0 + w1*e1) + (w2*e2 + w3*e3)) + ((w4*e4 + w5*e5) + (w6*e6 + w7*e7))
+        float4 p[4];
+        #pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const float w0 = w_t[pair * 2 + 0];
+            const float w1 = w_t[pair * 2 + 1];
+            const float4 ev0 = e4[static_cast<size_t>(slot_map[pair * 2 + 0]) * d_vec4 + v];
+            const float4 ev1 = e4[static_cast<size_t>(slot_map[pair * 2 + 1]) * d_vec4 + v];
+            p[pair] = make_float4(
+                (w0 * ev0.x) + (w1 * ev1.x),
+                (w0 * ev0.y) + (w1 * ev1.y),
+                (w0 * ev0.z) + (w1 * ev1.z),
+                (w0 * ev0.w) + (w1 * ev1.w));
+        }
+        acc.x = (p[0].x + p[1].x) + (p[2].x + p[3].x);
+        acc.y = (p[0].y + p[1].y) + (p[2].y + p[3].y);
+        acc.z = (p[0].z + p[1].z) + (p[2].z + p[3].z);
+        acc.w = (p[0].w + p[1].w) + (p[2].w + p[3].w);
+    } else {
+        for (int k = 0; k < top_k; ++k) {
+            const float w = w_t[k];
+            const int32_t s = slot_map[k];
+            const float4 ev = e4[static_cast<size_t>(s) * d_vec4 + v];
+            acc.x += w * ev.x;
+            acc.y += w * ev.y;
+            acc.z += w * ev.z;
+            acc.w += w * ev.w;
+        }
     }
     reinterpret_cast<float4*>(out)[tid] = acc;
 }
@@ -1162,6 +1514,8 @@ void moe_build_buckets_gpu_256_kernel(const int32_t* __restrict__ top_ids,
                                       int32_t* __restrict__ sorted_token_ids,
                                       float* __restrict__ sorted_weights,
                                       int32_t* __restrict__ token_slot_to_sorted,
+                                      int32_t* __restrict__ active_experts_out,
+                                      int32_t* __restrict__ num_active_out,
                                       int total_assignments,
                                       int top_k) {
     const int tid  = static_cast<int>(threadIdx.x);
@@ -1210,6 +1564,37 @@ void moe_build_buckets_gpu_256_kernel(const int32_t* __restrict__ top_ids,
     s_cursor[tid] = excl;
     expert_offsets[tid] = excl;
     if (tid == 0) expert_offsets[256] = total_assignments;
+
+    // Optional compact active-expert list for low-batch verify MoE (eliminates ~215 empty expert CTAs/layer!).
+    if (active_experts_out != nullptr && num_active_out != nullptr) {
+        const int32_t act = (v > 0) ? 1 : 0;
+        int32_t ax = act;
+        {
+            int32_t t = __shfl_up(ax, 1, 32);  if (lane >= 1)  ax += t;
+            t = __shfl_up(ax, 2, 32);          if (lane >= 2)  ax += t;
+            t = __shfl_up(ax, 4, 32);          if (lane >= 4)  ax += t;
+            t = __shfl_up(ax, 8, 32);          if (lane >= 8)  ax += t;
+            t = __shfl_up(ax, 16, 32);         if (lane >= 16) ax += t;
+        }
+        __shared__ int32_t s_act_wsum[8];
+        __shared__ int32_t s_act_wpre[8];
+        if (lane == 31) s_act_wsum[wave] = ax;
+        __syncthreads();
+        if (wave == 0) {
+            const int32_t orig = (lane < 8) ? s_act_wsum[lane] : 0;
+            int32_t w = orig;
+            int32_t wt = __shfl_up(w, 1, 32); if (lane >= 1) w += wt;
+            wt = __shfl_up(w, 2, 32);         if (lane >= 2) w += wt;
+            wt = __shfl_up(w, 4, 32);         if (lane >= 4) w += wt;
+            if (lane < 8) s_act_wpre[lane] = w - orig;
+            if (lane == 7) num_active_out[0] = w;
+        }
+        __syncthreads();
+        if (act != 0) {
+            const int32_t aidx = (ax - act) + s_act_wpre[wave];
+            active_experts_out[aidx] = tid;
+        }
+    }
     __syncthreads();
 
     for (int i = tid; i < total_assignments; i += 256) {
@@ -1275,6 +1660,29 @@ void moe_router_f32_fused_decode(const float* w_router_f32,
                                  bool non_temporal) {
     if (tokens <= 0) return;
     if (num_experts == 256 && top_k == 8 && (d_model & 3) == 0 && logits_scratch != nullptr) {
+        if (tokens >= 2 && tokens <= 8) {
+            auto launch_b8 = [&]<bool NT>() {
+                if (tokens == 8) {
+                    hipLaunchKernelGGL((moe_router_f32_b8_kernel<NT, 8>),
+                                       dim3(256u), dim3(256u), 0, stream,
+                                       w_router_f32, x, logits_scratch, top_ids, top_weights,
+                                       done_counter, d_model >> 2, 8);
+                } else {
+                    hipLaunchKernelGGL((moe_router_f32_b8_kernel<NT, 0>),
+                                       dim3(256u), dim3(256u), 0, stream,
+                                       w_router_f32, x, logits_scratch, top_ids, top_weights,
+                                       done_counter, d_model >> 2, tokens);
+                }
+            };
+            if (non_temporal) launch_b8.template operator()<true>();
+            else              launch_b8.template operator()<false>();
+            hip_check(hipGetLastError(), "moe_router_f32_b8");
+            if (done_counter == nullptr) {
+                moe_router_softmax_topk(logits_scratch, top_ids, top_weights, tokens,
+                                        num_experts, top_k, stream);
+            }
+            return;
+        }
         if (non_temporal) {
             hipLaunchKernelGGL((moe_router_f32_fused_256_kernel<true>),
                                dim3(256u, static_cast<unsigned>(tokens)),
@@ -1329,6 +1737,70 @@ void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
         throw std::invalid_argument("shared_expert_decode_fused_q8_0: mismatched gate/up SoA layout");
     }
     const int blocks_k1 = (d_ff + 1) / 2;
+    if (tokens >= 2 && tokens <= 8 && x_q8 != nullptr) {
+        auto launch_gu_b8 = [&]<bool NT, bool SOA>() {
+            if (tokens == 8) {
+                hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_b8_kernel<NT, SOA, 8>),
+                                   dim3(static_cast<unsigned>(blocks_k1)),
+                                   dim3(128u), 0, stream,
+                                   w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
+                                   w_gate_inp_shexp, x, x_q8,
+                                   scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32, 8);
+            } else {
+                hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_b8_kernel<NT, SOA, 0>),
+                                   dim3(static_cast<unsigned>(blocks_k1)),
+                                   dim3(128u), 0, stream,
+                                   w_gate_shexp.expert_ptr(0), w_up_shexp.expert_ptr(0),
+                                   w_gate_inp_shexp, x, x_q8,
+                                   scratch_gate_scalar, scratch_hidden, d_ff, d_model / 32, tokens);
+            }
+        };
+        if (non_temporal) {
+            if (gu_soa) launch_gu_b8.template operator()<true, true>();
+            else        launch_gu_b8.template operator()<true, false>();
+        } else {
+            if (gu_soa) launch_gu_b8.template operator()<false, true>();
+            else        launch_gu_b8.template operator()<false, false>();
+        }
+        hip_check(hipGetLastError(), "shexp_gate_up_silu_q8_0_b8");
+
+        const bool down_soa = w_down_shexp.is_soa && g4::quant::soa_q8_0_is_row_local(d_ff);
+        const int blocks_k2 = (d_model + 7) / 8;
+        auto launch_dn_b8 = [&]<bool AddR, bool NT, bool SOA>() {
+            if (tokens == 8) {
+                hipLaunchKernelGGL((shexp_down_add_q8_0_b8_kernel<AddR, NT, SOA, 8>),
+                                   dim3(static_cast<unsigned>(blocks_k2)),
+                                   dim3(128u), 0, stream,
+                                   w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
+                                   moe_out_inplace, d_model, d_ff / 32, 8);
+            } else {
+                hipLaunchKernelGGL((shexp_down_add_q8_0_b8_kernel<AddR, NT, SOA, 0>),
+                                   dim3(static_cast<unsigned>(blocks_k2)),
+                                   dim3(128u), 0, stream,
+                                   w_down_shexp.expert_ptr(0), scratch_hidden, scratch_gate_scalar,
+                                   moe_out_inplace, d_model, d_ff / 32, tokens);
+            }
+        };
+        if (add_residual) {
+            if (non_temporal) {
+                if (down_soa) launch_dn_b8.template operator()<true, true, true>();
+                else          launch_dn_b8.template operator()<true, true, false>();
+            } else {
+                if (down_soa) launch_dn_b8.template operator()<true, false, true>();
+                else          launch_dn_b8.template operator()<true, false, false>();
+            }
+        } else {
+            if (non_temporal) {
+                if (down_soa) launch_dn_b8.template operator()<false, true, true>();
+                else          launch_dn_b8.template operator()<false, true, false>();
+            } else {
+                if (down_soa) launch_dn_b8.template operator()<false, false, true>();
+                else          launch_dn_b8.template operator()<false, false, false>();
+            }
+        }
+        hip_check(hipGetLastError(), "shexp_down_add_q8_0_b8");
+        return;
+    }
     auto launch_gu = [&]<bool PreQ, bool NT, bool SOA>() {
         hipLaunchKernelGGL((shexp_gate_up_silu_q8_0_kernel<PreQ, NT, SOA>),
                            dim3(static_cast<unsigned>(blocks_k1), static_cast<unsigned>(tokens)),
@@ -1646,7 +2118,9 @@ void moe_build_buckets_gpu(const int32_t* top_ids,
                            int tokens,
                            int num_experts,
                            int top_k,
-                           hipStream_t stream) {
+                           hipStream_t stream,
+                           int32_t* active_experts_opt,
+                           int32_t* num_active_opt) {
     if (tokens <= 0) return;
     if (num_experts != 256 || top_k <= 0) {
         throw std::invalid_argument("moe_build_buckets_gpu: requires num_experts == 256 and top_k > 0");
@@ -1659,6 +2133,7 @@ void moe_build_buckets_gpu(const int32_t* top_ids,
                        dim3(1u), dim3(256u), 0, stream,
                        top_ids, top_weights, expert_offsets,
                        sorted_token_ids, sorted_weights, token_slot_to_sorted,
+                       active_experts_opt, num_active_opt,
                        total_assignments, top_k);
     hip_check(hipGetLastError(), "moe_build_buckets_gpu_256");
 }

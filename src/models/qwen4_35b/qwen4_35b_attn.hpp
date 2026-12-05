@@ -49,6 +49,7 @@ static_assert(kKvPageTokens == 64 && kQsaBlocksPerKvPage == 16,
               "QSA block-to-page alignment requires 64-token KV pages and compress_ratio=4");
 
 constexpr int kQsaMaxDecodeSplits = 32;
+constexpr int kQsaVerifySplits    = 32;
 
 constexpr uint32_t qsa_completed_blocks(uint32_t seq_len) noexcept {
     return seq_len >> 2;
@@ -129,6 +130,17 @@ constexpr size_t qsa_prefill_workspace_bytes(int max_tokens, uint32_t max_blocks
     const size_t selected_bytes = qsa_align_up(size_t(max_tokens) * size_t(kQsaTopKBlocks) * sizeof(int32_t));
     const size_t counts_bytes   = qsa_align_up(size_t(max_tokens) * sizeof(uint32_t));
     return scores_bytes + selected_bytes + counts_bytes;
+}
+
+// Workspace required by qsa_verify_select_and_attn_device (prefill indexer buffers + 16-split KV partials).
+constexpr size_t qsa_verify_workspace_bytes(int max_tokens, uint32_t max_blocks) noexcept {
+    if (max_tokens <= 0) return 0;
+    const size_t base_bytes = qsa_prefill_workspace_bytes(max_tokens, max_blocks);
+    const size_t part_o_bytes = qsa_align_up(
+        size_t(max_tokens) * size_t(kQsaNumHeads) * size_t(kQsaVerifySplits) * size_t(kQsaHeadDim) * sizeof(float));
+    const size_t part_ml_bytes = qsa_align_up(
+        size_t(max_tokens) * size_t(kQsaNumHeads) * size_t(kQsaVerifySplits) * 2u * sizeof(float));
+    return base_bytes + part_o_bytes + part_ml_bytes;
 }
 
 // View of one QSA layer's KV cache (either paged via 64-token page_table or linear contiguous).
@@ -479,5 +491,70 @@ void qsa_prefill_attn(
     void* workspace,
     size_t workspace_bytes,
     hipStream_t stream = nullptr);
+
+// ============================================================================
+// 4. Speculative Verify (B<=8) Device-Pos Prep, Batched Indexer, Attn & Tail Rollback
+// ============================================================================
+
+// Snapshot tail_k_raw[num_layers, 3, 128] (15 KiB for 10 layers) before B<=8 verify.
+void qsa_snapshot_tails_all_layers(
+    const float* tail_k_raw_base,
+    size_t tail_layer_stride_floats,
+    float* d_tail_prev_out,
+    int num_layers,
+    hipStream_t stream = nullptr);
+
+// Rebuild tail_k_raw[fa][0 .. ((pos0 + n_accept) & 3) - 1] across all num_layers (10)
+// on aux_stream_ in 1 tiny launch (< 1 us, HIP-Graph safe, zero k_raw_optional bloat).
+void qsa_rollback_tails_all_layers_device(
+    float* tail_k_raw_base,
+    size_t tail_layer_stride_floats,
+    const float* d_tail_prev,
+    const float* d_idx_k_raw_verify,
+    const uint32_t* d_pos0,
+    const int32_t* d_n_accept,
+    int num_layers,
+    int verify_tokens,
+    hipStream_t stream = nullptr);
+
+// HIP-Graph capture-safe B<=8 verify QKV prep + paged KV store + idx_q prep + idx_k_pool + stash.
+// Reads start_pos = device_pos0[0]. Saves idx_k_raw[0..tokens-1, 128] into idx_k_raw_stash_out.
+void qsa_qkv_prep_and_store_verify_device(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* gate_out,
+    const QsaKvCacheView& kv_cache,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
+    float* idx_q_out,
+    const QsaIndexerCacheView& idx_cache,
+    float* idx_k_raw_stash_out,
+    const uint32_t* device_pos0,
+    int tokens,
+    hipStream_t stream = nullptr);
+
+// HIP-Graph capture-safe B<=8 verify batched Lightning Indexer (reads k_pooled ONCE for all B tokens!)
+// + exact per-token top-512 + 16-split causal sparse/dense Gated GQA (+ optional fused BlockQ8_1 epilogue).
+// workspace must be sized via qsa_verify_workspace_bytes(tokens, max_blocks).
+void qsa_verify_select_and_attn_device(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const QsaKvCacheView& kv_cache,
+    const QsaIndexerCacheView& idx_cache,
+    const uint32_t* device_pos0,
+    uint32_t max_blocks,
+    int tokens,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    hipStream_t stream = nullptr,
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
 
 } // namespace g4::qwen4

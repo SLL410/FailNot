@@ -38,7 +38,7 @@ void hip_check(hipError_t e, const char* ctx) {
 }
 
 __device__ __forceinline__ float dev_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return __fdiv_rn(1.0f, 1.0f + expf(-x));
 }
 
 __device__ __forceinline__ float dev_silu(float x) {
@@ -305,7 +305,8 @@ void gdn_conv1d_silu_l2norm_prep_prefill_kernel(const float* __restrict__ qkv_mi
                                                 float* __restrict__ beta_out,
                                                 float* __restrict__ gate_out,
                                                 int tokens,
-                                                float eps) {
+                                                float eps,
+                                                float* __restrict__ qkv_stash_out = nullptr) {
     const int head_blk = static_cast<int>(blockIdx.x); // 0..63
     const int t        = static_cast<int>(blockIdx.y) * 4 + static_cast<int>(threadIdx.y);
     const int seq      = static_cast<int>(blockIdx.z);
@@ -336,6 +337,10 @@ void gdn_conv1d_silu_l2norm_prep_prefill_kernel(const float* __restrict__ qkv_mi
     const float4 x2 = load_tap(t - 1);
     const float4 x3 = load_tap(t);
 
+    if (qkv_stash_out != nullptr) {
+        dev_store_f4(qkv_stash_out + (seq_tok_base + static_cast<size_t>(t)) * kGdnConvChannels + ch, x3);
+    }
+
     float4 val;
     val.x = dev_silu(w0.x * x0.x + w0.y * x1.x + w0.z * x2.x + w0.w * x3.x);
     val.y = dev_silu(w1.x * x0.y + w1.y * x1.y + w1.z * x2.y + w1.w * x3.y);
@@ -344,7 +349,19 @@ void gdn_conv1d_silu_l2norm_prep_prefill_kernel(const float* __restrict__ qkv_mi
 
     const size_t row = seq_tok_base + static_cast<size_t>(t);
     if (head_blk < 32) {
-        const float sq  = subwarp_reduce_sum<32>(dot4(val, val));
+        // Exact B=1 gdn_step_fused_1launch_decode_kernel 4-wave L2-norm reduction tree (0 ULP diff):
+        //   4 groups of 8 lanes (32 floats each) reduce offsets 16,8,4,2,1, then (w0+w1)+(w2+w3).
+        float s0 = val.x * val.x;
+        float s1 = val.y * val.y;
+        float s2 = val.z * val.z;
+        float s3 = val.w * val.w;
+        s0 += __shfl_xor(s0, 4, 32); s1 += __shfl_xor(s1, 4, 32); s2 += __shfl_xor(s2, 4, 32); s3 += __shfl_xor(s3, 4, 32);
+        s0 += __shfl_xor(s0, 2, 32); s1 += __shfl_xor(s1, 2, 32); s2 += __shfl_xor(s2, 2, 32); s3 += __shfl_xor(s3, 2, 32);
+        s0 += __shfl_xor(s0, 1, 32); s1 += __shfl_xor(s1, 1, 32); s2 += __shfl_xor(s2, 1, 32); s3 += __shfl_xor(s3, 1, 32);
+        float sq = (s0 + s2) + (s1 + s3);
+        sq += __shfl_xor(sq, 8, 32);
+        sq += __shfl_xor(sq, 16, 32);
+        sq = __shfl(sq, 0, 32);
         const float inv = rsqrtf(sq + eps);
         val.x *= inv;
         val.y *= inv;
@@ -403,7 +420,7 @@ void gdn_conv_state_update_prefill_kernel(const float* __restrict__ qkv_mixed,
 // ============================================================================
 // Kernel 2a: Single-Pass Register-Resident Gated DeltaNet Recurrence (T >= 1 fallback / T < 32)
 // ============================================================================
-template <bool StateBf16 = false>
+template <bool StateBf16 = false, bool WriteBackState = true>
 __global__ __launch_bounds__(128, 2)
 void gdn_recurrence_128_kernel(const float* __restrict__ q,
                                const float* __restrict__ k,
@@ -514,10 +531,150 @@ void gdn_recurrence_128_kernel(const float* __restrict__ q,
         }
     }
 
+    if constexpr (WriteBackState) {
+        dev_store_state4<StateBf16>(s_row, lane_in_col + 0,  s0);
+        dev_store_state4<StateBf16>(s_row, lane_in_col + 8,  s1);
+        dev_store_state4<StateBf16>(s_row, lane_in_col + 16, s2);
+        dev_store_state4<StateBf16>(s_row, lane_in_col + 24, s3);
+    }
+}
+
+// ============================================================================
+// Batched 30-Layer Deferred Commit Kernels for Speculative Verify (Overlapped on aux_stream_)
+// ============================================================================
+// Grid: (32 V-heads, num_layers, 8 col_tiles), Block: (32 lanes, 4 warps).
+// Advances S[layer, h_v, :, :] by n = d_n_accept[0] (1..8) steps using stashed (k, v, beta, gate).
+// Skips q load, q dot, and o_out store (50% fewer FMAs than verify!).
+template <bool StateBf16 = false>
+__global__ __launch_bounds__(128, 2)
+void gdn_commit_ssm_all_layers_kernel(typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state_base,
+                                      size_t ssm_layer_stride_elems,
+                                      const float* __restrict__ all_layers_stash,
+                                      const int32_t* __restrict__ d_n_accept,
+                                      int verify_tokens) {
+    constexpr int kColsPerWarp = 4;
+    constexpr int kLanesPerCol = 8;
+    constexpr int kColsPerCta  = 16;
+
+    const int n_accept = d_n_accept[0];
+    if (n_accept <= 0) return;
+    const int steps = (n_accept < verify_tokens) ? n_accept : verify_tokens;
+
+    const int h_v   = static_cast<int>(blockIdx.x); // 0..31
+    const int layer = static_cast<int>(blockIdx.y); // 0..29
+    const int tile  = static_cast<int>(blockIdx.z); // 0..7
+    const int h_qk  = h_v & 15;
+
+    const int lane        = static_cast<int>(threadIdx.x); // 0..31
+    const int warp        = static_cast<int>(threadIdx.y); // 0..3
+    const int tid         = warp * 32 + lane;
+    const int col_in_warp = lane >> 3;
+    const int lane_in_col = lane & 7;
+    const int j           = tile * kColsPerCta + warp * kColsPerWarp + col_in_warp;
+
+    auto* s_row = ssm_state_base +
+                  static_cast<size_t>(layer) * ssm_layer_stride_elems +
+                  static_cast<size_t>(h_v) * (kGdnHeadDim * kGdnHeadDim) +
+                  static_cast<size_t>(j) * kGdnHeadDim;
+
+    float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
+    float4 s1 = dev_load_state4<StateBf16>(s_row, lane_in_col + 8);
+    float4 s2 = dev_load_state4<StateBf16>(s_row, lane_in_col + 16);
+    float4 s3 = dev_load_state4<StateBf16>(s_row, lane_in_col + 24);
+
+    const float* layer_stash = all_layers_stash + static_cast<size_t>(layer) * kGdnVerifyLayerStashFloats;
+    const float* k_base    = layer_stash + kGdnVerifyStashQkvFloats;
+    const float* v_base    = k_base + kGdnVerifyStashKFloats;
+    const float* beta_base = v_base + kGdnVerifyStashVFloats;
+    const float* gate_base = beta_base + kGdnVerifyStashBetaFloats;
+
+    __shared__ alignas(16) float s_k[kGdnHeadDim];
+    const float4* sk4 = reinterpret_cast<const float4*>(s_k);
+
+    for (int t = 0; t < steps; ++t) {
+        const size_t qk_off = (static_cast<size_t>(t) * kGdnNumKHeads + static_cast<size_t>(h_qk)) * kGdnHeadDim;
+        const size_t v_off  = (static_cast<size_t>(t) * kGdnNumVHeads + static_cast<size_t>(h_v)) * kGdnHeadDim;
+        const size_t bg_off = static_cast<size_t>(t) * kGdnNumVHeads + static_cast<size_t>(h_v);
+
+        s_k[tid] = k_base[qk_off + tid];
+        __syncthreads();
+
+        const float beta_val = beta_base[bg_off];
+        const float g_val    = expf(gate_base[bg_off]);
+
+        const float4 k0 = sk4[lane_in_col + 0];
+        const float4 k1 = sk4[lane_in_col + 8];
+        const float4 k2 = sk4[lane_in_col + 16];
+        const float4 k3 = sk4[lane_in_col + 24];
+
+        float kv_part = dot4(s0, k0) + dot4(s1, k1) + dot4(s2, k2) + dot4(s3, k3);
+        const float kv_col = subwarp_reduce_sum<kLanesPerCol>(kv_part);
+        const float delta_col = (v_base[v_off + j] - g_val * kv_col) * beta_val;
+
+        s0.x = g_val * s0.x + k0.x * delta_col;
+        s0.y = g_val * s0.y + k0.y * delta_col;
+        s0.z = g_val * s0.z + k0.z * delta_col;
+        s0.w = g_val * s0.w + k0.w * delta_col;
+
+        s1.x = g_val * s1.x + k1.x * delta_col;
+        s1.y = g_val * s1.y + k1.y * delta_col;
+        s1.z = g_val * s1.z + k1.z * delta_col;
+        s1.w = g_val * s1.w + k1.w * delta_col;
+
+        s2.x = g_val * s2.x + k2.x * delta_col;
+        s2.y = g_val * s2.y + k2.y * delta_col;
+        s2.z = g_val * s2.z + k2.z * delta_col;
+        s2.w = g_val * s2.w + k2.w * delta_col;
+
+        s3.x = g_val * s3.x + k3.x * delta_col;
+        s3.y = g_val * s3.y + k3.y * delta_col;
+        s3.z = g_val * s3.z + k3.z * delta_col;
+        s3.w = g_val * s3.w + k3.w * delta_col;
+
+        if (t + 1 < steps) {
+            __syncthreads();
+        }
+    }
+
     dev_store_state4<StateBf16>(s_row, lane_in_col + 0,  s0);
     dev_store_state4<StateBf16>(s_row, lane_in_col + 8,  s1);
     dev_store_state4<StateBf16>(s_row, lane_in_col + 16, s2);
     dev_store_state4<StateBf16>(s_row, lane_in_col + 24, s3);
+}
+
+// Grid: (16, num_layers), Block: 128 (2048 float4s = 8192 channels).
+__global__ __launch_bounds__(128)
+void gdn_commit_conv_all_layers_kernel(float* __restrict__ conv_state_base,
+                                       size_t conv_layer_stride_floats,
+                                       const float* __restrict__ all_layers_stash,
+                                       const int32_t* __restrict__ d_n_accept,
+                                       int verify_tokens) {
+    const int n_accept = d_n_accept[0];
+    if (n_accept <= 0) return;
+    const int steps = (n_accept < verify_tokens) ? n_accept : verify_tokens;
+
+    const int ch4   = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (ch4 >= (kGdnConvChannels >> 2)) return;
+    const int ch    = ch4 * 4;
+    const int layer = static_cast<int>(blockIdx.y);
+
+    float* state_layer = conv_state_base + static_cast<size_t>(layer) * conv_layer_stride_floats;
+    const float* qkv_stash = all_layers_stash + static_cast<size_t>(layer) * kGdnVerifyLayerStashFloats;
+
+    auto load_end = [&](int idx) -> float4 {
+        if (idx < 0) {
+            return dev_load_f4(state_layer + static_cast<size_t>(3 + idx) * kGdnConvChannels + ch);
+        }
+        return dev_load_f4(qkv_stash + static_cast<size_t>(idx) * kGdnConvChannels + ch);
+    };
+
+    const float4 s0 = load_end(steps - 3);
+    const float4 s1 = load_end(steps - 2);
+    const float4 s2 = load_end(steps - 1);
+
+    dev_store_f4(state_layer + 0u * kGdnConvChannels + ch, s0);
+    dev_store_f4(state_layer + 1u * kGdnConvChannels + ch, s1);
+    dev_store_f4(state_layer + 2u * kGdnConvChannels + ch, s2);
 }
 
 // ============================================================================
@@ -678,12 +835,13 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
     float col_sq = 0.0f;
     if (lane_in_col == 0) {
         o_scratch[v_off + j] = attn_col;
-        col_sq = attn_col * attn_col;
+        col_sq = __fmul_rn(attn_col, attn_col);
     }
 
-    col_sq += __shfl_xor(col_sq, 8, 32);
-    col_sq += __shfl_xor(col_sq, 16, 32);
+    col_sq = __fadd_rn(col_sq, __shfl_xor(col_sq, 8, 32));
+    col_sq = __fadd_rn(col_sq, __shfl_xor(col_sq, 16, 32));
     if (lane == 0) s_wsq[warp] = col_sq;
+    __threadfence();
     __syncthreads();
 
     __shared__ int   s_flags;
@@ -718,7 +876,7 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
         const float inv_rms = rsqrtf(s_total_sq * (1.0f / 128.0f) + eps);
         const float o_val   = o_scratch[v_off + tid];
         const float z_val   = xqkv[kGdnConvChannels + h_v * kGdnHeadDim + tid];
-        const float out_val = (o_val * inv_rms) * ssm_norm[tid] * dev_sigmoid(z_val);
+        const float out_val = __fmul_rn((o_val * inv_rms) * ssm_norm[tid], dev_sigmoid(z_val));
         out[v_off + tid]    = out_val;
         if (out_q8 != nullptr) {
             quant_wave32_to_q8_1(out_val, lane, out_q8 + bg_off * 4u + static_cast<size_t>(warp));
@@ -851,14 +1009,15 @@ void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
     float col_sq = 0.0f;
     if (lane_in_col == 0) {
         o_scratch[v_off + j] = attn_col;
-        col_sq = attn_col * attn_col;
+        col_sq = __fmul_rn(attn_col, attn_col);
     }
 
     // Sum squared o across the 16 columns of this CTA (4 floats in LDS).
-    col_sq += __shfl_xor(col_sq, 8, 32);
-    col_sq += __shfl_xor(col_sq, 16, 32);
+    col_sq = __fadd_rn(col_sq, __shfl_xor(col_sq, 8, 32));
+    col_sq = __fadd_rn(col_sq, __shfl_xor(col_sq, 16, 32));
     __shared__ float s_tile_sq[4];
     if (lane == 0) s_tile_sq[warp] = col_sq;
+    __threadfence();
     __syncthreads();
 
     __shared__ int   s_is_last;
@@ -1760,6 +1919,15 @@ void gdn_recurrence_chunked_wmma_fast_c32_kernel(const float* __restrict__ q,
 // Kernel 3: Fast Zero-LDS Float4 Gated RMSNorm with sigmoid(z) (qwen4exp.cpp:701-711)
 // Grid: (32 V-heads, n_seqs * tokens), Block: 32 (1 wave32 per head, 4 elems/lane as float4).
 // ============================================================================
+__device__ __forceinline__ float exact_sum4_sq_no_fma(float4 ov) {
+#pragma clang fp contract(off)
+    const float sx = ov.x * ov.x;
+    const float sy = ov.y * ov.y;
+    const float sz = ov.z * ov.z;
+    const float sw = ov.w * ov.w;
+    return (sx + sy) + (sz + sw);
+}
+
 __global__ __launch_bounds__(32)
 void gdn_gated_rmsnorm_128_kernel(const float* __restrict__ o,
                                   const float* __restrict__ ssm_norm,
@@ -1767,6 +1935,7 @@ void gdn_gated_rmsnorm_128_kernel(const float* __restrict__ o,
                                   int z_row_stride,
                                   float* __restrict__ out,
                                   __half* __restrict__ out_f16_opt,
+                                  g4::quant::BlockQ8_1* __restrict__ out_q8_opt,
                                   float eps) {
     const int h    = static_cast<int>(blockIdx.x); // 0..31
     const int row  = static_cast<int>(blockIdx.y); // 0..(n_seqs * tokens - 1)
@@ -1777,23 +1946,65 @@ void gdn_gated_rmsnorm_128_kernel(const float* __restrict__ o,
                          kGdnHeadDim + static_cast<size_t>(j4);
     const float4 ov = dev_load_f4(o + o_off);
 
-    const float total_sq = subwarp_reduce_sum<32>(dot4(ov, ov));
-    const float inv_rms  = rsqrtf(total_sq * (1.0f / 128.0f) + eps);
+    // Exact B=1 gdn_step_fused_1launch_decode_kernel bottom-up reduction tree:
+    //   4 standalone v_mul_f32 squares + v_add_f32 (no FMA contraction!) -> shfl 1,2,4,8,16.
+    float total_sq = exact_sum4_sq_no_fma(ov);
+    total_sq += __shfl_xor(total_sq, 1, 32);
+    total_sq += __shfl_xor(total_sq, 2, 32);
+    total_sq += __shfl_xor(total_sq, 4, 32);
+    total_sq += __shfl_xor(total_sq, 8, 32);
+    total_sq += __shfl_xor(total_sq, 16, 32);
+    total_sq = __shfl(total_sq, 0, 32);
+    const float inv_rms = rsqrtf(total_sq * (1.0f / 128.0f) + eps);
 
     const float4 sn = dev_load_f4(ssm_norm + j4);
     const float4 zv = dev_load_f4(z + static_cast<size_t>(row) * static_cast<size_t>(z_row_stride) +
                                   static_cast<size_t>(h) * kGdnHeadDim + static_cast<size_t>(j4));
 
     float4 res;
-    res.x = (ov.x * inv_rms) * sn.x * dev_sigmoid(zv.x);
-    res.y = (ov.y * inv_rms) * sn.y * dev_sigmoid(zv.y);
-    res.z = (ov.z * inv_rms) * sn.z * dev_sigmoid(zv.z);
-    res.w = (ov.w * inv_rms) * sn.w * dev_sigmoid(zv.w);
+    res.x = __fmul_rn((ov.x * inv_rms) * sn.x, dev_sigmoid(zv.x));
+    res.y = __fmul_rn((ov.y * inv_rms) * sn.y, dev_sigmoid(zv.y));
+    res.z = __fmul_rn((ov.z * inv_rms) * sn.z, dev_sigmoid(zv.z));
+    res.w = __fmul_rn((ov.w * inv_rms) * sn.w, dev_sigmoid(zv.w));
     if (out != nullptr) {
         dev_store_f4(out + o_off, res);
     }
     if (out_f16_opt != nullptr) {
         dev_store_u2(out_f16_opt + o_off, dev_pack_f4_to_u2(res));
+    }
+    if (out_q8_opt != nullptr) {
+        // 32 lanes = 4 blocks of 32 floats (8 lanes per block, 4 floats/lane)
+        const int blk_in_head = lane >> 3; // 0..3
+        const int sub8        = lane & 7;  // 0..7
+        float amax = fmaxf(fmaxf(fabsf(res.x), fabsf(res.y)), fmaxf(fabsf(res.z), fabsf(res.w)));
+        amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+        const float d  = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q0 = __float2int_rn(res.x * id);
+        const int q1 = __float2int_rn(res.y * id);
+        const int q2 = __float2int_rn(res.z * id);
+        const int q3 = __float2int_rn(res.w * id);
+        const uint32_t packed =
+            (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))      ) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) <<  8) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+        const size_t blk_idx = static_cast<size_t>(row) * (kGdnInnerSize >> 5) +
+                               static_cast<size_t>(h) * 4u + static_cast<size_t>(blk_in_head);
+        g4::quant::BlockQ8_1& out_b = out_q8_opt[blk_idx];
+        __builtin_memcpy(out_b.qs + sub8 * 4, &packed, sizeof(uint32_t));
+        int sum_q = q0 + q1 + q2 + q3;
+        sum_q += __shfl_xor(sum_q, 4, 32);
+        sum_q += __shfl_xor(sum_q, 2, 32);
+        sum_q += __shfl_xor(sum_q, 1, 32);
+        if (sub8 == 0) {
+            const __half dh = __float2half(d);
+            const __half sh = __float2half(d * static_cast<float>(sum_q));
+            __builtin_memcpy(&out_b.d, &dh, sizeof(uint16_t));
+            __builtin_memcpy(&out_b.s, &sh, sizeof(uint16_t));
+        }
     }
 }
 
@@ -1903,7 +2114,8 @@ void gdn_gated_rmsnorm(const float* o,
                        int tokens,
                        float eps,
                        hipStream_t stream,
-                       __half* out_f16_opt) {
+                       __half* out_f16_opt,
+                       g4::quant::BlockQ8_1* out_q8_opt) {
     if (n_seqs <= 0 || tokens <= 0) return;
     if (z_row_stride < kGdnInnerSize) {
         throw std::invalid_argument("gdn_gated_rmsnorm: z_row_stride < 4096");
@@ -1912,8 +2124,99 @@ void gdn_gated_rmsnorm(const float* o,
     hipLaunchKernelGGL(gdn_gated_rmsnorm_128_kernel,
                        dim3(static_cast<unsigned>(kGdnNumVHeads), total_rows),
                        dim3(32u), 0, stream,
-                       o, ssm_norm, z, z_row_stride, out, out_f16_opt, eps);
+                       o, ssm_norm, z, z_row_stride, out, out_f16_opt, out_q8_opt, eps);
     hip_check(hipGetLastError(), "gdn_gated_rmsnorm");
+}
+
+void gdn_verify_step_readonly(const float* qkvz,
+                              const float* ba_raw,
+                              const float* ssm_conv1d,
+                              const float* ssm_a,
+                              const float* ssm_dt_bias,
+                              const float* ssm_norm,
+                              const float* conv_state_readonly,
+                              const float* ssm_state_readonly,
+                              const uint16_t* ssm_state_bf16_readonly,
+                              float* layer_stash_out,
+                              float* q_scratch,
+                              float* o_scratch,
+                              float* out,
+                              g4::quant::BlockQ8_1* out_q8_opt,
+                              int tokens,
+                              float eps,
+                              hipStream_t stream) {
+    if (tokens <= 0) return;
+    if (tokens > kGdnVerifyMaxBatch) {
+        throw std::invalid_argument("gdn_verify_step_readonly: tokens > kGdnVerifyMaxBatch");
+    }
+    float* qkv_stash  = layer_stash_out;
+    float* k_stash    = qkv_stash + kGdnVerifyStashQkvFloats;
+    float* v_stash    = k_stash + kGdnVerifyStashKFloats;
+    float* beta_stash = v_stash + kGdnVerifyStashVFloats;
+    float* gate_stash = beta_stash + kGdnVerifyStashBetaFloats;
+
+    // 1. Read-only conv1d + SiLU + L2-norm + stash qkv_mixed/k/v/beta/gate (conv_state untouched!)
+    hipLaunchKernelGGL(gdn_conv1d_silu_l2norm_prep_prefill_kernel,
+                       dim3(64u, static_cast<unsigned>((tokens + 3) / 4), 1u),
+                       dim3(32u, 4u, 1u), 0, stream,
+                       qkvz, kGdnQkvzDim, ba_raw, ssm_conv1d, ssm_a, ssm_dt_bias,
+                       conv_state_readonly, q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                       tokens, eps, qkv_stash);
+    hip_check(hipGetLastError(), "gdn_verify_prep_readonly");
+
+    // 2. Read-only recurrence (WriteBackState=false -> ssm_state untouched!)
+    if (ssm_state_bf16_readonly != nullptr) {
+        hipLaunchKernelGGL((gdn_recurrence_128_kernel<true, false>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), 1u, 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                           const_cast<uint16_t*>(ssm_state_bf16_readonly), o_scratch, tokens);
+    } else {
+        hipLaunchKernelGGL((gdn_recurrence_128_kernel<false, false>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), 1u, 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                           const_cast<float*>(ssm_state_readonly), o_scratch, tokens);
+    }
+    hip_check(hipGetLastError(), "gdn_verify_recurrence_readonly");
+
+    // 3. Fused Gated RMSNorm (+ optional BlockQ8_1 emission!)
+    gdn_gated_rmsnorm(o_scratch, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                      out, 1, tokens, eps, stream, nullptr, out_q8_opt);
+}
+
+void gdn_commit_all_layers_device(float* ssm_state_base,
+                                  uint16_t* ssm_state_bf16_base,
+                                  size_t ssm_layer_stride_elems,
+                                  float* conv_state_base,
+                                  size_t conv_layer_stride_floats,
+                                  const float* d_all_layers_stash,
+                                  const int32_t* d_n_accept,
+                                  int num_layers,
+                                  int verify_tokens,
+                                  hipStream_t stream) {
+    if (num_layers <= 0 || verify_tokens <= 0) return;
+    if (ssm_state_bf16_base != nullptr) {
+        hipLaunchKernelGGL((gdn_commit_ssm_all_layers_kernel<true>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(num_layers), 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           ssm_state_bf16_base, ssm_layer_stride_elems,
+                           d_all_layers_stash, d_n_accept, verify_tokens);
+    } else {
+        hipLaunchKernelGGL((gdn_commit_ssm_all_layers_kernel<false>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(num_layers), 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           ssm_state_base, ssm_layer_stride_elems,
+                           d_all_layers_stash, d_n_accept, verify_tokens);
+    }
+    hip_check(hipGetLastError(), "gdn_commit_ssm_all_layers");
+
+    hipLaunchKernelGGL(gdn_commit_conv_all_layers_kernel,
+                       dim3(16u, static_cast<unsigned>(num_layers)),
+                       dim3(128u), 0, stream,
+                       conv_state_base, conv_layer_stride_floats,
+                       d_all_layers_stash, d_n_accept, verify_tokens);
+    hip_check(hipGetLastError(), "gdn_commit_conv_all_layers");
 }
 
 void gdn_recurrence_chunked_wmma_fast_f16(const float* q,
