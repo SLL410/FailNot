@@ -22,6 +22,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -5045,6 +5046,11 @@ void k_gemv_lm_head_argmax_stage1(const uint8_t* __restrict__ w_soa,
             }
         }
         if (lane == 0) {
+            // Empty chunks have no candidate. A finite floor keeps the stage-2 check
+            // reserved for nonfinite logits, while valid IDs win ties at -FLT_MAX.
+            if constexpr (HasLora) {
+                if (wi == INT32_MAX) wv = -FLT_MAX;
+            }
             partial_vals[static_cast<size_t>(t_base + b) * kChunks + static_cast<size_t>(chunk)] = wv;
             partial_ids[static_cast<size_t>(t_base + b) * kChunks + static_cast<size_t>(chunk)]  = bad ? -1 : wi;
         }

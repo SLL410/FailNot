@@ -364,19 +364,19 @@ void test_fused(const std::filesystem::path& root) {
         GgmlType type;
         bool soa;
         int cols;
+        int rows = 767;
     };
     constexpr Layout layouts[] = {
-        {GgmlType::Q6_K, false, 512}, {GgmlType::Q6_K, true, 512}, {GgmlType::Q6_K, true, 2048},
+        {GgmlType::Q6_K, false, 512, 719}, {GgmlType::Q6_K, true, 512}, {GgmlType::Q6_K, true, 2048},
         {GgmlType::Q8_0, false, 512}, {GgmlType::Q8_0, true, 512}, {GgmlType::Q8_0, true, 96},
         {GgmlType::Q5_K, false, 512}, {GgmlType::Q4_K, false, 512},
     };
-    constexpr int rows = 719;
     constexpr int max_batch = 32;
     constexpr float scale = 0.73f;
     constexpr GgmlType types[] = {GgmlType::F16, GgmlType::BF16, GgmlType::F32};
     float max_error = 0.0f;
     bool saw_adapter_effect = false;
-    for (const auto& [type, soa, cols] : layouts) {
+    for (const auto& [type, soa, cols, rows] : layouts) {
         const auto weights = quant_weights(type, rows, cols);
         DeviceBuffer<std::byte> packed(weights.size()), repacked(soa ? weights.size() : 1);
         packed.put(weights);
@@ -456,7 +456,10 @@ void test_fused(const std::filesystem::path& root) {
                     quant_gemv_decode_lm_head_q8_1_argmax(w, q.ptr, argmax.ptr, temp.ptr, batch,
                                                          nullptr, false, zero.active() ? &epi : nullptr);
                     require(off == argmax.get(1)[0], "zero scale changed fused argmax");
-                    saw_adapter_effect |= off != ids[0];
+                    const int base_argmax = static_cast<int>(
+                        std::max_element(baseline.begin(), baseline.end()) - baseline.begin());
+                    if (rows == 767) require(off == base_argmax, "unexpected base argmax");
+                    saw_adapter_effect |= base_argmax != ids[0];
                 }
                 lora_add_b(adapter, z.ptr, y.ptr, batch);
                 const auto logits = y.get(static_cast<size_t>(batch) * rows);
@@ -467,7 +470,15 @@ void test_fused(const std::filesystem::path& root) {
                     std::partial_sort(order.begin(), order.begin() + 16, order.end(), [&](int a, int b) {
                         return row[a] == row[b] ? a < b : row[a] > row[b];
                     });
-                    require(ids[token] == order.front(), "fused argmax ID mismatch");
+                    if (ids[token] != order.front()) {
+                        std::fprintf(stderr, "%s SoA=%d K=%d adapter=%s rank=%d B=%d token=%d "
+                                     "argmax=%d expected=%d top1=%d actual_ref=%g max_ref=%g top1_fused=%g\n",
+                                     ggml_type_name(type), soa, cols, ggml_type_name(dtype), rank,
+                                     batch, token, ids[token], order.front(), top_ids[token * 16],
+                                     ids[token] >= 0 ? row[ids[token]] : 0.0f, row[order.front()],
+                                     top_vals[token * 16]);
+                        throw std::runtime_error("fused argmax ID mismatch");
+                    }
                     for (int k = 0; k < 16; ++k) {
                         const auto at = token * 16 + k;
                         require(top_ids[at] == order[k], "fused top-16 ID mismatch");
