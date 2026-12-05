@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace g4::quant {
 namespace {
@@ -4686,21 +4687,28 @@ __device__ __forceinline__ void lm_head_dot_row_b(const uint8_t* __restrict__ w,
     }
 }
 
+struct LoraOutputRank32 : LoraOutputEpilogue {};
+
+template <int FixedRankPad>
 __device__ __forceinline__ detail::LoraBVector lm_head_load_lora_b(
         const LoraOutputEpilogue& lora, int row, int lane) {
+    const int rank_pad = FixedRankPad ? FixedRankPad : lora.rank_pad;
     const int rank_start = 8 * lane;
-    if (rank_start >= lora.rank_pad) return {};
-    return detail::lora_load_b8(lora.lora_b, static_cast<size_t>(row) * lora.rank_pad + rank_start,
+    if (rank_start >= rank_pad) return {};
+    return detail::lora_load_b8(lora.lora_b, static_cast<size_t>(row) * rank_pad + rank_start,
                                 lora.b_dtype);
 }
 
+template <int FixedRankPad>
 __device__ __forceinline__ float lm_head_lora_delta(
         const LoraOutputEpilogue& lora, const detail::LoraBVector& b, int token, int lane) {
+    const int rank_pad = FixedRankPad ? FixedRankPad : lora.rank_pad;
     const int rank_start = 8 * lane;
     float sum = 0.0f;
-    if (rank_start < lora.rank_pad)
-        sum = detail::lora_dot_b8(b, lora.z + static_cast<size_t>(token) * lora.rank_pad + rank_start);
-    return subwarp_reduce_sum<32>(sum);
+    if (rank_start < rank_pad)
+        sum = detail::lora_dot_b8(b, lora.z + static_cast<size_t>(token) * rank_pad + rank_start);
+    // Rank 32 uses four lanes. Their three higher shuffle stages only add zeros.
+    return subwarp_reduce_sum<FixedRankPad == 32 ? 4 : 32>(sum);
 }
 
 // The parameter pack is empty for the original no-adapter kernels, including their kernel ABI.
@@ -4761,15 +4769,16 @@ void k_gemv_lm_head_topk16_stage1(const uint8_t* __restrict__ w_soa,
         lm_head_dot_row_b<Type, IsSoA, RowLocal, NonTemporal, kB, kExactB>(
             w_soa, rp, x_q8_global, row, rows, cols, num_blk32, num_sb, total_sb,
             lane, t_base, rem_b, acc);
+        constexpr int rank_pad = (std::is_same_v<Epilogue, LoraOutputRank32> || ...) ? 32 : 0;
         const LoraOutputEpilogue lora{epilogue...};
         detail::LoraBVector lora_b;
-        if constexpr (HasLora) lora_b = lm_head_load_lora_b(lora, row, lane);
+        if constexpr (HasLora) lora_b = lm_head_load_lora_b<rank_pad>(lora, row, lane);
 
 #pragma unroll
         for (int b = 0; b < kB; ++b) {
             if (kExactB || b < rem_b) {
                 float sum = subwarp_reduce_sum<32>(acc[b]);
-                if constexpr (HasLora) sum += lm_head_lora_delta(lora, lora_b, t_base + b, lane);
+                if constexpr (HasLora) sum += lm_head_lora_delta<rank_pad>(lora, lora_b, t_base + b, lane);
                 const float val = sum * logit_scale;
                 int hit = 0;
                 if (lane == 0) {
@@ -4991,15 +5000,16 @@ void k_gemv_lm_head_argmax_stage1(const uint8_t* __restrict__ w_soa,
         lm_head_dot_row_b<Type, IsSoA, RowLocal, NonTemporal, MaxB, ExactB>(
             w_soa, rp, x_q8_global, row, rows, cols, num_blk32, num_sb, total_sb,
             lane, t_base, rem_b, acc);
+        constexpr int rank_pad = (std::is_same_v<Epilogue, LoraOutputRank32> || ...) ? 32 : 0;
         const LoraOutputEpilogue lora{epilogue...};
         detail::LoraBVector lora_b;
-        if constexpr (HasLora) lora_b = lm_head_load_lora_b(lora, row, lane);
+        if constexpr (HasLora) lora_b = lm_head_load_lora_b<rank_pad>(lora, row, lane);
 
 #pragma unroll
         for (int b = 0; b < MaxB; ++b) {
             if (ExactB || b < rem_b) {
                 float sum = subwarp_reduce_sum<32>(acc[b]);
-                if constexpr (HasLora) sum += lm_head_lora_delta(lora, lora_b, t_base + b, lane);
+                if constexpr (HasLora) sum += lm_head_lora_delta<rank_pad>(lora, lora_b, t_base + b, lane);
                 if (lane == 0) {
                     if (!isfinite(sum)) {
                         best_v[b] = NAN;
@@ -13444,19 +13454,23 @@ void quant_gemv_decode_q6_K_soa_q8_1_topk16(const TensorRef& w_soa,
 
     auto launch_typed = [&]<GgmlType Type, bool IsSoA, bool RL, bool NT>() {
         if (lora) {
-            auto launch_lora = [&]<int StaticB>() {
-                const unsigned gy = StaticB > 0 ? 1u : static_cast<unsigned>((batch + 7) / 8);
-                hipLaunchKernelGGL(
-                    (k_gemv_lm_head_topk16_stage1<Type, IsSoA, RL, NT, StaticB, true, LoraOutputEpilogue>),
-                    dim3(192u, gy), dim3(256u), 0, stream,
-                    wp, x_q8, p_vals, p_ids, w_soa.rows, w_soa.cols, logit_scale, batch, *lora);
+            auto launch_lora = [&]<typename Epilogue>(Epilogue epilogue) {
+                auto launch_tile = [&]<int StaticB>() {
+                    const unsigned gy = StaticB > 0 ? 1u : static_cast<unsigned>((batch + 7) / 8);
+                    hipLaunchKernelGGL(
+                        (k_gemv_lm_head_topk16_stage1<Type, IsSoA, RL, NT, StaticB, true, Epilogue>),
+                        dim3(192u, gy), dim3(256u), 0, stream,
+                        wp, x_q8, p_vals, p_ids, w_soa.rows, w_soa.cols, logit_scale, batch, epilogue);
+                };
+                switch (batch) {
+                    case 1: launch_tile.template operator()<1>(); break;
+                    case 2: launch_tile.template operator()<2>(); break;
+                    case 4: launch_tile.template operator()<4>(); break;
+                    default: launch_tile.template operator()<0>(); break;
+                }
             };
-            switch (batch) {
-                case 1: launch_lora.template operator()<1>(); break;
-                case 2: launch_lora.template operator()<2>(); break;
-                case 4: launch_lora.template operator()<4>(); break;
-                default: launch_lora.template operator()<0>(); break;
-            }
+            if (lora->rank_pad == 32) launch_lora(LoraOutputRank32{*lora});
+            else launch_lora(*lora);
             return;
         }
         if (batch == 1) {
@@ -13572,19 +13586,23 @@ void quant_gemv_decode_q6_K_soa_q8_1_argmax(const TensorRef& w_soa,
 
     auto launch_typed = [&]<GgmlType Type, bool IsSoA, bool RL, bool NT>() {
         if (lora) {
-            auto launch_lora = [&]<int MaxB, bool ExactB>() {
-                const unsigned gy = static_cast<unsigned>((batch + MaxB - 1) / MaxB);
-                hipLaunchKernelGGL(
-                    (k_gemv_lm_head_argmax_stage1<Type, IsSoA, RL, NT, MaxB, ExactB, true, LoraOutputEpilogue>),
-                    dim3(192u, gy), dim3(256u), 0, stream,
-                    wp, x_q8, p_vals, p_ids, w_soa.rows, w_soa.cols, batch, *lora);
+            auto launch_lora = [&]<typename Epilogue>(Epilogue epilogue) {
+                auto launch_tile = [&]<int MaxB, bool ExactB>() {
+                    const unsigned gy = static_cast<unsigned>((batch + MaxB - 1) / MaxB);
+                    hipLaunchKernelGGL(
+                        (k_gemv_lm_head_argmax_stage1<Type, IsSoA, RL, NT, MaxB, ExactB, true, Epilogue>),
+                        dim3(192u, gy), dim3(256u), 0, stream,
+                        wp, x_q8, p_vals, p_ids, w_soa.rows, w_soa.cols, batch, epilogue);
+                };
+                switch (batch) {
+                    case 1: launch_tile.template operator()<1, true>(); break;
+                    case 2: launch_tile.template operator()<2, true>(); break;
+                    case 4: launch_tile.template operator()<4, true>(); break;
+                    default: launch_tile.template operator()<8, false>(); break;
+                }
             };
-            switch (batch) {
-                case 1: launch_lora.template operator()<1, true>(); break;
-                case 2: launch_lora.template operator()<2, true>(); break;
-                case 4: launch_lora.template operator()<4, true>(); break;
-                default: launch_lora.template operator()<8, false>(); break;
-            }
+            if (lora->rank_pad == 32) launch_lora(LoraOutputRank32{*lora});
+            else launch_lora(*lora);
             return;
         }
         if (batch == 1) {

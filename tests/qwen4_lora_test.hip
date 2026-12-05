@@ -395,8 +395,8 @@ void test_fused(const std::filesystem::path& root) {
         quant_q8_1_vec(x.ptr, q.ptr, max_batch, cols);
 
         for (GgmlType dtype : types) {
-            // The active maximum fused rank is covered with FP32 B.
-            const int rank = dtype == GgmlType::F32 ? 256 : 29;
+            // Check FP32 B at both the common padded rank and the fused rank limit.
+            const int rank = dtype == GgmlType::F32 && cols != 2048 ? 256 : 29;
             const auto path = root / "fused.gguf";
             write_gguf(path, matrices(cols, rows, rank, GgmlType::F16, dtype),
                        MetadataType::float32, float(rank));
