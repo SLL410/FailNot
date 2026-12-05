@@ -68,6 +68,7 @@ struct ProbeArgs {
     uint32_t sessions = 1;
     size_t dflash2_long_ctx = 5120;
     std::string dflash2_workload = "all"; // all | code | enko | longctx
+    std::string effort = "off";           // off | low | high | xhigh (official Qwen4 chat template)
     std::string prefill_backend = "wmma"; // wmma | sequential | rocblas
     uint32_t prefill_chunk = 1024;
     int prefill_passes = 1;
@@ -154,6 +155,7 @@ ProbeArgs parse_args(int argc, char** argv) {
         else if (k == "--sessions") a.sessions = static_cast<uint32_t>(std::stoul(need()));
         else if (k == "--dflash2-long-ctx") a.dflash2_long_ctx = static_cast<size_t>(std::stoull(need()));
         else if (k == "--dflash2-workload") a.dflash2_workload = need();
+        else if (k == "--effort") a.effort = need();
         else if (k == "--ref-dir") a.ref_dir = need();
         else if (k == "--mode") a.mode = need();
         else if (k == "--prefill-backend") a.prefill_backend = need();
@@ -202,6 +204,7 @@ ProbeArgs parse_args(int argc, char** argv) {
                 << "  --sessions <1..4>           Concurrent sessions for batch-bench / dflash2-batch-* (default: 1)\n"
                 << "  --dflash2-long-ctx <N>      Target prompt length for LongCtx workload (default: 5120; e.g. 16384)\n"
                 << "  --dflash2-workload <name>   Filter workload: all|code|enko|longctx (default: all)\n"
+                << "  --effort <level>            Official Qwen4 chat template effort: off|low|high|xhigh (default: off)\n"
                 << "  --ref-dir <dir>             Gate 0 reference oracle directory\n"
                 << "  --mode parity|bench|audit|determinism|determinism-digest|teacher-forced|dflash2-parity|dflash2-bench|batch-bench|dflash2-batch-parity|dflash2-batch-bench|all (default: parity)\n"
                 << "       determinism compares 3 fresh processes (Linux), then runs same-instance checks\n"
@@ -1345,10 +1348,22 @@ struct DFlash2Workload {
     std::vector<uint32_t> prompt;
 };
 
-std::vector<uint32_t> encode_qwen_chat_prompt(const g4::Tokenizer& tok, const std::string& user_text) {
-    const std::string formatted =
-        "<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-    const auto ids = tok.encode(formatted, /*add_bos=*/false, /*parse_special=*/true);
+g4::ChatTemplateOptions make_qwen4_chat_opts(const std::string& effort) {
+    g4::ChatTemplateOptions opts;
+    opts.add_generation_prompt = true;
+    opts.preserve_thinking = true;
+    opts.reasoning_effort = effort;
+    opts.enable_thinking = (effort != "off");
+    return opts;
+}
+
+std::vector<uint32_t> encode_qwen_chat_prompt(const g4::Tokenizer& tok,
+                                              const std::string& user_text,
+                                              const std::string& effort = "off") {
+    const std::vector<g4::ChatMessage> msgs{
+        g4::ChatMessage{"user", user_text, "", {}, "", ""}
+    };
+    const auto ids = g4::encode_qwen_chat(tok, msgs, make_qwen4_chat_opts(effort));
     std::vector<uint32_t> out;
     out.reserve(ids.size());
     for (auto id : ids) {
@@ -1361,9 +1376,8 @@ std::vector<uint32_t> encode_qwen_chat_prompt(const g4::Tokenizer& tok, const st
 std::vector<uint32_t> encode_qwen_chat_prompt_exact(const g4::Tokenizer& tok,
                                                     const std::string& header,
                                                     const std::string& para,
-                                                    size_t target_tokens) {
-    const std::string prefix_str = "<|im_start|>user\n" + header;
-    const std::string suffix_str = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+                                                    size_t target_tokens,
+                                                    const std::string& effort = "off") {
     auto to_u32 = [](const std::vector<g4::TokenId>& ids) {
         std::vector<uint32_t> out;
         out.reserve(ids.size());
@@ -1373,33 +1387,59 @@ std::vector<uint32_t> encode_qwen_chat_prompt_exact(const g4::Tokenizer& tok,
         }
         return out;
     };
-    const auto suffix_toks = to_u32(tok.encode(suffix_str, /*add_bos=*/false, /*parse_special=*/true));
-    const auto base_toks = to_u32(tok.encode(prefix_str, /*add_bos=*/false, /*parse_special=*/true));
-    const auto one_toks = to_u32(tok.encode(prefix_str + para, /*add_bos=*/false, /*parse_special=*/true));
+    // Build exact prefix/suffix matching g4::encode_qwen_chat() token-for-token:
+    //   empty = prefix (up to "user\n") + suffix (<|im_end|>\n<|im_start|>assistant\n<think>[</think>])
+    const auto opts = make_qwen4_chat_opts(effort);
+    const auto empty_toks = to_u32(g4::encode_qwen_chat(tok, {g4::ChatMessage{"user", "", "", {}, "", ""}}, opts));
+    const uint32_t id_im_end = static_cast<uint32_t>(tok.special_token("<|im_end|>"));
+    // The second <|im_end|> in empty_toks marks the end of the user turn (first ends the mandatory system turn).
+    size_t suffix_pos = empty_toks.size();
+    int im_end_seen = 0;
+    for (size_t i = 0; i < empty_toks.size(); ++i) {
+        if (empty_toks[i] == id_im_end) {
+            ++im_end_seen;
+            if (im_end_seen == 2) {
+                suffix_pos = i;
+                break;
+            }
+        }
+    }
+    if (suffix_pos >= empty_toks.size()) {
+        throw std::runtime_error("encode_qwen_chat_prompt_exact: failed to locate user turn boundary");
+    }
+    std::vector<uint32_t> prefix_toks(empty_toks.begin(), empty_toks.begin() + static_cast<ptrdiff_t>(suffix_pos));
+    std::vector<uint32_t> suffix_toks(empty_toks.begin() + static_cast<ptrdiff_t>(suffix_pos), empty_toks.end());
+
+    const auto base_toks = to_u32(tok.encode(header, /*add_bos=*/false, /*parse_special=*/false));
+    const auto one_toks = to_u32(tok.encode(header + para, /*add_bos=*/false, /*parse_special=*/false));
     const size_t per_para = std::max<size_t>(1u, one_toks.size() - base_toks.size());
-    const size_t user_target = (target_tokens > suffix_toks.size() + base_toks.size())
-        ? (target_tokens - suffix_toks.size())
+    const size_t overhead = prefix_toks.size() + suffix_toks.size();
+    const size_t content_target = (target_tokens > overhead + base_toks.size())
+        ? (target_tokens - overhead)
         : (base_toks.size() + per_para);
-    const size_t need = (user_target > base_toks.size())
-        ? ((user_target - base_toks.size() + per_para - 1u) / per_para + 2u)
+    const size_t need = (content_target > base_toks.size())
+        ? ((content_target - base_toks.size() + per_para - 1u) / per_para + 2u)
         : 1u;
     std::string full_user;
-    full_user.reserve(prefix_str.size() + need * para.size());
-    full_user += prefix_str;
+    full_user.reserve(header.size() + need * para.size());
+    full_user += header;
     for (size_t i = 0; i < need; ++i) full_user += para;
-    auto user_toks = to_u32(tok.encode(full_user, /*add_bos=*/false, /*parse_special=*/true));
-    while (user_toks.size() < user_target) {
+    auto content_toks = to_u32(tok.encode(full_user, /*add_bos=*/false, /*parse_special=*/false));
+    while (content_toks.size() < content_target) {
         full_user += para;
-        user_toks = to_u32(tok.encode(full_user, /*add_bos=*/false, /*parse_special=*/true));
+        content_toks = to_u32(tok.encode(full_user, /*add_bos=*/false, /*parse_special=*/false));
     }
-    if (user_toks.size() > user_target) {
-        user_toks.resize(user_target);
+    if (content_toks.size() > content_target) {
+        content_toks.resize(content_target);
     }
-    user_toks.insert(user_toks.end(), suffix_toks.begin(), suffix_toks.end());
-    return user_toks;
+    prefix_toks.insert(prefix_toks.end(), content_toks.begin(), content_toks.end());
+    prefix_toks.insert(prefix_toks.end(), suffix_toks.begin(), suffix_toks.end());
+    return prefix_toks;
 }
 
-std::vector<DFlash2Workload> build_dflash2_workloads(const g4::Tokenizer& tok, size_t long_ctx_target) {
+std::vector<DFlash2Workload> build_dflash2_workloads(const g4::Tokenizer& tok,
+                                                     size_t long_ctx_target,
+                                                     const std::string& effort = "off") {
     const std::string code_prompt =
         "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
         "self-contained thread-safe LRU cache class LRUCache<K, V> with TTL expiration, O(1) get/put/erase "
@@ -1431,11 +1471,11 @@ std::vector<DFlash2Workload> build_dflash2_workloads(const g4::Tokenizer& tok, s
         "1200ms election timeout, 64 MiB write-ahead log segments, and batched fsync windows of 4 milliseconds. "
         "When snapshot streaming overlaps with level-2 SSTable merges, read queues saturate the PCIe Gen4 lane "
         "and cause follower append-entries RPC timeouts unless I/O bandwidth is rate-limited to 850 MB/s.\n";
-    std::vector<uint32_t> long_prompt = encode_qwen_chat_prompt_exact(tok, long_body, para, long_ctx_target);
+    std::vector<uint32_t> long_prompt = encode_qwen_chat_prompt_exact(tok, long_body, para, long_ctx_target, effort);
 
     return {
-        {"Code", encode_qwen_chat_prompt(tok, code_prompt)},
-        {"EN->KO", encode_qwen_chat_prompt(tok, en_ko_prompt)},
+        {"Code", encode_qwen_chat_prompt(tok, code_prompt, effort)},
+        {"EN->KO", encode_qwen_chat_prompt(tok, en_ko_prompt, effort)},
         {"LongCtx", std::move(long_prompt)},
     };
 }
@@ -1482,7 +1522,7 @@ bool run_dflash2_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeA
     if (a.dflash2_model_path.empty()) {
         throw std::invalid_argument("--mode dflash2-parity requires --dflash2-model <path>");
     }
-    const auto workloads = build_dflash2_workloads(tok, 4200u);
+    const auto workloads = build_dflash2_workloads(tok, 4200u, a.effort);
     std::vector<std::vector<uint32_t>> ref_outputs;
     std::vector<double> ref_secs;
     ref_outputs.reserve(workloads.size());
@@ -1596,7 +1636,7 @@ void run_dflash2_bench(g4::Model& model, const g4::Tokenizer& tok, const ProbeAr
         g4::GgufReader df_reader(a.dflash2_model_path);
         model.attach_mtp(df_reader);
     }
-    const auto all_w = build_dflash2_workloads(tok, a.dflash2_long_ctx);
+    const auto all_w = build_dflash2_workloads(tok, a.dflash2_long_ctx, a.effort);
     std::vector<DFlash2Workload> workloads;
     for (const auto& w : all_w) {
         if (a.dflash2_workload == "all" ||
@@ -1652,7 +1692,8 @@ struct MultiBatchWorkload {
 
 std::vector<MultiBatchWorkload> build_multibatch_workloads(const g4::Tokenizer& tok,
                                                            size_t long_ctx_target,
-                                                           const std::string& filter) {
+                                                           const std::string& filter,
+                                                           const std::string& effort = "off") {
     const std::array<std::string, 4> code_prompts = {
         "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
         "self-contained thread-safe LRU cache class LRUCache<K, V> with TTL expiration, O(1) get/put/erase "
@@ -1693,13 +1734,13 @@ std::vector<MultiBatchWorkload> build_multibatch_workloads(const g4::Tokenizer& 
     if (filter == "all" || filter == "code") {
         MultiBatchWorkload w;
         w.name = "Code";
-        for (const auto& p : code_prompts) w.prompts.push_back(encode_qwen_chat_prompt(tok, p));
+        for (const auto& p : code_prompts) w.prompts.push_back(encode_qwen_chat_prompt(tok, p, effort));
         out.push_back(std::move(w));
     }
     if (filter == "all" || filter == "enko") {
         MultiBatchWorkload w;
         w.name = "EN->KO";
-        for (const auto& p : enko_prompts) w.prompts.push_back(encode_qwen_chat_prompt(tok, p));
+        for (const auto& p : enko_prompts) w.prompts.push_back(encode_qwen_chat_prompt(tok, p, effort));
         out.push_back(std::move(w));
     }
     if (filter == "all" || filter == "longctx") {
@@ -1715,7 +1756,7 @@ std::vector<MultiBatchWorkload> build_multibatch_workloads(const g4::Tokenizer& 
                 "x during level-2 SSTable compaction under mixed NVMe random reads. The Raft group uses a " +
                 std::to_string(150 + s * 10) + "ms heartbeat interval, " + std::to_string(1200 + s * 50) +
                 "ms election timeout, 64 MiB WAL segments, and 4ms batched fsync windows.\n";
-            w.prompts.push_back(encode_qwen_chat_prompt_exact(tok, body, para, long_ctx_target));
+            w.prompts.push_back(encode_qwen_chat_prompt_exact(tok, body, para, long_ctx_target, effort));
         }
         out.push_back(std::move(w));
     }
@@ -1733,7 +1774,7 @@ void run_batch_bench(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs
         }
     }
     const uint32_t S = a.sessions;
-    const auto workloads = build_multibatch_workloads(tok, a.dflash2_long_ctx, a.dflash2_workload);
+    const auto workloads = build_multibatch_workloads(tok, a.dflash2_long_ctx, a.dflash2_workload, a.effort);
     const char* tag = with_dflash2 ? "Bench-DFlash2-Batch" : "Bench-Batch";
 
     for (const auto& w : workloads) {
@@ -1807,7 +1848,7 @@ bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const 
         throw std::invalid_argument("--mode dflash2-batch-parity requires --dflash2-model <path>");
     }
     const uint32_t S = a.sessions;
-    const auto workloads = build_multibatch_workloads(tok, a.dflash2_long_ctx, a.dflash2_workload);
+    const auto workloads = build_multibatch_workloads(tok, a.dflash2_long_ctx, a.dflash2_workload, a.effort);
 
     // 1. Collect exact non-drafter reference outputs (generate_batch BEFORE attaching DFlash 2).
     std::vector<std::vector<g4::GenerationResult>> ref_all;
