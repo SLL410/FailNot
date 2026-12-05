@@ -133,9 +133,10 @@ using DFlash2LmHeadTopKFn = std::function<void(
     float* d_unary_vals,
     hipStream_t stream)>;
 
-// Optional fused target LM head + top-16 callback consuming pre-quantized BlockQ8_1 hidden states
-// (eliminates redundant FP32 -> BlockQ8_1 quantization of output_norm rows t = 1..7).
+// Fused target LM head + top-16 callback with aligned FP32 and pre-quantized
+// BlockQ8_1 output_norm rows, compacted across sessions with anchors omitted.
 using DFlash2LmHeadTopKQ8Fn = std::function<void(
+    const float* d_hidden_f32,
     const quant::BlockQ8_1* d_hidden_q8,
     int n_rows,
     int32_t* d_cand_ids,
@@ -157,6 +158,43 @@ struct DFlash2BatchInjectInput {
     int pos_start = 0;
     int n_tokens = 0;
 };
+
+constexpr int kDFlash2TreeMaxNodes = 16;
+
+// One DFS-ordered proposal per session, including the root at index zero.
+struct DFlash2Proposal {
+    int32_t count;
+    uint32_t token[kDFlash2TreeMaxNodes];
+    int32_t parent[kDFlash2TreeMaxNodes];
+    int32_t depth[kDFlash2TreeMaxNodes];
+    uint32_t ancestors[kDFlash2TreeMaxNodes];
+    int32_t save_slot[kDFlash2TreeMaxNodes];
+    int32_t load_slot[kDFlash2TreeMaxNodes];
+    float probability[kDFlash2TreeMaxNodes];
+};
+
+// Extend the last leaf as a verify-only chain. The proposal count remains unchanged.
+void dflash2_pad_proposal(DFlash2Proposal& proposal, int verify_nodes);
+
+struct DFlash2SelectorOutput {
+    DFlash2Proposal* proposals = nullptr;
+    int max_nodes = 0;
+    float p_min = 0.0f;
+    bool tree = false;
+    bool operator==(const DFlash2SelectorOutput&) const = default;
+};
+
+struct DFlash2AcceptedPath {
+    int count = 0;
+    int32_t node[kDFlash2BlockSize]{};
+    uint32_t emitted[kDFlash2BlockSize]{};
+};
+
+// The final emission becomes the next anchor. Only rows that predicted an
+// emission enter the committed path, including at EOS or the output limit.
+DFlash2AcceptedPath dflash2_accept_greedy(const DFlash2Proposal& proposal,
+                                        const int32_t* target_argmax, uint32_t output_limit,
+                                        const std::vector<uint32_t>& stop_ids);
 
 class DFlash2Engine {
 public:
@@ -259,9 +297,9 @@ public:
     // Multi-session / flexible-K batched draft pass (n_sessions in 1..4, block_size in 2..16,
     // n_sessions * block_size <= 32):
     //   - Runs ONE HIP-Graph-captured 5-layer draft pass reading all draft weights ONCE.
-    //   - Compacts all n_sessions * (block_size - 1) draft rows contiguously into BlockQ8_1.
+    //   - Compacts all n_sessions * (block_size - 1) draft rows contiguously in FP32 and BlockQ8_1.
     //   - Invokes lm_head_topk_q8_fn ONCE across all n_sessions * (block_size - 1) draft rows.
-    //   - Runs 1-launch parallel selector_walk across all n_sessions sessions.
+    //   - Runs one batched selector launch. A proposal output replaces the legacy token/probability outputs.
     void draft_block_batch(const DFlash2BatchSessionInput* inputs,
                            int n_sessions,
                            int block_size,
@@ -269,7 +307,8 @@ public:
                            const DFlash2LmHeadTopKQ8Fn& lm_head_topk_q8_fn,
                            int* d_draft_tokens_out,
                            float* d_draft_probs_opt,
-                           hipStream_t stream = nullptr);
+                           hipStream_t stream = nullptr,
+                           DFlash2SelectorOutput selection = {});
 
     // Multi-session / flexible-K fallback accepting a generic target LM head callback.
     void draft_block_batch(const DFlash2BatchSessionInput* inputs,
@@ -279,7 +318,8 @@ public:
                            const DFlash2LmHeadFn& lm_head_fn,
                            int* d_draft_tokens_out,
                            float* d_draft_probs_opt,
-                           hipStream_t stream = nullptr);
+                           hipStream_t stream = nullptr,
+                           DFlash2SelectorOutput selection = {});
 
     // Device pointer to the most recent top-16 candidate IDs [n_sessions * (block_size - 1), 16] (int32).
     const int32_t* last_cand_ids_device() const noexcept;
@@ -607,6 +647,18 @@ void causal_swa_attn_split_gqa8_batch(const float* q_blk,
                                       int sliding_window,
                                       const DFlash2BatchDraftDeviceParams* d_batch_params,
                                       hipStream_t stream = nullptr);
+
+// Scores conditional candidates using one CTA per session. In chain mode the
+// cutoff is conditional, while tree mode applies it to cumulative probability.
+void selector_tree(const int32_t* cand_ids, const float* unary_vals, const float* gate,
+                   const quant::TensorRef& predecessor, const quant::TensorRef& successor,
+                   int n_sessions, int n_draft, const DFlash2BatchDraftDeviceParams* params,
+                   DFlash2SelectorOutput selection, hipStream_t stream = nullptr);
+
+// Compacts only the accepted node rows into session order for draft-ring injection.
+void gather_accepted_aux(const float* aux, float* compact, const int32_t* accept_nodes,
+                         const int32_t* n_accept, int n_sessions, int nodes_per_seq,
+                         hipStream_t stream = nullptr);
 
 void selector_walk_batch(const int32_t* cand_ids,
                          const float* unary_vals,

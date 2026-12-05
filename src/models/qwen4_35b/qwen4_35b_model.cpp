@@ -1364,7 +1364,64 @@ struct Qwen4ProfileStats {
     }
 };
 
+struct DFlash2VerifyConfig {
+    bool tree = false;
+    float p_min = 0.0f;
+    int tree_nodes = static_cast<int>(kDFlash2BlockSize);
+
+    bool uses_dynamic_selector() const noexcept { return tree || p_min > 0.0f; }
+
+    int node_budget(int sessions) const noexcept {
+        // The shared target LM head and MoE verifier handle up to 32 rows.
+        return std::min(tree_nodes, static_cast<int>(kDFlash2MaxBatchTokens) / sessions);
+    }
+};
+
+DFlash2VerifyConfig read_dflash2_verify_config(const ModelOptions& options) {
+    DFlash2VerifyConfig cfg{};
+    cfg.tree = env_flag_qwen4("G4_DFLASH2_TREE", false);
+    if (const char* v = std::getenv("G4_DFLASH2_P_MIN"); v && *v) {
+        char* end = nullptr;
+        cfg.p_min = std::strtof(v, &end);
+        if (*end != '\0' || !(cfg.p_min >= 0.0f && cfg.p_min <= 1.0f)) {
+            throw std::invalid_argument("G4_DFLASH2_P_MIN must be in [0, 1]");
+        }
+    }
+    if (cfg.tree) {
+        if (options.kv_transform != KvTransform::none && options.kv_transform != KvTransform::hadamard) {
+            throw std::invalid_argument("G4_DFLASH2_TREE requires KV transform none or hadamard");
+        }
+        if (const char* v = std::getenv("G4_DFLASH2_TREE_NODES"); v && *v) {
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            if (*end != '\0' || n < 2 || n > kDFlash2TreeMaxNodes) {
+                throw std::invalid_argument("G4_DFLASH2_TREE_NODES must be in [2, 16]");
+            }
+            cfg.tree_nodes = static_cast<int>(n);
+        }
+    }
+    return cfg;
+}
+
+struct DFlash2VerifyTreeMetadata {
+    int32_t parent[kDFlash2MaxBatchTokens];
+    int32_t depth[kDFlash2MaxBatchTokens];
+    uint32_t ancestors[kDFlash2MaxBatchTokens];
+    int32_t save_slot[kDFlash2MaxBatchTokens];
+    int32_t load_slot[kDFlash2MaxBatchTokens];
+};
+
 struct DFlash2VerifyArenaLayout {
+    uint64_t o_proposals = 0;
+    uint64_t o_accept_nodes = 0;
+    uint64_t o_tree_meta = 0;
+    uint64_t o_tree_k = 0;
+    uint64_t o_tree_v = 0;
+    uint64_t o_tree_idx_k = 0;
+    uint64_t o_tree_branch = 0;
+    size_t tree_k_layer_bytes = 0;
+    size_t tree_v_layer_bytes = 0;
+    size_t tree_idx_k_layer_bytes = 0;
     uint64_t o_tokens = 0;
     uint64_t o_pos0 = 0;
     uint64_t o_sess_ids = 0;
@@ -1442,11 +1499,20 @@ struct DFlash2VerifyArenaLayout {
     uint64_t total_bytes = 0;
 };
 
-DFlash2VerifyArenaLayout compute_dflash2_verify_arena_layout(const ModelOptions& o) {
+DFlash2VerifyArenaLayout compute_dflash2_verify_arena_layout(const ModelOptions& o, const DFlash2VerifyConfig& cfg) {
     DFlash2VerifyArenaLayout L{};
     const uint64_t S = std::clamp<uint64_t>(o.sessions, 1u, kMaxSessions);
     constexpr uint64_t Kmax = kDFlash2BlockSize;     // 8 per session
-    const uint64_t V = S * Kmax;                     // 8..32 total verify tokens
+    uint64_t V = S * Kmax;
+    size_t branch_floats = 0;
+    if (cfg.tree) {
+        for (int batch = 1; batch <= static_cast<int>(S); ++batch) {
+            const int nodes = cfg.node_budget(batch);
+            V = std::max(V, static_cast<uint64_t>(batch * nodes));
+            branch_floats = std::max(branch_floats,
+                qwen4::gdn_verify_tree_branch_scratch_floats(batch, (nodes - 1) / 2));
+        }
+    }
     const uint64_t D = S * kDFlash2DraftTokens;      // 7..28 total draft tokens
     constexpr uint64_t Ktop = kDFlash2SelectorTopK;  // 16
     const uint64_t Assign = V * kExpertsUsed;        // 64..256
@@ -1469,6 +1535,22 @@ DFlash2VerifyArenaLayout compute_dflash2_verify_arena_layout(const ModelOptions&
         off = plus64(off, aligned256(n));
         return cur;
     };
+    if (cfg.uses_dynamic_selector()) {
+        L.o_proposals = alloc(S * sizeof(DFlash2Proposal));
+        L.o_accept_nodes = alloc(S * Kmax * sizeof(int32_t));
+    }
+    if (cfg.tree) {
+        const int rows = static_cast<int>(V);
+        L.tree_k_layer_bytes = qwen4::qsa_tree_ephemeral_k_bytes(o.effective_kv_k_format(), 1, rows);
+        L.tree_v_layer_bytes = qwen4::qsa_tree_ephemeral_v_bytes(o.effective_kv_v_format(), 1, rows);
+        L.tree_idx_k_layer_bytes = qwen4::qsa_tree_ephemeral_idx_k_bytes(1, rows);
+        L.o_tree_k = alloc(qwen4::qsa_tree_ephemeral_kv_bytes(
+            o.effective_kv_k_format(), o.effective_kv_v_format(), 1, rows, kFullAttnLayers));
+        L.o_tree_v = L.o_tree_k + kFullAttnLayers * L.tree_k_layer_bytes;
+        L.o_tree_idx_k = L.o_tree_v + kFullAttnLayers * L.tree_v_layer_bytes;
+        L.o_tree_branch = alloc(branch_floats * sizeof(float));
+        L.o_tree_meta = alloc(sizeof(DFlash2VerifyTreeMetadata));
+    }
     L.o_tokens           = alloc(V * sizeof(uint32_t));
     L.o_pos0             = alloc(S * sizeof(uint32_t));
     L.o_sess_ids         = alloc(S * sizeof(uint32_t));
@@ -1534,7 +1616,7 @@ DFlash2VerifyArenaLayout compute_dflash2_verify_arena_layout(const ModelOptions&
     L.o_shexp_hidden     = alloc(V * kSharedExpertFfn * sizeof(float));
     L.o_shexp_down_out   = alloc(V * kH * sizeof(float));
     L.o_aux_hidden       = alloc(V * kDFlash2AuxInputDim * sizeof(float));
-    L.o_aux_compact      = alloc((S > 1u ? V : 1u) * kDFlash2AuxInputDim * sizeof(float));
+    L.o_aux_compact      = alloc((S > 1u || cfg.uses_dynamic_selector() ? V : 1u) * kDFlash2AuxInputDim * sizeof(float));
     L.o_logits           = alloc(V * kVocab * sizeof(float));
     L.o_sample_ws        = alloc(std::max<uint64_t>(256ull, L.sample_ws_bytes));
     L.o_pf_aux           = alloc(uint64_t(L.pf_aux_cap) * kDFlash2AuxInputDim * sizeof(float));
@@ -5757,12 +5839,13 @@ private:
         bool valid = false;
         int n_sessions = 0;
         int block_size = 0;
+        int selector_nodes = 0;
         std::array<uint32_t, kMaxSessions> sess_ids{};
         std::array<uint32_t, kMaxSessions> anchor_tokens{};
         std::array<uint32_t, kMaxSessions> pos0{};
         std::array<bool, kMaxSessions> greedy{};
         std::array<float, kMaxSessions> temperature{};
-        void clear() noexcept { valid = false; n_sessions = 0; block_size = 0; }
+        void clear() noexcept { valid = false; n_sessions = 0; selector_nodes = 0; block_size = 0; }
     };
 
     static constexpr bool is_moe_down_gather_dtype(quant::GgmlType t) noexcept {
@@ -5829,12 +5912,13 @@ private:
     }
 
     void attach_dflash2_impl(const GgufReader& r) {
+        const auto cfg = read_dflash2_verify_config(options_);
         DFlash2Options df_opts{};
         df_opts.max_sessions = static_cast<int>(options_.sessions);
         df_opts.shared_blas = quant_blas_.get();
         auto df = std::make_unique<DFlash2Engine>(r, df_opts);
 
-        const DFlash2VerifyArenaLayout L = compute_dflash2_verify_arena_layout(options_);
+        const DFlash2VerifyArenaLayout L = compute_dflash2_verify_arena_layout(options_, cfg);
         DevBuffer arena(L.total_bytes);
         auto* base = static_cast<uint8_t*>(arena.p);
         auto ptr_at = [&](uint64_t o) -> void* { return base + o; };
@@ -5933,6 +6017,9 @@ private:
         const uint64_t ho_cands  = halloc(D * Ktop * sizeof(int32_t));
         const uint64_t ho_probs  = halloc(D * Ktop * sizeof(float));
         const uint64_t ho_ple    = halloc(V * kH * sizeof(float));
+        const uint64_t ho_proposals = cfg.uses_dynamic_selector() ? halloc(S * sizeof(DFlash2Proposal)) : 0;
+        const uint64_t ho_accept_nodes = cfg.uses_dynamic_selector() ? halloc(S * kDFlash2BlockSize * sizeof(int32_t)) : 0;
+        const uint64_t ho_tree_meta = cfg.tree ? halloc(sizeof(DFlash2VerifyTreeMetadata)) : 0;
         PinnedBuffer pinned(hoff);
         auto* hbase = static_cast<uint8_t*>(pinned.p);
         hv_tokens_       = reinterpret_cast<uint32_t*>(hbase + ho_tok);
@@ -5944,6 +6031,24 @@ private:
         hv_cand_ids_     = reinterpret_cast<int32_t*>(hbase + ho_cands);
         hv_draft_probs_  = reinterpret_cast<float*>(hbase + ho_probs);
         hv_ple_emb_      = reinterpret_cast<float*>(hbase + ho_ple);
+
+        if (cfg.uses_dynamic_selector()) {
+            dv_proposals_ = static_cast<DFlash2Proposal*>(ptr_at(L.o_proposals));
+            dv_accept_nodes_ = static_cast<int32_t*>(ptr_at(L.o_accept_nodes));
+            hv_proposals_ = reinterpret_cast<DFlash2Proposal*>(hbase + ho_proposals);
+            hv_accept_nodes_ = reinterpret_cast<int32_t*>(hbase + ho_accept_nodes);
+        }
+        if (cfg.tree) {
+            dv_tree_meta_ = static_cast<DFlash2VerifyTreeMetadata*>(ptr_at(L.o_tree_meta));
+            hv_tree_meta_ = reinterpret_cast<DFlash2VerifyTreeMetadata*>(hbase + ho_tree_meta);
+            dv_tree_k_ = static_cast<uint8_t*>(ptr_at(L.o_tree_k));
+            dv_tree_v_ = static_cast<uint8_t*>(ptr_at(L.o_tree_v));
+            dv_tree_idx_k_ = static_cast<float*>(ptr_at(L.o_tree_idx_k));
+            dv_tree_branch_ = static_cast<float*>(ptr_at(L.o_tree_branch));
+            dv_tree_k_stride_ = L.tree_k_layer_bytes;
+            dv_tree_v_stride_ = L.tree_v_layer_bytes;
+            dv_tree_idx_k_stride_ = L.tree_idx_k_layer_bytes / sizeof(float);
+        }
 
         if (!ev_commit_done_.e)      ev_commit_done_.create(hipEventDisableTiming);
         if (!ev_verify_done_.e)      ev_verify_done_.create(hipEventDisableTiming);
@@ -5964,6 +6069,7 @@ private:
         dflash2_verify_arena_ = std::move(arena);
         dflash2_pinned_ = std::move(pinned);
         dflash2_ = std::move(df);
+        dflash2_verify_cfg_ = cfg;
         pending_draft_.assign(options_.sessions, PendingDFlash2Draft{});
         pending_batch_draft_.clear();
         dflash2_ema_accept_.assign(options_.sessions, 3.0f);
@@ -5988,6 +6094,19 @@ private:
         invalidate_graphs();
     }
 
+    void wait_for_dflash2_draft() {
+        if (!dflash2_draft_pending_) return;
+        hip_check(hipEventSynchronize(ev_draft_done_.e), "wait for dflash2 draft");
+        if (dflash2_draft_ev_armed_ && dflash2_profile_enabled_) {
+            float ms = 0.0f;
+            if (hipEventElapsedTime(&ms, ev_df_draft_start_.e, ev_df_draft_end_.e) == hipSuccess) {
+                dflash2_sum_draft_ms_ += static_cast<double>(ms);
+            }
+        }
+        dflash2_draft_ev_armed_ = false;
+        dflash2_draft_pending_ = false;
+    }
+
     void flush_dflash2_async() {
         if (!dflash2_) return;
         pending_batch_draft_.clear();
@@ -5995,17 +6114,7 @@ private:
             hip_check(hipEventSynchronize(ev_commit_done_.e), "flush dflash2 commit");
             dflash2_commit_pending_ = false;
         }
-        if (dflash2_draft_pending_) {
-            hip_check(hipEventSynchronize(ev_draft_done_.e), "flush dflash2 draft");
-            if (dflash2_draft_ev_armed_ && dflash2_profile_enabled_) {
-                float ms = 0.0f;
-                if (hipEventElapsedTime(&ms, ev_df_draft_start_.e, ev_df_draft_end_.e) == hipSuccess) {
-                    dflash2_sum_draft_ms_ += static_cast<double>(ms);
-                }
-                dflash2_draft_ev_armed_ = false;
-            }
-            dflash2_draft_pending_ = false;
-        }
+        wait_for_dflash2_draft();
     }
 
     qwen4::HcMixScratch verify_hc_scratch() const noexcept {
@@ -6103,8 +6212,37 @@ private:
         hip_check(hipEventRecord(ev_ple_h2d_done_.e, ple_h2d_stream_.s), "record verify ple_h2d_done");
     }
 
+    void emit_verify_qsa_tree(const LayerWeightsQwen4& lw, uint32_t fa, const uint32_t* sess_ids,
+                              int S, int N, bool want_attn_q8) {
+        auto* tree_k = dv_tree_k_ + fa * dv_tree_k_stride_;
+        auto* tree_v = dv_tree_v_ + fa * dv_tree_v_stride_;
+        auto* tree_idx_k = dv_tree_idx_k_ + fa * dv_tree_idx_k_stride_;
+        qwen4::qsa_qkv_prep_verify_tree_device(
+            dv_qkvz_, dv_qsa_k_, dv_qsa_v_, lw.attn_q_norm, lw.attn_k_norm,
+            dv_qsa_q_, dv_qsa_gate_, tree_k, tree_v, kv_k_fmt_, kv_v_fmt_, options_.kv_transform,
+            dv_qsa_idx_q_raw_, dv_qsa_idx_k_raw_, lw.indexer_q_norm,
+            dv_qsa_idx_q_, tree_idx_k, dv_pos0_, dv_tree_meta_->depth, S, N, stream_.s);
+
+        const int groups = paged_kv_ ? 1 : S;
+        for (int group = 0; group < groups; ++group) {
+            const uint32_t sid = paged_kv_ ? 0u : sess_ids[group];
+            const size_t row = static_cast<size_t>(group * N);
+            qwen4::qsa_verify_select_and_attn_tree_device(
+                dv_qsa_q_ + row * (kQH * kHeadDim), dv_qsa_gate_ + row * (kQH * kHeadDim),
+                dv_qsa_idx_q_ + row * (kIdxHeadCount * kIdxKeyDim),
+                make_kv_view(sid, fa), make_idx_view(sid, fa), session_state_stride_ / sizeof(float),
+                tree_k + row * kv_token_bytes(kv_k_fmt_, kKvH, kHeadDim),
+                tree_v + row * kv_token_bytes(kv_v_fmt_, kKvH, kHeadDim),
+                tree_idx_k + row * kIdxKeyDim, lw.indexer_k_norm, paged_kv_ ? dv_sess_ids_ : nullptr,
+                dv_pos0_ + group, dv_tree_meta_->depth + row, dv_tree_meta_->ancestors + row,
+                max_blocks_, paged_kv_ ? S : 1, N, dv_qsa_attn_out_ + row * (kQH * kHeadDim),
+                dv_qsa_ws_, dv_qsa_ws_bytes_, stream_.s,
+                want_attn_q8 ? dv_attn_out_q8_ + row * (kQH * kHeadDim / 32u) : nullptr);
+        }
+    }
+
     FfnHandoff emit_verify_layer_batch(uint32_t l, const uint32_t* sess_ids, int S, int K,
-                                       const FfnHandoff& prev, bool defer_ffn_combine) {
+                                       const FfnHandoff& prev, bool defer_ffn_combine, bool tree) {
         const auto& lw = layers_[l];
         const auto hc_sc = verify_hc_scratch();
         const int B = S * K;
@@ -6143,17 +6281,28 @@ private:
             const int stash_stride_toks = static_cast<int>(dv_max_verify_tokens_);
             const size_t stash_layer_floats = qwen4::gdn_verify_layer_stash_floats(stash_stride_toks);
             float* layer_stash = dv_gdn_stash_ + size_t(ridx) * stash_layer_floats;
-            qwen4::gdn_verify_step_readonly_batch_sessions(
-                dv_qkvz_, dv_ba_,
-                lw.ssm_conv1d, lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
-                session_gdn_conv(0, ridx), session_state_stride_ / sizeof(float),
-                session_gdn_ssm(0, ridx), session_gdn_ssm_bf16(0, ridx),
-                session_state_stride_ / ssm_elem_bytes,
-                dv_sess_ids_,
-                layer_stash, stash_stride_toks,
-                dv_gdn_q_, dv_gdn_o_,
-                dv_gdn_out_, want_gdn_q8 ? dv_gdn_out_q8_ : nullptr,
-                S, K, kRmsEpsF, stream_.s);
+            if (tree) {
+                qwen4::gdn_verify_step_readonly_tree(
+                    dv_qkvz_, dv_ba_, lw.ssm_conv1d, lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                    session_gdn_conv(0, ridx), session_state_stride_ / sizeof(float),
+                    session_gdn_ssm(0, ridx), session_gdn_ssm_bf16(0, ridx),
+                    session_state_stride_ / ssm_elem_bytes, dv_sess_ids_,
+                    dv_tree_meta_->parent, dv_tree_meta_->save_slot, dv_tree_meta_->load_slot,
+                    K, dv_tree_branch_, (K - 1) / 2, layer_stash, stash_stride_toks, dv_gdn_q_,
+                    dv_gdn_o_, dv_gdn_out_, want_gdn_q8 ? dv_gdn_out_q8_ : nullptr, S, K, kRmsEpsF, stream_.s);
+            } else {
+                qwen4::gdn_verify_step_readonly_batch_sessions(
+                    dv_qkvz_, dv_ba_,
+                    lw.ssm_conv1d, lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                    session_gdn_conv(0, ridx), session_state_stride_ / sizeof(float),
+                    session_gdn_ssm(0, ridx), session_gdn_ssm_bf16(0, ridx),
+                    session_state_stride_ / ssm_elem_bytes,
+                    dv_sess_ids_,
+                    layer_stash, stash_stride_toks,
+                    dv_gdn_q_, dv_gdn_o_,
+                    dv_gdn_out_, want_gdn_q8 ? dv_gdn_out_q8_ : nullptr,
+                    S, K, kRmsEpsF, stream_.s);
+            }
             decode_linear_maybe_q8(lw.ssm_out, dv_gdn_out_,
                                    want_gdn_q8 ? dv_gdn_out_q8_ : nullptr, dv_block_out_, B,
                                    use_mall_nt_ && lw.ssm_out.dtype == quant::GgmlType::Q8_0);
@@ -6189,7 +6338,9 @@ private:
                 decode_linear_maybe_q8(lw.indexer_k_proj, dv_mixed_, mixed_q8_opt, dv_qsa_idx_k_raw_, B);
             }
             const bool use_qsa_batch_sess = paged_kv_ && !kv_transform_has_bms(options_.kv_transform);
-            if (use_qsa_batch_sess) {
+            if (tree) {
+                emit_verify_qsa_tree(lw, fa, sess_ids, S, K, want_attn_q8);
+            } else if (use_qsa_batch_sess) {
                 const auto kv_view = make_kv_view(0, fa);
                 const auto idx_view = make_idx_view(0, fa);
                 float* idx_k_stash = dv_qsa_idx_k_verify_ +
@@ -6380,34 +6531,36 @@ private:
         return FfnHandoff{/*combine_pending=*/true, ffn_bo2_opt, nullptr};
     }
 
-    void emit_verify_batch_part_a(const uint32_t* sess_ids, int S, int K) {
+    void emit_verify_batch_part_a(const uint32_t* sess_ids, int S, int K, bool tree = false) {
         const int V = S * K;
         const bool use_qsa_batch_sess = paged_kv_ && !kv_transform_has_bms(options_.kv_transform);
-        if (use_qsa_batch_sess) {
-            qwen4::qsa_snapshot_tails_all_layers_batch_sessions(
-                session_qsa_tail(0, 0),
-                qsa_tail_layer_bytes_ / sizeof(float),
-                session_state_stride_ / sizeof(float),
-                dv_sess_ids_,
-                dv_qsa_tail_prev_,
-                static_cast<int>(kFullAttnLayers),
-                S, stream_.s);
-        } else {
-            for (int s = 0; s < S; ++s) {
-                qwen4::qsa_snapshot_tails_all_layers(
-                    session_qsa_tail(sess_ids[s], 0), qsa_tail_layer_bytes_ / sizeof(float),
-                    dv_qsa_tail_prev_ + size_t(s) * kFullAttnLayers * 3u * 128u,
-                    static_cast<int>(kFullAttnLayers), stream_.s);
+        if (!tree) {
+            if (use_qsa_batch_sess) {
+                qwen4::qsa_snapshot_tails_all_layers_batch_sessions(
+                    session_qsa_tail(0, 0),
+                    qsa_tail_layer_bytes_ / sizeof(float),
+                    session_state_stride_ / sizeof(float),
+                    dv_sess_ids_,
+                    dv_qsa_tail_prev_,
+                    static_cast<int>(kFullAttnLayers),
+                    S, stream_.s);
+            } else {
+                for (int s = 0; s < S; ++s) {
+                    qwen4::qsa_snapshot_tails_all_layers(
+                        session_qsa_tail(sess_ids[s], 0), qsa_tail_layer_bytes_ / sizeof(float),
+                        dv_qsa_tail_prev_ + size_t(s) * kFullAttnLayers * 3u * 128u,
+                        static_cast<int>(kFullAttnLayers), stream_.s);
+                }
             }
         }
         quant::quant_embed_lookup(w_token_embd_, dv_tokens_, dv_embed_, V, 1.0f, stream_.s);
         qwen4::hc_init_from_embed(dv_embed_, dv_res_hc_, V, kHcCount, kH, stream_.s);
         // Layer 0 FFN combine MUST complete before Layer 1 PLE runs on dv_res_hc_.
-        (void)emit_verify_layer_batch(0u, sess_ids, S, K, FfnHandoff{}, /*defer_ffn_combine=*/false);
+        (void)emit_verify_layer_batch(0u, sess_ids, S, K, FfnHandoff{}, /*defer_ffn_combine=*/false, tree);
     }
 
     void emit_verify_batch_part_b(const uint32_t* sess_ids, int S, int K,
-                                  bool want_logits, bool want_argmax) {
+                                  bool want_logits, bool want_argmax, bool tree = false) {
         const int V = S * K;
         const auto& l1 = layers_[kPleLayer];
         const auto ple_sc = verify_ple_scratch();
@@ -6423,16 +6576,23 @@ private:
         qwen4::ple_gate_and_conv_norm(ple_sc.key_proj, ple_sc.val_proj, dv_res_hc_,
                                       l1.ple_norm_key, l1.ple_norm_query, l1.ple_norm_conv,
                                       ple_sc.gated, ple_sc.normed, V, kHcCount, kH, kRmsEpsF, stream_.s);
-        qwen4::ple_dilated_conv1d_silu_add_verify_batch_sessions(
-            ple_sc.normed, ple_sc.gated, l1.ple_conv1d_f16,
-            session_ple_conv(0), session_state_stride_ / sizeof(float),
-            dv_sess_ids_, dv_res_hc_, S, K, kHcDim, stream_.s);
+        if (tree) {
+            qwen4::ple_dilated_conv1d_silu_add_verify_tree(
+                ple_sc.normed, ple_sc.gated, l1.ple_conv1d_f16,
+                session_ple_conv(0), session_state_stride_ / sizeof(float),
+                dv_sess_ids_, dv_tree_meta_->parent, K, dv_res_hc_, S, K, kHcDim, stream_.s);
+        } else {
+            qwen4::ple_dilated_conv1d_silu_add_verify_batch_sessions(
+                ple_sc.normed, ple_sc.gated, l1.ple_conv1d_f16,
+                session_ple_conv(0), session_state_stride_ / sizeof(float),
+                dv_sess_ids_, dv_res_hc_, S, K, kHcDim, stream_.s);
+        }
 
         FfnHandoff handoff{};
         for (uint32_t l = 1u; l < kTrunkLayers; ++l) {
             const uint32_t next_l = l + 1u;
             const bool defer_combine = (next_l < kTrunkLayers) ? true : want_logits;
-            handoff = emit_verify_layer_batch(l, sess_ids, S, K, handoff, defer_combine);
+            handoff = emit_verify_layer_batch(l, sess_ids, S, K, handoff, defer_combine, tree);
         }
         if (want_logits) {
             const bool use_q8 = (act_mode_ == quant::GemvActMode::q8_1_dp4a);
@@ -6459,26 +6619,27 @@ private:
         }
     }
 
-    static uint64_t make_verify_graph_key(const uint32_t* sess_ids, int S, int K,
-                                          bool want_logits = false, bool want_argmax = false) noexcept {
-        const uint64_t packed = pack_batch_sessions_key(sess_ids, S);
-        return (packed << 8u) |
+    uint64_t make_verify_graph_key(const uint32_t* sess_ids, int S, int K,
+                                   bool want_logits = false, bool want_argmax = false,
+                                   bool tree = false) const noexcept {
+        const uint64_t packed = tree && paged_kv_ ? static_cast<uint64_t>(S) : pack_batch_sessions_key(sess_ids, S);
+        return (packed << 9u) | (tree ? 256u : 0u) |
                (static_cast<uint64_t>(K & 0x3F) << 2u) |
                (want_logits ? 2u : 0u) |
                (want_argmax ? 1u : 0u);
     }
 
-    void launch_or_capture_verify_batch_a(const uint32_t* sess_ids, int S, int K) {
+    void launch_or_capture_verify_batch_a(const uint32_t* sess_ids, int S, int K, bool tree = false) {
         if (!use_graph_ || K < 2) {
-            emit_verify_batch_part_a(sess_ids, S, K);
+            emit_verify_batch_part_a(sess_ids, S, K, tree);
             return;
         }
-        const uint64_t key = make_verify_graph_key(sess_ids, S, K);
+        const uint64_t key = make_verify_graph_key(sess_ids, S, K, false, false, tree);
         auto& g = verify_graph_a_[key];
         if (!g.exec) {
             hipGraph_t raw = nullptr;
             hip_check(hipStreamBeginCapture(stream_.s, hipStreamCaptureModeThreadLocal), "begin capture verify A");
-            emit_verify_batch_part_a(sess_ids, S, K);
+            emit_verify_batch_part_a(sess_ids, S, K, tree);
             hip_check(hipStreamEndCapture(stream_.s, &raw), "end capture verify A");
             hipGraphExec_t exec = nullptr;
             const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
@@ -6490,17 +6651,17 @@ private:
     }
 
     void launch_or_capture_verify_batch_b(const uint32_t* sess_ids, int S, int K,
-                                          bool want_logits, bool want_argmax) {
+                                          bool want_logits, bool want_argmax, bool tree = false) {
         if (!use_graph_ || K < 2) {
-            emit_verify_batch_part_b(sess_ids, S, K, want_logits, want_argmax);
+            emit_verify_batch_part_b(sess_ids, S, K, want_logits, want_argmax, tree);
             return;
         }
-        const uint64_t key = make_verify_graph_key(sess_ids, S, K, want_logits, want_argmax);
+        const uint64_t key = make_verify_graph_key(sess_ids, S, K, want_logits, want_argmax, tree);
         auto& g = verify_graph_b_[key];
         if (!g.exec) {
             hipGraph_t raw = nullptr;
             hip_check(hipStreamBeginCapture(stream_.s, hipStreamCaptureModeThreadLocal), "begin capture verify B");
-            emit_verify_batch_part_b(sess_ids, S, K, want_logits, want_argmax);
+            emit_verify_batch_part_b(sess_ids, S, K, want_logits, want_argmax, tree);
             hip_check(hipStreamEndCapture(stream_.s, &raw), "end capture verify B");
             hipGraphExec_t exec = nullptr;
             const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
@@ -6511,7 +6672,49 @@ private:
         hip_check(hipGraphLaunch(g.exec, stream_.s), "launch verify graph B");
     }
 
-    void emit_deferred_commit_batch_on_aux(const uint32_t* sess_ids, int S, int K) {
+    void emit_deferred_tree_commit_on_aux(const uint32_t* sess_ids, int S, int N) {
+        const size_t gdn_elem_bytes = use_gdn_state_bf16_ ? sizeof(uint16_t) : sizeof(float);
+        const size_t gdn_stride_bytes = gdn_s_layer_bytes_ + gdn_conv_layer_bytes_;
+        const int stash_stride = static_cast<int>(dv_max_verify_tokens_);
+        qwen4::gdn_commit_all_layers_device_tree(
+            session_gdn_ssm(0, 0), session_gdn_ssm_bf16(0, 0),
+            gdn_stride_bytes / gdn_elem_bytes, session_state_stride_ / gdn_elem_bytes,
+            session_gdn_conv(0, 0), gdn_stride_bytes / sizeof(float), session_state_stride_ / sizeof(float),
+            dv_sess_ids_, dv_gdn_stash_, qwen4::gdn_verify_layer_stash_floats(stash_stride), stash_stride,
+            dv_accept_nodes_, kDFlash2BlockSize, dv_n_accept_, kRecurrentLayers, S, N, aux_stream_.s);
+        qwen4::ple_conv_state_commit_device_tree(
+            dv_ple_normed_, session_ple_conv(0), session_state_stride_ / sizeof(float),
+            dv_sess_ids_, dv_accept_nodes_, kDFlash2BlockSize, dv_n_accept_, S, N, kHcDim, aux_stream_.s);
+
+        const int groups = paged_kv_ ? 1 : S;
+        for (int group = 0; group < groups; ++group) {
+            const uint32_t sid = paged_kv_ ? 0u : sess_ids[group];
+            qwen4::QsaTreeCommitLayers table{};
+            for (uint32_t fa = 0; fa < kFullAttnLayers; ++fa) {
+                table.cache_k[fa] = make_kv_view(sid, fa).cache_k;
+                table.cache_v[fa] = make_kv_view(sid, fa).cache_v;
+                table.k_pooled[fa] = make_idx_view(sid, fa).k_pooled;
+                table.idx_k_norm_w[fa] = layers_[(fa + 1u) * kFullAttnInterval - 1u].indexer_k_norm;
+            }
+            const size_t row = static_cast<size_t>(group * N);
+            qwen4::qsa_commit_all_layers_device_tree(
+                table, kv_k_fmt_, kv_v_fmt_, paged_kv_ ? d_page_table_ : nullptr, page_table_stride_,
+                session_qsa_tail(sid, 0), qsa_tail_layer_bytes_ / sizeof(float),
+                session_state_stride_ / sizeof(float),
+                dv_tree_k_ + row * kv_token_bytes(kv_k_fmt_, kKvH, kHeadDim), dv_tree_k_stride_,
+                dv_tree_v_ + row * kv_token_bytes(kv_v_fmt_, kKvH, kHeadDim), dv_tree_v_stride_,
+                dv_tree_idx_k_ + row * kIdxKeyDim, dv_tree_idx_k_stride_,
+                paged_kv_ ? dv_sess_ids_ : nullptr, dv_pos0_ + group,
+                dv_accept_nodes_ + group * kDFlash2BlockSize, kDFlash2BlockSize,
+                dv_n_accept_ + group, kFullAttnLayers, paged_kv_ ? S : 1, N, aux_stream_.s);
+        }
+    }
+
+    void emit_deferred_commit_batch_on_aux(const uint32_t* sess_ids, int S, int K, bool tree) {
+        if (tree) {
+            emit_deferred_tree_commit_on_aux(sess_ids, S, K);
+            return;
+        }
         const size_t gdn_elem_bytes = use_gdn_state_bf16_ ? sizeof(uint16_t) : sizeof(float);
         const size_t gdn_stride_bytes = gdn_s_layer_bytes_ + gdn_conv_layer_bytes_;
         const int stash_stride_toks = static_cast<int>(dv_max_verify_tokens_);
@@ -6568,18 +6771,21 @@ private:
         }
     }
 
-    void launch_deferred_commit_batch_async(const uint32_t* sess_ids, int S, int K, const int32_t* n_accept_arr) {
-        for (int s = 0; s < S; ++s) hv_n_accept_[s] = n_accept_arr[s];
+    void launch_deferred_commit_batch_async(const uint32_t* sess_ids, int S, int K, const int32_t* n_accept_arr, bool tree = false) {
         hip_check(hipStreamWaitEvent(aux_stream_.s, ev_verify_done_.e, 0), "commit wait verify");
-        hip_check(hipMemcpyAsync(dv_n_accept_, hv_n_accept_, size_t(S) * sizeof(int32_t),
-                                 hipMemcpyHostToDevice, aux_stream_.s), "commit n_accept H2D");
+        // Enhanced rounds publish both counts and path nodes before ev_verify_done_.
+        if (n_accept_arr) {
+            for (int s = 0; s < S; ++s) hv_n_accept_[s] = n_accept_arr[s];
+            hip_check(hipMemcpyAsync(dv_n_accept_, hv_n_accept_, size_t(S) * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, aux_stream_.s), "commit n_accept H2D");
+        }
         if (use_graph_ && K >= 2) {
-            const uint64_t key = make_verify_graph_key(sess_ids, S, K);
+            const uint64_t key = make_verify_graph_key(sess_ids, S, K, false, false, tree);
             auto& g = commit_graph_[key];
             if (!g.exec) {
                 hipGraph_t raw = nullptr;
                 hip_check(hipStreamBeginCapture(aux_stream_.s, hipStreamCaptureModeThreadLocal), "begin capture commit");
-                emit_deferred_commit_batch_on_aux(sess_ids, S, K);
+                emit_deferred_commit_batch_on_aux(sess_ids, S, K, tree);
                 hip_check(hipStreamEndCapture(aux_stream_.s, &raw), "end capture commit");
                 hipGraphExec_t exec = nullptr;
                 const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
@@ -6589,7 +6795,7 @@ private:
             }
             hip_check(hipGraphLaunch(g.exec, aux_stream_.s), "launch commit graph");
         } else {
-            emit_deferred_commit_batch_on_aux(sess_ids, S, K);
+            emit_deferred_commit_batch_on_aux(sess_ids, S, K, tree);
         }
         hip_check(hipEventRecord(ev_commit_done_.e, aux_stream_.s), "record commit_done");
         dflash2_commit_pending_ = true;
@@ -6643,7 +6849,7 @@ private:
 
     DFlash2LmHeadTopKQ8Fn make_dflash2_lm_head_topk_q8_fn() {
         const float lscale = static_cast<float>(dflash2_->inspection().logit_scale);
-        return [this, lscale](const quant::BlockQ8_1* d_hidden_q8, int n_rows, int32_t* d_cand_ids, float* d_unary_vals, hipStream_t s) {
+        return [this, lscale](const float* /*d_hidden_f32*/, const quant::BlockQ8_1* d_hidden_q8, int n_rows, int32_t* d_cand_ids, float* d_unary_vals, hipStream_t s) {
             quant::quant_gemv_decode_lm_head_q8_1_topk16(
                 w_output_, d_hidden_q8, d_cand_ids, d_unary_vals,
                 dv_draft_topk_ws_, n_rows, lscale, s, use_mall_nt_);
@@ -6744,6 +6950,297 @@ private:
         }
     }
 
+    struct DFlash2SelectorRound {
+        int block_size;
+        int max_nodes;
+    };
+
+    DFlash2SelectorRound plan_dflash2_selector_round(const uint32_t* sess_ids, int S,
+                                                     uint32_t ctx, uint32_t max_output) const noexcept {
+        const uint32_t cap = std::min(ctx, max_output);
+        if (dflash2_verify_cfg_.tree) {
+            const int nodes = std::min(dflash2_verify_cfg_.node_budget(S), static_cast<int>(ctx));
+            return {static_cast<int>(std::min({cap, kDFlash2BlockSize, static_cast<uint32_t>(nodes)})), nodes};
+        }
+        const int K = S == 1 ? choose_dflash2_block_size(sess_ids[0], cap)
+                             : choose_dflash2_batch_block_size(sess_ids, S, cap);
+        return {K, K};
+    }
+
+    void launch_dflash2_selector_round(const std::array<DFlash2BatchSessionInput, kMaxSessions>& inputs,
+                                       int S, DFlash2SelectorRound shape) {
+        const DFlash2SelectorOutput selection{
+            dv_proposals_, shape.max_nodes, dflash2_verify_cfg_.p_min, dflash2_verify_cfg_.tree};
+        if (is_lm_head_fused_topk_supported()) {
+            dflash2_->draft_block_batch(inputs.data(), S, shape.block_size, w_token_embd_,
+                                        make_dflash2_lm_head_topk_q8_fn(), nullptr, nullptr, stream_.s, selection);
+        } else {
+            dflash2_->draft_block_batch(inputs.data(), S, shape.block_size, w_token_embd_,
+                                        make_dflash2_lm_head_fn(), nullptr, nullptr, stream_.s, selection);
+        }
+        hip_check(hipMemcpyAsync(hv_proposals_, dv_proposals_, size_t(S) * sizeof(DFlash2Proposal),
+                                 hipMemcpyDeviceToHost, stream_.s), "DFlash2 proposals D2H");
+    }
+
+    // Shared by single-session burst and generate_batch after greedy/session validation.
+    std::vector<std::vector<uint32_t>> run_dflash2_selector_burst(
+        std::span<const DecodeInput> inputs, std::span<const uint32_t> max_rem) {
+        const int S = static_cast<int>(inputs.size());
+        const bool tree = dflash2_verify_cfg_.tree;
+        const auto round_start = dflash2_profile_enabled_
+            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+        std::array<uint32_t, kMaxSessions> sess_ids{};
+        std::array<DFlash2BatchSessionInput, kMaxSessions> draft_inputs{};
+        uint32_t min_ctx = options_.context;
+        uint32_t max_output = 0;
+        for (int s = 0; s < S; ++s) {
+            const uint32_t sid = inputs[s].session;
+            const uint32_t pos = positions_[sid];
+            sess_ids[s] = sid;
+            draft_inputs[s] = DFlash2BatchSessionInput{static_cast<int>(sid),
+                static_cast<int>(inputs[s].token), static_cast<int>(pos), true, 0.0f, 0};
+            min_ctx = std::min(min_ctx, options_.context - pos);
+            max_output = std::max(max_output, max_rem[s]);
+            pending_draft_[sid].clear();
+        }
+        const auto shape = plan_dflash2_selector_round(sess_ids.data(), S, min_ctx, max_output);
+
+        auto& pending = pending_batch_draft_;
+        bool hit = pending.valid && pending.n_sessions == S &&
+                   pending.block_size == shape.block_size && pending.selector_nodes == shape.max_nodes;
+        for (int s = 0; hit && s < S; ++s) {
+            hit = pending.sess_ids[s] == sess_ids[s] && pending.anchor_tokens[s] == inputs[s].token &&
+                  pending.pos0[s] == positions_[sess_ids[s]];
+        }
+        pending.clear();
+
+        PleDrainGuard ple_guard;
+        try {
+            if (hit) {
+                wait_for_dflash2_draft();
+            } else {
+                flush_dflash2_async();
+                if (shape.block_size >= 2) {
+                    if (dflash2_profile_enabled_) {
+                        hip_check(hipEventRecord(ev_df_draft_start_.e, stream_.s), "start selector draft");
+                    }
+                    launch_dflash2_selector_round(draft_inputs, S, shape);
+                    if (dflash2_profile_enabled_) {
+                        hip_check(hipEventRecord(ev_df_draft_end_.e, stream_.s), "end selector draft");
+                        dflash2_draft_ev_armed_ = true;
+                    }
+                    hip_check(hipEventRecord(ev_draft_done_.e, stream_.s), "record selector draft");
+                    dflash2_draft_pending_ = true;
+                    wait_for_dflash2_draft();
+                } else {
+                    for (int s = 0; s < S; ++s) {
+                        auto& proposal = hv_proposals_[s];
+                        proposal = {};
+                        proposal.count = 1;
+                        proposal.token[0] = inputs[s].token;
+                        proposal.parent[0] = -1;
+                        proposal.ancestors[0] = 1;
+                        proposal.save_slot[0] = proposal.load_slot[0] = -1;
+                        proposal.probability[0] = 1.0f;
+                    }
+                }
+            }
+
+            int N = 1;
+            for (int s = 0; s < S; ++s) {
+                const int count = hv_proposals_[s].count;
+                if (count < 1 || count > shape.max_nodes) {
+                    throw std::runtime_error("DFlash2 selector returned an invalid node count");
+                }
+                N = std::max(N, count);
+            }
+            const int V = S * N;
+            std::array<std::pair<uint32_t, uint32_t>, kMaxSessions> pages{};
+            std::array<int32_t, kDFlash2MaxBatchTokens * kPleNumHeads> row_ids{};
+            if (tree) *hv_tree_meta_ = {};
+            for (int s = 0; s < S; ++s) {
+                const uint32_t sid = sess_ids[s];
+                auto& proposal = hv_proposals_[s];
+                dflash2_pad_proposal(proposal, N);
+                hv_pos0_[s] = positions_[sid];
+                hv_sess_ids_[s] = sid;
+
+                std::array<int32_t, kDFlash2TreeMaxNodes> toks{};
+                for (int i = 0; i < N; ++i) {
+                    const int row = s * N + i;
+                    hv_tokens_[row] = proposal.token[i];
+                    toks[i] = static_cast<int32_t>(proposal.token[i]);
+                    if (tree) {
+                        hv_tree_meta_->parent[row] = proposal.parent[i];
+                        hv_tree_meta_->depth[row] = proposal.depth[i];
+                        hv_tree_meta_->ancestors[row] = proposal.ancestors[i];
+                        hv_tree_meta_->save_slot[row] = proposal.save_slot[i];
+                        hv_tree_meta_->load_slot[row] = proposal.load_slot[i];
+                    }
+                }
+                auto* row_out = row_ids.data() + size_t(s * N) * kPleNumHeads;
+                if (tree) {
+                    qwen4::compute_ple_row_ids_tree(toks.data(), proposal.parent, N, ple_hist_[sid], ple_cfg_, row_out);
+                } else {
+                    auto hist = ple_hist_[sid];
+                    qwen4::compute_ple_row_ids(toks.data(), N, hist, ple_cfg_, row_out);
+                    pages[s] = {sid, hv_pos0_[s] + static_cast<uint32_t>(N)};
+                }
+            }
+            if (!tree) ensure_kv_pages_batch(std::span(pages.data(), S));
+
+            valid_logits_ = false;
+            batch_rows_ = 0;
+            const auto ple_start = dflash2_profile_enabled_
+                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const uint64_t ple_gen = start_ple_fetch_verify(row_ids.data(), V, hv_ple_emb_);
+            if (ple_gen) ple_guard.arm(ple_pool_.get(), ple_gen);
+            if (dflash2_commit_pending_) {
+                hip_check(hipStreamWaitEvent(stream_.s, ev_commit_done_.e, 0), "selector verify wait for commit");
+            }
+            hip_check(hipMemcpyAsync(dv_tokens_, hv_tokens_, size_t(V) * sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_.s), "selector tokens H2D");
+            hip_check(hipMemcpyAsync(dv_pos0_, hv_pos0_, size_t(S) * sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_.s), "selector positions H2D");
+            hip_check(hipMemcpyAsync(dv_sess_ids_, hv_sess_ids_, size_t(S) * sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, stream_.s), "selector session IDs H2D");
+            if (tree) {
+                hip_check(hipMemcpyAsync(dv_tree_meta_, hv_tree_meta_, sizeof(*dv_tree_meta_),
+                                         hipMemcpyHostToDevice, stream_.s), "selector tree metadata H2D");
+            }
+
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_verify_start_.e, stream_.s), "selector verify start");
+            }
+            launch_or_capture_verify_batch_a(sess_ids.data(), S, N, tree);
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_l0_done_.e, stream_.s), "selector L0 done");
+            }
+            finish_ple_fetch_and_h2d_verify(ple_gen, V, hv_ple_emb_, dv_ple_emb_);
+            ple_guard.disarm();
+            hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "selector verify wait for PLE");
+            if (dflash2_profile_enabled_) {
+                dflash2_sum_ple_fetch_ms_ += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - ple_start).count();
+                hip_check(hipEventRecord(ev_df_l1_start_.e, stream_.s), "selector L1 start");
+            }
+            launch_or_capture_verify_batch_b(sess_ids.data(), S, N, true, true, tree);
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_verify_end_.e, stream_.s), "selector verify end");
+            }
+            hip_check(hipMemcpyAsync(hv_next_, dv_next_, size_t(V) * sizeof(int32_t),
+                                     hipMemcpyDeviceToHost, stream_.s), "selector argmax D2H");
+            hip_check(hipStreamSynchronize(stream_.s), "selector verify sync");
+            dflash2_commit_pending_ = false;
+            if (dflash2_profile_enabled_) {
+                float ms = 0.0f;
+                if (hipEventElapsedTime(&ms, ev_df_verify_start_.e, ev_df_verify_end_.e) == hipSuccess) {
+                    dflash2_sum_verify_ms_ += ms;
+                }
+                if (hipEventElapsedTime(&ms, ev_df_l0_done_.e, ev_df_l1_start_.e) == hipSuccess) {
+                    dflash2_sum_ple_stall_ms_ += ms;
+                }
+            }
+
+            std::vector<std::vector<uint32_t>> emitted(static_cast<size_t>(S));
+            std::array<DFlash2BatchInjectInput, kMaxSessions> inject_inputs{};
+            std::array<DFlash2AcceptedPath, kMaxSessions> paths{};
+            int committed = 0;
+            for (int s = 0; s < S; ++s) {
+                const uint32_t sid = sess_ids[s];
+                auto& path = paths[s];
+                path = dflash2_accept_greedy(hv_proposals_[s], hv_next_ + s * N,
+                    std::min(max_rem[s], options_.context - hv_pos0_[s]), stop_ids_);
+                emitted[s].assign(path.emitted, path.emitted + path.count);
+                hv_n_accept_[s] = path.count;
+                std::copy_n(path.node, kDFlash2BlockSize, hv_accept_nodes_ + s * kDFlash2BlockSize);
+                inject_inputs[s] = {static_cast<int>(sid), static_cast<int>(hv_pos0_[s]), path.count};
+                pages[s] = {sid, hv_pos0_[s] + static_cast<uint32_t>(path.count)};
+                committed += path.count;
+            }
+
+            // Read-only tree verify only needs the committed prefix. Reserve the
+            // destination pages once the winning path length is known.
+            if (tree) ensure_kv_pages_batch(std::span(pages.data(), S));
+            else {
+                for (int s = 0; s < S; ++s) release_trailing_kv_pages(sess_ids[s], pages[s].second);
+            }
+            hip_check(hipMemcpyAsync(dv_n_accept_, hv_n_accept_, size_t(S) * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, stream_.s), "selector commit counts H2D");
+            hip_check(hipMemcpyAsync(dv_accept_nodes_, hv_accept_nodes_, size_t(S) * kDFlash2BlockSize * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, stream_.s), "selector accepted nodes H2D");
+            hip_check(hipEventRecord(ev_verify_done_.e, stream_.s), "selector commit metadata ready");
+            launch_deferred_commit_batch_async(sess_ids.data(), S, N, nullptr, tree);
+
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_draft_start_.e, stream_.s), "selector inject start");
+            }
+            dflash2_ops::gather_accepted_aux(dv_aux_hidden_, dv_aux_compact_, dv_accept_nodes_,
+                                            dv_n_accept_, S, N, stream_.s);
+            dflash2_->inject_target_hidden_batch(inject_inputs.data(), S, dv_aux_compact_, committed, stream_.s);
+
+            uint32_t next_ctx = options_.context;
+            uint32_t next_max_output = 0;
+            bool continue_all = true;
+            for (int s = 0; s < S; ++s) {
+                const uint32_t sid = sess_ids[s];
+                const auto& path = paths[s];
+                auto& hist = ple_hist_[sid];
+                for (int i = 0; i < path.count; ++i) {
+                    const uint32_t tok = hv_proposals_[s].token[path.node[i]];
+                    hist.prev2 = hist.prev1;
+                    hist.prev1 = static_cast<int32_t>(tok);
+                    record_recent_token(sid, tok);
+                }
+                const uint32_t pos = pages[s].second;
+                const uint32_t left = max_rem[s] - static_cast<uint32_t>(path.count);
+                const uint32_t anchor = emitted[s].back();
+                positions_[sid] = pos;
+                dflash2_ema_accept_[sid] = 0.7f * dflash2_ema_accept_[sid] + 0.3f * static_cast<float>(path.count);
+                dflash2_accepted_ += static_cast<uint32_t>(path.count - 1);
+                dflash2_drafted_ += static_cast<uint32_t>(hv_proposals_[s].count - 1);
+                continue_all = continue_all && left > 0 && !is_stop(anchor);
+                next_ctx = std::min(next_ctx, options_.context - pos);
+                next_max_output = std::max(next_max_output, left);
+                draft_inputs[s].anchor_token_id = static_cast<int>(anchor);
+                draft_inputs[s].pos_start = static_cast<int>(pos);
+            }
+            ++dflash2_rounds_;
+            dflash2_emitted_ += static_cast<uint32_t>(committed);
+
+            const auto next = plan_dflash2_selector_round(sess_ids.data(), S, next_ctx, next_max_output);
+            if (continue_all && next.block_size >= 2) {
+                launch_dflash2_selector_round(draft_inputs, S, next);
+                for (int s = 0; s < S; ++s) {
+                    pending.sess_ids[s] = sess_ids[s];
+                    pending.anchor_tokens[s] = static_cast<uint32_t>(draft_inputs[s].anchor_token_id);
+                    pending.pos0[s] = static_cast<uint32_t>(draft_inputs[s].pos_start);
+                }
+                pending.valid = true;
+                pending.n_sessions = S;
+                pending.block_size = next.block_size;
+                pending.selector_nodes = next.max_nodes;
+            }
+            if (dflash2_profile_enabled_) {
+                hip_check(hipEventRecord(ev_df_draft_end_.e, stream_.s), "selector inject/draft end");
+                dflash2_draft_ev_armed_ = true;
+                dflash2_sum_round_ms_ += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - round_start).count();
+            }
+            hip_check(hipEventRecord(ev_draft_done_.e, stream_.s), "selector inject/draft done");
+            dflash2_draft_pending_ = true;
+            return emitted;
+        } catch (...) {
+            pending.clear();
+            for (int s = 0; s < S; ++s) failed_sessions_[sess_ids[s]] = true;
+            dflash2_commit_pending_ = dflash2_draft_pending_ = dflash2_draft_ev_armed_ = false;
+            (void)hipStreamSynchronize(stream_.s);
+            (void)hipStreamSynchronize(aux_stream_.s);
+            throw;
+        }
+    }
+
     std::vector<uint32_t> run_dflash2_step_burst(uint32_t session, uint32_t token, uint32_t max_remaining) {
         if (session >= options_.sessions) throw std::out_of_range("session ID");
         if (failed_sessions_[session]) throw std::logic_error("reset failed session before decode");
@@ -6764,6 +7261,11 @@ private:
         const bool want_greedy = sopt.is_greedy();
         const float want_temp = want_greedy ? 0.0f : sopt.temperature;
         const bool fast_greedy = want_greedy && !sopt.has_penalties();
+        if (fast_greedy && dflash2_verify_cfg_.uses_dynamic_selector()) {
+            const DecodeInput input{session, token};
+            auto emitted = run_dflash2_selector_burst(std::span(&input, 1), std::span(&max_remaining, 1));
+            return std::move(emitted.front());
+        }
         int verify_B = choose_dflash2_block_size(session, ctx_rem);
 
         // 1. Obtain (verify_B - 1) draft tokens (HIT overlapped pre-draft from previous round, or run draft now).
@@ -7152,6 +7654,9 @@ private:
                 all_fast_greedy = false;
             }
         }
+        if (all_fast_greedy && dflash2_verify_cfg_.uses_dynamic_selector()) {
+            return run_dflash2_selector_burst(inputs, max_rem);
+        }
         if (min_ctx_rem < 2u) {
             // Final single-token context boundary fallback
             const auto single = step_batch_impl(inputs, /*want_logits=*/false);
@@ -7167,7 +7672,7 @@ private:
         int K = choose_dflash2_batch_block_size(sess_ids.data(), S, min_ctx_rem);
 
         // 1. Check overlapped batch pre-draft cache; if miss, launch batched S*K draft pass now.
-        bool draft_hit = pending_batch_draft_.valid &&
+        bool draft_hit = pending_batch_draft_.valid && pending_batch_draft_.selector_nodes == 0 &&
             pending_batch_draft_.n_sessions == S &&
             pending_batch_draft_.block_size >= 2 &&
             static_cast<uint32_t>(pending_batch_draft_.block_size) <= min_ctx_rem;
@@ -8003,6 +8508,20 @@ private:
     PendingDFlash2BatchDraft pending_batch_draft_{};
     std::vector<float> dflash2_ema_accept_;
     int dflash2_k_mode_ = static_cast<int>(kDFlash2BlockSize);
+    DFlash2VerifyConfig dflash2_verify_cfg_{};
+    DFlash2Proposal* dv_proposals_ = nullptr;
+    DFlash2Proposal* hv_proposals_ = nullptr;
+    int32_t* dv_accept_nodes_ = nullptr;
+    int32_t* hv_accept_nodes_ = nullptr;
+    DFlash2VerifyTreeMetadata* dv_tree_meta_ = nullptr;
+    DFlash2VerifyTreeMetadata* hv_tree_meta_ = nullptr;
+    uint8_t* dv_tree_k_ = nullptr;
+    uint8_t* dv_tree_v_ = nullptr;
+    float* dv_tree_idx_k_ = nullptr;
+    float* dv_tree_branch_ = nullptr;
+    size_t dv_tree_k_stride_ = 0;
+    size_t dv_tree_v_stride_ = 0;
+    size_t dv_tree_idx_k_stride_ = 0;
     uint32_t dv_max_sessions_ = 1;
     uint32_t dv_max_verify_tokens_ = kDFlash2BlockSize;
     uint32_t dv_max_draft_tokens_ = kDFlash2DraftTokens;
@@ -8486,7 +9005,7 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
     }
     if (!o.dflash2_model_path.empty()) {
         const auto df_insp = inspect_dflash2(o.dflash2_model_path);
-        const auto df_arena = compute_dflash2_verify_arena_layout(o);
+        const auto df_arena = compute_dflash2_verify_arena_layout(o, read_dflash2_verify_config(o));
         out.mtp_weight_bytes = df_insp.total_weight_bytes;
         out.mtp_scratch_bytes = plus64(
             times64(uint64_t(o.sessions), df_insp.kv_bytes_per_session),

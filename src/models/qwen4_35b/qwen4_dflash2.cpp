@@ -349,6 +349,49 @@ DFlash2Inspection inspect_dflash2(const std::string& path) {
 // DFlash2Engine::Impl
 // ============================================================================
 
+void dflash2_pad_proposal(DFlash2Proposal& proposal, int verify_nodes) {
+    if (proposal.count < 1 || proposal.count > verify_nodes || verify_nodes > kDFlash2TreeMaxNodes) {
+        throw std::logic_error("invalid DFlash2 proposal padding");
+    }
+    for (int i = proposal.count; i < verify_nodes; ++i) {
+        proposal.token[i] = proposal.token[0];
+        proposal.parent[i] = i - 1;
+        proposal.depth[i] = proposal.depth[i - 1] + 1;
+        proposal.ancestors[i] = proposal.ancestors[i - 1] | (1u << i);
+        proposal.save_slot[i] = proposal.load_slot[i] = -1;
+        proposal.probability[i] = 0.0f;
+    }
+}
+
+DFlash2AcceptedPath dflash2_accept_greedy(const DFlash2Proposal& proposal,
+                                        const int32_t* target_argmax, uint32_t output_limit,
+                                        const std::vector<uint32_t>& stop_ids) {
+    DFlash2AcceptedPath path{};
+    if (proposal.count < 1 || proposal.count > kDFlash2TreeMaxNodes) {
+        throw std::logic_error("invalid DFlash2 proposal size");
+    }
+    int cur = 0;
+    const uint32_t limit = std::min(output_limit, kDFlash2BlockSize);
+    while (static_cast<uint32_t>(path.count) < limit) {
+        const int32_t predicted = target_argmax[cur];
+        if (predicted < 0 || predicted >= static_cast<int32_t>(kDFlash2VocabSize)) {
+            throw std::runtime_error("nonfinite Qwen4-35B DFlash2 verify logits");
+        }
+        const uint32_t token = static_cast<uint32_t>(predicted);
+        path.node[path.count] = cur;
+        path.emitted[path.count++] = token;
+        if (std::find(stop_ids.begin(), stop_ids.end(), token) != stop_ids.end()) break;
+        int child = cur + 1;
+        while (child < proposal.count &&
+               (proposal.parent[child] != cur || proposal.token[child] != token)) {
+            ++child;
+        }
+        if (child == proposal.count) break;
+        cur = child;
+    }
+    return path;
+}
+
 struct DFlash2Engine::Impl {
     DFlash2Inspection info{};
     int max_sessions = 1;
@@ -431,6 +474,7 @@ struct DFlash2Engine::Impl {
         const void* tok_embd_ptr = nullptr;
         const int* out_tok_ptr = nullptr;
         const float* out_prob_ptr = nullptr;
+        DFlash2SelectorOutput selection{};
     };
     struct BatchInjectGraphEntry {
         hipGraphExec_t exec = nullptr;
@@ -1047,12 +1091,18 @@ struct DFlash2Engine::Impl {
                             int* d_draft_tokens_out,
                             float* d_draft_probs_opt,
                             const dflash2_ops::DFlash2BatchDraftDeviceParams* d_bparams,
-                            hipStream_t stream) {
+                            hipStream_t stream, DFlash2SelectorOutput selection) {
         const int n_draft = block_size - 1;
         const int total_draft = n_sessions * n_draft;
 
         dflash2_ops::gemv_b8(selector_hidden.ref, selector_hidden.is_row_local_soa,
                              d_compact_f32, d_compact_q8, d_sel_gate, total_draft, stream);
+
+        if (selection.proposals) {
+            dflash2_ops::selector_tree(d_cand_ids, d_unary_vals, d_sel_gate, selector_predecessor.ref,
+                                      selector_successor.ref, n_sessions, n_draft, d_bparams, selection, stream);
+            return;
+        }
 
         dflash2_ops::selector_walk_batch(d_cand_ids,
                                          d_unary_vals,
@@ -1382,7 +1432,7 @@ void DFlash2Engine::draft_block(int session,
 
     auto emit_draft = [&](const dflash2_ops::DFlash2DraftDeviceParams* dev_p) {
         impl_->run_backbone(session, anchor_token_id, pos_start, target_tok_embd, stream, dev_p);
-        lm_head_topk_q8_fn(h_sel_q8, kDraft, impl_->d_cand_ids, impl_->d_unary_vals, stream);
+        lm_head_topk_q8_fn(impl_->d_h1 + H, h_sel_q8, kDraft, impl_->d_cand_ids, impl_->d_unary_vals, stream);
         impl_->run_selector(anchor_token_id, d_draft_tokens_out, d_draft_probs_opt,
                             greedy, temperature, rng_seed, stream, dev_p);
     };
@@ -1569,13 +1619,15 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
                                       const DFlash2LmHeadTopKQ8Fn& lm_head_topk_q8_fn,
                                       int* d_draft_tokens_out,
                                       float* d_draft_probs_opt,
-                                      hipStream_t stream) {
-    if (!inputs || !d_draft_tokens_out || !lm_head_topk_q8_fn) {
+                                      hipStream_t stream,
+                                      DFlash2SelectorOutput selection) {
+    if (!inputs || (!d_draft_tokens_out && !selection.proposals) || !lm_head_topk_q8_fn) {
         throw std::invalid_argument("DFlash2Engine::draft_block_batch: null pointer or callback");
     }
     if (n_sessions < 1 || n_sessions > static_cast<int>(kDFlash2MaxSessions) ||
         block_size < 2 || block_size > static_cast<int>(kDFlash2MaxBlockSize) ||
-        n_sessions * block_size > static_cast<int>(kDFlash2MaxBatchTokens)) {
+        n_sessions * block_size > static_cast<int>(kDFlash2MaxBatchTokens) ||
+        (selection.proposals && block_size > static_cast<int>(kDFlash2BlockSize))) {
         throw std::invalid_argument("DFlash2Engine::draft_block_batch: invalid n_sessions/block_size");
     }
 
@@ -1584,8 +1636,9 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
         const auto& in = inputs[s];
         impl_->check_session(in.session);
         if (in.pos_start < 0 || in.anchor_token_id < 0 ||
-            in.anchor_token_id >= static_cast<int>(impl_->info.vocab_size)) {
-            throw std::invalid_argument("DFlash2Engine::draft_block_batch: invalid session pos/anchor");
+            in.anchor_token_id >= static_cast<int>(impl_->info.vocab_size) ||
+            (selection.proposals && !in.greedy)) {
+            throw std::invalid_argument("DFlash2Engine::draft_block_batch: invalid session position, anchor, or sampling for selector");
         }
         const auto& st = impl_->sessions[static_cast<size_t>(in.session)];
         const int ctx_pos_begin = (st.valid_count > 0)
@@ -1606,10 +1659,10 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
     auto emit_batch_draft = [&]() {
         impl_->run_backbone_batch(n_sessions, block_size, target_tok_embd,
                                   impl_->d_batch_draft_params, stream);
-        lm_head_topk_q8_fn(impl_->d_compact_q8, total_draft,
+        lm_head_topk_q8_fn(impl_->d_compact_f32, impl_->d_compact_q8, total_draft,
                            impl_->d_cand_ids, impl_->d_unary_vals, stream);
         impl_->run_selector_batch(n_sessions, block_size, d_draft_tokens_out,
-                                  d_draft_probs_opt, impl_->d_batch_draft_params, stream);
+                                  d_draft_probs_opt, impl_->d_batch_draft_params, stream, selection);
     };
 
     if (impl_->use_draft_graph && stream != nullptr) {
@@ -1618,7 +1671,7 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
             if (g.n_sessions == n_sessions && g.block_size == block_size && g.cb_kind == 1 &&
                 g.tok_embd_ptr == target_tok_embd.ptr &&
                 g.out_tok_ptr == d_draft_tokens_out &&
-                g.out_prob_ptr == d_draft_probs_opt) {
+                g.out_prob_ptr == d_draft_probs_opt && g.selection == selection) {
                 found = g.exec;
                 break;
             }
@@ -1638,7 +1691,7 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
             hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "batch draft graph inst");
             (void)hipGraphDestroy(graph);
             impl_->batch_draft_graphs.push_back({exec, n_sessions, block_size, 1,
-                                                 target_tok_embd.ptr, d_draft_tokens_out, d_draft_probs_opt});
+                                                 target_tok_embd.ptr, d_draft_tokens_out, d_draft_probs_opt, selection});
             found = exec;
         }
         hip_check(hipGraphLaunch(found, stream), "batch draft graph launch");
@@ -1654,13 +1707,15 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
                                       const DFlash2LmHeadFn& lm_head_fn,
                                       int* d_draft_tokens_out,
                                       float* d_draft_probs_opt,
-                                      hipStream_t stream) {
-    if (!inputs || !d_draft_tokens_out || !lm_head_fn) {
+                                      hipStream_t stream,
+                                      DFlash2SelectorOutput selection) {
+    if (!inputs || (!d_draft_tokens_out && !selection.proposals) || !lm_head_fn) {
         throw std::invalid_argument("DFlash2Engine::draft_block_batch: null pointer or callback");
     }
     if (n_sessions < 1 || n_sessions > static_cast<int>(kDFlash2MaxSessions) ||
         block_size < 2 || block_size > static_cast<int>(kDFlash2MaxBlockSize) ||
-        n_sessions * block_size > static_cast<int>(kDFlash2MaxBatchTokens)) {
+        n_sessions * block_size > static_cast<int>(kDFlash2MaxBatchTokens) ||
+        (selection.proposals && block_size > static_cast<int>(kDFlash2BlockSize))) {
         throw std::invalid_argument("DFlash2Engine::draft_block_batch: invalid n_sessions/block_size");
     }
 
@@ -1669,8 +1724,9 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
         const auto& in = inputs[s];
         impl_->check_session(in.session);
         if (in.pos_start < 0 || in.anchor_token_id < 0 ||
-            in.anchor_token_id >= static_cast<int>(impl_->info.vocab_size)) {
-            throw std::invalid_argument("DFlash2Engine::draft_block_batch: invalid session pos/anchor");
+            in.anchor_token_id >= static_cast<int>(impl_->info.vocab_size) ||
+            (selection.proposals && !in.greedy)) {
+            throw std::invalid_argument("DFlash2Engine::draft_block_batch: invalid session position, anchor, or sampling for selector");
         }
         const auto& st = impl_->sessions[static_cast<size_t>(in.session)];
         const int ctx_pos_begin = (st.valid_count > 0)
@@ -1699,7 +1755,7 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
                             impl_->d_topk_vals, impl_->d_topk_ids,
                             impl_->d_cand_ids, impl_->d_unary_vals, stream);
         impl_->run_selector_batch(n_sessions, block_size, d_draft_tokens_out,
-                                  d_draft_probs_opt, impl_->d_batch_draft_params, stream);
+                                  d_draft_probs_opt, impl_->d_batch_draft_params, stream, selection);
     };
 
     if (impl_->use_draft_graph && stream != nullptr) {
@@ -1708,7 +1764,7 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
             if (g.n_sessions == n_sessions && g.block_size == block_size && g.cb_kind == 3 &&
                 g.tok_embd_ptr == target_tok_embd.ptr &&
                 g.out_tok_ptr == d_draft_tokens_out &&
-                g.out_prob_ptr == d_draft_probs_opt) {
+                g.out_prob_ptr == d_draft_probs_opt && g.selection == selection) {
                 found = g.exec;
                 break;
             }
@@ -1728,7 +1784,7 @@ void DFlash2Engine::draft_block_batch(const DFlash2BatchSessionInput* inputs,
             hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "batch draft graph3 inst");
             (void)hipGraphDestroy(graph);
             impl_->batch_draft_graphs.push_back({exec, n_sessions, block_size, 3,
-                                                 target_tok_embd.ptr, d_draft_tokens_out, d_draft_probs_opt});
+                                                 target_tok_embd.ptr, d_draft_tokens_out, d_draft_probs_opt, selection});
             found = exec;
         }
         hip_check(hipGraphLaunch(found, stream), "batch draft graph3 launch");

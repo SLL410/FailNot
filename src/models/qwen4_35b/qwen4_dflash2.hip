@@ -2306,6 +2306,199 @@ __device__ __forceinline__ float load_codebook_elem(const uint8_t* __restrict__ 
 
 template <CodebookKind Kind>
 __global__ __launch_bounds__(256)
+void k_dflash2_selector_tree(const int32_t* __restrict__ cand_ids,
+                            const float* __restrict__ unary_vals,
+                            const float* __restrict__ gate,
+                            const uint8_t* __restrict__ pred_table,
+                            const uint8_t* __restrict__ succ_table,
+                            int vocab, int n_draft,
+                            const DFlash2BatchDraftDeviceParams* __restrict__ params,
+                            DFlash2SelectorOutput selection) {
+    constexpr int TopK = kDFlash2SelectorTopK;
+    constexpr int Rank = kDFlash2SelectorRank;
+    constexpr int MaxNodes = kDFlash2TreeMaxNodes;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid / 32;
+    const int lane = tid % 32;
+    const int seq = static_cast<int>(blockIdx.x);
+    const int anchor = params->sess[seq].anchor_token_id;
+
+    __shared__ float cond[Rank];
+    __shared__ float score[TopK];
+    __shared__ float frontier[MaxNodes * TopK];
+    __shared__ unsigned long long wave_best[8];
+    __shared__ int token[MaxNodes], parent[MaxNodes], depth[MaxNodes];
+    __shared__ int first_child[MaxNodes], last_child[MaxNodes], next_sibling[MaxNodes];
+    __shared__ int dfs_index[MaxNodes], dfs_last_child[MaxNodes], node_slot[MaxNodes];
+    __shared__ float probability[MaxNodes];
+    __shared__ int count;
+
+    if (tid < MaxNodes) {
+        first_child[tid] = last_child[tid] = next_sibling[tid] = -1;
+        dfs_last_child[tid] = node_slot[tid] = -1;
+    }
+    if (tid == 0) {
+        token[0] = anchor;
+        parent[0] = -1;
+        depth[0] = 0;
+        probability[0] = 1.0f;
+        count = 1;
+    }
+    __syncthreads();
+
+    for (int node = 0; node + 1 < selection.max_nodes; ++node) {
+        const int d = depth[node];
+        const int row = seq * n_draft + d;
+        if (d < n_draft) {
+            cond[tid] = load_codebook_elem<Kind>(pred_table, token[node], tid, Rank) *
+                        gate[row * Rank + tid];
+            __syncthreads();
+            for (int k = wave; k < TopK; k += 8) {
+                const int cid = cand_ids[row * TopK + k];
+                float dot = 0.0f;
+                if (cid >= 0 && cid < vocab) {
+                    for (int r = lane; r < Rank; r += 32) {
+                        dot = __builtin_fmaf(load_codebook_elem<Kind>(succ_table, cid, r, Rank), cond[r], dot);
+                    }
+                }
+                dot = wave32_sum(dot);
+                if (lane == 0) {
+                    const float logit = unary_vals[row * TopK + k] + dot;
+                    score[k] = (cid >= 0 && cid < vocab && isfinite(logit)) ? logit : -INFINITY;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            int best = 0;
+            float sum = 0.0f;
+            if (d < n_draft) {
+                for (int k = 1; k < TopK; ++k) {
+                    if (score[k] > score[best]) best = k;
+                }
+                if (isfinite(score[best])) {
+                    const float max_score = score[best];
+                    for (int k = 0; k < TopK; ++k) {
+                        score[k] = isfinite(score[k]) ? expf(score[k] - max_score) : -1.0f;
+                        if (score[k] >= 0.0f) sum += score[k];
+                    }
+                }
+            }
+            const float scale = sum > 0.0f ? 1.0f / sum : 0.0f;
+            for (int k = 0; k < TopK; ++k) {
+                const float p = sum > 0.0f ? score[k] * scale : -1.0f;
+                if (selection.tree) {
+                    const int cid = d < n_draft ? cand_ids[row * TopK + k] : -1;
+                    frontier[node * TopK + k] = (cid >= 0 && cid < vocab && p >= 0.0f)
+                        ? probability[node] * p : -1.0f;
+                } else if (k == best && p >= selection.p_min) {
+                    token[count] = cand_ids[row * TopK + k];
+                    parent[count] = node;
+                    depth[count] = d + 1;
+                    probability[count] = p;
+                    first_child[node] = count++;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (selection.tree) {
+            // Higher probability wins, then shallower depth, lower candidate index,
+            // and earlier parent insertion. Nonnegative FP32 bits sort as integers.
+            unsigned long long key = 0;
+            if (tid < (node + 1) * TopK && frontier[tid] >= selection.p_min) {
+                const unsigned p = tid / TopK;
+                const unsigned k = tid % TopK;
+                const unsigned tie = ((MaxNodes - depth[p]) << 8) |
+                                     ((TopK - 1 - k) << 4) | (MaxNodes - 1 - p);
+                key = (static_cast<unsigned long long>(__float_as_uint(frontier[tid])) << 16) | tie;
+            }
+            for (int offset = 16; offset > 0; offset /= 2) {
+                const auto other = __shfl_down(key, offset, 32);
+                if (other > key) key = other;
+            }
+            if (lane == 0) wave_best[wave] = key;
+            __syncthreads();
+            if (tid == 0) {
+                for (int w = 0; w < 8; ++w) {
+                    if (wave_best[w] > key) key = wave_best[w];
+                }
+                if (key != 0) {
+                    const int p = MaxNodes - 1 - static_cast<int>(key & 15u);
+                    const int k = TopK - 1 - static_cast<int>((key >> 4) & 15u);
+                    token[count] = cand_ids[(seq * n_draft + depth[p]) * TopK + k];
+                    parent[count] = p;
+                    depth[count] = depth[p] + 1;
+                    probability[count] = frontier[p * TopK + k];
+                    frontier[p * TopK + k] = -1.0f;
+                    if (first_child[p] < 0) first_child[p] = count;
+                    else next_sibling[last_child[p]] = count;
+                    last_child[p] = count++;
+                }
+            }
+            __syncthreads();
+        }
+        if (count == node + 1) break;
+    }
+
+    if (tid == 0) {
+        DFlash2Proposal& out = selection.proposals[seq];
+        out.count = count;
+        int node = 0;
+        for (int i = 0; i < count; ++i) {
+            dfs_index[node] = i;
+            const int p = parent[node] < 0 ? -1 : dfs_index[parent[node]];
+            out.token[i] = static_cast<uint32_t>(token[node]);
+            out.parent[i] = p;
+            out.depth[i] = depth[node];
+            out.ancestors[i] = (1u << i) | (p < 0 ? 0u : out.ancestors[p]);
+            out.probability[i] = probability[node];
+            if (p >= 0) dfs_last_child[p] = i;
+
+            if (first_child[node] >= 0) {
+                node = first_child[node];
+            } else {
+                while (node >= 0 && next_sibling[node] < 0) node = parent[node];
+                if (node >= 0) node = next_sibling[node];
+            }
+        }
+
+        uint32_t free_slots = ~0u;
+        for (int i = 0; i < count; ++i) {
+            const int p = out.parent[i];
+            const int slot = p >= 0 ? node_slot[p] : -1;
+            out.load_slot[i] = p != i - 1 ? slot : -1;
+            if (slot >= 0 && dfs_last_child[p] == i) free_slots |= 1u << slot;
+            if (dfs_last_child[i] > i + 1) {
+                node_slot[i] = __builtin_ctz(free_slots);
+                free_slots &= ~(1u << node_slot[i]);
+            }
+            out.save_slot[i] = node_slot[i];
+        }
+    }
+}
+
+__global__ void k_dflash2_gather_accepted_aux(const float* __restrict__ aux,
+                                              float* __restrict__ compact,
+                                              const int32_t* __restrict__ accept_nodes,
+                                              const int32_t* __restrict__ n_accept,
+                                              int nodes_per_seq) {
+    const int rank = static_cast<int>(blockIdx.x);
+    const int seq = static_cast<int>(blockIdx.y);
+    if (rank >= n_accept[seq]) return;
+    const int node = accept_nodes[seq * kDFlash2BlockSize + rank];
+    int out_row = rank;
+    for (int s = 0; s < seq; ++s) out_row += n_accept[s];
+    const float* src = aux + size_t(seq * nodes_per_seq + node) * kDFlash2AuxInputDim;
+    float* dst = compact + size_t(out_row) * kDFlash2AuxInputDim;
+    for (unsigned c = threadIdx.x; c < kDFlash2AuxInputDim; c += blockDim.x) {
+        dst[c] = src[c];
+    }
+}
+
+template <CodebookKind Kind>
+__global__ __launch_bounds__(256)
 void k_dflash2_selector_walk(int anchor_token_id,
                              const int32_t* __restrict__ cand_ids,
                              const float* __restrict__ unary_vals,
@@ -3460,6 +3653,48 @@ void selector_walk(int anchor_token_id,
         throw std::invalid_argument("dflash2::selector_walk: only Q8_0, Q6_K and BF16 codebooks supported");
     }
     hip_check(hipGetLastError(), "selector_walk");
+}
+
+void selector_tree(const int32_t* cand_ids, const float* unary_vals, const float* gate,
+                   const quant::TensorRef& predecessor, const quant::TensorRef& successor,
+                   int n_sessions, int n_draft, const DFlash2BatchDraftDeviceParams* params,
+                   DFlash2SelectorOutput selection, hipStream_t stream) {
+    require(cand_ids && unary_vals && gate && params && selection.proposals, "selector_tree: null pointer");
+    require(n_sessions >= 1 && n_sessions <= int(kDFlash2MaxSessions) &&
+                n_draft >= 1 && n_draft <= int(kDFlash2DraftTokens) &&
+                selection.max_nodes >= 2 && selection.max_nodes <= kDFlash2TreeMaxNodes &&
+                selection.p_min >= 0.0f && selection.p_min <= 1.0f,
+            "selector_tree: invalid shape or cutoff");
+    quant::validate_tensor_ref(predecessor, "selector_tree(predecessor)");
+    quant::validate_tensor_ref(successor, "selector_tree(successor)");
+    require(predecessor.dtype == successor.dtype && predecessor.rows == successor.rows &&
+                predecessor.cols == int(kDFlash2SelectorRank) && successor.cols == predecessor.cols,
+            "selector_tree: codebook mismatch");
+    auto launch = [&]<CodebookKind Kind>() {
+        hipLaunchKernelGGL((k_dflash2_selector_tree<Kind>), dim3(n_sessions), dim3(256), 0, stream,
+                           cand_ids, unary_vals, gate, static_cast<const uint8_t*>(predecessor.ptr),
+                           static_cast<const uint8_t*>(successor.ptr), predecessor.rows,
+                           n_draft, params, selection);
+    };
+    switch (predecessor.dtype) {
+        case quant::GgmlType::BF16: launch.template operator()<CodebookKind::BF16>(); break;
+        case quant::GgmlType::Q8_0: launch.template operator()<CodebookKind::Q8_0>(); break;
+        case quant::GgmlType::Q6_K: launch.template operator()<CodebookKind::Q6_K>(); break;
+        default: throw std::invalid_argument("selector_tree: unsupported codebook type");
+    }
+    hip_check(hipGetLastError(), "selector_tree");
+}
+
+void gather_accepted_aux(const float* aux, float* compact, const int32_t* accept_nodes,
+                         const int32_t* n_accept, int n_sessions, int nodes_per_seq,
+                         hipStream_t stream) {
+    require(aux && compact && accept_nodes && n_accept &&
+                n_sessions >= 1 && n_sessions <= int(kDFlash2MaxSessions) &&
+                nodes_per_seq >= 1 && nodes_per_seq <= kDFlash2TreeMaxNodes,
+            "gather_accepted_aux: invalid inputs");
+    hipLaunchKernelGGL(k_dflash2_gather_accepted_aux, dim3(kDFlash2BlockSize, n_sessions),
+                       dim3(256), 0, stream, aux, compact, accept_nodes, n_accept, nodes_per_seq);
+    hip_check(hipGetLastError(), "gather_accepted_aux");
 }
 
 void selector_walk_batch(const int32_t* cand_ids,

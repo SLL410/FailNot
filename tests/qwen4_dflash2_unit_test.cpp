@@ -15,6 +15,7 @@
 #include "g4/quant/gemv_decode.hpp"
 #include "g4/quant/soa_repack.hpp"
 #include "g4/quant/types.hpp"
+#include "../src/models/qwen4_35b/qwen4_35b_kernels.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -33,6 +34,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -490,6 +492,118 @@ void cpu_selector_walk(int anchor_token_id,
     }
 }
 
+g4::DFlash2Proposal cpu_selector_tree(int anchor, const int32_t* cand, const float* unary,
+                                       const float* gate, const float* pred, const float* succ,
+                                       int n_draft, int max_nodes, float cutoff, bool tree) {
+    constexpr int TopK = g4::kDFlash2SelectorTopK;
+    constexpr int Rank = g4::kDFlash2SelectorRank;
+    struct Candidate {
+        int token;
+        int parent;
+        int depth;
+        int index;
+        double probability;
+    };
+    std::vector<Candidate> selected{{anchor, -1, 0, 0, 1.0}};
+    std::vector<Candidate> frontier;
+    while (static_cast<int>(selected.size()) < max_nodes) {
+        const auto node = selected.back();
+        if (node.depth < n_draft) {
+            const int r = node.depth;
+            std::array<double, TopK> logits{};
+            for (int k = 0; k < TopK; ++k) {
+                const int token = cand[r * TopK + k];
+                double logit = unary[r * TopK + k];
+                for (int j = 0; j < Rank; ++j) {
+                    logit += static_cast<double>(succ[token * Rank + j]) *
+                             (pred[node.token * Rank + j] * gate[r * Rank + j]);
+                }
+                logits[k] = logit;
+            }
+            const auto best = std::max_element(logits.begin(), logits.end());
+            std::array<double, TopK> exps{};
+            for (int k = 0; k < TopK; ++k) exps[k] = std::exp(logits[k] - *best);
+            const double sum = std::accumulate(exps.begin(), exps.end(), 0.0);
+            for (int k = 0; k < TopK; ++k) {
+                if (!tree && k != best - logits.begin()) continue;
+                const double prob = exps[k] / sum * (tree ? node.probability : 1.0);
+                if (prob >= cutoff) {
+                    frontier.push_back({cand[r * TopK + k], static_cast<int>(selected.size()) - 1,
+                                        r + 1, k, prob});
+                }
+            }
+        }
+        if (frontier.empty()) break;
+        auto best = std::min_element(frontier.begin(), frontier.end(), [](const auto& a, const auto& b) {
+            return std::tuple(-a.probability, a.depth, a.index, a.parent) <
+                   std::tuple(-b.probability, b.depth, b.index, b.parent);
+        });
+        selected.push_back(*best);
+        frontier.erase(best);
+    }
+
+    g4::DFlash2Proposal out{};
+    auto dfs = [&](auto&& visit, int src, int parent, uint32_t mask) -> void {
+        const int dst = out.count++;
+        out.token[dst] = static_cast<uint32_t>(selected[src].token);
+        out.parent[dst] = parent;
+        out.depth[dst] = selected[src].depth;
+        out.probability[dst] = static_cast<float>(selected[src].probability);
+        out.ancestors[dst] = mask | (1u << dst);
+        for (int i = src + 1; i < static_cast<int>(selected.size()); ++i) {
+            if (selected[i].parent == src) visit(visit, i, dst, out.ancestors[dst]);
+        }
+    };
+    dfs(dfs, 0, -1, 0u);
+    g4::qwen4::compute_gdn_tree_slots(out.parent, out.count, out.save_slot, out.load_slot);
+    return out;
+}
+
+void test_tree_acceptance() {
+    constexpr uint32_t eos = 248046;
+    const std::vector<uint32_t> stops{eos};
+    g4::DFlash2Proposal tree{};
+    tree.count = 4;
+    tree.token[0] = 10;
+    tree.token[1] = 11;
+    tree.token[2] = 12;
+    tree.token[3] = 13;
+    tree.parent[0] = -1;
+    tree.parent[1] = tree.parent[2] = 0;
+    tree.parent[3] = 2;
+    tree.depth[1] = tree.depth[2] = 1;
+    tree.depth[3] = 2;
+    tree.ancestors[3] = 13u;
+    g4::dflash2_pad_proposal(tree, 6);
+    check(tree.count == 4 && tree.token[5] == 10 && tree.parent[5] == 4 && tree.depth[5] == 4 &&
+              tree.ancestors[5] == 61u && tree.save_slot[5] == -1 && tree.load_slot[5] == -1,
+          "tree padding metadata");
+    std::array<int32_t, 6> next{99, -1, 13, 10, -1, -1};
+    auto path = g4::dflash2_accept_greedy(tree, next.data(), 8, stops);
+    check(path.count == 1 && path.node[0] == 0 && path.emitted[0] == 99, "tree root miss");
+    next[0] = 12;
+    path = g4::dflash2_accept_greedy(tree, next.data(), 8, stops);
+    check(path.count == 3 && path.node[1] == 2 && path.node[2] == 3 && path.emitted[2] == 10,
+          "tree sibling hit and padding rejection");
+    path = g4::dflash2_accept_greedy(tree, next.data(), 1, stops);
+    check(path.count == 1 && path.emitted[0] == 12, "tree output limit leaves bonus uncommitted");
+    next[2] = static_cast<int32_t>(eos);
+    tree.token[3] = eos;
+    path = g4::dflash2_accept_greedy(tree, next.data(), 8, stops);
+    check(path.count == 2 && path.node[1] == 2 && path.emitted[1] == eos, "tree EOS leaves stop uncommitted");
+
+    tree.count = 8;
+    std::array<int32_t, 8> chain_next{};
+    for (int i = 0; i < tree.count; ++i) {
+        tree.parent[i] = i - 1;
+        tree.token[i] = 100u + static_cast<uint32_t>(i);
+        chain_next[i] = 101 + i;
+    }
+    path = g4::dflash2_accept_greedy(tree, chain_next.data(), 8, stops);
+    check(path.count == 8 && path.node[7] == 7 && path.emitted[7] == 108, "tree reaches full trained depth");
+    std::cout << "[PASS] CPU tree acceptance (root miss, sibling hit, full depth, padding, EOS, output limit)\n";
+}
+
 float max_abs_diff(const float* a, const float* b, size_t n) {
     float m = 0.0f;
     for (size_t i = 0; i < n; ++i) {
@@ -762,6 +876,166 @@ struct DevBuf {
         hip_ok(hipMemcpy(h.data(), ptr, count * sizeof(T), hipMemcpyDeviceToHost), "D2H");
     }
 };
+
+void test_gpu_selector_tree() {
+    constexpr int B = g4::kDFlash2MaxSessions;
+    constexpr int D = g4::kDFlash2DraftTokens;
+    constexpr int TopK = g4::kDFlash2SelectorTopK;
+    constexpr int Rank = g4::kDFlash2SelectorRank;
+    constexpr int Vocab = 127;
+    std::vector<int32_t> cand(B * D * TopK);
+    std::vector<float> unary(B * D * TopK), gate(B * D * Rank);
+    std::vector<float> pred(Vocab * Rank), succ(Vocab * Rank);
+    for (int r = 0; r < B * D; ++r) {
+        const int seq = r / D;
+        for (int k = 0; k < TopK; ++k) {
+            cand[r * TopK + k] = (r * 17 + k * 7) % Vocab;
+            // Uniform ties, peaked chains, and two families of branching scores.
+            unary[r * TopK + k] = seq == 0 ? 0.0f :
+                                 seq == 1 ? -6.0f * k :
+                                 seq == 2 ? deterministic_val(r * TopK + k, 2.5f) :
+                                            -0.4f * k + deterministic_val(r * TopK + k, 0.6f);
+        }
+        for (int j = 0; j < Rank; ++j) {
+            gate[r * Rank + j] = seq == 0 ? 0.0f : deterministic_val(r * Rank + j, 0.7f);
+        }
+    }
+    for (int i = 0; i < Vocab * Rank; ++i) {
+        pred[i] = deterministic_val(i + 837, 0.36f);
+        succ[i] = deterministic_val(i + 5621, 0.45f);
+    }
+
+    using namespace g4;
+    using namespace dflash2_ops;
+    DFlash2BatchDraftDeviceParams params{};
+    DevBuf<DFlash2BatchDraftDeviceParams> d_params(1);
+    DevBuf<DFlash2Proposal> d_proposals(B);
+    DevBuf<int32_t> d_cand(cand.size());
+    DevBuf<float> d_unary(unary.size()), d_gate(gate.size());
+    d_cand.upload(cand);
+    d_unary.upload(unary);
+    d_gate.upload(gate);
+
+    auto run = [&](const quant::TensorRef& rp, const quant::TensorRef& rs,
+                   const std::vector<float>& pred_ref, const std::vector<float>& succ_ref) {
+        const std::array shapes{
+            std::tuple{1, 16, 0.0f, true}, std::tuple{2, 16, 0.1f, true},
+            std::tuple{3, 8, 0.05f, true}, std::tuple{4, 8, 0.2f, true},
+            std::tuple{4, 8, 0.0f, false}, std::tuple{3, 8, 0.1f, false},
+            std::tuple{2, 4, 1.0f, false}, std::tuple{4, 2, 0.3f, true}};
+        hipStream_t stream{};
+        hip_ok(hipStreamCreate(&stream), "selector test stream");
+        for (const auto& [batch, budget, cutoff, tree] : shapes) {
+            hipGraph_t graph{};
+            hipGraphExec_t exec{};
+            hip_ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture selector");
+            selector_tree(d_cand.ptr, d_unary.ptr, d_gate.ptr, rp, rs, batch, D,
+                          d_params.ptr, {d_proposals.ptr, budget, cutoff, tree}, stream);
+            hip_ok(hipStreamEndCapture(stream, &graph), "end selector capture");
+            hip_ok(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate selector");
+            for (int trial = 0; trial < 2; ++trial) {
+                for (int s = 0; s < batch; ++s) params.sess[s].anchor_token_id = 17 * s + trial;
+                d_params.upload({params});
+                hip_ok(hipGraphLaunch(exec, stream), "replay selector");
+                hip_ok(hipStreamSynchronize(stream), "sync selector");
+                std::vector<DFlash2Proposal> actual;
+                d_proposals.download(actual);
+                for (int s = 0; s < batch; ++s) {
+                    const auto expected = cpu_selector_tree(params.sess[s].anchor_token_id,
+                        cand.data() + s * D * TopK, unary.data() + s * D * TopK,
+                        gate.data() + s * D * Rank, pred_ref.data(), succ_ref.data(), D, budget, cutoff, tree);
+                    check(actual[s].count == expected.count, "selector tree node count");
+                    for (int i = 0; i < expected.count; ++i) {
+                        const auto& a = actual[s];
+                        check(a.token[i] == expected.token[i] && a.parent[i] == expected.parent[i] &&
+                              a.depth[i] == expected.depth[i] && a.ancestors[i] == expected.ancestors[i] &&
+                              a.save_slot[i] == expected.save_slot[i] && a.load_slot[i] == expected.load_slot[i],
+                              "selector token, DFS order, ancestry or branch slots");
+                        check(std::abs(a.probability[i] - expected.probability[i]) < 2e-6f,
+                              "selector proposal probability");
+                    }
+                }
+            }
+            hip_ok(hipGraphExecDestroy(exec), "destroy selector exec");
+            hip_ok(hipGraphDestroy(graph), "destroy selector graph");
+        }
+        hip_ok(hipStreamDestroy(stream), "destroy selector stream");
+    };
+
+    std::vector<uint16_t> pred_bf16(pred.size()), succ_bf16(succ.size());
+    std::vector<float> pred_ref(pred.size()), succ_ref(succ.size());
+    for (size_t i = 0; i < pred.size(); ++i) {
+        pred_bf16[i] = host_f32_to_bf16(pred[i]);
+        succ_bf16[i] = host_f32_to_bf16(succ[i]);
+        pred_ref[i] = host_bf16_to_f32(pred_bf16[i]);
+        succ_ref[i] = host_bf16_to_f32(succ_bf16[i]);
+    }
+    DevBuf<uint16_t> d_pred_bf16(pred.size()), d_succ_bf16(succ.size());
+    d_pred_bf16.upload(pred_bf16);
+    d_succ_bf16.upload(succ_bf16);
+    run({d_pred_bf16.ptr, quant::GgmlType::BF16, Vocab, Rank, 1},
+        {d_succ_bf16.ptr, quant::GgmlType::BF16, Vocab, Rank, 1}, pred_ref, succ_ref);
+    const auto pred_q8 = host_quantize_q8_0(pred, Vocab, Rank);
+    const auto succ_q8 = host_quantize_q8_0(succ, Vocab, Rank);
+    DevBuf<quant::BlockQ8_0> d_pred_q8(pred_q8.size()), d_succ_q8(succ_q8.size());
+    d_pred_q8.upload(pred_q8);
+    d_succ_q8.upload(succ_q8);
+    const auto dtype = quant::GgmlType::Q8_0;
+    run({d_pred_q8.ptr, dtype, Vocab, Rank, 1}, {d_succ_q8.ptr, dtype, Vocab, Rank, 1},
+        host_dequant_tensor(reinterpret_cast<const uint8_t*>(pred_q8.data()), dtype, Vocab, Rank),
+        host_dequant_tensor(reinterpret_cast<const uint8_t*>(succ_q8.data()), dtype, Vocab, Rank));
+    std::cout << "[PASS] GPU selector CPU parity and HIP Graph replay (BF16 + Q8_0, B=1..4)\n";
+}
+
+void test_gpu_tree_tap_gather() {
+    constexpr int B = g4::kDFlash2MaxSessions;
+    constexpr int N = 8;
+    constexpr int K = g4::kDFlash2BlockSize;
+    constexpr int H = g4::kDFlash2AuxInputDim;
+    std::vector<float> aux(B * N * H);
+    std::iota(aux.begin(), aux.end(), 1.0f);
+    std::vector<float> sentinel(B * K * H, -1.0f);
+    DevBuf<float> d_aux(aux.size()), d_compact(sentinel.size());
+    DevBuf<int32_t> d_nodes(B * K), d_counts(B);
+    d_aux.upload(aux);
+    hipStream_t stream{};
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    hip_ok(hipStreamCreate(&stream), "tap gather stream");
+    hip_ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture tap gather");
+    g4::dflash2_ops::gather_accepted_aux(d_aux.ptr, d_compact.ptr, d_nodes.ptr, d_counts.ptr, B, N, stream);
+    hip_ok(hipStreamEndCapture(stream, &graph), "end tap gather capture");
+    hip_ok(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate tap gather");
+
+    const std::array paths{
+        std::array<std::vector<int>, B>{{{0, 4, 5}, {}, {0, 1, 6, 7}, {0}}},
+        std::array<std::vector<int>, B>{{{}, {0, 3, 7}, {0}, {0, 1, 3, 6}}}};
+    for (const auto& replay : paths) {
+        std::vector<int32_t> count(B), nodes(B * K, -1);
+        auto expected = sentinel;
+        int dst = 0;
+        for (int s = 0; s < B; ++s) {
+            count[s] = static_cast<int32_t>(replay[s].size());
+            for (int i = 0; i < count[s]; ++i) {
+                const int node = replay[s][i];
+                nodes[s * K + i] = node;
+                std::copy_n(aux.data() + (s * N + node) * H, H, expected.data() + dst++ * H);
+            }
+        }
+        d_compact.upload(sentinel);
+        d_nodes.upload(nodes);
+        d_counts.upload(count);
+        hip_ok(hipGraphLaunch(exec, stream), "replay tap gather");
+        hip_ok(hipStreamSynchronize(stream), "synchronize tap gather");
+        std::vector<float> got;
+        d_compact.download(got);
+        check(got == expected, "HIP Graph tap gather must copy only committed nodes");
+    }
+    hip_ok(hipGraphExecDestroy(exec), "destroy tap gather exec");
+    hip_ok(hipGraphDestroy(graph), "destroy tap gather graph");
+    hip_ok(hipStreamDestroy(stream), "destroy tap gather stream");
+    std::cout << "[PASS] Winning-path mixed tap gather is exact across HIP Graph replays\n";
+}
 
 void test_gpu_kernels() {
     // 1. conv_2tap (side=0 + Q8_1, side=1 + residual)
@@ -1373,6 +1647,59 @@ void test_gpu_engine_end_to_end(const std::string& path, const char* label, bool
                   << ", selector tokens=7/7 exact\n";
     }
 
+    // Check the fused callback's compact rows against the un-compacted backbone
+    // output, including a batched replay with changed absolute positions.
+    {
+        constexpr int K = 4;
+        constexpr int S = 2;
+        constexpr int rows = S * (K - 1);
+        DevBuf<float> d_compact_probe(rows * H);
+        DevBuf<g4::DFlash2Proposal> d_proposals(S);
+        hipStream_t stream{};
+        hip_ok(hipStreamCreate(&stream), "draft callback stream");
+        g4::DFlash2LmHeadTopKQ8Fn stub_q8 = [&](const float* fp32, const g4::quant::BlockQ8_1* q8,
+                                              int count, int32_t* out_ids, float* out_vals, hipStream_t s) {
+            check(q8 && fp32, "draft fused callback inputs");
+            if (count == kDraft) {
+                check(fp32 == engine.last_hidden_device() + H, "single fused callback skips anchor");
+            } else {
+                check(count == rows, "batch fused callback row count");
+                hip_ok(hipMemcpyAsync(d_compact_probe.ptr, fp32, rows * H * sizeof(float),
+                                      hipMemcpyDeviceToDevice, s), "copy compact callback input");
+            }
+            stub_lm_topk(fp32, count, out_ids, out_vals, s);
+        };
+        engine.draft_block(0, anchor_id, n_inj, embd_ref, stub_q8,
+                           d_draft_out.ptr, nullptr, true, 1.0f, 42ull, stream);
+        hip_ok(hipStreamSynchronize(stream), "sync fused callback single draft");
+
+        std::array<g4::DFlash2BatchSessionInput, S> inputs{{
+            {1, anchor_id, 0}, {0, anchor_id, n_inj}}};
+        for (int replay = 0; replay < 2; ++replay) {
+            engine.draft_block_batch(inputs.data(), S, K, embd_ref, stub_q8, nullptr, nullptr,
+                                     stream, {d_proposals.ptr, 8, 0.0f, true});
+            hip_ok(hipStreamSynchronize(stream), "sync fused callback batch draft");
+            std::vector<float> compact, raw(S * K * H);
+            d_compact_probe.download(compact);
+            hip_ok(hipMemcpy(raw.data(), engine.last_hidden_device(),
+                             raw.size() * sizeof(float), hipMemcpyDeviceToHost), "copy raw draft rows");
+            for (int seq = 0; seq < S; ++seq) {
+                check(std::equal(compact.data() + seq * (K - 1) * H,
+                                 compact.data() + (seq + 1) * (K - 1) * H,
+                                 raw.data() + (seq * K + 1) * H),
+                      "batched fused callback FP32 rows align with compact draft rows");
+            }
+            std::vector<g4::DFlash2Proposal> proposals;
+            d_proposals.download(proposals);
+            for (const auto& proposal : proposals) {
+                check(proposal.count == 8 && proposal.token[0] == anchor_id, "batched draft tree proposal");
+            }
+            for (auto& input : inputs) ++input.pos_start;
+        }
+        hip_ok(hipStreamDestroy(stream), "destroy draft callback stream");
+        std::cout << "[PASS] Fused draft callback FP32 row alignment (" << label << ", single and batch)\n";
+    }
+
     // 5-Trial GPU latency benchmark: inject(n=4) + 5L draft backbone + selector
     hipEvent_t ev0{}, ev1{};
     hip_ok(hipEventCreate(&ev0), "ev0");
@@ -1433,6 +1760,7 @@ int main(int argc, char** argv) {
         test_gguf_inspection(bf16_path, g4::quant::GgmlType::BF16);
         test_gguf_inspection(q8_path, g4::quant::GgmlType::Q8_0);
         test_cpu_analytical_references();
+        test_tree_acceptance();
 
         if (cpu_only) {
             std::cout << "[PASS] qwen4_dflash2_unit_test (--cpu-only) ALL PASSED\n";
@@ -1440,6 +1768,8 @@ int main(int argc, char** argv) {
         }
 
         test_gpu_kernels();
+        test_gpu_selector_tree();
+        test_gpu_tree_tap_gather();
         test_gpu_engine_end_to_end(bf16_path, "BF16", true);
         test_gpu_engine_end_to_end(q8_path, "Q8_0", true);
         std::cout << "[PASS] qwen4_dflash2_unit_test (CPU + GPU) ALL PASSED\n";
