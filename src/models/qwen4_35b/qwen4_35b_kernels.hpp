@@ -1085,9 +1085,11 @@ MoeBuckets build_moe_buckets(const int32_t* top_ids,
                              int num_experts = kMoeNumExperts,
                              int top_k = kMoeTopK);
 
-// Zero-sync single-launch GPU counting-sort bucketing for 256-expert prefill MoE.
+// Zero-sync single-launch GPU counting-sort bucketing for 256-expert prefill/verify MoE.
 // Produces CSR expert_offsets[257], sorted_token_ids[tokens * top_k], and optional
 // sorted_weights[tokens * top_k] and/or token_slot_to_sorted[tokens * top_k] directly on GPU.
+// When zero_out_opt != nullptr && zero_out_floats > 0, zeroes zero_out_opt[0..zero_out_floats)
+// in the same launch (eliminating a separate memset before quant_moe_verify_down_gather_f32).
 void moe_build_buckets_gpu(const int32_t* top_ids,
                            const float* top_weights,
                            int32_t* expert_offsets,
@@ -1099,7 +1101,9 @@ void moe_build_buckets_gpu(const int32_t* top_ids,
                            int top_k = kMoeTopK,
                            hipStream_t stream = nullptr,
                            int32_t* active_experts_opt = nullptr,
-                           int32_t* num_active_opt = nullptr);
+                           int32_t* num_active_opt = nullptr,
+                           float* zero_out_opt = nullptr,
+                           int zero_out_floats = 0);
 
 // GPU gather of input rows for bucketed prefill MoE:
 //   x_gathered[s, d] = x[sorted_token_ids[s], d]  for s in [0, total_assignments)
