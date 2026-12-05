@@ -129,6 +129,31 @@ void quant_gemv_decode_q6_K_q8_0_pair_q8_1(const TensorRef& w_q6k,
                                            hipStream_t stream = nullptr,
                                            bool non_temporal = false);
 
+// Fused Q5_K + Q8_0 dual-projection decode GEMV sharing pre-quantized x_q8 in 1 launch
+// (e.g. Qwen4 UD-IQ4_XS GDN attn_qkv_gate [12288, 2048] Q5_K + ssm_beta_alpha [64, 2048] Q8_0).
+// Weight-shared across batch in 1..32 (StaticB=1,2,4,8 + tiled B=9..32); supports packed or SoA w_q8_0.
+void quant_gemv_decode_q5_K_q8_0_pair_q8_1(const TensorRef& w_q5k,
+                                           const TensorRef& w_q8_0,
+                                           const BlockQ8_1* x_q8,
+                                           float* y_q5k,
+                                           float* y_q8_0,
+                                           int batch = 1,
+                                           hipStream_t stream = nullptr,
+                                           bool non_temporal = false);
+
+// Generalized 1-launch weight-shared dual-projection decode GEMV (B=1..32):
+//   y_a[b, :] = x_q8[b, :] @ w_a^T,  y_b[b, :] = x_q8[b, :] @ w_b^T
+// Fast 1-launch fused paths for w_a in {Q4_K, Q5_K, Q6_K (packed/SoA), Q8_0 (packed/SoA)}
+// paired with w_b in {Q8_0 (packed/SoA)}; falls back cleanly to 2 weight-shared GEMVs for other pairs.
+void quant_gemv_decode_pair_q8_1(const TensorRef& w_a,
+                                 const TensorRef& w_b,
+                                 const BlockQ8_1* x_q8,
+                                 float* y_a,
+                                 float* y_b,
+                                 int batch = 1,
+                                 hipStream_t stream = nullptr,
+                                 bool non_temporal_a = false);
+
 // Fused MoE gate + up + SiLU projection for top-k routed experts in 1 kernel launch:
 //   For each b in [0, batch), k in [0, top_k), r in [0, d_ff):
 //     e = expert_ids[b * top_k + k]
@@ -421,9 +446,10 @@ void quant_moe_down_weighted_sum_q8_1_nt(const TensorRef& w_down,
                                          hipStream_t stream = nullptr,
                                          bool add_residual = false);
 
-// Fused Q6_K SoA LM-head projection + exact descending top-16 selection for DFlash 2 draft (B <= 7).
-// Stages x_q8[batch, 64] in LDS once per CTA and never materializes the [batch, vocab] logit matrix.
-// `workspace` must hold >= batch * 192 * 16 * (sizeof(float) + sizeof(int32_t)) bytes (172,032 B for B=7).
+// Fused LM-head projection + exact descending top-16 selection for DFlash 2 draft (B <= 32).
+// Supports Q6_K (SoA/packed), Q8_0 (SoA/packed), Q5_K, and Q4_K weights.
+// Reads LM-head weights ONCE across all batch rows and never materializes the [batch, vocab] logit matrix.
+// `workspace` must hold >= batch * 192 * 16 * (sizeof(float) + sizeof(int32_t)) bytes.
 void quant_gemv_decode_q6_K_soa_q8_1_topk16(const TensorRef& w_soa,
                                             const BlockQ8_1* x_q8,
                                             int32_t* cand_ids_out,
@@ -434,9 +460,21 @@ void quant_gemv_decode_q6_K_soa_q8_1_topk16(const TensorRef& w_soa,
                                             hipStream_t stream = nullptr,
                                             bool non_temporal = false);
 
-// Fused Q6_K SoA LM-head projection + exact finite-checked greedy argmax for speculative verify (B <= 8).
-// Stages x_q8[batch, 64] in LDS once per CTA and never materializes the [batch, vocab] logit matrix.
-// `workspace` must hold >= batch * 192 * (sizeof(float) + sizeof(int32_t)) bytes (12,288 B for B=8).
+// Dtype-general alias for quant_gemv_decode_q6_K_soa_q8_1_topk16 (Q6_K/Q8_0/Q5_K/Q4_K, B <= 32).
+void quant_gemv_decode_lm_head_q8_1_topk16(const TensorRef& w,
+                                           const BlockQ8_1* x_q8,
+                                           int32_t* cand_ids_out,
+                                           float* unary_vals_out,
+                                           void* workspace,
+                                           int batch,
+                                           float logit_scale,
+                                           hipStream_t stream = nullptr,
+                                           bool non_temporal = false);
+
+// Fused LM-head projection + exact finite-checked greedy argmax (B <= 32).
+// Supports Q6_K (SoA/packed), Q8_0 (SoA/packed), Q5_K, and Q4_K weights.
+// Reads LM-head weights ONCE across all batch rows and never materializes the [batch, vocab] logit matrix.
+// `workspace` must hold >= batch * 192 * (sizeof(float) + sizeof(int32_t)) bytes.
 void quant_gemv_decode_q6_K_soa_q8_1_argmax(const TensorRef& w_soa,
                                             const BlockQ8_1* x_q8,
                                             int32_t* out_ids,
@@ -444,5 +482,14 @@ void quant_gemv_decode_q6_K_soa_q8_1_argmax(const TensorRef& w_soa,
                                             int batch,
                                             hipStream_t stream = nullptr,
                                             bool non_temporal = false);
+
+// Dtype-general alias for quant_gemv_decode_q6_K_soa_q8_1_argmax (Q6_K/Q8_0/Q5_K/Q4_K, B <= 32).
+void quant_gemv_decode_lm_head_q8_1_argmax(const TensorRef& w,
+                                           const BlockQ8_1* x_q8,
+                                           int32_t* out_ids,
+                                           void* workspace,
+                                           int batch,
+                                           hipStream_t stream = nullptr,
+                                           bool non_temporal = false);
 
 } // namespace g4::quant

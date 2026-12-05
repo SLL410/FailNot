@@ -214,6 +214,7 @@ __device__ __forceinline__ void quant_wave32_to_q8_1(float v, int lane, g4::quan
 // Zero LDS, zero __syncthreads(), 100% 128-bit coalesced R/W.
 // Also zeroes optional head_sq/head_done for Kernel 2b fused decode epilogue!
 // ============================================================================
+template <bool UseSessIds = false>
 __global__ __launch_bounds__(32)
 void gdn_conv1d_silu_l2norm_prep_decode_kernel(const float* __restrict__ qkv_mixed,
                                                int qkv_row_stride,
@@ -229,11 +230,14 @@ void gdn_conv1d_silu_l2norm_prep_decode_kernel(const float* __restrict__ qkv_mix
                                                float* __restrict__ gate_out,
                                                float* __restrict__ head_sq_zero,
                                                uint32_t* __restrict__ head_done_zero,
-                                               float eps) {
+                                               float eps,
+                                               size_t conv_session_stride_floats = 3u * kGdnConvChannels,
+                                               const uint32_t* __restrict__ d_sess_ids = nullptr) {
     const int head_blk = static_cast<int>(blockIdx.x); // 0..63
     const int seq      = static_cast<int>(blockIdx.y);
     const int lane     = static_cast<int>(threadIdx.x); // 0..31
     const int ch       = head_blk * kGdnHeadDim + lane * 4;
+    const size_t sid   = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
 
     const float4* cw4 = reinterpret_cast<const float4*>(ssm_conv1d) + ch;
     const float4 w0 = cw4[0];
@@ -241,7 +245,7 @@ void gdn_conv1d_silu_l2norm_prep_decode_kernel(const float* __restrict__ qkv_mix
     const float4 w2 = cw4[2];
     const float4 w3 = cw4[3];
 
-    float* state_seq = conv_state + static_cast<size_t>(seq) * (3u * kGdnConvChannels);
+    float* state_seq = conv_state + sid * conv_session_stride_floats;
     const float4 h0 = dev_load_f4(state_seq + 0u * kGdnConvChannels + ch);
     const float4 h1 = dev_load_f4(state_seq + 1u * kGdnConvChannels + ch);
     const float4 h2 = dev_load_f4(state_seq + 2u * kGdnConvChannels + ch);
@@ -291,6 +295,7 @@ void gdn_conv1d_silu_l2norm_prep_decode_kernel(const float* __restrict__ qkv_mix
 // Grid: (64 heads, (tokens + 3) / 4, n_seqs), Block: (32 lanes, 4 tokens/CTA).
 // Reads conv_state READ-ONLY for t < 3 -> 100% embarrassingly parallel across all T!
 // ============================================================================
+template <bool UseSessIds = false>
 __global__ __launch_bounds__(128)
 void gdn_conv1d_silu_l2norm_prep_prefill_kernel(const float* __restrict__ qkv_mixed,
                                                 int qkv_row_stride,
@@ -306,7 +311,9 @@ void gdn_conv1d_silu_l2norm_prep_prefill_kernel(const float* __restrict__ qkv_mi
                                                 float* __restrict__ gate_out,
                                                 int tokens,
                                                 float eps,
-                                                float* __restrict__ qkv_stash_out = nullptr) {
+                                                float* __restrict__ qkv_stash_out = nullptr,
+                                                size_t conv_session_stride_floats = 3u * kGdnConvChannels,
+                                                const uint32_t* __restrict__ d_sess_ids = nullptr) {
     const int head_blk = static_cast<int>(blockIdx.x); // 0..63
     const int t        = static_cast<int>(blockIdx.y) * 4 + static_cast<int>(threadIdx.y);
     const int seq      = static_cast<int>(blockIdx.z);
@@ -314,6 +321,7 @@ void gdn_conv1d_silu_l2norm_prep_prefill_kernel(const float* __restrict__ qkv_mi
 
     const int lane = static_cast<int>(threadIdx.x); // 0..31
     const int ch   = head_blk * kGdnHeadDim + lane * 4;
+    const size_t sid = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
 
     const float4* cw4 = reinterpret_cast<const float4*>(ssm_conv1d) + ch;
     const float4 w0 = cw4[0];
@@ -321,7 +329,7 @@ void gdn_conv1d_silu_l2norm_prep_prefill_kernel(const float* __restrict__ qkv_mi
     const float4 w2 = cw4[2];
     const float4 w3 = cw4[3];
 
-    const float* state_seq = conv_state + static_cast<size_t>(seq) * (3u * kGdnConvChannels);
+    const float* state_seq = conv_state + sid * conv_session_stride_floats;
     const size_t seq_tok_base = static_cast<size_t>(seq) * static_cast<size_t>(tokens);
     const size_t stride = static_cast<size_t>(qkv_row_stride);
 
@@ -420,7 +428,7 @@ void gdn_conv_state_update_prefill_kernel(const float* __restrict__ qkv_mixed,
 // ============================================================================
 // Kernel 2a: Single-Pass Register-Resident Gated DeltaNet Recurrence (T >= 1 fallback / T < 32)
 // ============================================================================
-template <bool StateBf16 = false, bool WriteBackState = true>
+template <bool StateBf16 = false, bool WriteBackState = true, bool UseSessIds = false>
 __global__ __launch_bounds__(128, 2)
 void gdn_recurrence_128_kernel(const float* __restrict__ q,
                                const float* __restrict__ k,
@@ -429,7 +437,10 @@ void gdn_recurrence_128_kernel(const float* __restrict__ q,
                                const float* __restrict__ gate,
                                typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state,
                                float* __restrict__ o_out,
-                               int tokens) {
+                               int tokens,
+                               size_t ssm_session_stride_elems =
+                                   static_cast<size_t>(kGdnNumVHeads) * kGdnHeadDim * kGdnHeadDim,
+                               const uint32_t* __restrict__ d_sess_ids = nullptr) {
     constexpr int kColsPerWarp  = 4;
     constexpr int kLanesPerCol  = 8;
     constexpr int kWarpsPerCta  = 4;
@@ -448,9 +459,10 @@ void gdn_recurrence_128_kernel(const float* __restrict__ q,
     const int lane_in_col = lane & 7;
     const int j           = tile * kColsPerCta + warp * kColsPerWarp + col_in_warp;
 
+    const size_t sid = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
     const size_t state_head_off =
-        (static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v)) *
-        (kGdnHeadDim * kGdnHeadDim);
+        sid * ssm_session_stride_elems +
+        static_cast<size_t>(h_v) * (kGdnHeadDim * kGdnHeadDim);
     auto* s_row = ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim;
 
     float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
@@ -677,6 +689,167 @@ void gdn_commit_conv_all_layers_kernel(float* __restrict__ conv_state_base,
     dev_store_f4(state_layer + 2u * kGdnConvChannels + ch, s2);
 }
 
+// Multi-session 2-launch deferred commit across (num_layers x n_seqs) with per-session d_n_accept[seq] (1..16).
+// Grid: (32 V-heads, num_layers * n_seqs, 8 col_tiles), Block: (32, 4).
+template <bool StateBf16 = false>
+__global__ __launch_bounds__(128, 2)
+void gdn_commit_ssm_all_layers_batch_sessions_kernel(
+    typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state_base,
+    size_t ssm_layer_stride_elems,
+    size_t ssm_session_stride_elems,
+    const uint32_t* __restrict__ d_sess_ids,
+    const float* __restrict__ all_layers_stash,
+    size_t stash_layer_stride_floats,
+    int stash_stride_tokens,
+    const int32_t* __restrict__ d_n_accept,
+    int n_seqs,
+    int verify_tokens_per_seq) {
+    constexpr int kColsPerWarp = 4;
+    constexpr int kLanesPerCol = 8;
+    constexpr int kColsPerCta  = 16;
+
+    const int ly_seq = static_cast<int>(blockIdx.y);
+    const int layer  = ly_seq / n_seqs;
+    const int seq    = ly_seq - layer * n_seqs;
+
+    const int n_accept = d_n_accept[seq];
+    if (n_accept <= 0) return;
+    const int steps = (n_accept < verify_tokens_per_seq) ? n_accept : verify_tokens_per_seq;
+
+    const uint32_t sid = d_sess_ids[seq];
+    const int h_v   = static_cast<int>(blockIdx.x); // 0..31
+    const int tile  = static_cast<int>(blockIdx.z); // 0..7
+    const int h_qk  = h_v & 15;
+
+    const int lane        = static_cast<int>(threadIdx.x); // 0..31
+    const int warp        = static_cast<int>(threadIdx.y); // 0..3
+    const int tid         = warp * 32 + lane;
+    const int col_in_warp = lane >> 3;
+    const int lane_in_col = lane & 7;
+    const int j           = tile * kColsPerCta + warp * kColsPerWarp + col_in_warp;
+
+    auto* s_row = ssm_state_base +
+                  static_cast<size_t>(sid) * ssm_session_stride_elems +
+                  static_cast<size_t>(layer) * ssm_layer_stride_elems +
+                  static_cast<size_t>(h_v) * (kGdnHeadDim * kGdnHeadDim) +
+                  static_cast<size_t>(j) * kGdnHeadDim;
+
+    float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
+    float4 s1 = dev_load_state4<StateBf16>(s_row, lane_in_col + 8);
+    float4 s2 = dev_load_state4<StateBf16>(s_row, lane_in_col + 16);
+    float4 s3 = dev_load_state4<StateBf16>(s_row, lane_in_col + 24);
+
+    const size_t st = static_cast<size_t>(stash_stride_tokens);
+    const float* layer_stash = all_layers_stash + static_cast<size_t>(layer) * stash_layer_stride_floats;
+    const float* k_base    = layer_stash + st * kGdnConvChannels;
+    const float* v_base    = k_base + st * (kGdnNumKHeads * kGdnHeadDim);
+    const float* beta_base = v_base + st * (kGdnNumVHeads * kGdnHeadDim);
+    const float* gate_base = beta_base + st * kGdnNumVHeads;
+
+    const size_t seq_tok_base = static_cast<size_t>(seq) * static_cast<size_t>(verify_tokens_per_seq);
+
+    __shared__ alignas(16) float s_k[kGdnHeadDim];
+    const float4* sk4 = reinterpret_cast<const float4*>(s_k);
+
+    for (int t = 0; t < steps; ++t) {
+        const size_t row    = seq_tok_base + static_cast<size_t>(t);
+        const size_t qk_off = (row * kGdnNumKHeads + static_cast<size_t>(h_qk)) * kGdnHeadDim;
+        const size_t v_off  = (row * kGdnNumVHeads + static_cast<size_t>(h_v)) * kGdnHeadDim;
+        const size_t bg_off = row * kGdnNumVHeads + static_cast<size_t>(h_v);
+
+        s_k[tid] = k_base[qk_off + tid];
+        __syncthreads();
+
+        const float beta_val = beta_base[bg_off];
+        const float g_val    = expf(gate_base[bg_off]);
+
+        const float4 k0 = sk4[lane_in_col + 0];
+        const float4 k1 = sk4[lane_in_col + 8];
+        const float4 k2 = sk4[lane_in_col + 16];
+        const float4 k3 = sk4[lane_in_col + 24];
+
+        const float kv_part = dot4(s0, k0) + dot4(s1, k1) + dot4(s2, k2) + dot4(s3, k3);
+        const float kv_col = subwarp_reduce_sum<kLanesPerCol>(kv_part);
+        const float delta_col = (v_base[v_off + j] - g_val * kv_col) * beta_val;
+
+        s0.x = g_val * s0.x + k0.x * delta_col;
+        s0.y = g_val * s0.y + k0.y * delta_col;
+        s0.z = g_val * s0.z + k0.z * delta_col;
+        s0.w = g_val * s0.w + k0.w * delta_col;
+
+        s1.x = g_val * s1.x + k1.x * delta_col;
+        s1.y = g_val * s1.y + k1.y * delta_col;
+        s1.z = g_val * s1.z + k1.z * delta_col;
+        s1.w = g_val * s1.w + k1.w * delta_col;
+
+        s2.x = g_val * s2.x + k2.x * delta_col;
+        s2.y = g_val * s2.y + k2.y * delta_col;
+        s2.z = g_val * s2.z + k2.z * delta_col;
+        s2.w = g_val * s2.w + k2.w * delta_col;
+
+        s3.x = g_val * s3.x + k3.x * delta_col;
+        s3.y = g_val * s3.y + k3.y * delta_col;
+        s3.z = g_val * s3.z + k3.z * delta_col;
+        s3.w = g_val * s3.w + k3.w * delta_col;
+
+        if (t + 1 < steps) {
+            __syncthreads();
+        }
+    }
+
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 0,  s0);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 8,  s1);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 16, s2);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 24, s3);
+}
+
+// Grid: (16, num_layers * n_seqs), Block: 128.
+__global__ __launch_bounds__(128)
+void gdn_commit_conv_all_layers_batch_sessions_kernel(float* __restrict__ conv_state_base,
+                                                      size_t conv_layer_stride_floats,
+                                                      size_t conv_session_stride_floats,
+                                                      const uint32_t* __restrict__ d_sess_ids,
+                                                      const float* __restrict__ all_layers_stash,
+                                                      size_t stash_layer_stride_floats,
+                                                      const int32_t* __restrict__ d_n_accept,
+                                                      int n_seqs,
+                                                      int verify_tokens_per_seq) {
+    const int ch4 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (ch4 >= (kGdnConvChannels >> 2)) return;
+    const int ch = ch4 * 4;
+
+    const int ly_seq = static_cast<int>(blockIdx.y);
+    const int layer  = ly_seq / n_seqs;
+    const int seq    = ly_seq - layer * n_seqs;
+
+    const int n_accept = d_n_accept[seq];
+    if (n_accept <= 0) return;
+    const int steps = (n_accept < verify_tokens_per_seq) ? n_accept : verify_tokens_per_seq;
+
+    const uint32_t sid = d_sess_ids[seq];
+    float* state_layer = conv_state_base +
+                         static_cast<size_t>(sid) * conv_session_stride_floats +
+                         static_cast<size_t>(layer) * conv_layer_stride_floats;
+    const float* qkv_stash = all_layers_stash +
+                             static_cast<size_t>(layer) * stash_layer_stride_floats +
+                             static_cast<size_t>(seq) * static_cast<size_t>(verify_tokens_per_seq) * kGdnConvChannels;
+
+    auto load_end = [&](int idx) -> float4 {
+        if (idx < 0) {
+            return dev_load_f4(state_layer + static_cast<size_t>(3 + idx) * kGdnConvChannels + ch);
+        }
+        return dev_load_f4(qkv_stash + static_cast<size_t>(idx) * kGdnConvChannels + ch);
+    };
+
+    const float4 s0 = load_end(steps - 3);
+    const float4 s1 = load_end(steps - 2);
+    const float4 s2 = load_end(steps - 1);
+
+    dev_store_f4(state_layer + 0u * kGdnConvChannels + ch, s0);
+    dev_store_f4(state_layer + 1u * kGdnConvChannels + ch, s1);
+    dev_store_f4(state_layer + 2u * kGdnConvChannels + ch, s2);
+}
+
 // ============================================================================
 // Kernel 2b-1L: Phase 4C Single-Launch Fused GDN Decode (T == 1)
 // Fuses conv1d(k=4)+SiLU+L2-norm(q/k)+beta/gate directly into the recurrence prologue,
@@ -688,7 +861,7 @@ void gdn_commit_conv_all_layers_kernel(float* __restrict__ conv_state_base,
 // All counters (head_sq, head_done, qk_done) self-reset to 0 for hipGraph replay!
 // Grid: (32 V-heads, n_seqs, 8 col_tiles) = 256 CTAs x 128T (1,024 waves, 1 KiB LDS, 0 spills).
 // ============================================================================
-template <bool StateBf16 = false>
+template <bool StateBf16 = false, bool UseSessIds = false>
 __global__ __launch_bounds__(128, 2)
 void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
                                           int qkv_row_stride,
@@ -705,7 +878,11 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
                                           uint32_t* __restrict__ qk_done,
                                           float* __restrict__ out,
                                           g4::quant::BlockQ8_1* __restrict__ out_q8,
-                                          float eps) {
+                                          float eps,
+                                          size_t conv_session_stride_floats = 3u * kGdnConvChannels,
+                                          size_t ssm_session_stride_elems =
+                                              static_cast<size_t>(kGdnNumVHeads) * kGdnHeadDim * kGdnHeadDim,
+                                          const uint32_t* __restrict__ d_sess_ids = nullptr) {
     constexpr int kColsPerWarp = 4;
     constexpr int kLanesPerCol = 8;
     constexpr int kColsPerCta  = 16;
@@ -724,9 +901,10 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
     const int j           = tile * kColsPerCta + warp * kColsPerWarp + col_in_warp;
 
     // Issue S state loads early so HBM/MALL latency overlaps with conv1d prologue!
+    const size_t sid = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
     const size_t state_head_off =
-        (static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v)) *
-        (kGdnHeadDim * kGdnHeadDim);
+        sid * ssm_session_stride_elems +
+        static_cast<size_t>(h_v) * (kGdnHeadDim * kGdnHeadDim);
     auto* s_row = ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim;
     float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
     float4 s1 = dev_load_state4<StateBf16>(s_row, lane_in_col + 8);
@@ -734,7 +912,7 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
     float4 s3 = dev_load_state4<StateBf16>(s_row, lane_in_col + 24);
 
     // Prologue: compute conv1d+SiLU+L2norm for q[h_qk, 0..127] and k[h_qk, 0..127] into 1 KiB LDS.
-    const float* cs   = conv_state + static_cast<size_t>(seq) * (3u * kGdnConvChannels);
+    const float* cs   = conv_state + sid * conv_session_stride_floats;
     const float* xqkv = qkvz + static_cast<size_t>(seq) * static_cast<size_t>(qkv_row_stride);
     const int q_ch = h_qk * kGdnHeadDim + tid;
     const int k_ch = (kGdnNumKHeads + h_qk) * kGdnHeadDim + tid;
@@ -870,7 +1048,7 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
     }
     __syncthreads();
 
-    float* cs_mut = conv_state + static_cast<size_t>(seq) * (3u * kGdnConvChannels);
+    float* cs_mut = conv_state + sid * conv_session_stride_floats;
     if ((s_flags & 1) != 0) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const float inv_rms = rsqrtf(s_total_sq * (1.0f / 128.0f) + eps);
@@ -905,7 +1083,7 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
 // Eliminates gdn_gated_rmsnorm launch AND optional quant_q8_1_vec launch for ssm_out!
 // Grid: (32 V-heads, n_seqs, 8 col_tiles) = 256 CTAs x 128T (1,024 waves).
 // ============================================================================
-template <bool StateBf16 = false>
+template <bool StateBf16 = false, bool UseSessIds = false>
 __global__ __launch_bounds__(128, 2)
 void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
                                              const float* __restrict__ k,
@@ -921,7 +1099,10 @@ void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
                                              uint32_t* __restrict__ head_done,
                                              float* __restrict__ out,
                                              g4::quant::BlockQ8_1* __restrict__ out_q8,
-                                             float eps) {
+                                             float eps,
+                                             size_t ssm_session_stride_elems =
+                                                 static_cast<size_t>(kGdnNumVHeads) * kGdnHeadDim * kGdnHeadDim,
+                                             const uint32_t* __restrict__ d_sess_ids = nullptr) {
     constexpr int kColsPerWarp = 4;
     constexpr int kLanesPerCol = 8;
     constexpr int kColsPerCta  = 16;
@@ -939,9 +1120,10 @@ void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
     const int lane_in_col = lane & 7;                      // 0..7
     const int j           = tile * kColsPerCta + warp * kColsPerWarp + col_in_warp;
 
+    const size_t sid = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
     const size_t state_head_off =
-        (static_cast<size_t>(seq) * kGdnNumVHeads + static_cast<size_t>(h_v)) *
-        (kGdnHeadDim * kGdnHeadDim);
+        sid * ssm_session_stride_elems +
+        static_cast<size_t>(h_v) * (kGdnHeadDim * kGdnHeadDim);
     auto* s_row = ssm_state + state_head_off + static_cast<size_t>(j) * kGdnHeadDim;
 
     float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
@@ -2035,7 +2217,7 @@ void gdn_conv1d_silu_l2norm_prep(const float* qkv_mixed,
         throw std::invalid_argument("gdn_conv1d_silu_l2norm_prep: qkv_row_stride < 8192");
     }
     if (tokens == 1) {
-        hipLaunchKernelGGL(gdn_conv1d_silu_l2norm_prep_decode_kernel,
+        hipLaunchKernelGGL((gdn_conv1d_silu_l2norm_prep_decode_kernel<false>),
                            dim3(64u, static_cast<unsigned>(n_seqs)),
                            dim3(32u), 0, stream,
                            qkv_mixed, qkv_row_stride, ba_raw, ssm_conv1d, ssm_a, ssm_dt_bias,
@@ -2044,7 +2226,7 @@ void gdn_conv1d_silu_l2norm_prep(const float* qkv_mixed,
         hip_check(hipGetLastError(), "gdn_conv1d_silu_l2norm_prep_decode");
     } else {
         const unsigned t_blocks = static_cast<unsigned>((tokens + 3) / 4);
-        hipLaunchKernelGGL(gdn_conv1d_silu_l2norm_prep_prefill_kernel,
+        hipLaunchKernelGGL((gdn_conv1d_silu_l2norm_prep_prefill_kernel<false>),
                            dim3(64u, t_blocks, static_cast<unsigned>(n_seqs)),
                            dim3(32u, 4u), 0, stream,
                            qkv_mixed, qkv_row_stride, ba_raw, ssm_conv1d, ssm_a, ssm_dt_bias,
@@ -2156,7 +2338,7 @@ void gdn_verify_step_readonly(const float* qkvz,
     float* gate_stash = beta_stash + kGdnVerifyStashBetaFloats;
 
     // 1. Read-only conv1d + SiLU + L2-norm + stash qkv_mixed/k/v/beta/gate (conv_state untouched!)
-    hipLaunchKernelGGL(gdn_conv1d_silu_l2norm_prep_prefill_kernel,
+    hipLaunchKernelGGL((gdn_conv1d_silu_l2norm_prep_prefill_kernel<false>),
                        dim3(64u, static_cast<unsigned>((tokens + 3) / 4), 1u),
                        dim3(32u, 4u, 1u), 0, stream,
                        qkvz, kGdnQkvzDim, ba_raw, ssm_conv1d, ssm_a, ssm_dt_bias,
@@ -2312,7 +2494,7 @@ void gdn_step_forward(const float* qkvz,
     //   Kernel A: zero-LDS float4 conv1d + SiLU + Q/K L2 norm + beta/gate + sync zeroing
     //   Kernel B: single-pass S[32,128,128] recurrence + fused sigmoid(z) gated RMSNorm + optional BlockQ8_1
     if (tokens == 1 && scratch.head_sq != nullptr && scratch.head_done != nullptr) {
-        hipLaunchKernelGGL(gdn_conv1d_silu_l2norm_prep_decode_kernel,
+        hipLaunchKernelGGL((gdn_conv1d_silu_l2norm_prep_decode_kernel<false>),
                            dim3(64u, static_cast<unsigned>(n_seqs)),
                            dim3(32u), 0, stream,
                            qkvz, kGdnQkvzDim, ba_raw, ssm_conv1d, ssm_a, ssm_dt_bias,
@@ -2384,6 +2566,231 @@ void gdn_step_forward(const float* qkvz,
     if (scratch.out_q8 != nullptr && out != nullptr) {
         g4::quant::quant_q8_1_vec(out, scratch.out_q8, n_seqs * tokens, kGdnInnerSize, stream);
     }
+}
+
+void gdn_step_forward_batch_sessions(const float* qkvz,
+                                     const float* ba_raw,
+                                     const float* ssm_conv1d,
+                                     const float* ssm_a,
+                                     const float* ssm_dt_bias,
+                                     const float* ssm_norm,
+                                     float* conv_state_layer_base,
+                                     size_t conv_session_stride_floats,
+                                     float* ssm_state_layer_base,
+                                     uint16_t* ssm_state_bf16_layer_base,
+                                     size_t ssm_session_stride_elems,
+                                     const uint32_t* d_sess_ids,
+                                     float* out,
+                                     const GdnStepScratch& scratch,
+                                     int n_seqs,
+                                     float eps,
+                                     hipStream_t stream) {
+    if (n_seqs <= 0) return;
+    if (!d_sess_ids || !qkvz || !ba_raw || !conv_state_layer_base || !out ||
+        (!ssm_state_layer_base && !ssm_state_bf16_layer_base)) {
+        throw std::invalid_argument("gdn_step_forward_batch_sessions: null pointer");
+    }
+
+    // 1. Preferred 1-launch fused multi-session decode path (100% bit-exact with B=1 1-launch!).
+    if (scratch.head_sq != nullptr && scratch.head_done != nullptr && scratch.qk_done != nullptr) {
+        if (ssm_state_bf16_layer_base != nullptr) {
+            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<true, true>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                    static_cast<unsigned>(n_seqs),
+                                    8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               qkvz, kGdnQkvzDim, ba_raw,
+                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
+                               conv_state_layer_base, ssm_state_bf16_layer_base,
+                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
+                               out, scratch.out_q8, eps,
+                               conv_session_stride_floats, ssm_session_stride_elems, d_sess_ids);
+        } else {
+            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<false, true>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                    static_cast<unsigned>(n_seqs),
+                                    8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               qkvz, kGdnQkvzDim, ba_raw,
+                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
+                               conv_state_layer_base, ssm_state_layer_base,
+                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
+                               out, scratch.out_q8, eps,
+                               conv_session_stride_floats, ssm_session_stride_elems, d_sess_ids);
+        }
+        hip_check(hipGetLastError(), "gdn_step_forward_batch_sessions_1launch");
+        return;
+    }
+
+    // 2. Fallback 2-launch / 3-launch multi-session decode path when qk_done is omitted.
+    hipLaunchKernelGGL((gdn_conv1d_silu_l2norm_prep_decode_kernel<true>),
+                       dim3(64u, static_cast<unsigned>(n_seqs)),
+                       dim3(32u), 0, stream,
+                       qkvz, kGdnQkvzDim, ba_raw, ssm_conv1d, ssm_a, ssm_dt_bias,
+                       conv_state_layer_base, scratch.q, scratch.k, scratch.v,
+                       scratch.beta, scratch.gate,
+                       scratch.head_sq, scratch.head_done, eps,
+                       conv_session_stride_floats, d_sess_ids);
+    hip_check(hipGetLastError(), "gdn_step_forward_batch_sessions_prep");
+
+    if (scratch.head_sq != nullptr && scratch.head_done != nullptr) {
+        if (ssm_state_bf16_layer_base != nullptr) {
+            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<true, true>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               scratch.q, scratch.k, scratch.v, scratch.beta, scratch.gate,
+                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                               ssm_state_bf16_layer_base, scratch.o,
+                               scratch.head_sq, scratch.head_done, out, scratch.out_q8, eps,
+                               ssm_session_stride_elems, d_sess_ids);
+        } else {
+            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<false, true>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               scratch.q, scratch.k, scratch.v, scratch.beta, scratch.gate,
+                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                               ssm_state_layer_base, scratch.o,
+                               scratch.head_sq, scratch.head_done, out, scratch.out_q8, eps,
+                               ssm_session_stride_elems, d_sess_ids);
+        }
+        hip_check(hipGetLastError(), "gdn_step_forward_batch_sessions_fused_rec");
+        return;
+    }
+
+    if (ssm_state_bf16_layer_base != nullptr) {
+        hipLaunchKernelGGL((gdn_recurrence_128_kernel<true, true, true>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           scratch.q, scratch.k, scratch.v, scratch.beta, scratch.gate,
+                           ssm_state_bf16_layer_base, scratch.o, 1,
+                           ssm_session_stride_elems, d_sess_ids);
+    } else {
+        hipLaunchKernelGGL((gdn_recurrence_128_kernel<false, true, true>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           scratch.q, scratch.k, scratch.v, scratch.beta, scratch.gate,
+                           ssm_state_layer_base, scratch.o, 1,
+                           ssm_session_stride_elems, d_sess_ids);
+    }
+    hip_check(hipGetLastError(), "gdn_step_forward_batch_sessions_rec");
+    gdn_gated_rmsnorm(scratch.o, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                      out, n_seqs, 1, eps, stream, scratch.out_f16_opt, scratch.out_q8);
+}
+
+void gdn_verify_step_readonly_batch_sessions(const float* qkvz,
+                                             const float* ba_raw,
+                                             const float* ssm_conv1d,
+                                             const float* ssm_a,
+                                             const float* ssm_dt_bias,
+                                             const float* ssm_norm,
+                                             const float* conv_state_layer_base,
+                                             size_t conv_session_stride_floats,
+                                             const float* ssm_state_layer_base,
+                                             const uint16_t* ssm_state_bf16_layer_base,
+                                             size_t ssm_session_stride_elems,
+                                             const uint32_t* d_sess_ids,
+                                             float* layer_stash_out,
+                                             int stash_stride_tokens,
+                                             float* q_scratch,
+                                             float* o_scratch,
+                                             float* out,
+                                             g4::quant::BlockQ8_1* out_q8_opt,
+                                             int n_seqs,
+                                             int tokens_per_seq,
+                                             float eps,
+                                             hipStream_t stream) {
+    if (n_seqs <= 0 || tokens_per_seq <= 0) return;
+    if (stash_stride_tokens < n_seqs * tokens_per_seq) {
+        throw std::invalid_argument("gdn_verify_step_readonly_batch_sessions: stash_stride_tokens < n_seqs * tokens_per_seq");
+    }
+    if (!d_sess_ids || !layer_stash_out || !q_scratch || !o_scratch || !out ||
+        !conv_state_layer_base || (!ssm_state_layer_base && !ssm_state_bf16_layer_base)) {
+        throw std::invalid_argument("gdn_verify_step_readonly_batch_sessions: null pointer");
+    }
+
+    const size_t st   = static_cast<size_t>(stash_stride_tokens);
+    float* qkv_stash  = layer_stash_out;
+    float* k_stash    = qkv_stash  + st * kGdnConvChannels;
+    float* v_stash    = k_stash    + st * (kGdnNumKHeads * kGdnHeadDim);
+    float* beta_stash = v_stash    + st * (kGdnNumVHeads * kGdnHeadDim);
+    float* gate_stash = beta_stash + st * kGdnNumVHeads;
+
+    // 1. Read-only 2D-parallel conv1d + SiLU + L2-norm + stash across all n_seqs sessions.
+    hipLaunchKernelGGL((gdn_conv1d_silu_l2norm_prep_prefill_kernel<true>),
+                       dim3(64u, static_cast<unsigned>((tokens_per_seq + 3) / 4), static_cast<unsigned>(n_seqs)),
+                       dim3(32u, 4u, 1u), 0, stream,
+                       qkvz, kGdnQkvzDim, ba_raw, ssm_conv1d, ssm_a, ssm_dt_bias,
+                       conv_state_layer_base, q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                       tokens_per_seq, eps, qkv_stash, conv_session_stride_floats, d_sess_ids);
+    hip_check(hipGetLastError(), "gdn_verify_prep_readonly_batch_sessions");
+
+    // 2. Read-only recurrence across all n_seqs sessions (WriteBackState=false!).
+    if (ssm_state_bf16_layer_base != nullptr) {
+        hipLaunchKernelGGL((gdn_recurrence_128_kernel<true, false, true>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                           const_cast<uint16_t*>(ssm_state_bf16_layer_base), o_scratch,
+                           tokens_per_seq, ssm_session_stride_elems, d_sess_ids);
+    } else {
+        hipLaunchKernelGGL((gdn_recurrence_128_kernel<false, false, true>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                           const_cast<float*>(ssm_state_layer_base), o_scratch,
+                           tokens_per_seq, ssm_session_stride_elems, d_sess_ids);
+    }
+    hip_check(hipGetLastError(), "gdn_verify_recurrence_readonly_batch_sessions");
+
+    // 3. Fused Gated RMSNorm (+ optional BlockQ8_1 emission) across all n_seqs * tokens_per_seq rows.
+    gdn_gated_rmsnorm(o_scratch, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                      out, n_seqs, tokens_per_seq, eps, stream, nullptr, out_q8_opt);
+}
+
+void gdn_commit_all_layers_device_batch_sessions(float* ssm_state_base,
+                                                 uint16_t* ssm_state_bf16_base,
+                                                 size_t ssm_layer_stride_elems,
+                                                 size_t ssm_session_stride_elems,
+                                                 float* conv_state_base,
+                                                 size_t conv_layer_stride_floats,
+                                                 size_t conv_session_stride_floats,
+                                                 const uint32_t* d_sess_ids,
+                                                 const float* d_all_layers_stash,
+                                                 size_t stash_layer_stride_floats,
+                                                 int stash_stride_tokens,
+                                                 const int32_t* d_n_accept,
+                                                 int num_layers,
+                                                 int n_seqs,
+                                                 int verify_tokens_per_seq,
+                                                 hipStream_t stream) {
+    if (num_layers <= 0 || n_seqs <= 0 || verify_tokens_per_seq <= 0) return;
+    if (stash_stride_tokens < n_seqs * verify_tokens_per_seq) {
+        throw std::invalid_argument("gdn_commit_all_layers_device_batch_sessions: stash_stride_tokens too small");
+    }
+    const unsigned ly_seqs = static_cast<unsigned>(num_layers) * static_cast<unsigned>(n_seqs);
+    if (ssm_state_bf16_base != nullptr) {
+        hipLaunchKernelGGL((gdn_commit_ssm_all_layers_batch_sessions_kernel<true>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), ly_seqs, 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           ssm_state_bf16_base, ssm_layer_stride_elems, ssm_session_stride_elems,
+                           d_sess_ids, d_all_layers_stash, stash_layer_stride_floats,
+                           stash_stride_tokens, d_n_accept, n_seqs, verify_tokens_per_seq);
+    } else {
+        hipLaunchKernelGGL((gdn_commit_ssm_all_layers_batch_sessions_kernel<false>),
+                           dim3(static_cast<unsigned>(kGdnNumVHeads), ly_seqs, 8u),
+                           dim3(32u, 4u, 1u), 0, stream,
+                           ssm_state_base, ssm_layer_stride_elems, ssm_session_stride_elems,
+                           d_sess_ids, d_all_layers_stash, stash_layer_stride_floats,
+                           stash_stride_tokens, d_n_accept, n_seqs, verify_tokens_per_seq);
+    }
+    hip_check(hipGetLastError(), "gdn_commit_ssm_all_layers_batch_sessions");
+
+    hipLaunchKernelGGL(gdn_commit_conv_all_layers_batch_sessions_kernel,
+                       dim3(16u, ly_seqs), dim3(128u), 0, stream,
+                       conv_state_base, conv_layer_stride_floats, conv_session_stride_floats,
+                       d_sess_ids, d_all_layers_stash, stash_layer_stride_floats,
+                       d_n_accept, n_seqs, verify_tokens_per_seq);
+    hip_check(hipGetLastError(), "gdn_commit_conv_all_layers_batch_sessions");
 }
 
 } // namespace g4::qwen4
