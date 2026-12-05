@@ -4618,10 +4618,25 @@ private:
         }
     }
 
+    static int dflash2_attention_slot(uint32_t layer) {
+        const auto tap = std::find(kDFlash2TargetLayers.begin(), kDFlash2TargetLayers.end(), layer);
+        return tap == kDFlash2TargetLayers.end() ? -1 : static_cast<int>(tap - kDFlash2TargetLayers.begin());
+    }
+
+    void capture_dflash2_attention_input(const float* mixed, float* aux, int slot, int rows) {
+        // The draft consumes attn_mix.cur in target-layer order for each token.
+        static_assert(kH == kDFlash2Hidden);
+        hip_check(hipMemcpy2DAsync(aux + size_t(slot) * kH, kDFlash2AuxInputDim * sizeof(float),
+                                   mixed, kH * sizeof(float), kH * sizeof(float), rows,
+                                   hipMemcpyDeviceToDevice, stream_.s), "capture DFlash2 attention input");
+    }
+
     void run_prefill_layer(uint32_t l, uint32_t session, uint32_t start_pos, int T,
-                           bool attn_norm_ready, const float* next_hc_norm_opt) {
+                           bool attn_norm_ready, const float* next_hc_norm_opt,
+                           int dflash2_capture_offset = -1) {
         const auto& lw = layers_[l];
         const auto hc_sc = prefill_hc_scratch();
+        const int dflash2_slot = dflash2_capture_offset >= 0 ? dflash2_attention_slot(l) : -1;
         const bool use_ultra_pf = (T > 4 && quant_blas_ != nullptr && quant_blas_->skip_lo());
         // Below T=64, [T, 8192] FP32 HC activations fit in L2 cache (<2 MiB) so FP32 HC has zero
         // DRAM penalty while preserving full FP32 precision on short prompts.
@@ -4637,7 +4652,7 @@ private:
             if (use_hc_f16) {
                 run_hc_mix_prefill_f16(attn_norm_ready, lw.hc_attn_norm,
                                        lw.hc_attn_down_inject, lw.hc_attn_up,
-                                       use_blas_f16 ? nullptr : pf_mixed_,
+                                       (!use_blas_f16 || dflash2_slot >= 0) ? pf_mixed_ : nullptr,
                                        use_blas_f16 ? pf_mixed_f16_ : nullptr,
                                        pf_hc_inject_, T);
             } else {
@@ -4655,6 +4670,11 @@ private:
                 }
             }
         });
+
+        if (dflash2_slot >= 0) {
+            capture_dflash2_attention_input(pf_mixed_ + size_t(dflash2_capture_offset) * kH,
+                                            dv_pf_aux_, dflash2_slot, T - dflash2_capture_offset);
+        }
 
         // 2. Token mixer: Gated DeltaNet or QSA + Gated GQA
         if (!lw.is_full_attn) {
@@ -5194,19 +5214,10 @@ private:
                 const int df_n_cap = df_capture_chunk ? (T - static_cast<int>(df_cap_off)) : 0;
 
                 for (uint32_t l = 1u; l < kTrunkLayers; ++l) {
-                    if (df_capture_chunk && l >= 20u && l <= 36u && ((l - 20u) & 3u) == 0u) {
-                        const int k_idx = static_cast<int>((l - 20u) >> 2u);
-                        qwen4::hc_capture_stream_mean(
-                            pf_res_hc_ + df_cap_off * kHcDim,
-                            dv_pf_aux_,
-                            df_n_cap,
-                            static_cast<int>(kDFlash2AuxInputDim),
-                            k_idx * static_cast<int>(kH),
-                            kHcCount, kH, stream_.s);
-                    }
                     const bool attn_norm_ready = (l > 1u);
                     const float* next_norm = (l + 1u < kTrunkLayers) ? layers_[l + 1u].hc_attn_norm : nullptr;
-                    run_prefill_layer(l, session, chunk_pos, T, attn_norm_ready, next_norm);
+                    run_prefill_layer(l, session, chunk_pos, T, attn_norm_ready, next_norm,
+                                      df_capture_chunk ? static_cast<int>(df_cap_off) : -1);
                 }
                 if (df_capture_chunk && df_n_cap > 0) {
                     dflash2_->inject_target_hidden(
@@ -5584,15 +5595,6 @@ private:
         quant::BlockQ8_1* mixed_q8_opt = use_q8 ? dv_mixed_q8_ : nullptr;
         quant::BlockQ8_1* xn_q8_opt = use_q8 ? hc_sc.xn_q8 : nullptr;
 
-        // Capture unweighted 4-stream mean at entry to target_layers = [20, 24, 28, 32, 36].
-        if (l >= 20u && l <= 36u && ((l - 20u) & 3u) == 0u) {
-            const int k_idx = static_cast<int>((l - 20u) >> 2u);
-            qwen4::hc_capture_stream_mean(
-                dv_res_hc_, dv_aux_hidden_, B,
-                static_cast<int>(kDFlash2AuxInputDim), k_idx * static_cast<int>(kH),
-                kHcCount, kH, stream_.s);
-        }
-
         const bool use_def_hc = use_hc_epilogue_ && use_hc_1launch_ && use_q8 && (B >= 2);
         float* def_inv_rms = use_def_hc ? dv_hc_inv_rms_ : nullptr;
 
@@ -5605,6 +5607,11 @@ private:
             qwen4::hc_mix_forward(dv_res_hc_, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
                                   dv_mixed_, dv_hc_inject_, hc_sc, B, kHcCount, kH, kHcLowRank,
                                   kRmsEpsF, stream_.s, nullptr, act_mode_, mixed_q8_opt, use_mall_nt_);
+        }
+
+        const int dflash2_slot = dflash2_attention_slot(l);
+        if (dflash2_slot >= 0) {
+            capture_dflash2_attention_input(dv_mixed_, dv_aux_hidden_, dflash2_slot, B);
         }
 
         // 2. Token mixer: read-only GDN (30L) or verify QSA + batched indexer (10L)

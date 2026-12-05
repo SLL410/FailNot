@@ -186,17 +186,6 @@ void hc_mix_from_norm_forward(const g4::quant::TensorRef& w_down_or_down_inject,
                               bool non_temporal = false,
                               const float* deferred_inv_rms_opt = nullptr);
 
-// Capture exact unweighted 4-stream HC mean into aux_hidden for DFlash 2 target features:
-//   aux_hidden[t * aux_row_stride + aux_col_offset + d] = 0.25f * sum_{c=0..3} res_hc[t, c, d].
-void hc_capture_stream_mean(const float* res_hc,
-                            float* aux_hidden,
-                            int tokens,
-                            int aux_row_stride,
-                            int aux_col_offset,
-                            int hc = kHcCount,
-                            int d_model = kHidden,
-                            hipStream_t stream = nullptr);
-
 // In-place Hyper-Connection residual scatter-add:
 //   res_hc[t, c, d] += (block_out[t, d] + block_out2_opt[t, d]) * (2.0f * sigmoid(inject[t, c]))
 void hc_combine_inplace(float* res_hc,
