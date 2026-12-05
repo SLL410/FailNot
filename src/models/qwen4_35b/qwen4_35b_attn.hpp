@@ -707,4 +707,156 @@ void qsa_prep_select_and_attn_decode_batch_sessions(
     hipStream_t stream = nullptr,
     g4::quant::BlockQ8_1* out_q8_opt = nullptr);
 
+// ============================================================================
+// 5. Tree Speculative Verify (n_seqs in 1..4, N in 1..16, none|hadamard)
+//    Read-Only Ephemeral Prep, Path-Aware Sparse/Dense Attn & Deferred Commit
+// ============================================================================
+
+constexpr int kQsaTreeMaxNodes = 16;
+
+// Per-layer ephemeral buffer sizes (256-byte aligned) for read-only tree verify.
+// Inside one layer, token (s, i) occupies linear slot gt = s * tokens_per_seq + i:
+//   - d_tree_k        : [n_seqs * tokens_per_seq, 2, kv_head_row_bytes(k_fmt, 256)]
+//   - d_tree_v        : [n_seqs * tokens_per_seq, 2, kv_head_row_bytes(v_fmt, 256)]
+//   - d_tree_idx_k_raw: [n_seqs * tokens_per_seq, 128] FP32
+constexpr size_t qsa_tree_ephemeral_k_bytes(KvFormat k_fmt, int max_seqs, int max_nodes) noexcept {
+    if (max_seqs <= 0 || max_nodes <= 0) return 0;
+    return qsa_align_up(size_t(max_seqs) * size_t(max_nodes) *
+                        kv_token_bytes(k_fmt, uint32_t(kQsaNumKvHeads), uint32_t(kQsaHeadDim)));
+}
+
+constexpr size_t qsa_tree_ephemeral_v_bytes(KvFormat v_fmt, int max_seqs, int max_nodes) noexcept {
+    return qsa_tree_ephemeral_k_bytes(v_fmt, max_seqs, max_nodes);
+}
+
+constexpr size_t qsa_tree_ephemeral_idx_k_bytes(int max_seqs, int max_nodes) noexcept {
+    if (max_seqs <= 0 || max_nodes <= 0) return 0;
+    return qsa_align_up(size_t(max_seqs) * size_t(max_nodes) * size_t(kQsaIdxHeadDim) * sizeof(float));
+}
+
+// Total ephemeral bytes across `num_layers` QSA layers (K + V + idx_k_raw, each 256-byte aligned per layer).
+constexpr size_t qsa_tree_ephemeral_kv_bytes(
+    KvFormat k_fmt,
+    KvFormat v_fmt,
+    int max_seqs,
+    int max_nodes,
+    int num_layers = kQsaNumLayers) noexcept {
+    if (max_seqs <= 0 || max_nodes <= 0 || num_layers <= 0) return 0;
+    return size_t(num_layers) * (
+        qsa_tree_ephemeral_k_bytes(k_fmt, max_seqs, max_nodes) +
+        qsa_tree_ephemeral_v_bytes(v_fmt, max_seqs, max_nodes) +
+        qsa_tree_ephemeral_idx_k_bytes(max_seqs, max_nodes));
+}
+
+// Workspace bytes required by qsa_verify_select_and_attn_tree_device
+// (matches qsa_verify_workspace_bytes(max_seqs * max_nodes, max_blocks); zero extra VRAM vs chain verify).
+constexpr size_t qsa_tree_verify_workspace_bytes(
+    int max_seqs,
+    int max_nodes,
+    uint32_t max_blocks) noexcept {
+    if (max_seqs <= 0 || max_nodes <= 0) return 0;
+    return qsa_verify_workspace_bytes(max_seqs * max_nodes, max_blocks);
+}
+
+// By-value per-layer destination & indexer k-norm weight table for 1-launch HIP-Graph-safe
+// deferred tree commit across up to kQsaNumLayers (10) QSA layers.
+struct QsaTreeCommitLayers {
+    void*        cache_k[kQsaNumLayers]      = {};
+    void*        cache_v[kQsaNumLayers]      = {};
+    uint16_t*    k_pooled[kQsaNumLayers]     = {};
+    const float* idx_k_norm_w[kQsaNumLayers] = {};
+};
+
+// HIP-Graph capture-safe tree verify QKV prep (1 launch per QSA layer).
+// Does NOT mutate committed KV, k_pooled, or tail_k_raw.
+// Applies QK RMSNorm + IMRoPE(64) at d_pos0[s] + d_tree_depth[s * tokens_per_seq + i]
+// + optional Hadamard FWHT, quantizes & stores K/V into linear ephemeral d_tree_k / d_tree_v
+// in exact (k_fmt, v_fmt), preps idx_q into idx_q_out, and copies idx_k_raw into d_tree_idx_k_raw.
+void qsa_qkv_prep_verify_tree_device(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* gate_out,
+    void* d_tree_k,
+    void* d_tree_v,
+    KvFormat k_fmt,
+    KvFormat v_fmt,
+    KvTransform kv_transform,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    float* idx_q_out,
+    float* d_tree_idx_k_raw,
+    const uint32_t* d_pos0,
+    const int32_t* d_tree_depth,
+    int n_seqs,
+    int tokens_per_seq,
+    hipStream_t stream = nullptr);
+
+// HIP-Graph capture-safe tree verify batched Lightning Indexer + exact per-node top-512
+// + 32-split path-aware sparse/dense Gated GQA (+ optional fused BlockQ8_1 epilogue).
+// Does NOT mutate committed KV, k_pooled, or tail_k_raw.
+// Streams committed k_pooled ONCE per session across all N tree nodes; computes newly completed
+// 4-token blocks along each node's ancestor path (tail_k_raw + d_tree_idx_k_raw, rounded to FP16)
+// bit-for-bit identically to sequential B=1 decode.
+// d_sess_ids may be nullptr iff n_seqs == 1 (uses kv_cache/idx_cache session_id & tail_k_raw directly).
+void qsa_verify_select_and_attn_tree_device(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const QsaKvCacheView& kv_cache,
+    const QsaIndexerCacheView& idx_cache,
+    size_t tail_session_stride_floats,
+    const void* d_tree_k,
+    const void* d_tree_v,
+    const float* d_tree_idx_k_raw,
+    const float* idx_k_norm_w,
+    const uint32_t* d_sess_ids,
+    const uint32_t* d_pos0,
+    const int32_t* d_tree_depth,
+    const uint32_t* d_tree_anc_mask,
+    uint32_t max_blocks,
+    int n_seqs,
+    int tokens_per_seq,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    hipStream_t stream = nullptr,
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+
+// HIP-Graph capture-safe 1-launch deferred tree commit across num_layers (1..10) QSA layers
+// (designed for aux_stream_ overlap; no prior tail snapshot is required).
+// Copies winning path nodes d_accept_nodes[s * accept_stride + 0 .. d_n_accept[s] - 1]
+// from ephemeral d_tree_k_all / d_tree_v_all into committed KV slots [pos0[s] .. pos0[s] + n_accept[s] - 1],
+// pools newly completed 4-token k_pooled blocks, and rebuilds tail_k_raw strictly after pooling.
+// d_n_accept[s] <= 0 is a safe no-op for session s.
+// d_sess_ids and page_table may each be nullptr iff n_seqs == 1.
+void qsa_commit_all_layers_device_tree(
+    const QsaTreeCommitLayers& layers,
+    KvFormat k_fmt,
+    KvFormat v_fmt,
+    const int32_t* page_table,
+    uint32_t page_table_stride,
+    float* tail_k_raw_base,
+    size_t tail_layer_stride_floats,
+    size_t tail_session_stride_floats,
+    const void* d_tree_k_all,
+    size_t tree_k_layer_stride_bytes,
+    const void* d_tree_v_all,
+    size_t tree_v_layer_stride_bytes,
+    const float* d_tree_idx_k_raw_all,
+    size_t tree_idx_k_layer_stride_floats,
+    const uint32_t* d_sess_ids,
+    const uint32_t* d_pos0,
+    const int32_t* d_accept_nodes,
+    int accept_stride,
+    const int32_t* d_n_accept,
+    int num_layers,
+    int n_seqs,
+    int tokens_per_seq,
+    hipStream_t stream = nullptr);
+
 } // namespace g4::qwen4

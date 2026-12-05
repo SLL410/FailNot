@@ -8907,6 +8907,7 @@ void qsa_verify_attn_split_reduce_device_kernel(
     const float* __restrict__ partial_ml,
     const float* __restrict__ gate,
     const uint32_t* __restrict__ device_pos0,
+    const int32_t* __restrict__ d_tree_depth,
     uint32_t tokens_per_seq,
     int multi_session,
     float* __restrict__ out,
@@ -8918,7 +8919,8 @@ void qsa_verify_attn_split_reduce_device_kernel(
     const int qh0      = kh * kQsaGqaRatio + wave * 2;
     const uint32_t s    = multi_session ? (gt / tokens_per_seq) : 0u;
     const uint32_t tloc = multi_session ? (gt - s * tokens_per_seq) : gt;
-    const bool use_div  = (!ApplyHadamard) && ((device_pos0[s] + tloc + 1u) <= 256u);
+    const uint32_t rel_pos = d_tree_depth ? uint32_t(d_tree_depth[gt]) : tloc;
+    const bool use_div  = (!ApplyHadamard) && ((device_pos0[s] + rel_pos + 1u) <= 256u);
 
     const float* __restrict__ g_tok = gate ? (gate + size_t(gt) * (kQsaNumHeads * kQsaHeadDim)) : nullptr;
     float* __restrict__ out_tok     = out + size_t(gt) * (kQsaNumHeads * kQsaHeadDim);
@@ -8999,6 +9001,922 @@ void qsa_verify_attn_split_reduce_device_kernel(
             }
         } else {
             write_gated_out_one_with_q8(out_tok, g_tok, q8_tok, qh, lane, l_sum, acc);
+        }
+    }
+}
+
+// ============================================================================
+// Tree Speculative Verify (n_seqs in 1..4, N in 1..16, none|hadamard)
+// Read-Only Ephemeral Prep, Path-Aware Indexer/Attn & Deferred Commit Kernels
+// ============================================================================
+
+// Packs root-to-node ancestor indices (0..15) indexed by depth (0..15) into 64 bits
+// (4 bits per depth level) so lookup requires zero LDS and zero local-array scratch spills.
+__device__ __forceinline__ uint64_t extract_tree_path_nibbles(
+    uint32_t anc_mask,
+    const int32_t* __restrict__ d_depth_s,
+    uint32_t tokens_per_seq) {
+    uint64_t nibbles = 0ull;
+    const uint32_t valid_bits = (1u << tokens_per_seq) - 1u; // tokens_per_seq in 1..16
+    uint32_t m = anc_mask & valid_bits & 0xFFFFu;
+    while (m != 0u) {
+        const uint32_t j = uint32_t(__builtin_ctz(m));
+        m &= (m - 1u);
+        const int32_t dj_i = d_depth_s[j];
+        if (dj_i >= 0 && dj_i < kQsaTreeMaxNodes) {
+            const uint32_t sh = uint32_t(dj_i) << 2;
+            nibbles = (nibbles & ~(0xFull << sh)) | (uint64_t(j) << sh);
+        }
+    }
+    return nibbles;
+}
+
+__device__ __forceinline__ uint32_t tree_path_node_at(uint64_t nibbles, uint32_t depth) {
+    return uint32_t((nibbles >> (depth << 2)) & 0xFull);
+}
+
+template <KvFormat KFmt, KvFormat VFmt, bool ApplyHadamard>
+__global__ __launch_bounds__(32)
+void qsa_qkv_prep_verify_tree_device_kernel(
+    const float* __restrict__ q_gate_raw,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    unsigned char* __restrict__ d_tree_k,
+    unsigned char* __restrict__ d_tree_v,
+    const float* __restrict__ idx_q_raw,
+    const float* __restrict__ idx_k_raw,
+    const float* __restrict__ idx_q_norm_w,
+    float* __restrict__ idx_q_out,
+    float* __restrict__ d_tree_idx_k_raw,
+    const uint32_t* __restrict__ d_pos0,
+    const int32_t* __restrict__ d_tree_depth,
+    uint32_t tokens_per_seq,
+    float log2_theta_scale) {
+    const int kind      = int(blockIdx.x);
+    const uint32_t tloc = blockIdx.y;
+    const uint32_t s    = blockIdx.z;
+    const uint32_t gt   = s * tokens_per_seq + tloc;
+    const uint32_t pos  = d_pos0[s] + uint32_t(d_tree_depth[gt]);
+    const int lane      = int(threadIdx.x & 31u);
+
+    if (kind < kQsaNumHeads) {
+        const int qh = kind;
+        const float* __restrict__ q_src =
+            q_gate_raw + (size_t(gt) * kQsaNumHeads + size_t(qh)) * (2 * kQsaHeadDim);
+        float qv[8];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float x = q_src[(b << 5) + lane];
+            qv[b] = x;
+            ss = fmaf(x, x, ss);
+        }
+        const float inv_rms = rsqrtf(wave_sum(ss) * (1.0f / float(kQsaHeadDim)) + kQsaRmsEps);
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            qv[b] = qv[b] * inv_rms * q_norm_w[(b << 5) + lane];
+        }
+        apply_imrope64_pair(qv[0], qv[1], pos, lane, log2_theta_scale);
+        if constexpr (ApplyHadamard) {
+            fwht_256_wave32_strided(qv, lane);
+        }
+
+        float* __restrict__ q_dst =
+            q_out + (size_t(gt) * kQsaNumHeads + size_t(qh)) * kQsaHeadDim;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            q_dst[(b << 5) + lane] = qv[b];
+        }
+
+        if (gate_out) {
+            const float* __restrict__ g_src = q_src + kQsaHeadDim;
+            float* __restrict__ g_dst =
+                gate_out + (size_t(gt) * kQsaNumHeads + size_t(qh)) * kQsaHeadDim;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                g_dst[(b << 5) + lane] = g_src[(b << 5) + lane];
+            }
+        }
+        return;
+    }
+
+    if (kind < kQsaNumHeads + kQsaNumKvHeads) {
+        const int kh = kind - kQsaNumHeads;
+        const size_t src_off = (size_t(gt) * kQsaNumKvHeads + size_t(kh)) * kQsaHeadDim;
+        const float* __restrict__ k_src = k_in + src_off;
+        const float* __restrict__ v_src = v_in + src_off;
+
+        float kv[8];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float x = k_src[(b << 5) + lane];
+            kv[b] = x;
+            ss = fmaf(x, x, ss);
+        }
+        const float inv_rms = rsqrtf(wave_sum(ss) * (1.0f / float(kQsaHeadDim)) + kQsaRmsEps);
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            kv[b] = kv[b] * inv_rms * k_norm_w[(b << 5) + lane];
+        }
+        apply_imrope64_pair(kv[0], kv[1], pos, lane, log2_theta_scale);
+        if constexpr (ApplyHadamard) {
+            fwht_256_wave32_strided(kv, lane);
+        }
+
+        constexpr size_t k_row_bytes = kv_head_row_bytes(KFmt, uint32_t(kQsaHeadDim));
+        constexpr size_t v_row_bytes = kv_head_row_bytes(VFmt, uint32_t(kQsaHeadDim));
+        unsigned char* __restrict__ k_dst =
+            d_tree_k + (size_t(gt) * kQsaNumKvHeads + size_t(kh)) * k_row_bytes;
+        unsigned char* __restrict__ v_dst =
+            d_tree_v + (size_t(gt) * kQsaNumKvHeads + size_t(kh)) * v_row_bytes;
+
+        store_head_row_wave32_d256<KFmt>(kv, k_dst, lane);
+
+        float vv[8];
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            vv[b] = v_src[(b << 5) + lane];
+        }
+        if constexpr (ApplyHadamard) {
+            fwht_256_wave32_strided(vv, lane);
+        }
+        store_head_row_wave32_d256<VFmt>(vv, v_dst, lane);
+        return;
+    }
+
+    if (kind < kQsaNumHeads + kQsaNumKvHeads + kQsaIdxNumHeads) {
+        const int ih = kind - (kQsaNumHeads + kQsaNumKvHeads);
+        const size_t off = (size_t(gt) * kQsaIdxNumHeads + size_t(ih)) * kQsaIdxHeadDim;
+        const float* __restrict__ src = idx_q_raw + off;
+        float qv[4];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const float x = src[(b << 5) + lane];
+            qv[b] = x;
+            ss = fmaf(x, x, ss);
+        }
+        const float inv_rms = rsqrtf(wave_sum(ss) * (1.0f / float(kQsaIdxHeadDim)) + kQsaRmsEps);
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            qv[b] = qv[b] * inv_rms * idx_q_norm_w[(b << 5) + lane];
+        }
+        apply_imrope64_pair(qv[0], qv[1], pos, lane, log2_theta_scale);
+
+        float* __restrict__ dst = idx_q_out + off;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            dst[(b << 5) + lane] = qv[b];
+        }
+        return;
+    }
+
+    // kind == kQsaNumHeads + kQsaNumKvHeads + kQsaIdxNumHeads: stash raw idx_k into ephemeral buffer.
+    const float* __restrict__ ik_src = idx_k_raw + size_t(gt) * kQsaIdxHeadDim;
+    float* __restrict__ ik_dst = d_tree_idx_k_raw + size_t(gt) * kQsaIdxHeadDim;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int d = (b << 5) + lane;
+        ik_dst[d] = ik_src[d];
+    }
+}
+
+// Streams committed k_pooled[0 .. (pos0 >> 2) - 1] ONCE per session across all N tree nodes.
+// Newly completed 4-token blocks along each node's ancestor path are scored inside
+// qsa_top512_select_verify_tree_device_kernel (zero extra launches, branch-private FP16 pooling).
+__global__ __launch_bounds__(256)
+void qsa_indexer_score_verify_tree_device_kernel(
+    const float* __restrict__ idx_q,
+    const uint16_t* __restrict__ k_pooled,
+    const int32_t* __restrict__ idx_pt_base,
+    uint32_t idx_pt_stride,
+    const uint32_t* __restrict__ d_sess_ids,
+    const uint32_t* __restrict__ d_pos0,
+    const int32_t* __restrict__ d_tree_depth,
+    uint32_t tokens_per_seq,
+    float* __restrict__ scores_out,
+    uint32_t scores_stride) {
+    constexpr int kQTile = kQsaTreeMaxNodes;
+    const uint32_t s         = blockIdx.y;
+    const uint32_t sid       = d_sess_ids ? d_sess_ids[s] : 0u;
+    const uint32_t start_pos = d_pos0[s];
+    const int32_t* __restrict__ depth_s = d_tree_depth + size_t(s) * size_t(tokens_per_seq);
+
+    __shared__ uint32_t s_nvis[kQTile];
+    const int tid = int(threadIdx.x);
+    if (tid < int(tokens_per_seq)) {
+        s_nvis[tid] = (start_pos + uint32_t(depth_s[tid]) + 1u) >> 2;
+    }
+    __syncthreads();
+
+    uint32_t max_vis = 0u;
+    for (uint32_t qt = 0u; qt < tokens_per_seq; ++qt) {
+        if (s_nvis[qt] > max_vis) max_vis = s_nvis[qt];
+    }
+    if (max_vis <= uint32_t(kQsaTopKBlocks)) {
+        return;
+    }
+
+    const uint32_t b_committed = start_pos >> 2;
+    const uint32_t b_limit     = (b_committed < scores_stride) ? b_committed : scores_stride;
+    if (b_limit == 0u) {
+        return;
+    }
+
+    const int32_t* idx_pt = (d_sess_ids && idx_pt_base)
+        ? (idx_pt_base + size_t(sid) * size_t(idx_pt_stride))
+        : idx_pt_base;
+    const float* __restrict__ idx_q_s =
+        idx_q + size_t(s) * size_t(tokens_per_seq) * (kQsaIdxNumHeads * kQsaIdxHeadDim);
+    float* __restrict__ scores_s =
+        scores_out + size_t(s) * size_t(tokens_per_seq) * size_t(scores_stride);
+
+    __shared__ float s_q[kQTile][kQsaIdxNumHeads][kQsaIdxHeadDim];
+    const uint32_t total_f4 = tokens_per_seq * uint32_t(kQsaIdxNumHeads * (kQsaIdxHeadDim >> 2));
+    const float4* __restrict__ q_src4 = reinterpret_cast<const float4*>(idx_q_s);
+    float4* s_q4 = reinterpret_cast<float4*>(s_q);
+    for (uint32_t i = uint32_t(tid); i < total_f4; i += 256u) {
+        s_q4[i] = q_src4[i];
+    }
+    __syncthreads();
+
+    const int hw     = tid >> 4;
+    const int h_lane = tid & 15;
+    const int f4_idx = h_lane * 2;
+    const uint32_t stride = gridDim.x * 16u;
+
+    for (uint32_t b = blockIdx.x * 16u + uint32_t(hw); b < b_limit; b += stride) {
+        const uint32_t blk_slot = map_idx_block_slot(idx_pt, b);
+        float kv[8];
+        load_idx_k8(k_pooled, blk_slot, h_lane, kv);
+
+        for (uint32_t qt = 0u; qt < tokens_per_seq; ++qt) {
+            if (s_nvis[qt] <= uint32_t(kQsaTopKBlocks)) {
+                continue;
+            }
+            auto dot_head = [&](int h) {
+                const float4* p = reinterpret_cast<const float4*>(s_q[qt][h]) + f4_idx;
+                const float4 a = p[0];
+                const float4 c = p[1];
+                float acc = 0.0f;
+                acc = fmaf(a.x, kv[0], acc); acc = fmaf(a.y, kv[1], acc);
+                acc = fmaf(a.z, kv[2], acc); acc = fmaf(a.w, kv[3], acc);
+                acc = fmaf(c.x, kv[4], acc); acc = fmaf(c.y, kv[5], acc);
+                acc = fmaf(c.z, kv[6], acc); acc = fmaf(c.w, kv[7], acc);
+                return halfwave_sum(acc);
+            };
+            const float d0 = dot_head(0);
+            const float d1 = dot_head(1);
+            const float d2 = dot_head(2);
+            const float d3 = dot_head(3);
+
+            if (h_lane == 0) {
+                float sc = 0.0f;
+                sc = fmaf(fmaxf(d0, 0.0f), kQsaInvSqrtIdxDim, sc);
+                sc = fmaf(fmaxf(d1, 0.0f), kQsaInvSqrtIdxDim, sc);
+                sc = fmaf(fmaxf(d2, 0.0f), kQsaInvSqrtIdxDim, sc);
+                sc = fmaf(fmaxf(d3, 0.0f), kQsaInvSqrtIdxDim, sc);
+                scores_s[size_t(qt) * size_t(scores_stride) + b] = sc;
+            }
+        }
+    }
+}
+
+// Per-node ephemeral 4-token block pooling+scoring (for blocks in [pos0>>2 .. n_vis-1] formed along
+// node i's exact ancestor path, rounded to FP16 matching B=1 bit-for-bit) followed by exact top-512.
+__global__ __launch_bounds__(256)
+void qsa_top512_select_verify_tree_device_kernel(
+    float* __restrict__ scores,
+    uint32_t scores_stride,
+    const float* __restrict__ idx_q,
+    const float* __restrict__ tail_k_raw_base,
+    size_t tail_session_stride_floats,
+    const float* __restrict__ d_tree_idx_k_raw,
+    const float* __restrict__ idx_k_norm_w,
+    const uint32_t* __restrict__ d_sess_ids,
+    const uint32_t* __restrict__ d_pos0,
+    const int32_t* __restrict__ d_tree_depth,
+    const uint32_t* __restrict__ d_tree_anc_mask,
+    uint32_t tokens_per_seq,
+    float log2_theta_scale,
+    int32_t* __restrict__ selected_blocks_out,
+    uint32_t* __restrict__ selected_counts_out) {
+    const uint32_t tloc = blockIdx.x;
+    const uint32_t s    = blockIdx.y;
+    const uint32_t gt   = s * tokens_per_seq + tloc;
+    const int tid       = int(threadIdx.x);
+
+    const uint32_t pos0        = d_pos0[s];
+    const uint32_t b_committed = pos0 >> 2;
+    const uint32_t d_i         = uint32_t(d_tree_depth[gt]);
+    const uint32_t n_vis_raw   = (pos0 + d_i + 1u) >> 2;
+    const uint32_t n_vis       = (n_vis_raw < scores_stride) ? n_vis_raw : scores_stride;
+
+    if (n_vis <= uint32_t(kQsaTopKBlocks)) {
+        if (tid == 0) selected_counts_out[gt] = n_vis;
+        return;
+    }
+
+    float* __restrict__ scores_row = scores + size_t(gt) * size_t(scores_stride);
+    __shared__ alignas(16) uint16_t s_ephem_k[kQsaIdxHeadDim];
+
+    if (n_vis > b_committed) {
+        const uint32_t sid = d_sess_ids ? d_sess_ids[s] : 0u;
+        const float* __restrict__ tail_s = d_sess_ids
+            ? (tail_k_raw_base + size_t(sid) * tail_session_stride_floats)
+            : tail_k_raw_base;
+        const float* __restrict__ tree_ik_s =
+            d_tree_idx_k_raw + size_t(s) * size_t(tokens_per_seq) * kQsaIdxHeadDim;
+        const float* __restrict__ idx_q_row =
+            idx_q + size_t(gt) * (kQsaIdxNumHeads * kQsaIdxHeadDim);
+        const uint64_t path_nibbles = extract_tree_path_nibbles(
+            d_tree_anc_mask[gt], d_tree_depth + size_t(s) * size_t(tokens_per_seq), tokens_per_seq);
+
+        auto raw_k_ptr = [&](uint32_t p) -> const float* {
+            if (p < pos0) {
+                return tail_s + size_t(p & 3u) * kQsaIdxHeadDim;
+            }
+            const uint32_t node_j = tree_path_node_at(path_nibbles, p - pos0);
+            return tree_ik_s + size_t(node_j) * kQsaIdxHeadDim;
+        };
+
+        for (uint32_t blk = b_committed; blk < n_vis; ++blk) {
+            if (tid < 32) {
+                const int lane = tid;
+                const uint32_t p0 = blk << 2;
+                const float* __restrict__ r0 = raw_k_ptr(p0 + 0u);
+                const float* __restrict__ r1 = raw_k_ptr(p0 + 1u);
+                const float* __restrict__ r2 = raw_k_ptr(p0 + 2u);
+                const float* __restrict__ r3 = raw_k_ptr(p0 + 3u);
+
+                float mean_v[4];
+                float ss = 0.0f;
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const int d = (b << 5) + lane;
+                    const float mv = 0.25f * (((r0[d] + r1[d]) + r2[d]) + r3[d]);
+                    mean_v[b] = mv;
+                    ss = fmaf(mv, mv, ss);
+                }
+                const float inv_rms = rsqrtf(wave_sum(ss) * (1.0f / float(kQsaIdxHeadDim)) + kQsaRmsEps);
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    mean_v[b] = mean_v[b] * inv_rms * idx_k_norm_w[(b << 5) + lane];
+                }
+                apply_imrope64_pair(mean_v[0], mean_v[1], p0, lane, log2_theta_scale);
+
+                __half* __restrict__ h_dst = reinterpret_cast<__half*>(s_ephem_k);
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    h_dst[(b << 5) + lane] = __float2half_rn(mean_v[b]);
+                }
+            }
+            __syncthreads();
+
+            if (tid < 32) {
+                const int h_lane = tid & 15;
+                const int f4_idx = h_lane * 2;
+                float kv[8];
+                load_idx_k8(s_ephem_k, 0u, h_lane, kv);
+
+                auto dot_head = [&](int h) {
+                    const float4* p = reinterpret_cast<const float4*>(
+                        idx_q_row + size_t(h) * kQsaIdxHeadDim) + f4_idx;
+                    const float4 a = p[0];
+                    const float4 c = p[1];
+                    float acc = 0.0f;
+                    acc = fmaf(a.x, kv[0], acc); acc = fmaf(a.y, kv[1], acc);
+                    acc = fmaf(a.z, kv[2], acc); acc = fmaf(a.w, kv[3], acc);
+                    acc = fmaf(c.x, kv[4], acc); acc = fmaf(c.y, kv[5], acc);
+                    acc = fmaf(c.z, kv[6], acc); acc = fmaf(c.w, kv[7], acc);
+                    return halfwave_sum(acc);
+                };
+                const float d0 = dot_head(0);
+                const float d1 = dot_head(1);
+                const float d2 = dot_head(2);
+                const float d3 = dot_head(3);
+
+                if (tid == 0) {
+                    float sc = 0.0f;
+                    sc = fmaf(fmaxf(d0, 0.0f), kQsaInvSqrtIdxDim, sc);
+                    sc = fmaf(fmaxf(d1, 0.0f), kQsaInvSqrtIdxDim, sc);
+                    sc = fmaf(fmaxf(d2, 0.0f), kQsaInvSqrtIdxDim, sc);
+                    sc = fmaf(fmaxf(d3, 0.0f), kQsaInvSqrtIdxDim, sc);
+                    scores_row[blk] = sc;
+                }
+            }
+            __syncthreads();
+        }
+        // Ensure WGP-wide global visibility of scores_row[b_committed..n_vis-1] on gfx1100/gfx1201.
+        __threadfence_block();
+        __syncthreads();
+    }
+
+    top512_select_row_cta(
+        scores_row,
+        n_vis,
+        selected_blocks_out + size_t(gt) * size_t(kQsaTopKBlocks),
+        selected_counts_out + gt,
+        true);
+}
+
+// Cold-path 4-token attention for straddling or ephemeral tree blocks (executes <= 4 times/split).
+// Preserves exact B=1 4-token online-softmax grouping and per-format FMA/scale arithmetic while
+// loading 1 row at a time to avoid adding peak VGPR pressure or scratch spills.
+template <KvFormat KFmt, KvFormat VFmt, bool ApplyHadamard>
+__device__ __forceinline__ void attend_4_logical_tree_pair_q(
+    uint32_t p0_pos,
+    uint32_t pos0,
+    uint64_t path_nibbles,
+    const int32_t* __restrict__ kv_pt,
+    const unsigned char* __restrict__ base_k,
+    const unsigned char* __restrict__ base_v,
+    const unsigned char* __restrict__ tree_base_k,
+    const unsigned char* __restrict__ tree_base_v,
+    int lane,
+    const float q0[8], const float q1[8],
+    float& m0, float& l0, float acc0[8],
+    float& m1, float& l1, float acc1[8]) {
+    constexpr size_t k_tok_bytes = size_t(kQsaNumKvHeads) * kv_head_row_bytes(KFmt, uint32_t(kQsaHeadDim));
+    constexpr size_t v_tok_bytes = size_t(kQsaNumKvHeads) * kv_head_row_bytes(VFmt, uint32_t(kQsaHeadDim));
+
+    auto k_ptr = [&](uint32_t p) -> const unsigned char* {
+        if (p < pos0) {
+            return base_k + size_t(map_kv_slot(kv_pt, p)) * k_tok_bytes;
+        }
+        return tree_base_k + size_t(tree_path_node_at(path_nibbles, p - pos0)) * k_tok_bytes;
+    };
+    auto v_ptr = [&](uint32_t p) -> const unsigned char* {
+        if (p < pos0) {
+            return base_v + size_t(map_kv_slot(kv_pt, p)) * v_tok_bytes;
+        }
+        return tree_base_v + size_t(tree_path_node_at(path_nibbles, p - pos0)) * v_tok_bytes;
+    };
+
+    float d0[4], d1[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const unsigned char* __restrict__ pk = k_ptr(p0_pos + uint32_t(r));
+        if constexpr (!ApplyHadamard && KFmt == KvFormat::f16) {
+            const uint4 ku = reinterpret_cast<const uint4*>(pk)[lane];
+            float kv[8];
+            unpack_f16_u4_to_f8(ku, kv);
+            float s0 = 0.0f, s1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s0 = fmaf(q0[i], kv[i], s0);
+                s1 = fmaf(q1[i], kv[i], s1);
+            }
+            d0[r] = wave_sum(s0);
+            d1[r] = wave_sum(s1);
+        } else if constexpr (!ApplyHadamard && KFmt == KvFormat::q8_0) {
+            const int sb = lane >> 2;
+            const uint2 ku = reinterpret_cast<const uint2*>(pk)[lane];
+            const float ks = __half2float(reinterpret_cast<const __half*>(pk + kQsaHeadDim)[sb]);
+            const int8_t* kq = reinterpret_cast<const int8_t*>(&ku);
+            float s0 = 0.0f, s1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float v = float(kq[i]);
+                s0 = fmaf(q0[i], v, s0);
+                s1 = fmaf(q1[i], v, s1);
+            }
+            d0[r] = wave_sum(s0 * ks);
+            d1[r] = wave_sum(s1 * ks);
+        } else if constexpr (!ApplyHadamard && KFmt == KvFormat::q4_0) {
+            const int sb = lane >> 2;
+            const uint32_t u = reinterpret_cast<const uint32_t*>(pk)[lane];
+            const float ks = __half2float(reinterpret_cast<const __half*>(pk + (kQsaHeadDim >> 1))[sb]);
+            float s0 = 0.0f, s1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float v = float(int((u >> (i * 4)) & 0xFu) - 8);
+                s0 = fmaf(q0[i], v, s0);
+                s1 = fmaf(q1[i], v, s1);
+            }
+            d0[r] = wave_sum(s0 * ks);
+            d1[r] = wave_sum(s1 * ks);
+        } else {
+            float kv[8];
+            load_head_8_contig_d256<KFmt>(pk, lane, kv);
+            float s0 = 0.0f, s1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s0 = fmaf(q0[i], kv[i], s0);
+                s1 = fmaf(q1[i], kv[i], s1);
+            }
+            d0[r] = wave_sum(s0);
+            d1[r] = wave_sum(s1);
+        }
+    }
+
+    const float mn0 = fmaxf(m0, fmaxf(fmaxf(d0[0], d0[1]), fmaxf(d0[2], d0[3])));
+    const float al0 = (l0 > 0.0f) ? expf(m0 - mn0) : 0.0f;
+    const float p0[4] = {
+        expf(d0[0] - mn0), expf(d0[1] - mn0), expf(d0[2] - mn0), expf(d0[3] - mn0)
+    };
+    m0 = mn0;
+    l0 = fmaf(l0, al0, (p0[0] + p0[1]) + (p0[2] + p0[3]));
+
+    const float mn1 = fmaxf(m1, fmaxf(fmaxf(d1[0], d1[1]), fmaxf(d1[2], d1[3])));
+    const float al1 = (l1 > 0.0f) ? expf(m1 - mn1) : 0.0f;
+    const float p1[4] = {
+        expf(d1[0] - mn1), expf(d1[1] - mn1), expf(d1[2] - mn1), expf(d1[3] - mn1)
+    };
+    m1 = mn1;
+    l1 = fmaf(l1, al1, (p1[0] + p1[1]) + (p1[2] + p1[3]));
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc0[i] *= al0;
+        acc1[i] *= al1;
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const unsigned char* __restrict__ pv = v_ptr(p0_pos + uint32_t(r));
+        if constexpr (!ApplyHadamard && VFmt == KvFormat::f16) {
+            const uint4 vu = reinterpret_cast<const uint4*>(pv)[lane];
+            float vv[8];
+            unpack_f16_u4_to_f8(vu, vv);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc0[i] = fmaf(p0[r], vv[i], acc0[i]);
+                acc1[i] = fmaf(p1[r], vv[i], acc1[i]);
+            }
+        } else if constexpr (!ApplyHadamard && VFmt == KvFormat::q8_0) {
+            const int sb = lane >> 2;
+            const uint2 vu = reinterpret_cast<const uint2*>(pv)[lane];
+            const float vs = __half2float(reinterpret_cast<const __half*>(pv + kQsaHeadDim)[sb]);
+            const int8_t* vq = reinterpret_cast<const int8_t*>(&vu);
+            const float w0 = p0[r] * vs;
+            const float w1 = p1[r] * vs;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float v = float(vq[i]);
+                acc0[i] = fmaf(w0, v, acc0[i]);
+                acc1[i] = fmaf(w1, v, acc1[i]);
+            }
+        } else if constexpr (!ApplyHadamard && VFmt == KvFormat::q4_0) {
+            const int sb = lane >> 2;
+            const uint32_t u = reinterpret_cast<const uint32_t*>(pv)[lane];
+            const float vs = __half2float(reinterpret_cast<const __half*>(pv + (kQsaHeadDim >> 1))[sb]);
+            const float w0 = p0[r] * vs;
+            const float w1 = p1[r] * vs;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float v = float(int((u >> (i * 4)) & 0xFu) - 8);
+                acc0[i] = fmaf(w0, v, acc0[i]);
+                acc1[i] = fmaf(w1, v, acc1[i]);
+            }
+        } else {
+            float vv[8];
+            load_head_8_contig_d256<VFmt>(pv, lane, vv);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc0[i] = fmaf(p0[r], vv[i], acc0[i]);
+                acc1[i] = fmaf(p1[r], vv[i], acc1[i]);
+            }
+        }
+    }
+}
+
+template <KvFormat KFmt, KvFormat VFmt, bool ApplyHadamard>
+__global__ __launch_bounds__(128)
+void qsa_verify_attn_split_kv_tree_device_kernel(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ cache_k,
+    const unsigned char* __restrict__ cache_v,
+    const int32_t* __restrict__ kv_pt_base,
+    uint32_t kv_pt_stride,
+    const unsigned char* __restrict__ d_tree_k,
+    const unsigned char* __restrict__ d_tree_v,
+    const uint32_t* __restrict__ d_sess_ids,
+    const uint32_t* __restrict__ d_pos0,
+    const int32_t* __restrict__ d_tree_depth,
+    const uint32_t* __restrict__ d_tree_anc_mask,
+    uint32_t tokens_per_seq,
+    const int32_t* __restrict__ selected_blocks,
+    const uint32_t* __restrict__ selected_counts,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_ml) {
+    const uint32_t split = blockIdx.x; // 0 .. kQsaVerifySplits - 1 (32)
+    const uint32_t gt    = blockIdx.y; // 0 .. n_seqs * tokens_per_seq - 1
+    const int kh         = int(blockIdx.z); // 0 .. 1
+    const int lane       = int(threadIdx.x & 31u);
+    const int wave       = int(threadIdx.x >> 5); // 0 .. 3
+    const int qh0        = kh * kQsaGqaRatio + wave * 2;
+
+    const uint32_t s     = d_sess_ids ? (gt / tokens_per_seq) : 0u;
+    const uint32_t sid   = d_sess_ids ? d_sess_ids[s] : 0u;
+    const int32_t* kv_pt = (d_sess_ids && kv_pt_base)
+        ? (kv_pt_base + size_t(sid) * size_t(kv_pt_stride))
+        : kv_pt_base;
+
+    const uint32_t pos0         = d_pos0[s];
+    const uint32_t b_committed  = pos0 >> 2;
+    const uint32_t d_i          = uint32_t(d_tree_depth[gt]);
+    const uint32_t pos          = pos0 + d_i;
+    const uint32_t seq_len      = pos + 1u;
+    const uint32_t n_vis_blocks = seq_len >> 2;
+    const uint32_t n_tail       = seq_len & 3u;
+    const bool use_sparse = (selected_blocks != nullptr) && (n_vis_blocks > uint32_t(kQsaTopKBlocks));
+
+    const uint32_t active_splits = ApplyHadamard
+        ? (use_sparse
+            ? uint32_t(kQsaVerifySplits)
+            : min(uint32_t(kQsaVerifySplits), max(1u, (seq_len + 15u) >> 4)))
+        : ((seq_len <= 256u)
+            ? 8u
+            : (use_sparse
+                ? uint32_t(kQsaVerifySplits)
+                : min(uint32_t(kQsaVerifySplits), max(1u, (pos + 15u) >> 4))));
+
+    const size_t ml_idx0 = ((size_t(gt) * kQsaNumHeads + size_t(qh0)) * kQsaVerifySplits + size_t(split)) * 2u;
+    const size_t ml_idx1 = ((size_t(gt) * kQsaNumHeads + size_t(qh0 + 1)) * kQsaVerifySplits + size_t(split)) * 2u;
+    if (split >= active_splits) {
+        if (lane == 0) {
+            partial_ml[ml_idx0 + 0u] = -INFINITY;
+            partial_ml[ml_idx0 + 1u] = 0.0f;
+            partial_ml[ml_idx1 + 0u] = -INFINITY;
+            partial_ml[ml_idx1 + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    const uint64_t path_nibbles = extract_tree_path_nibbles(
+        d_tree_anc_mask[gt], d_tree_depth + size_t(s) * size_t(tokens_per_seq), tokens_per_seq);
+
+    const float* __restrict__ q_tok = q + size_t(gt) * (kQsaNumHeads * kQsaHeadDim);
+    float q0[8], q1[8];
+    load_scaled_q_one(q_tok, qh0, lane, q0);
+    load_scaled_q_one(q_tok, qh0 + 1, lane, q1);
+    float acc0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+
+    constexpr size_t k_row_bytes = kv_head_row_bytes(KFmt, uint32_t(kQsaHeadDim));
+    constexpr size_t v_row_bytes = kv_head_row_bytes(VFmt, uint32_t(kQsaHeadDim));
+    constexpr size_t k_tok_bytes = size_t(kQsaNumKvHeads) * k_row_bytes;
+    constexpr size_t v_tok_bytes = size_t(kQsaNumKvHeads) * v_row_bytes;
+    const unsigned char* __restrict__ base_k = cache_k + size_t(kh) * k_row_bytes;
+    const unsigned char* __restrict__ base_v = cache_v + size_t(kh) * v_row_bytes;
+    const unsigned char* __restrict__ tree_base_k =
+        d_tree_k + (size_t(s) * size_t(tokens_per_seq) * kQsaNumKvHeads + size_t(kh)) * k_row_bytes;
+    const unsigned char* __restrict__ tree_base_v =
+        d_tree_v + (size_t(s) * size_t(tokens_per_seq) * kQsaNumKvHeads + size_t(kh)) * v_row_bytes;
+
+    auto do_attend_4_committed = [&](uint32_t base_slot) {
+        if constexpr (ApplyHadamard) {
+            attend_4_kv_slots_pair_q_exact<KFmt, VFmt>(
+                base_slot, base_k, base_v, lane, q0, q1, m0, l0, acc0, m1, l1, acc1);
+        } else {
+            attend_4_kv_slots_pair_q<KFmt, VFmt>(
+                base_slot, base_k, base_v, lane, q0, q1, m0, l0, acc0, m1, l1, acc1);
+        }
+    };
+    auto do_attend_4_logical = [&](uint32_t p0_pos) {
+        attend_4_logical_tree_pair_q<KFmt, VFmt, ApplyHadamard>(
+            p0_pos, pos0, path_nibbles, kv_pt,
+            base_k, base_v, tree_base_k, tree_base_v,
+            lane, q0, q1, m0, l0, acc0, m1, l1, acc1);
+    };
+    auto do_attend_1_logical = [&](uint32_t p) {
+        const unsigned char* pk;
+        const unsigned char* pv;
+        if (p < pos0) {
+            const uint32_t slot = map_kv_slot(kv_pt, p);
+            pk = base_k + size_t(slot) * k_tok_bytes;
+            pv = base_v + size_t(slot) * v_tok_bytes;
+        } else {
+            const uint32_t node_j = tree_path_node_at(path_nibbles, p - pos0);
+            pk = tree_base_k + size_t(node_j) * k_tok_bytes;
+            pv = tree_base_v + size_t(node_j) * v_tok_bytes;
+        }
+        if constexpr (ApplyHadamard) {
+            attend_1_kv_slot_pair_q_exact<KFmt, VFmt>(
+                0u, pk, pv, lane, q0, q1, m0, l0, acc0, m1, l1, acc1);
+        } else {
+            attend_1_kv_slot_pair_q<KFmt, VFmt>(
+                0u, pk, pv, lane, q0, q1, m0, l0, acc0, m1, l1, acc1);
+        }
+    };
+
+    if (!use_sparse) {
+        if constexpr (!ApplyHadamard) {
+            if (split == 0u) {
+                do_attend_1_logical(pos);
+            }
+            const uint32_t prev_len = pos;
+            if (prev_len > 0u) {
+                const uint32_t chunk = (seq_len <= 256u)
+                    ? ((((prev_len + 7u) >> 3) + 3u) & ~3u)
+                    : ((((prev_len + active_splits - 1u) / active_splits) + 3u) & ~3u);
+                const uint32_t s_begin = min(prev_len, split * chunk);
+                const uint32_t s_end   = min(prev_len, s_begin + chunk);
+                uint32_t p = s_begin;
+                for (; p + 4u <= s_end; p += 4u) {
+                    if (p + 4u <= pos0) {
+                        do_attend_4_committed(map_kv_block_base_slot(kv_pt, p >> 2));
+                    } else {
+                        do_attend_4_logical(p);
+                    }
+                }
+                for (; p < s_end; ++p) {
+                    do_attend_1_logical(p);
+                }
+            }
+        } else {
+            const uint32_t chunk   = (((seq_len + active_splits - 1u) / active_splits) + 3u) & ~3u;
+            const uint32_t s_begin = min(seq_len, split * chunk);
+            const uint32_t s_end   = min(seq_len, s_begin + chunk);
+            uint32_t p = s_begin;
+            for (; p + 4u <= s_end; p += 4u) {
+                if (p + 4u <= pos0) {
+                    do_attend_4_committed(map_kv_block_base_slot(kv_pt, p >> 2));
+                } else {
+                    do_attend_4_logical(p);
+                }
+            }
+            for (; p < s_end; ++p) {
+                do_attend_1_logical(p);
+            }
+        }
+    } else {
+        const uint32_t n_sel = selected_counts
+            ? min(selected_counts[gt], uint32_t(kQsaTopKBlocks))
+            : uint32_t(kQsaTopKBlocks);
+        const uint32_t b_chunk = (n_sel + active_splits - 1u) / active_splits;
+        const uint32_t b_begin = min(n_sel, split * b_chunk);
+        const uint32_t b_end   = min(n_sel, b_begin + b_chunk);
+        const int32_t* __restrict__ sel_tok = selected_blocks + size_t(gt) * size_t(kQsaTopKBlocks);
+        for (uint32_t bi = b_begin; bi < b_end; ++bi) {
+            const uint32_t blk = uint32_t(sel_tok[bi]);
+            if (blk < b_committed) {
+                do_attend_4_committed(map_kv_block_base_slot(kv_pt, blk));
+            } else {
+                do_attend_4_logical(blk << 2);
+            }
+        }
+        if (split == 0u && n_tail > 0u) {
+            const uint32_t tail_base = n_vis_blocks << 2;
+            for (uint32_t r = 0u; r < n_tail; ++r) {
+                do_attend_1_logical(tail_base + r);
+            }
+        }
+    }
+
+    float* __restrict__ po0 = partial_o +
+        ((size_t(gt) * kQsaNumHeads + size_t(qh0)) * kQsaVerifySplits + size_t(split)) * kQsaHeadDim;
+    float* __restrict__ po1 = partial_o +
+        ((size_t(gt) * kQsaNumHeads + size_t(qh0 + 1)) * kQsaVerifySplits + size_t(split)) * kQsaHeadDim;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        po0[(b << 5) + lane] = acc0[b];
+        po1[(b << 5) + lane] = acc1[b];
+    }
+    if (lane == 0) {
+        partial_ml[ml_idx0 + 0u] = m0;
+        partial_ml[ml_idx0 + 1u] = l0;
+        partial_ml[ml_idx1 + 0u] = m1;
+        partial_ml[ml_idx1 + 1u] = l1;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void qsa_commit_all_layers_device_tree_kernel(
+    QsaTreeCommitLayers layers,
+    uint32_t k_tok_u4,
+    uint32_t v_tok_u4,
+    const int32_t* __restrict__ page_table,
+    uint32_t page_table_stride,
+    float* __restrict__ tail_k_raw_base,
+    size_t tail_layer_stride_floats,
+    size_t tail_session_stride_floats,
+    const unsigned char* __restrict__ d_tree_k_all,
+    size_t tree_k_layer_stride_bytes,
+    const unsigned char* __restrict__ d_tree_v_all,
+    size_t tree_v_layer_stride_bytes,
+    const float* __restrict__ d_tree_idx_k_raw_all,
+    size_t tree_idx_k_layer_stride_floats,
+    const uint32_t* __restrict__ d_sess_ids,
+    const uint32_t* __restrict__ d_pos0,
+    const int32_t* __restrict__ d_accept_nodes,
+    uint32_t accept_stride,
+    const int32_t* __restrict__ d_n_accept,
+    uint32_t tokens_per_seq,
+    float log2_theta_scale) {
+    const int fa      = int(blockIdx.x);
+    const uint32_t s  = blockIdx.y;
+    const int tid     = int(threadIdx.x);
+    const int32_t na  = d_n_accept[s];
+    if (na <= 0) return;
+
+    const uint32_t max_na = (tokens_per_seq < accept_stride) ? tokens_per_seq : accept_stride;
+    const uint32_t na_u   = (uint32_t(na) <= max_na) ? uint32_t(na) : max_na;
+    const uint32_t sid    = d_sess_ids ? d_sess_ids[s] : 0u;
+    const uint32_t pos0   = d_pos0[s];
+    const int32_t* pt_row = (page_table && d_sess_ids)
+        ? (page_table + size_t(sid) * size_t(page_table_stride))
+        : page_table;
+    const int32_t* __restrict__ acc_s = d_accept_nodes + size_t(s) * size_t(accept_stride);
+
+    // 1. Copy winning path raw quantized K & V rows into committed paged/linear KV slots.
+    const uint4* __restrict__ src_k = reinterpret_cast<const uint4*>(
+        d_tree_k_all + size_t(fa) * tree_k_layer_stride_bytes);
+    const uint4* __restrict__ src_v = reinterpret_cast<const uint4*>(
+        d_tree_v_all + size_t(fa) * tree_v_layer_stride_bytes);
+    uint4* __restrict__ dst_k = reinterpret_cast<uint4*>(layers.cache_k[fa]);
+    uint4* __restrict__ dst_v = reinterpret_cast<uint4*>(layers.cache_v[fa]);
+
+    for (uint32_t k = 0u; k < na_u; ++k) {
+        const uint32_t node_k = uint32_t(acc_s[k]);
+        if (node_k >= tokens_per_seq) continue;
+        const size_t src_slot = size_t(s) * size_t(tokens_per_seq) + size_t(node_k);
+        const size_t dst_slot = size_t(map_kv_slot(pt_row, pos0 + k));
+        for (uint32_t u = uint32_t(tid); u < k_tok_u4; u += 128u) {
+            dst_k[dst_slot * size_t(k_tok_u4) + u] = src_k[src_slot * size_t(k_tok_u4) + u];
+        }
+        for (uint32_t u = uint32_t(tid); u < v_tok_u4; u += 128u) {
+            dst_v[dst_slot * size_t(v_tok_u4) + u] = src_v[src_slot * size_t(v_tok_u4) + u];
+        }
+    }
+
+    // 2. Wave 0 pools newly completed 4-token k_pooled blocks, then rebuilds tail_k_raw
+    //    strictly after reading previous tail_k_raw (zero hazard, zero prior snapshot needed).
+    if (tid >= 32) return;
+    const int lane = tid;
+
+    uint16_t* __restrict__ kp_dst = layers.k_pooled[fa];
+    const float* __restrict__ ik_nw = layers.idx_k_norm_w[fa];
+    float* __restrict__ tail_dst = tail_k_raw_base +
+        (d_sess_ids ? size_t(sid) * tail_session_stride_floats : size_t(0)) +
+        size_t(fa) * tail_layer_stride_floats;
+    const float* __restrict__ tree_ik_s = d_tree_idx_k_raw_all +
+        size_t(fa) * tree_idx_k_layer_stride_floats +
+        size_t(s) * size_t(tokens_per_seq) * kQsaIdxHeadDim;
+
+    const uint32_t new_pos = pos0 + na_u;
+    const uint32_t b_begin = pos0 >> 2;
+    const uint32_t b_end   = new_pos >> 2;
+
+    if (b_end == b_begin) {
+        for (uint32_t k = 0u; k < na_u; ++k) {
+            const uint32_t node_k = uint32_t(acc_s[k]);
+            if (node_k >= tokens_per_seq) continue;
+            const uint32_t rem = (pos0 + k) & 3u;
+            const float* __restrict__ src = tree_ik_s + size_t(node_k) * kQsaIdxHeadDim;
+            float* __restrict__ dst = tail_dst + size_t(rem) * kQsaIdxHeadDim;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int d = (b << 5) + lane;
+                dst[d] = src[d];
+            }
+        }
+        return;
+    }
+
+    auto commit_raw_k_ptr = [&](uint32_t p) -> const float* {
+        if (p < pos0) {
+            return tail_dst + size_t(p & 3u) * kQsaIdxHeadDim;
+        }
+        const uint32_t node_k = uint32_t(acc_s[p - pos0]);
+        return tree_ik_s + size_t(node_k) * kQsaIdxHeadDim;
+    };
+
+    for (uint32_t blk = b_begin; blk < b_end; ++blk) {
+        const uint32_t p0 = blk << 2;
+        const float* __restrict__ r0 = commit_raw_k_ptr(p0 + 0u);
+        const float* __restrict__ r1 = commit_raw_k_ptr(p0 + 1u);
+        const float* __restrict__ r2 = commit_raw_k_ptr(p0 + 2u);
+        const float* __restrict__ r3 = commit_raw_k_ptr(p0 + 3u);
+        float mean_v[4];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int d = (b << 5) + lane;
+            mean_v[b] = 0.25f * (((r0[d] + r1[d]) + r2[d]) + r3[d]);
+        }
+        pool_and_store_idx_block_wave(mean_v, ik_nw, blk, kp_dst, pt_row, log2_theta_scale);
+    }
+
+    // Because b_end > (pos0 >> 2), tail_base = (b_end << 2) is strictly > pos0.
+    const uint32_t new_rem   = new_pos & 3u;
+    const uint32_t tail_base = b_end << 2;
+    for (uint32_t r = 0u; r < new_rem; ++r) {
+        const uint32_t node_k = uint32_t(acc_s[tail_base + r - pos0]);
+        if (node_k >= tokens_per_seq) continue;
+        const float* __restrict__ src = tree_ik_s + size_t(node_k) * kQsaIdxHeadDim;
+        float* __restrict__ dst = tail_dst + size_t(r) * kQsaIdxHeadDim;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int d = (b << 5) + lane;
+            dst[d] = src[d];
         }
     }
 }
@@ -10545,7 +11463,7 @@ void qsa_verify_select_and_attn_device(
             dim3(128),
             0,
             stream,
-            part_o, part_ml, gate, device_pos0, uint32_t(tokens), 0, out, out_q8_opt);
+            part_o, part_ml, gate, device_pos0, nullptr, uint32_t(tokens), 0, out, out_q8_opt);
     } else {
         hipLaunchKernelGGL(
             (qsa_verify_attn_split_reduce_device_kernel<false>),
@@ -10553,7 +11471,7 @@ void qsa_verify_select_and_attn_device(
             dim3(128),
             0,
             stream,
-            part_o, part_ml, gate, device_pos0, uint32_t(tokens), 0, out, out_q8_opt);
+            part_o, part_ml, gate, device_pos0, nullptr, uint32_t(tokens), 0, out, out_q8_opt);
     }
     hip_check(hipGetLastError());
 }
@@ -10782,7 +11700,7 @@ void qsa_verify_select_and_attn_device_batch_sessions(
             dim3(128),
             0,
             stream,
-            part_o, part_ml, gate, d_pos0, uint32_t(tokens_per_seq), 1, out, out_q8_opt);
+            part_o, part_ml, gate, d_pos0, nullptr, uint32_t(tokens_per_seq), 1, out, out_q8_opt);
     } else {
         hipLaunchKernelGGL(
             (qsa_verify_attn_split_reduce_device_kernel<false>),
@@ -10790,7 +11708,7 @@ void qsa_verify_select_and_attn_device_batch_sessions(
             dim3(128),
             0,
             stream,
-            part_o, part_ml, gate, d_pos0, uint32_t(tokens_per_seq), 1, out, out_q8_opt);
+            part_o, part_ml, gate, d_pos0, nullptr, uint32_t(tokens_per_seq), 1, out, out_q8_opt);
     }
     hip_check(hipGetLastError());
 }
@@ -10879,6 +11797,279 @@ void qsa_prep_select_and_attn_decode_batch_sessions(
         max_blocks, n_seqs, 1,
         out, verify_ws, verify_ws_bytes,
         stream, out_q8_opt);
+}
+
+void qsa_qkv_prep_verify_tree_device(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* gate_out,
+    void* d_tree_k,
+    void* d_tree_v,
+    KvFormat k_fmt,
+    KvFormat v_fmt,
+    KvTransform kv_transform,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    float* idx_q_out,
+    float* d_tree_idx_k_raw,
+    const uint32_t* d_pos0,
+    const int32_t* d_tree_depth,
+    int n_seqs,
+    int tokens_per_seq,
+    hipStream_t stream) {
+    require(n_seqs >= 1 && n_seqs <= 4,
+            "qsa_qkv_prep_verify_tree_device: n_seqs must be in 1..4");
+    require(tokens_per_seq >= 1 && tokens_per_seq <= kQsaTreeMaxNodes,
+            "qsa_qkv_prep_verify_tree_device: tokens_per_seq must be in 1..16");
+    require(q_gate_raw && k_in && v_in && q_norm_w && k_norm_w && q_out &&
+            d_tree_k && d_tree_v && idx_q_raw && idx_k_raw && idx_q_norm_w &&
+            idx_q_out && d_tree_idx_k_raw && d_pos0 && d_tree_depth,
+            "qsa_qkv_prep_verify_tree_device: null required pointer");
+    require(kv_transform == KvTransform::none || kv_transform == KvTransform::hadamard,
+            "qsa_qkv_prep_verify_tree_device: requires kv_transform in {none, hadamard}");
+
+    const float log2_theta_scale = host_imrope_log2_theta_scale();
+    const bool apply_hadamard = (kv_transform == KvTransform::hadamard);
+    const uint32_t grid_x = uint32_t(kQsaNumHeads + kQsaNumKvHeads + kQsaIdxNumHeads + 1);
+
+    dispatch_kv_formats(k_fmt, v_fmt, [&]<KvFormat KF, KvFormat VF>() {
+        auto launch_prep = [&]<bool H>() {
+            hipLaunchKernelGGL(
+                (qsa_qkv_prep_verify_tree_device_kernel<KF, VF, H>),
+                dim3(grid_x, uint32_t(tokens_per_seq), uint32_t(n_seqs)),
+                dim3(32),
+                0,
+                stream,
+                q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
+                q_out, gate_out,
+                static_cast<unsigned char*>(d_tree_k),
+                static_cast<unsigned char*>(d_tree_v),
+                idx_q_raw, idx_k_raw, idx_q_norm_w, idx_q_out, d_tree_idx_k_raw,
+                d_pos0, d_tree_depth, uint32_t(tokens_per_seq), log2_theta_scale);
+        };
+        if (apply_hadamard) launch_prep.template operator()<true>();
+        else                launch_prep.template operator()<false>();
+        hip_check(hipGetLastError());
+    });
+}
+
+void qsa_verify_select_and_attn_tree_device(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const QsaKvCacheView& kv_cache,
+    const QsaIndexerCacheView& idx_cache,
+    size_t tail_session_stride_floats,
+    const void* d_tree_k,
+    const void* d_tree_v,
+    const float* d_tree_idx_k_raw,
+    const float* idx_k_norm_w,
+    const uint32_t* d_sess_ids,
+    const uint32_t* d_pos0,
+    const int32_t* d_tree_depth,
+    const uint32_t* d_tree_anc_mask,
+    uint32_t max_blocks,
+    int n_seqs,
+    int tokens_per_seq,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    hipStream_t stream,
+    g4::quant::BlockQ8_1* out_q8_opt) {
+    require(n_seqs >= 1 && n_seqs <= 4,
+            "qsa_verify_select_and_attn_tree_device: n_seqs must be in 1..4");
+    require(tokens_per_seq >= 1 && tokens_per_seq <= kQsaTreeMaxNodes,
+            "qsa_verify_select_and_attn_tree_device: tokens_per_seq must be in 1..16");
+    require(q && idx_q && out && d_pos0 && d_tree_depth && d_tree_anc_mask &&
+            d_tree_k && d_tree_v && d_tree_idx_k_raw && idx_k_norm_w &&
+            kv_cache.cache_k && kv_cache.cache_v &&
+            idx_cache.k_pooled && idx_cache.tail_k_raw,
+            "qsa_verify_select_and_attn_tree_device: null required pointer");
+    require(kv_cache.kv_transform == KvTransform::none || kv_cache.kv_transform == KvTransform::hadamard,
+            "qsa_verify_select_and_attn_tree_device: requires kv_transform in {none, hadamard}");
+    if (n_seqs > 1 || d_sess_ids != nullptr) {
+        require(d_sess_ids != nullptr && kv_cache.page_table != nullptr && idx_cache.page_table != nullptr,
+                "qsa_verify_select_and_attn_tree_device: multi-session / d_sess_ids requires paged KV & idx");
+    }
+
+    const int total_tokens = n_seqs * tokens_per_seq;
+    const size_t need = qsa_tree_verify_workspace_bytes(n_seqs, tokens_per_seq, max_blocks);
+    require(workspace && workspace_bytes >= need,
+            "qsa_verify_select_and_attn_tree_device: workspace too small");
+
+    auto* base = static_cast<unsigned char*>(workspace);
+    const size_t scores_bytes   = qsa_align_up(size_t(total_tokens) * size_t(max_blocks) * sizeof(float));
+    const size_t selected_bytes = qsa_align_up(size_t(total_tokens) * size_t(kQsaTopKBlocks) * sizeof(int32_t));
+    const size_t counts_bytes   = qsa_align_up(size_t(total_tokens) * sizeof(uint32_t));
+    const size_t part_o_bytes   = qsa_align_up(
+        size_t(total_tokens) * size_t(kQsaNumHeads) * size_t(kQsaVerifySplits) * size_t(kQsaHeadDim) * sizeof(float));
+    auto* scores_buf = reinterpret_cast<float*>(base);
+    auto* sel_buf    = reinterpret_cast<int32_t*>(base + scores_bytes);
+    auto* cnt_buf    = reinterpret_cast<uint32_t*>(base + scores_bytes + selected_bytes);
+    auto* part_o     = reinterpret_cast<float*>(base + scores_bytes + selected_bytes + counts_bytes);
+    auto* part_ml    = reinterpret_cast<float*>(base + scores_bytes + selected_bytes + counts_bytes + part_o_bytes);
+
+    const int32_t* kv_pt = d_sess_ids
+        ? kv_cache.page_table
+        : session_page_table(kv_cache.page_table, kv_cache.page_table_stride, kv_cache.session_id);
+    const uint32_t kv_pt_stride = d_sess_ids ? kv_cache.page_table_stride : 0u;
+    const int32_t* idx_pt = d_sess_ids
+        ? idx_cache.page_table
+        : session_page_table(idx_cache.page_table, idx_cache.page_table_stride, idx_cache.session_id);
+    const uint32_t idx_pt_stride = d_sess_ids ? idx_cache.page_table_stride : 0u;
+    const bool apply_hadamard = (kv_cache.kv_transform == KvTransform::hadamard);
+    const float log2_theta_scale = host_imrope_log2_theta_scale();
+
+    if (max_blocks > uint32_t(kQsaTopKBlocks)) {
+        const uint32_t score_grid_x = std::min(128u / uint32_t(n_seqs), std::max(1u, (max_blocks + 15u) >> 4));
+        hipLaunchKernelGGL(
+            qsa_indexer_score_verify_tree_device_kernel,
+            dim3(score_grid_x, uint32_t(n_seqs)),
+            dim3(256),
+            0,
+            stream,
+            idx_q, idx_cache.k_pooled, idx_pt, idx_pt_stride,
+            d_sess_ids, d_pos0, d_tree_depth,
+            uint32_t(tokens_per_seq), scores_buf, max_blocks);
+        hip_check(hipGetLastError());
+
+        hipLaunchKernelGGL(
+            qsa_top512_select_verify_tree_device_kernel,
+            dim3(uint32_t(tokens_per_seq), uint32_t(n_seqs)),
+            dim3(256),
+            0,
+            stream,
+            scores_buf, max_blocks,
+            idx_q, idx_cache.tail_k_raw, tail_session_stride_floats,
+            d_tree_idx_k_raw, idx_k_norm_w,
+            d_sess_ids, d_pos0, d_tree_depth, d_tree_anc_mask,
+            uint32_t(tokens_per_seq), log2_theta_scale,
+            sel_buf, cnt_buf);
+        hip_check(hipGetLastError());
+    }
+
+    dispatch_kv_formats(kv_cache.k_fmt, kv_cache.v_fmt, [&]<KvFormat KF, KvFormat VF>() {
+        auto launch_kv = [&]<bool H>() {
+            hipLaunchKernelGGL(
+                (qsa_verify_attn_split_kv_tree_device_kernel<KF, VF, H>),
+                dim3(uint32_t(kQsaVerifySplits), uint32_t(total_tokens), uint32_t(kQsaNumKvHeads)),
+                dim3(128),
+                0,
+                stream,
+                q,
+                static_cast<const unsigned char*>(kv_cache.cache_k),
+                static_cast<const unsigned char*>(kv_cache.cache_v),
+                kv_pt, kv_pt_stride,
+                static_cast<const unsigned char*>(d_tree_k),
+                static_cast<const unsigned char*>(d_tree_v),
+                d_sess_ids, d_pos0, d_tree_depth, d_tree_anc_mask,
+                uint32_t(tokens_per_seq),
+                (max_blocks > uint32_t(kQsaTopKBlocks)) ? sel_buf : nullptr,
+                (max_blocks > uint32_t(kQsaTopKBlocks)) ? cnt_buf : nullptr,
+                part_o, part_ml);
+        };
+        if (apply_hadamard) launch_kv.template operator()<true>();
+        else                launch_kv.template operator()<false>();
+        hip_check(hipGetLastError());
+    });
+
+    const int multi_session = (n_seqs > 1) ? 1 : 0;
+    if (apply_hadamard) {
+        hipLaunchKernelGGL(
+            (qsa_verify_attn_split_reduce_device_kernel<true>),
+            dim3(uint32_t(total_tokens), uint32_t(kQsaNumKvHeads)),
+            dim3(128),
+            0,
+            stream,
+            part_o, part_ml, gate, d_pos0, d_tree_depth,
+            uint32_t(tokens_per_seq), multi_session, out, out_q8_opt);
+    } else {
+        hipLaunchKernelGGL(
+            (qsa_verify_attn_split_reduce_device_kernel<false>),
+            dim3(uint32_t(total_tokens), uint32_t(kQsaNumKvHeads)),
+            dim3(128),
+            0,
+            stream,
+            part_o, part_ml, gate, d_pos0, d_tree_depth,
+            uint32_t(tokens_per_seq), multi_session, out, out_q8_opt);
+    }
+    hip_check(hipGetLastError());
+}
+
+void qsa_commit_all_layers_device_tree(
+    const QsaTreeCommitLayers& layers,
+    KvFormat k_fmt,
+    KvFormat v_fmt,
+    const int32_t* page_table,
+    uint32_t page_table_stride,
+    float* tail_k_raw_base,
+    size_t tail_layer_stride_floats,
+    size_t tail_session_stride_floats,
+    const void* d_tree_k_all,
+    size_t tree_k_layer_stride_bytes,
+    const void* d_tree_v_all,
+    size_t tree_v_layer_stride_bytes,
+    const float* d_tree_idx_k_raw_all,
+    size_t tree_idx_k_layer_stride_floats,
+    const uint32_t* d_sess_ids,
+    const uint32_t* d_pos0,
+    const int32_t* d_accept_nodes,
+    int accept_stride,
+    const int32_t* d_n_accept,
+    int num_layers,
+    int n_seqs,
+    int tokens_per_seq,
+    hipStream_t stream) {
+    if (num_layers <= 0 || n_seqs <= 0 || tokens_per_seq <= 0) return;
+    require(num_layers >= 1 && num_layers <= kQsaNumLayers,
+            "qsa_commit_all_layers_device_tree: num_layers must be in 1..10");
+    require(n_seqs >= 1 && n_seqs <= 4,
+            "qsa_commit_all_layers_device_tree: n_seqs must be in 1..4");
+    require(tokens_per_seq >= 1 && tokens_per_seq <= kQsaTreeMaxNodes,
+            "qsa_commit_all_layers_device_tree: tokens_per_seq must be in 1..16");
+    require(accept_stride >= 1,
+            "qsa_commit_all_layers_device_tree: accept_stride must be >= 1");
+    require(tail_k_raw_base && d_tree_k_all && d_tree_v_all && d_tree_idx_k_raw_all &&
+            d_pos0 && d_accept_nodes && d_n_accept,
+            "qsa_commit_all_layers_device_tree: null required pointer");
+    if (n_seqs > 1) {
+        require(d_sess_ids != nullptr && page_table != nullptr,
+                "qsa_commit_all_layers_device_tree: multi-session requires d_sess_ids and page_table");
+    }
+    for (int fa = 0; fa < num_layers; ++fa) {
+        require(layers.cache_k[fa] && layers.cache_v[fa] &&
+                layers.k_pooled[fa] && layers.idx_k_norm_w[fa],
+                "qsa_commit_all_layers_device_tree: null layer table pointer");
+    }
+
+    const size_t k_tok_bytes = kv_token_bytes(k_fmt, uint32_t(kQsaNumKvHeads), uint32_t(kQsaHeadDim));
+    const size_t v_tok_bytes = kv_token_bytes(v_fmt, uint32_t(kQsaNumKvHeads), uint32_t(kQsaHeadDim));
+    require((k_tok_bytes & 15u) == 0u && (v_tok_bytes & 15u) == 0u,
+            "qsa_commit_all_layers_device_tree: token byte size must be 16-byte aligned");
+
+    const float log2_theta_scale = host_imrope_log2_theta_scale();
+    hipLaunchKernelGGL(
+        qsa_commit_all_layers_device_tree_kernel,
+        dim3(uint32_t(num_layers), uint32_t(n_seqs)),
+        dim3(128),
+        0,
+        stream,
+        layers,
+        uint32_t(k_tok_bytes >> 4),
+        uint32_t(v_tok_bytes >> 4),
+        page_table, page_table_stride,
+        tail_k_raw_base, tail_layer_stride_floats, tail_session_stride_floats,
+        static_cast<const unsigned char*>(d_tree_k_all), tree_k_layer_stride_bytes,
+        static_cast<const unsigned char*>(d_tree_v_all), tree_v_layer_stride_bytes,
+        d_tree_idx_k_raw_all, tree_idx_k_layer_stride_floats,
+        d_sess_ids, d_pos0, d_accept_nodes, uint32_t(accept_stride), d_n_accept,
+        uint32_t(tokens_per_seq), log2_theta_scale);
+    hip_check(hipGetLastError());
 }
 
 } // namespace g4::qwen4
