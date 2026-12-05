@@ -1869,36 +1869,6 @@ void hc_grouped_rmsnorm_generic_kernel(const float* __restrict__ res_hc,
     }
 }
 
-// Capture exact unweighted 4-stream HC mean into aux_hidden for DFlash 2 target features.
-// Grid: ((d_model + 255) / 256, tokens), Block: 256.
-__global__ __launch_bounds__(256)
-void hc_capture_stream_mean_kernel(const float* __restrict__ res_hc,
-                                   float* __restrict__ aux_hidden,
-                                   int aux_row_stride,
-                                   int aux_col_offset,
-                                   int hc,
-                                   int d_model) {
-    const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    const int t = static_cast<int>(blockIdx.y);
-    if (d >= d_model) return;
-    const float* base = res_hc + static_cast<size_t>(t) * static_cast<size_t>(hc * d_model) + d;
-    float acc = 0.0f;
-    if (hc == 4) {
-        const float r0 = base[0u * static_cast<size_t>(d_model)];
-        const float r1 = base[1u * static_cast<size_t>(d_model)];
-        const float r2 = base[2u * static_cast<size_t>(d_model)];
-        const float r3 = base[3u * static_cast<size_t>(d_model)];
-        acc = 0.25f * ((r0 + r1) + (r2 + r3));
-    } else {
-        for (int c = 0; c < hc; ++c) {
-            acc += base[static_cast<size_t>(c) * static_cast<size_t>(d_model)];
-        }
-        acc /= static_cast<float>(hc);
-    }
-    aux_hidden[static_cast<size_t>(t) * static_cast<size_t>(aux_row_stride) +
-               static_cast<size_t>(aux_col_offset + d)] = acc;
-}
-
 // Single-weight-read B<=8 coalesced Q8_0 hc_down_inject + (1/hc) scale + SiLU(lo) + inject split.
 // Reads each row of w_q8_0 ONCE across all B tokens (8x DRAM savings at B=8 verify!).
 // Grid: (rows), Block: 256 (8 waves/row).
@@ -3871,21 +3841,6 @@ void hc_mix_forward(const float* res_hc,
     hc_mix_from_norm_forward(w_down_or_down_inject, w_up, mixed_out, inject_out,
                              scratch, tokens, hc, d_model, low_rank,
                              stream, blas, mode, mixed_q8_out, non_temporal);
-}
-
-void hc_capture_stream_mean(const float* res_hc,
-                            float* aux_hidden,
-                            int tokens,
-                            int aux_row_stride,
-                            int aux_col_offset,
-                            int hc,
-                            int d_model,
-                            hipStream_t stream) {
-    if (tokens <= 0 || hc <= 0 || d_model <= 0) return;
-    const dim3 grid(static_cast<unsigned>((d_model + 255) / 256), static_cast<unsigned>(tokens));
-    hipLaunchKernelGGL(hc_capture_stream_mean_kernel, grid, dim3(256), 0, stream,
-                       res_hc, aux_hidden, aux_row_stride, aux_col_offset, hc, d_model);
-    hip_check(hipGetLastError(), "hc_capture_stream_mean");
 }
 
 void hc_combine_inplace(float* res_hc,

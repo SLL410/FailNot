@@ -6856,6 +6856,26 @@ struct SparseBmsLds<true, Rows> {
     float    blk_w[Rows][16];
 };
 
+#if G4_DEVICE_WMMA_ANY
+// Exclusive integer scan across a wave32 CTA. The caller supplies per-wave
+// scratch and synchronizes before reusing it.
+__device__ __forceinline__ uint32_t sparse_wmma_block_prefix(uint32_t count, int tid,
+                                                             uint32_t* wave_counts) {
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    uint32_t inclusive = count;
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const uint32_t previous = __shfl_up(inclusive, offset, 32);
+        if (lane >= offset) inclusive += previous;
+    }
+    if (lane == 31) wave_counts[wave] = inclusive;
+    __syncthreads();
+    uint32_t prefix = inclusive - count;
+    for (int w = 0; w < wave; ++w) prefix += wave_counts[w];
+    return prefix;
+}
+#endif
+
 // 2-Token Packed Union (M=16 = 2 tokens x 8 GQA heads), BN=64, 4-Wave (128 threads),
 // Direct-K (0 extra barriers in QK^T), Dual-Half Q + DirectScaleV, Pre-Split Q in `out`,
 // 0 spills, 0 scratch. Used for quantized K (q8_0/q4_0) and BMS transforms.
@@ -6899,6 +6919,7 @@ void qsa_prefill_attn_wmma_sparse_2tok_kernel(
     } u_lds;
     __shared__ uint32_t s_u_blk[1024];
     __shared__ uint32_t s_u_count;
+    __shared__ uint32_t s_wave_counts[4];
     __shared__ uint32_t s_tail_slot[4];
     __shared__ uint8_t  s_tail_mask[4];
     __shared__ uint32_t s_n_tail_u;
@@ -6994,25 +7015,40 @@ void qsa_prefill_attn_wmma_sparse_2tok_kernel(
     __syncthreads();
 
     if (has_tok1) {
-        for (uint32_t i = uint32_t(tid); i < n_sel1; i += 128u) {
-            const uint32_t blk = uint32_t(sel1[i]);
-            uint32_t h = (blk * 2654435761u) & 2047u;
-            bool found = false;
-            while (true) {
-                const uint32_t cur = u_lds.attn.sv.ht[h];
-                if (cur == 0xFFFFFFFFu) break;
-                if ((cur >> 10) == blk) {
-                    atomicOr(&s_u_blk[cur & 1023u], 2u);
-                    found = true;
-                    break;
+        // Append misses in the second query's selection order.
+        constexpr int kBlocksPerThread = kQsaTopKBlocks / 128;
+        constexpr uint32_t kNoBlock = 0xFFFFFFFFu;
+        uint32_t missing[kBlocksPerThread];
+        uint32_t count = 0u;
+        #pragma unroll
+        for (int r = 0; r < kBlocksPerThread; ++r) {
+            const uint32_t i = uint32_t(tid * kBlocksPerThread + r);
+            uint32_t miss = kNoBlock;
+            if (i < n_sel1) {
+                const uint32_t blk = uint32_t(sel1[i]);
+                uint32_t h = (blk * 2654435761u) & 2047u;
+                while (true) {
+                    const uint32_t cur = u_lds.attn.sv.ht[h];
+                    if (cur == kNoBlock) {
+                        miss = blk;
+                        break;
+                    }
+                    if ((cur >> 10) == blk) {
+                        atomicOr(&s_u_blk[cur & 1023u], 2u);
+                        break;
+                    }
+                    h = (h + 1u) & 2047u;
                 }
-                h = (h + 1u) & 2047u;
             }
-            if (!found) {
-                const uint32_t idx = atomicAdd(&s_u_count, 1u);
-                s_u_blk[idx] = (blk << 2) | 2u;
-            }
+            missing[r] = miss;
+            count += miss != kNoBlock;
         }
+        uint32_t dst = n_sel0 + sparse_wmma_block_prefix(count, tid, s_wave_counts);
+        #pragma unroll
+        for (int r = 0; r < kBlocksPerThread; ++r) {
+            if (missing[r] != kNoBlock) s_u_blk[dst++] = (missing[r] << 2) | 2u;
+        }
+        if (tid == 127) s_u_count = dst;
         __syncthreads();
     }
 
@@ -7359,9 +7395,7 @@ void qsa_prefill_attn_wmma_sparse_4tok_f16k_kernel(
     __shared__ uint32_t s_u_count;
     __shared__ uint32_t s_cnt_sh;
     __shared__ uint32_t s_cnt_o0;
-    __shared__ uint32_t s_off_sh;
-    __shared__ uint32_t s_off_o0;
-    __shared__ uint32_t s_off_o1;
+    __shared__ uint32_t s_wave_counts[8];
     __shared__ uint32_t s_tail_slot[8];
     __shared__ uint8_t  s_tail_mask[8];
     __shared__ uint32_t s_n_tail_u;
@@ -7487,9 +7521,14 @@ void qsa_prefill_attn_wmma_sparse_4tok_f16k_kernel(
         probe_one(uint32_t(tid) + 256u, miss1);
         __syncthreads();
 
+        // The hash only resolves membership. Prefix ranks define the
+        // order in which new blocks reach the online softmax.
+        const uint32_t union_begin = s_u_count;
+        const uint32_t count = uint32_t(miss0 != 0xFFFFFFFFu) + uint32_t(miss1 != 0xFFFFFFFFu);
+        uint32_t dst = union_begin + sparse_wmma_block_prefix(count, tid, s_wave_counts);
         auto insert_one = [&](uint32_t blk) {
             if (blk == 0xFFFFFFFFu) return;
-            const uint32_t idx = atomicAdd(&s_u_count, 1u);
+            const uint32_t idx = dst++;
             s_u_blk[idx] = (blk << 4) | bit_t;
             if (t + 1u < n_toks) {
                 uint32_t h = (blk * 2654435761u) & 4095u;
@@ -7501,38 +7540,46 @@ void qsa_prefill_attn_wmma_sparse_4tok_f16k_kernel(
         };
         insert_one(miss0);
         insert_one(miss1);
+        if (tid == 255) s_u_count = dst;
         __syncthreads();
     }
 
-    // Partition s_u_blk into [0..s_cnt_sh) = SHARED, [..+s_cnt_o0) = ONLY0, [..u_count) = ONLY1.
+    // Stable partition into blocks shared across WMMA halves, then
+    // blocks exclusive to the first half and to the second half.
     if (n_toks > 2u) {
+        constexpr uint32_t kBlocksPerThread = 8u;
+        constexpr uint32_t kCountShift = 12u; // Each count is at most 2048.
+        constexpr uint32_t kCountMask = (1u << kCountShift) - 1u;
         const uint32_t u_count = s_u_count;
-        for (uint32_t i = uint32_t(tid); i < u_count; i += 256u) {
-            const uint32_t e = s_u_blk[i];
-            u_lds.ht[i] = e;
-            const bool h0 = (e & 0x3u) != 0u;
-            const bool h1 = (e & 0xCu) != 0u;
-            if (h0 && h1) atomicAdd(&s_cnt_sh, 1u);
-            else if (h0)  atomicAdd(&s_cnt_o0, 1u);
+        const uint32_t begin = min(uint32_t(tid) * kBlocksPerThread, u_count);
+        const uint32_t end = min(begin + kBlocksPerThread, u_count);
+        uint32_t counts = 0u;
+        for (uint32_t i = begin; i < end; ++i) {
+            const uint32_t entry = s_u_blk[i];
+            u_lds.ht[i] = entry;
+            if (entry & 0x3u) {
+                counts += (entry & 0xCu) ? 1u : (1u << kCountShift);
+            }
+        }
+        const uint32_t prefix = sparse_wmma_block_prefix(counts, tid, s_wave_counts);
+        const uint32_t shared_before = prefix & kCountMask;
+        const uint32_t first_before = prefix >> kCountShift;
+        if (tid == 255) {
+            const uint32_t totals = prefix + counts;
+            s_cnt_sh = totals & kCountMask;
+            s_cnt_o0 = totals >> kCountShift;
         }
         __syncthreads();
-        if (tid == 0) {
-            s_off_sh = 0u;
-            s_off_o0 = s_cnt_sh;
-            s_off_o1 = s_cnt_sh + s_cnt_o0;
+
+        uint32_t shared_pos = shared_before;
+        uint32_t first_pos = s_cnt_sh + first_before;
+        uint32_t second_pos = s_cnt_sh + s_cnt_o0 + begin - shared_before - first_before;
+        for (uint32_t i = begin; i < end; ++i) {
+            const uint32_t entry = u_lds.ht[i];
+            if (!(entry & 0x3u)) s_u_blk[second_pos++] = entry;
+            else if (entry & 0xCu) s_u_blk[shared_pos++] = entry;
+            else s_u_blk[first_pos++] = entry;
         }
-        __syncthreads();
-        for (uint32_t i = uint32_t(tid); i < u_count; i += 256u) {
-            const uint32_t e = u_lds.ht[i];
-            const bool h0 = (e & 0x3u) != 0u;
-            const bool h1 = (e & 0xCu) != 0u;
-            uint32_t dst;
-            if (h0 && h1) dst = atomicAdd(&s_off_sh, 1u);
-            else if (h0)  dst = atomicAdd(&s_off_o0, 1u);
-            else          dst = atomicAdd(&s_off_o1, 1u);
-            s_u_blk[dst] = e;
-        }
-        __syncthreads();
     } else if (tid == 0) {
         s_cnt_sh = s_u_count;
         s_cnt_o0 = 0u;
@@ -8159,7 +8206,7 @@ void qsa_rollback_tails_all_layers_kernel(
     const int lane = static_cast<int>(threadIdx.x);
     const uint32_t pos0 = d_pos0[0];
     const int32_t na = d_n_accept[0];
-    if (na <= 0) return;
+    if (na < 0) return;
     const uint32_t new_pos  = pos0 + static_cast<uint32_t>(na);
     const uint32_t rem      = new_pos & 3u;
     const uint32_t base_pos = new_pos & ~3u;
@@ -8229,7 +8276,7 @@ void qsa_rollback_tails_all_layers_batch_sessions_kernel(
     const uint32_t sid  = d_sess_ids[s];
     const uint32_t pos0 = d_pos0[s];
     const int32_t  na   = d_n_accept[s];
-    if (na <= 0) return;
+    if (na < 0) return;
     const uint32_t new_pos  = pos0 + static_cast<uint32_t>(na);
     const uint32_t rem      = new_pos & 3u;
     const uint32_t base_pos = new_pos & ~3u;

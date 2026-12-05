@@ -3210,16 +3210,25 @@ void test_sparse_wmma_vs_scalar_parity() {
             CHECK_HIP(hipMemcpy(d_sel, h_sel.data(), h_sel.size() * sizeof(int32_t), hipMemcpyHostToDevice));
             CHECK_HIP(hipMemcpy(d_cnt, h_cnt.data(), h_cnt.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
 
-            qsa_prefill_attn_with_selection(
-                d_qout + size_t(kPrefix) * kQsaNumHeads * kQsaHeadDim,
-                d_gout + size_t(kPrefix) * kQsaNumHeads * kQsaHeadDim,
-                kv, kPrefix, int(kSparse), d_sel, d_cnt,
-                d_out + size_t(kPrefix) * kQsaNumHeads * kQsaHeadDim);
-            CHECK_HIP(hipDeviceSynchronize());
-            CHECK_HIP(hipMemcpy(
-                h_wmma.data(),
-                d_out + size_t(kPrefix) * kQsaNumHeads * kQsaHeadDim,
-                h_wmma.size() * sizeof(float), hipMemcpyDeviceToHost));
+            const auto run_sparse = [&](std::vector<float>& output) {
+                qsa_prefill_attn_with_selection(
+                    d_qout + size_t(kPrefix) * kQsaNumHeads * kQsaHeadDim,
+                    d_gout + size_t(kPrefix) * kQsaNumHeads * kQsaHeadDim,
+                    kv, kPrefix, int(kSparse), d_sel, d_cnt,
+                    d_out + size_t(kPrefix) * kQsaNumHeads * kQsaHeadDim);
+                CHECK_HIP(hipDeviceSynchronize());
+                CHECK_HIP(hipMemcpy(
+                    output.data(),
+                    d_out + size_t(kPrefix) * kQsaNumHeads * kQsaHeadDim,
+                    output.size() * sizeof(float), hipMemcpyDeviceToHost));
+            };
+            run_sparse(h_wmma);
+            std::vector<float> replay(h_wmma.size());
+            for (int trial = 0; trial < 12; ++trial) {
+                run_sparse(replay);
+                CHECK_TRUE(std::memcmp(h_wmma.data(), replay.data(), replay.size() * sizeof(float)) == 0,
+                           "Test 12 [%s]: fixed-selection replay %d differs", c.name, trial + 1);
+            }
 
             float worst_custom = 0.0f;
             for (uint32_t t = 0; t < kSparse; ++t) {
@@ -3240,7 +3249,7 @@ void test_sparse_wmma_vs_scalar_parity() {
             }
             CHECK_TRUE(worst_custom < c.tol, "Test 12 custom-sel [%s]: worst=%.3e >= %.3e",
                        c.name, double(worst_custom), double(c.tol));
-            std::printf("  PASS [%s]: end2end_max=%.2e, disjoint_counts_max=%.2e\n",
+            std::printf("  PASS [%s]: end2end_max=%.2e, disjoint_counts_max=%.2e, replay=12/12 bit-exact\n",
                         c.name, double(worst), double(worst_custom));
             CHECK_HIP(hipFree(d_sel));
             CHECK_HIP(hipFree(d_cnt));
@@ -3453,6 +3462,7 @@ void test_verify_and_batch_sessions_parity() {
 
             QsaKvCacheView kv_v{d_ck_b, d_cv_b, m.kf, m.vf, d_pt, kPagesPerSess, sid, 0, m.xf};
             QsaIndexerCacheView ic_v{d_kp_b, d_tl_b + size_t(sid) * tail_sess_stride, nullptr, d_pt, kPagesPerSess, sid, 0};
+            qsa_snapshot_tails_all_layers(ic_v.tail_k_raw, tail_layer_stride, d_tail_prev, 1);
             qsa_qkv_prep_and_store_verify_device(
                 d_vqg, d_vk, d_vv, d_qw, d_kw, d_vq, d_vg, kv_v,
                 d_viq, d_vik, d_iqw, d_ikw, d_viqo, ic_v, d_stash, d_pos1, K);
@@ -3460,6 +3470,17 @@ void test_verify_and_batch_sessions_parity() {
                 d_vq, d_vg, d_viqo, kv_v, ic_v, d_pos1, kMaxBlocks, K,
                 d_vout, d_ver_ws, ver_ws_bytes, nullptr, d_vq8);
             CHECK_HIP(hipDeviceSynchronize());
+
+            const int32_t none_accepted = 0;
+            CHECK_HIP(hipMemcpy(d_nacc, &none_accepted, sizeof(none_accepted), hipMemcpyHostToDevice));
+            qsa_rollback_tails_all_layers_device(ic_v.tail_k_raw, tail_layer_stride, d_tail_prev,
+                                                 d_stash, d_pos1, d_nacc, 1, K);
+            const size_t active_tail = size_t(p0 & 3u) * kQsaIdxHeadDim;
+            std::vector<float> restored(active_tail), saved(active_tail);
+            CHECK_HIP(hipMemcpy(restored.data(), ic_v.tail_k_raw, active_tail * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(saved.data(), d_tail_prev, active_tail * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(restored.data(), saved.data(), active_tail * sizeof(float)) == 0,
+                       "Test 13A [%s]: zero-token rollback must restore the saved tail", m.name);
 
             // Sequential B=1 decode reference on fresh clone (bank A untouched -> clone again!).
             clone_a_to_b();
@@ -3502,11 +3523,11 @@ void test_verify_and_batch_sessions_parity() {
                         (worst_f32 == 0.0f && q8_diffs == 0) ? "BIT-EXACT!" : "1-ULP EXACT!");
         }
 
-        // ---- Part B: Multi-Session Batch Verify (B=4, K=12, independent rollback d_n_accept={1,4,9,12}) ----
+        // ---- Part B: Multi-Session Batch Verify (B=4, K=12, independent rollback d_n_accept={0,4,9,12}) ----
         clone_a_to_b();
         {
             const int K = 12;
-            const int32_t h_nacc[kNumSeqs] = {1, 4, 9, 12};
+            const int32_t h_nacc[kNumSeqs] = {0, 4, 9, 12};
             CHECK_HIP(hipMemcpy(d_nacc, h_nacc, sizeof(h_nacc), hipMemcpyHostToDevice));
             CHECK_HIP(hipMemcpy(d_pos0, kInitPos, kNumSeqs * sizeof(uint32_t), hipMemcpyHostToDevice));
 
@@ -3549,6 +3570,10 @@ void test_verify_and_batch_sessions_parity() {
                 QsaKvCacheView kv_1{d_ck_b, d_cv_b, m.kf, m.vf, d_pt, kPagesPerSess, sid, 0, m.xf};
                 QsaIndexerCacheView ic_1{d_kp_b, d_tl_b + size_t(sid) * tail_sess_stride, nullptr, d_pt, kPagesPerSess, sid, 0};
                 std::vector<float> h_ref_tl(tail_layer_stride);
+                if (h_nacc[s] == 0) {
+                    CHECK_HIP(hipMemcpy(h_ref_tl.data(), ic_1.tail_k_raw,
+                                        tail_layer_stride * sizeof(float), hipMemcpyDeviceToHost));
+                }
                 for (int t = 0; t < K; ++t) {
                     const uint32_t pt = kInitPos[s] + uint32_t(t);
                     const int gt = s * K + t;
