@@ -3554,6 +3554,160 @@ void ple_conv_state_commit_device_batch_sessions_kernel(const float* __restrict_
     conv_state[8u * cs + ch] = h8;
 }
 
+// Multi-session read-only tree verify PLE dilated conv1d (kernel=4, dilation=3, history=9) + SiLU + res_hc add.
+// Precomputes wave-uniform dilated tap indices (-9, -6, -3) in LDS by walking d_parent, keeping
+// 100% coalesced channel loads and zero dynamic register indexing (0 VGPR spills).
+// Grid: ((channels + 255) / 256, n_seqs), Block: 256.
+template <bool UseSessIds>
+__global__ __launch_bounds__(256)
+void ple_dilated_conv1d_silu_add_verify_tree_kernel(const float* __restrict__ normed,
+                                                    const float* __restrict__ gated,
+                                                    const uint16_t* __restrict__ ple_conv1d_f16,
+                                                    const float* __restrict__ conv_state_base,
+                                                    size_t conv_session_stride_floats,
+                                                    const uint32_t* __restrict__ d_sess_ids,
+                                                    const int32_t* __restrict__ d_parent,
+                                                    int tree_stride,
+                                                    float* __restrict__ res_hc_inplace,
+                                                    int tokens_per_seq,
+                                                    int channels) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int seq = static_cast<int>(blockIdx.y);
+
+    __shared__ int32_t s_parent[kTreeVerifyMaxNodes];
+    __shared__ int32_t s_tap0[kTreeVerifyMaxNodes]; // t - 9
+    __shared__ int32_t s_tap1[kTreeVerifyMaxNodes]; // t - 6
+    __shared__ int32_t s_tap2[kTreeVerifyMaxNodes]; // t - 3
+
+    if (tid < tokens_per_seq) {
+        s_parent[tid] = d_parent[static_cast<size_t>(seq) * static_cast<size_t>(tree_stride) +
+                                 static_cast<size_t>(tid)];
+    }
+    __syncthreads();
+
+    if (tid < tokens_per_seq) {
+        auto step_back = [&](int cur) -> int {
+            return (cur >= 0) ? s_parent[cur] : (cur - 1);
+        };
+        const int m1 = step_back(tid);
+        const int m2 = step_back(m1);
+        const int m3 = step_back(m2);
+        const int m4 = step_back(m3);
+        const int m5 = step_back(m4);
+        const int m6 = step_back(m5);
+        const int m7 = step_back(m6);
+        const int m8 = step_back(m7);
+        const int m9 = step_back(m8);
+        s_tap2[tid] = m3;
+        s_tap1[tid] = m6;
+        s_tap0[tid] = m9;
+    }
+    __syncthreads();
+
+    const int ch = static_cast<int>(blockIdx.x) * 256 + tid;
+    if (ch >= channels) return;
+
+    const size_t sid = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
+    const size_t cs  = static_cast<size_t>(channels);
+    const size_t ch_sz = static_cast<size_t>(ch);
+
+    const uint16_t* w_ptr = ple_conv1d_f16 + ch_sz * 4u;
+    const float w0 = dev_fp16_bits_to_f32(w_ptr[0]); // tap t-9
+    const float w1 = dev_fp16_bits_to_f32(w_ptr[1]); // tap t-6
+    const float w2 = dev_fp16_bits_to_f32(w_ptr[2]); // tap t-3
+    const float w3 = dev_fp16_bits_to_f32(w_ptr[3]); // tap t
+
+    const float* conv_state = conv_state_base + sid * conv_session_stride_floats;
+    const size_t seq_base   = static_cast<size_t>(seq) * static_cast<size_t>(tokens_per_seq);
+
+    auto load_tap = [&](int src) -> float {
+        if (src < 0) {
+            return conv_state[static_cast<size_t>(kPleConvHistory + src) * cs + ch_sz];
+        }
+        return normed[(seq_base + static_cast<size_t>(src)) * cs + ch_sz];
+    };
+
+    for (int t = 0; t < tokens_per_seq; ++t) {
+        const float x0 = load_tap(s_tap0[t]);
+        const float x1 = load_tap(s_tap1[t]);
+        const float x2 = load_tap(s_tap2[t]);
+        const size_t idx = (seq_base + static_cast<size_t>(t)) * cs + ch_sz;
+        const float x_cur = normed[idx];
+        const float conv  = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x_cur;
+        res_hc_inplace[idx] += gated[idx] + dev_silu(conv);
+    }
+}
+
+// Multi-session HIP-Graph-safe deferred commit of PLE 9-token conv_state along each session's
+// winning accepted path d_accept_nodes[seq * accept_stride + 0 .. d_n_accept[seq] - 1].
+// Performs exactly 9 coalesced loads into scalar registers before 9 coalesced stores (zero WAR).
+// Grid: ((channels + 255) / 256, n_seqs), Block: 256.
+template <bool UseSessIds>
+__global__ __launch_bounds__(256)
+void ple_conv_state_commit_device_tree_kernel(const float* __restrict__ normed,
+                                              float* __restrict__ conv_state_base,
+                                              size_t conv_session_stride_floats,
+                                              const uint32_t* __restrict__ d_sess_ids,
+                                              const int32_t* __restrict__ d_accept_nodes,
+                                              int accept_stride,
+                                              const int32_t* __restrict__ d_n_accept,
+                                              int tokens_per_seq,
+                                              int channels) {
+    const int seq = static_cast<int>(blockIdx.y);
+    int n = d_n_accept[seq];
+    if (n <= 0) return;
+    if (n > tokens_per_seq) n = tokens_per_seq;
+    if (n > accept_stride)  n = accept_stride;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int32_t s_src[kPleConvHistory];
+    if (tid < kPleConvHistory) {
+        const int rel = n - kPleConvHistory + tid;
+        s_src[tid] = (rel < 0)
+                         ? rel
+                         : d_accept_nodes[static_cast<size_t>(seq) * static_cast<size_t>(accept_stride) +
+                                          static_cast<size_t>(rel)];
+    }
+    __syncthreads();
+
+    const int ch = static_cast<int>(blockIdx.x) * 256 + tid;
+    if (ch >= channels) return;
+
+    const size_t sid      = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
+    const size_t cs       = static_cast<size_t>(channels);
+    const size_t ch_sz    = static_cast<size_t>(ch);
+    float* conv_state     = conv_state_base + sid * conv_session_stride_floats;
+    const size_t seq_base = static_cast<size_t>(seq) * static_cast<size_t>(tokens_per_seq);
+
+    auto load_slot = [&](int slot) -> float {
+        const int src = s_src[slot];
+        if (src < 0) {
+            return conv_state[static_cast<size_t>(kPleConvHistory + src) * cs + ch_sz];
+        }
+        return normed[(seq_base + static_cast<size_t>(src)) * cs + ch_sz];
+    };
+
+    const float r0 = load_slot(0);
+    const float r1 = load_slot(1);
+    const float r2 = load_slot(2);
+    const float r3 = load_slot(3);
+    const float r4 = load_slot(4);
+    const float r5 = load_slot(5);
+    const float r6 = load_slot(6);
+    const float r7 = load_slot(7);
+    const float r8 = load_slot(8);
+
+    conv_state[0u * cs + ch_sz] = r0;
+    conv_state[1u * cs + ch_sz] = r1;
+    conv_state[2u * cs + ch_sz] = r2;
+    conv_state[3u * cs + ch_sz] = r3;
+    conv_state[4u * cs + ch_sz] = r4;
+    conv_state[5u * cs + ch_sz] = r5;
+    conv_state[6u * cs + ch_sz] = r6;
+    conv_state[7u * cs + ch_sz] = r7;
+    conv_state[8u * cs + ch_sz] = r8;
+}
+
 inline bool hc_can_fuse_down(int tokens,
                              g4::quant::QuantBlas* blas,
                              g4::quant::GemvActMode mode,
@@ -4424,6 +4578,65 @@ void compute_ple_row_ids(const int32_t* tokens,
     history.prev1 = prev1;
 }
 
+void compute_ple_row_ids_tree(const int32_t* tokens,
+                              const int32_t* parent,
+                              int num_nodes,
+                              const PleTokenHistory& saved_hist,
+                              const PleHashConfig& cfg,
+                              int32_t* out_row_ids) {
+    if (num_nodes <= 0) return;
+    if (!tokens || !parent || !out_row_ids) {
+        throw std::invalid_argument("compute_ple_row_ids_tree: null pointer");
+    }
+    if (cfg.ngram_size != 3 || cfg.heads_per_ngram != 8 || cfg.num_heads != 16) {
+        throw std::invalid_argument("compute_ple_row_ids_tree: unsupported PLE hash config");
+    }
+
+    const int32_t ple_eos = cfg.ple_eos_id;
+    for (int i = 0; i < num_nodes; ++i) {
+        const int32_t p1 = parent[i];
+        if (p1 < -1 || p1 >= i) {
+            throw std::invalid_argument(
+                "compute_ple_row_ids_tree: parent must be topologically sorted (-1 <= parent[i] < i)");
+        }
+        int32_t prev1 = saved_hist.prev1;
+        int32_t prev2 = saved_hist.prev2;
+        if (p1 >= 0) {
+            prev1 = tokens[p1];
+            const int32_t p2 = parent[p1];
+            prev2 = (p2 >= 0) ? tokens[p2] : saved_hist.prev1;
+        }
+
+        int64_t ctx[3];
+        // Current token is NEVER cut even if tokens[i] == ple_eos.
+        ctx[0] = static_cast<int64_t>(tokens[i]);
+
+        // Predecessor 1 step back (p-1): cut on missing (<0) or ple_eos (248044).
+        bool cut = (prev1 < 0) || (prev1 == ple_eos);
+        ctx[1] = cut ? static_cast<int64_t>(ple_eos) : static_cast<int64_t>(prev1);
+
+        // Predecessor 2 steps back (p-2): if already cut, stays ple_eos; else cut on <0 or ple_eos.
+        cut = cut || (prev2 < 0) || (prev2 == ple_eos);
+        ctx[2] = cut ? static_cast<int64_t>(ple_eos) : static_cast<int64_t>(prev2);
+
+        const uint64_t m0     = static_cast<uint64_t>(ctx[0]) * cfg.multipliers[0];
+        const uint64_t mixed2 = m0 ^ (static_cast<uint64_t>(ctx[1]) * cfg.multipliers[1]);
+        const uint64_t mixed3 = mixed2 ^ (static_cast<uint64_t>(ctx[2]) * cfg.multipliers[2]);
+
+        int32_t* dst = out_row_ids + static_cast<size_t>(i) * 16u;
+        for (int g = 0; g < 8; ++g) {
+            dst[g] = static_cast<int32_t>(
+                (mixed2 % cfg.head_vocab_sizes[static_cast<size_t>(g)]) +
+                cfg.head_offsets[static_cast<size_t>(g)]);
+        }
+        for (int g = 0; g < 8; ++g) {
+            const size_t h = static_cast<size_t>(8 + g);
+            dst[h] = static_cast<int32_t>(
+                (mixed3 % cfg.head_vocab_sizes[h]) + cfg.head_offsets[h]);
+        }
+    }
+}
+
 void dequant_iq4_nl_row_f32(const uint8_t* src72, float* dst128) noexcept {
     const int8_t* lut = g4::quant::host_kvalues_iq4nl();
     for (int b = 0; b < 4; ++b) {
@@ -5255,6 +5468,81 @@ void ple_conv_state_commit_device_batch_sessions(const float* normed,
                        normed, conv_state_base, conv_session_stride_floats,
                        d_sess_ids, d_n_accept, tokens_per_seq, channels);
     hip_check(hipGetLastError(), "ple_conv_state_commit_device_batch_sessions");
+}
+
+void ple_dilated_conv1d_silu_add_verify_tree(const float* normed,
+                                             const float* gated,
+                                             const uint16_t* ple_conv1d_f16,
+                                             const float* conv_state_base,
+                                             size_t conv_session_stride_floats,
+                                             const uint32_t* d_sess_ids,
+                                             const int32_t* d_parent,
+                                             int tree_stride,
+                                             float* res_hc_inplace,
+                                             int n_seqs,
+                                             int tokens_per_seq,
+                                             int channels,
+                                             hipStream_t stream) {
+    if (n_seqs <= 0 || tokens_per_seq <= 0 || channels <= 0) return;
+    if (tokens_per_seq > kTreeVerifyMaxNodes) {
+        throw std::invalid_argument("ple_dilated_conv1d_silu_add_verify_tree: tokens_per_seq > kTreeVerifyMaxNodes");
+    }
+    if (tree_stride < tokens_per_seq) {
+        throw std::invalid_argument("ple_dilated_conv1d_silu_add_verify_tree: tree_stride < tokens_per_seq");
+    }
+    if (!normed || !gated || !ple_conv1d_f16 || !conv_state_base || !d_parent || !res_hc_inplace) {
+        throw std::invalid_argument("ple_dilated_conv1d_silu_add_verify_tree: null pointer");
+    }
+    const unsigned blocks = static_cast<unsigned>((channels + 255) / 256);
+    if (d_sess_ids != nullptr) {
+        hipLaunchKernelGGL((ple_dilated_conv1d_silu_add_verify_tree_kernel<true>),
+                           dim3(blocks, static_cast<unsigned>(n_seqs)), dim3(256u), 0, stream,
+                           normed, gated, ple_conv1d_f16, conv_state_base,
+                           conv_session_stride_floats, d_sess_ids, d_parent, tree_stride,
+                           res_hc_inplace, tokens_per_seq, channels);
+    } else {
+        hipLaunchKernelGGL((ple_dilated_conv1d_silu_add_verify_tree_kernel<false>),
+                           dim3(blocks, static_cast<unsigned>(n_seqs)), dim3(256u), 0, stream,
+                           normed, gated, ple_conv1d_f16, conv_state_base,
+                           conv_session_stride_floats, nullptr, d_parent, tree_stride,
+                           res_hc_inplace, tokens_per_seq, channels);
+    }
+    hip_check(hipGetLastError(), "ple_dilated_conv1d_silu_add_verify_tree");
+}
+
+void ple_conv_state_commit_device_tree(const float* normed,
+                                       float* conv_state_base,
+                                       size_t conv_session_stride_floats,
+                                       const uint32_t* d_sess_ids,
+                                       const int32_t* d_accept_nodes,
+                                       int accept_stride,
+                                       const int32_t* d_n_accept,
+                                       int n_seqs,
+                                       int tokens_per_seq,
+                                       int channels,
+                                       hipStream_t stream) {
+    if (n_seqs <= 0 || tokens_per_seq <= 0 || channels <= 0) return;
+    if (accept_stride < 1) {
+        throw std::invalid_argument("ple_conv_state_commit_device_tree: accept_stride < 1");
+    }
+    if (!normed || !conv_state_base || !d_accept_nodes || !d_n_accept) {
+        throw std::invalid_argument("ple_conv_state_commit_device_tree: null pointer");
+    }
+    const unsigned blocks = static_cast<unsigned>((channels + 255) / 256);
+    if (d_sess_ids != nullptr) {
+        hipLaunchKernelGGL((ple_conv_state_commit_device_tree_kernel<true>),
+                           dim3(blocks, static_cast<unsigned>(n_seqs)), dim3(256u), 0, stream,
+                           normed, conv_state_base, conv_session_stride_floats,
+                           d_sess_ids, d_accept_nodes, accept_stride, d_n_accept,
+                           tokens_per_seq, channels);
+    } else {
+        hipLaunchKernelGGL((ple_conv_state_commit_device_tree_kernel<false>),
+                           dim3(blocks, static_cast<unsigned>(n_seqs)), dim3(256u), 0, stream,
+                           normed, conv_state_base, conv_session_stride_floats,
+                           nullptr, d_accept_nodes, accept_stride, d_n_accept,
+                           tokens_per_seq, channels);
+    }
+    hip_check(hipGetLastError(), "ple_conv_state_commit_device_tree");
 }
 
 void ple_forward(const float* emb,

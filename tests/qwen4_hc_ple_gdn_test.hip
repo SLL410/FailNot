@@ -2608,19 +2608,900 @@ void test_hc_epilogue_and_1barrier() {
     std::printf(" | output_hc+bo2 mix_rel=%.2e)\n", oem.rel_l2);
 }
 
+void test_tree_ple_and_gdn() {
+    std::printf("[Test B6] Tree PLE & GDN Verify + Winning-Path Commit (0.0e+00 bit-exact + HIP Graph)...\n");
+
+    struct TreeCase {
+        const char* name;
+        std::vector<int32_t> parent;
+        std::vector<int32_t> winning_path;
+        bool allow_zero_scratch;
+    };
+    const std::vector<TreeCase> cases = {
+        {"chain_N8",       {-1, 0, 1, 2, 3, 4, 5, 6},             {0, 1, 2, 3, 4},    true},
+        {"two_way_1+4+3",  {-1, 0, 1, 2, 3, 0, 5, 6},             {0, 5, 6},          false},
+        {"three_way_1+3+2+2", {-1, 0, 1, 2, 0, 4, 0, 6},          {0, 6, 7},          false},
+        {"nested_fork_N8", {-1, 0, 1, 2, 3, 2, 1, 0},             {0, 1, 2, 5},       false},
+        {"bfs_topo_N8",    {-1, 0, 0, 1, 1, 2, 2, 3},             {0, 2, 6},          false},
+        {"slot_reuse_N5",  {-1, 0, 0, 2, 2},                      {0, 2, 4},          false},
+        {"nested_N12",     {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 3}, {0, 1, 2, 3, 11},   false},
+        {"chain_N12_deep", {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10},{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, true},
+        {"root_clone_pad", {-1, 0, 1, 0, 3, -1, 5, 6},            {0, 3, 4},          false},
+    };
+
+    auto path_to_node = [](const std::vector<int32_t>& parent, int node) {
+        std::vector<int32_t> path;
+        for (int cur = node; cur >= 0; cur = parent[static_cast<size_t>(cur)]) {
+            path.push_back(cur);
+        }
+        std::reverse(path.begin(), path.end());
+        return path;
+    };
+
+    auto check_bit_exact_f32 = [](const std::vector<float>& ref,
+                                  const std::vector<float>& got,
+                                  const std::string& label) {
+        if (ref.size() != got.size()) {
+            throw std::runtime_error(label + ": size mismatch");
+        }
+        for (size_t i = 0; i < ref.size(); ++i) {
+            uint32_t br = 0, bg = 0;
+            std::memcpy(&br, &ref[i], sizeof(uint32_t));
+            std::memcpy(&bg, &got[i], sizeof(uint32_t));
+            if (br != bg) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "%s: bit mismatch at [%zu] ref=%.9g (0x%08x) got=%.9g (0x%08x) diff=%.3e",
+                              label.c_str(), i, ref[i], br, got[i], bg, std::fabs(ref[i] - got[i]));
+                throw std::runtime_error(buf);
+            }
+        }
+    };
+
+    auto check_bytes_exact = [](const void* a, const void* b, size_t nbytes, const std::string& label) {
+        if (nbytes > 0 && std::memcmp(a, b, nbytes) != 0) {
+            throw std::runtime_error(label + ": byte mismatch");
+        }
+    };
+
+    // --- 1. Sizing helper + slot allocator sanity ---
+    if (gdn_verify_tree_branch_scratch_floats(1, 3) != 3ull * 32ull * 128ull * 128ull ||
+        gdn_verify_tree_branch_scratch_floats(1, 4) != 4ull * 32ull * 128ull * 128ull ||
+        gdn_verify_tree_branch_scratch_floats(0, 4) != 0ull ||
+        gdn_verify_tree_branch_scratch_floats(1, 0) != 0ull) {
+        throw std::runtime_error("gdn_verify_tree_branch_scratch_floats mismatch");
+    }
+    {
+        // Verify slot reuse on 0 -> {1, 2}, 2 -> {3, 4}: node 2 loads slot 0 and saves slot 0 (peak=1)!
+        const int32_t p[5] = {-1, 0, 0, 2, 2};
+        int32_t sv[5], ld[5];
+        const int peak = compute_gdn_tree_slots(p, 5, sv, ld);
+        if (peak != 1 || sv[0] != 0 || ld[2] != 0 || sv[2] != 0 || ld[4] != 0) {
+            throw std::runtime_error("compute_gdn_tree_slots failed minimal reuse check");
+        }
+        // Verify nested binary fork N=8 DFS uses <= 3 slots.
+        const int32_t p8[8] = {-1, 0, 1, 2, 3, 2, 1, 0};
+        int32_t sv8[8], ld8[8];
+        if (compute_gdn_tree_slots(p8, 8, sv8, ld8) != 3) {
+            throw std::runtime_error("compute_gdn_tree_slots nested_fork_N8 expected peak=3");
+        }
+        // Verify straight chain uses 0 slots.
+        const int32_t pc[8] = {-1, 0, 1, 2, 3, 4, 5, 6};
+        if (compute_gdn_tree_slots(pc, 8, sv8, ld8) != 0) {
+            throw std::runtime_error("compute_gdn_tree_slots chain_N8 expected peak=0");
+        }
+    }
+
+    // --- 2. Host PLE tree N-gram hashing ---
+    {
+        PleHashConfig cfg{};
+        std::mt19937 rng(60601);
+        std::uniform_int_distribution<int32_t> tok_dist(1, 240000);
+        const std::vector<PleTokenHistory> hists = {
+            {-1, -1},
+            {-1, 42},
+            {1001, 2002},
+            {kPleEosTokenId, 777},
+            {555, kPleEosTokenId},
+            {kDefaultEosTokenId, kDefaultEosTokenId},
+        };
+        for (const auto& tc : cases) {
+            const int N = static_cast<int>(tc.parent.size());
+            std::vector<int32_t> toks(static_cast<size_t>(N));
+            for (int i = 0; i < N; ++i) toks[static_cast<size_t>(i)] = tok_dist(rng);
+            if (N >= 5) {
+                toks[1] = kPleEosTokenId;     // must cut descendants, NOT node 1 itself
+                toks[3] = kDefaultEosTokenId; // must NOT cut descendants
+            }
+            for (const auto& saved : hists) {
+                PleTokenHistory snap = saved;
+                std::vector<int32_t> tree_ids(static_cast<size_t>(N) * kPleNumHeads, -1);
+                compute_ple_row_ids_tree(toks.data(), tc.parent.data(), N, snap, cfg, tree_ids.data());
+                if (snap.prev1 != saved.prev1 || snap.prev2 != saved.prev2) {
+                    throw std::runtime_error("compute_ple_row_ids_tree mutated saved_hist");
+                }
+                for (int i = 0; i < N; ++i) {
+                    const auto path = path_to_node(tc.parent, i);
+                    std::vector<int32_t> ptoks;
+                    ptoks.reserve(path.size());
+                    for (int32_t u : path) ptoks.push_back(toks[static_cast<size_t>(u)]);
+                    PleTokenHistory h = saved;
+                    std::vector<int32_t> ref_ids(ptoks.size() * kPleNumHeads, -2);
+                    compute_ple_row_ids(ptoks.data(), static_cast<int>(ptoks.size()), h, cfg, ref_ids.data());
+                    const size_t ref_off  = (ptoks.size() - 1u) * kPleNumHeads;
+                    const size_t tree_off = static_cast<size_t>(i) * kPleNumHeads;
+                    check_bytes_exact(ref_ids.data() + ref_off, tree_ids.data() + tree_off,
+                                      kPleNumHeads * sizeof(int32_t),
+                                      std::string("PLE tree hash ") + tc.name);
+                }
+            }
+        }
+        // Invalid non-topological parent must throw.
+        bool threw = false;
+        try {
+            const int32_t bad_t[3] = {1, 2, 3};
+            const int32_t bad_p[3] = {-1, 0, 2};
+            int32_t out_tmp[3 * kPleNumHeads];
+            compute_ple_row_ids_tree(bad_t, bad_p, 3, {-1, -1}, cfg, out_tmp);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        if (!threw) throw std::runtime_error("compute_ple_row_ids_tree failed to reject cyclic parent");
+    }
+
+    // --- 3. GPU PLE tree verify + commit + continue step ---
+    {
+        std::mt19937 rng(60602);
+        std::normal_distribution<float> dist(0.0f, 0.4f);
+        constexpr int C = kHcHidden;
+        std::vector<uint16_t> h_w(static_cast<size_t>(C) * 4u);
+        for (auto& w : h_w) w = f32_to_fp16(dist(rng) * 0.5f);
+        DevBuf<uint16_t> d_w(h_w.size());
+        d_w.upload(h_w.data());
+
+        // Single-session across ALL tree cases (including N=12 crossing dilation -9 and pitched strides).
+        for (const auto& tc : cases) {
+            const int N = static_cast<int>(tc.parent.size());
+            const int tree_stride = N + 3;   // pitched stride check
+            const int accept_stride = N + 2; // pitched stride check
+            std::vector<float> h_cs0(static_cast<size_t>(kPleConvHistory) * C);
+            std::vector<float> h_normed(static_cast<size_t>(N) * C);
+            std::vector<float> h_gated(static_cast<size_t>(N) * C);
+            std::vector<float> h_res0(static_cast<size_t>(N) * C);
+            std::vector<float> h_cont_n(C), h_cont_g(C), h_cont_r0(C);
+            for (auto& v : h_cs0)     v = dist(rng);
+            for (auto& v : h_normed)  v = dist(rng);
+            for (auto& v : h_gated)   v = dist(rng);
+            for (auto& v : h_res0)    v = dist(rng);
+            for (auto& v : h_cont_n)  v = dist(rng);
+            for (auto& v : h_cont_g)  v = dist(rng);
+            for (auto& v : h_cont_r0) v = dist(rng);
+
+            std::vector<int32_t> h_parent_pad(static_cast<size_t>(tree_stride), 99);
+            std::copy(tc.parent.begin(), tc.parent.end(), h_parent_pad.begin());
+            std::vector<int32_t> h_acc_pad(static_cast<size_t>(accept_stride), 77);
+            std::copy(tc.winning_path.begin(), tc.winning_path.end(), h_acc_pad.begin());
+            const int32_t n_acc = static_cast<int32_t>(tc.winning_path.size());
+
+            DevBuf<float> d_cs(h_cs0.size()), d_norm(h_normed.size()), d_gate(h_gated.size()), d_res(h_res0.size());
+            DevBuf<int32_t> d_par(h_parent_pad.size()), d_acc(h_acc_pad.size()), d_nacc(1);
+            d_cs.upload(h_cs0.data());
+            d_norm.upload(h_normed.data());
+            d_gate.upload(h_gated.data());
+            d_res.upload(h_res0.data());
+            d_par.upload(h_parent_pad.data());
+            d_acc.upload(h_acc_pad.data());
+            d_nacc.upload(&n_acc);
+
+            ple_dilated_conv1d_silu_add_verify_tree(
+                d_norm.ptr, d_gate.ptr, d_w.ptr,
+                d_cs.ptr, h_cs0.size(), nullptr,
+                d_par.ptr, tree_stride, d_res.ptr,
+                1, N, C);
+            hip_check(hipDeviceSynchronize(), "ple tree verify");
+
+            // Check conv_state untouched!
+            std::vector<float> h_cs_after(h_cs0.size());
+            d_cs.download(h_cs_after.data());
+            check_bit_exact_f32(h_cs0, h_cs_after, std::string("PLE tree readonly state ") + tc.name);
+
+            std::vector<float> h_res_got(h_res0.size());
+            d_res.download(h_res_got.data());
+
+            // Sequential B=1 GPU reference along EVERY root-to-node path!
+            DevBuf<float> d_ref_cs(h_cs0.size()), d_ref_n(C), d_ref_g(C), d_ref_r(C);
+            std::vector<float> h_ref_r(C), h_got_r(C);
+            for (int i = 0; i < N; ++i) {
+                const auto path = path_to_node(tc.parent, i);
+                d_ref_cs.upload(h_cs0.data());
+                for (int32_t u : path) {
+                    const size_t off = static_cast<size_t>(u) * C;
+                    d_ref_n.upload(h_normed.data() + off);
+                    d_ref_g.upload(h_gated.data() + off);
+                    d_ref_r.upload(h_res0.data() + off);
+                    ple_dilated_conv1d_silu_add(d_ref_n.ptr, d_ref_g.ptr, d_w.ptr,
+                                                d_ref_cs.ptr, d_ref_r.ptr, 1, C);
+                }
+                hip_check(hipDeviceSynchronize(), "ple seq ref");
+                d_ref_r.download(h_ref_r.data());
+                std::memcpy(h_got_r.data(), h_res_got.data() + static_cast<size_t>(i) * C, C * sizeof(float));
+                check_bit_exact_f32(h_ref_r, h_got_r,
+                                    std::string("PLE tree node ") + tc.name + "[" + std::to_string(i) + "]");
+            }
+
+            // Winning-path commit + continue step parity!
+            ple_conv_state_commit_device_tree(
+                d_norm.ptr, d_cs.ptr, h_cs0.size(), nullptr,
+                d_acc.ptr, accept_stride, d_nacc.ptr, 1, N, C);
+            d_ref_cs.upload(h_cs0.data());
+            for (int32_t u : tc.winning_path) {
+                const size_t off = static_cast<size_t>(u) * C;
+                d_ref_n.upload(h_normed.data() + off);
+                d_ref_g.upload(h_gated.data() + off);
+                d_ref_r.upload(h_res0.data() + off);
+                ple_dilated_conv1d_silu_add(d_ref_n.ptr, d_ref_g.ptr, d_w.ptr,
+                                            d_ref_cs.ptr, d_ref_r.ptr, 1, C);
+            }
+            hip_check(hipDeviceSynchronize(), "ple commit sync");
+            std::vector<float> h_cs_ref(h_cs0.size());
+            d_cs.download(h_cs_after.data());
+            d_ref_cs.download(h_cs_ref.data());
+            check_bit_exact_f32(h_cs_ref, h_cs_after, std::string("PLE commit state ") + tc.name);
+
+            // Continue 1 step after commit!
+            DevBuf<float> d_cn(C), d_cg(C), d_cr_got(C), d_cr_ref(C);
+            d_cn.upload(h_cont_n.data()); d_cg.upload(h_cont_g.data());
+            d_cr_got.upload(h_cont_r0.data()); d_cr_ref.upload(h_cont_r0.data());
+            ple_dilated_conv1d_silu_add(d_cn.ptr, d_cg.ptr, d_w.ptr, d_cs.ptr, d_cr_got.ptr, 1, C);
+            ple_dilated_conv1d_silu_add(d_cn.ptr, d_cg.ptr, d_w.ptr, d_ref_cs.ptr, d_cr_ref.ptr, 1, C);
+            hip_check(hipDeviceSynchronize(), "ple continue sync");
+            d_cr_got.download(h_got_r.data()); d_cr_ref.download(h_ref_r.data());
+            check_bit_exact_f32(h_ref_r, h_got_r, std::string("PLE continue out ") + tc.name);
+        }
+
+        // Multi-session n_seqs=4 with non-identity d_sess_ids + differing trees, d_n_accept, and HIP Graph replay!
+        constexpr int S = 4, N = 8, kMaxSess = 5;
+        const size_t sess_stride = static_cast<size_t>(kPleConvHistory) * C + 128u; // pitched session stride
+        const std::vector<uint32_t> h_sids = {3u, 0u, 4u, 1u};
+        std::vector<float> h_cs_pool0(static_cast<size_t>(kMaxSess) * sess_stride);
+        for (auto& v : h_cs_pool0) v = dist(rng);
+        std::vector<float> h_norm(static_cast<size_t>(S * N) * C), h_gate(static_cast<size_t>(S * N) * C),
+                           h_res0(static_cast<size_t>(S * N) * C);
+        for (auto& v : h_norm) v = dist(rng);
+        for (auto& v : h_gate) v = dist(rng);
+        for (auto& v : h_res0) v = dist(rng);
+
+        DevBuf<float> d_cs_pool(h_cs_pool0.size()), d_norm(h_norm.size()), d_gate(h_gate.size()), d_res(h_res0.size());
+        DevBuf<uint32_t> d_sids(S);
+        DevBuf<int32_t> d_par(S * N), d_acc(S * N), d_nacc(S);
+        d_sids.upload(h_sids.data());
+        d_norm.upload(h_norm.data());
+        d_gate.upload(h_gate.data());
+
+        hipStream_t gst = nullptr;
+        hip_check(hipStreamCreate(&gst), "ple graph stream");
+        hipGraph_t graw = nullptr;
+        hipGraphExec_t gexec = nullptr;
+        hip_check(hipStreamBeginCapture(gst, hipStreamCaptureModeThreadLocal), "ple begin capture");
+        ple_dilated_conv1d_silu_add_verify_tree(
+            d_norm.ptr, d_gate.ptr, d_w.ptr,
+            d_cs_pool.ptr, sess_stride, d_sids.ptr,
+            d_par.ptr, N, d_res.ptr, S, N, C, gst);
+        ple_conv_state_commit_device_tree(
+            d_norm.ptr, d_cs_pool.ptr, sess_stride, d_sids.ptr,
+            d_acc.ptr, N, d_nacc.ptr, S, N, C, gst);
+        hip_check(hipStreamEndCapture(gst, &graw), "ple end capture");
+        hip_check(hipGraphInstantiate(&gexec, graw, nullptr, nullptr, 0), "ple instantiate");
+        (void)hipGraphDestroy(graw);
+
+        // Replay graph twice with completely different tree shapes & accept lengths (incl. n_accept=0)!
+        const int tree_sets[2][4] = {{0, 1, 2, 3}, {3, 4, 0, 1}};
+        const int nacc_sets[2][4] = {{1, 3, 2, 4}, {0, 3, 5, 2}};
+        DevBuf<float> d_ref_cs(static_cast<size_t>(kPleConvHistory) * C), d_ref_n(C), d_ref_g(C), d_ref_r(C);
+        for (int rep = 0; rep < 2; ++rep) {
+            std::vector<int32_t> hp(S * N, -1), ha(S * N, 0), hn(S, 0);
+            for (int b = 0; b < S; ++b) {
+                const auto& tc = cases[static_cast<size_t>(tree_sets[rep][b])];
+                std::copy(tc.parent.begin(), tc.parent.end(), hp.begin() + b * N);
+                hn[b] = nacc_sets[rep][b];
+                for (int k = 0; k < hn[b]; ++k) {
+                    ha[b * N + k] = tc.winning_path[static_cast<size_t>(k)];
+                }
+            }
+            d_cs_pool.upload(h_cs_pool0.data());
+            d_res.upload(h_res0.data());
+            d_par.upload(hp.data());
+            d_acc.upload(ha.data());
+            d_nacc.upload(hn.data());
+            hip_check(hipGraphLaunch(gexec, gst), "ple graph launch");
+            hip_check(hipStreamSynchronize(gst), "ple graph sync");
+
+            std::vector<float> h_res_got(h_res0.size()), h_pool_got(h_cs_pool0.size());
+            d_res.download(h_res_got.data());
+            d_cs_pool.download(h_pool_got.data());
+
+            // Unused session slot 2 must remain bit-exact untouched!
+            check_bytes_exact(h_cs_pool0.data() + 2u * sess_stride,
+                              h_pool_got.data() + 2u * sess_stride,
+                              static_cast<size_t>(kPleConvHistory) * C * sizeof(float),
+                              "PLE unused session untouched");
+
+            for (int b = 0; b < S; ++b) {
+                const auto& tc = cases[static_cast<size_t>(tree_sets[rep][b])];
+                const size_t cs_off = static_cast<size_t>(h_sids[b]) * sess_stride;
+                const size_t cs_len = static_cast<size_t>(kPleConvHistory) * C;
+                std::vector<float> ref_r(C), got_r(C);
+                // Check all 8 verify outputs
+                for (int i = 0; i < N; ++i) {
+                    d_ref_cs.upload(h_cs_pool0.data() + cs_off, cs_len);
+                    for (int32_t u : path_to_node(tc.parent, i)) {
+                        const size_t toff = static_cast<size_t>(b * N + u) * C;
+                        d_ref_n.upload(h_norm.data() + toff);
+                        d_ref_g.upload(h_gate.data() + toff);
+                        d_ref_r.upload(h_res0.data() + toff);
+                        ple_dilated_conv1d_silu_add(d_ref_n.ptr, d_ref_g.ptr, d_w.ptr,
+                                                    d_ref_cs.ptr, d_ref_r.ptr, 1, C);
+                    }
+                    hip_check(hipDeviceSynchronize(), "ple batch ref");
+                    d_ref_r.download(ref_r.data());
+                    std::memcpy(got_r.data(), h_res_got.data() + static_cast<size_t>(b * N + i) * C, C * sizeof(float));
+                    check_bit_exact_f32(ref_r, got_r, "PLE graph batch verify");
+                }
+                // Check committed conv_state
+                d_ref_cs.upload(h_cs_pool0.data() + cs_off, cs_len);
+                for (int k = 0; k < hn[b]; ++k) {
+                    const size_t toff = static_cast<size_t>(b * N + ha[b * N + k]) * C;
+                    d_ref_n.upload(h_norm.data() + toff);
+                    d_ref_g.upload(h_gate.data() + toff);
+                    d_ref_r.upload(h_res0.data() + toff);
+                    ple_dilated_conv1d_silu_add(d_ref_n.ptr, d_ref_g.ptr, d_w.ptr,
+                                                d_ref_cs.ptr, d_ref_r.ptr, 1, C);
+                }
+                hip_check(hipDeviceSynchronize(), "ple batch commit ref");
+                std::vector<float> cs_ref(cs_len), cs_got(cs_len);
+                d_ref_cs.download(cs_ref.data());
+                std::memcpy(cs_got.data(), h_pool_got.data() + cs_off, cs_len * sizeof(float));
+                check_bit_exact_f32(cs_ref, cs_got, "PLE graph batch commit state");
+            }
+        }
+        (void)hipGraphExecDestroy(gexec);
+        (void)hipStreamDestroy(gst);
+    }
+
+    // --- 4. GPU GDN tree verify + winning-path commit (FP32 bit-exact + BF16 + out_q8 + HIP Graph) ---
+    {
+        std::mt19937 rng(60603);
+        std::normal_distribution<float> dist(0.0f, 0.35f);
+        constexpr size_t kConvElems = 3ull * kGdnConvChannels;
+        constexpr size_t kSsmElems  = static_cast<size_t>(kGdnNumVHeads) * kGdnHeadDim * kGdnHeadDim;
+
+        std::vector<float> h_cw(static_cast<size_t>(kGdnConvChannels) * 4u);
+        std::vector<float> h_sa(kGdnNumVHeads), h_sb(kGdnNumVHeads), h_sn(kGdnHeadDim);
+        for (auto& v : h_cw) v = dist(rng) * 0.4f;
+        for (auto& v : h_sa) v = -0.25f - 0.15f * std::fabs(dist(rng));
+        for (auto& v : h_sb) v = dist(rng) * 0.5f;
+        for (auto& v : h_sn) v = 0.85f + 0.2f * dist(rng);
+
+        DevBuf<float> d_cw(h_cw.size()), d_sa(h_sa.size()), d_sb(h_sb.size()), d_sn(h_sn.size());
+        d_cw.upload(h_cw.data()); d_sa.upload(h_sa.data());
+        d_sb.upload(h_sb.data()); d_sn.upload(h_sn.data());
+
+        // Single-session FP32 1-launch fused B=1 sequential reference buffers.
+        DevBuf<float> d_ref_cs(kConvElems), d_ref_ss(kSsmElems);
+        DevBuf<float> d_ref_qkvz(kGdnQkvzDim), d_ref_ba(64), d_ref_out(kGdnInnerSize);
+        DevBuf<float> d_ref_o(kGdnInnerSize), d_ref_hsq(kGdnNumVHeads * 8);
+        DevBuf<uint32_t> d_ref_hdn(kGdnNumVHeads), d_ref_qkdn(kGdnNumKHeads);
+        DevBuf<BlockQ8_1> d_ref_oq8(kGdnInnerSize / 32);
+        d_ref_hsq.zero(); d_ref_hdn.zero(); d_ref_qkdn.zero();
+        GdnStepScratch ref_sc{};
+        ref_sc.o         = d_ref_o.ptr;
+        ref_sc.head_sq   = d_ref_hsq.ptr;
+        ref_sc.head_done = d_ref_hdn.ptr;
+        ref_sc.out_q8    = d_ref_oq8.ptr;
+        ref_sc.qk_done   = d_ref_qkdn.ptr;
+
+        std::vector<float> h_cs0(kConvElems), h_ss0(kSsmElems);
+        for (auto& v : h_cs0) v = dist(rng);
+        for (auto& v : h_ss0) v = dist(rng) * 0.15f;
+
+        constexpr int kMaxSlotsB1 = 8;
+        DevBuf<float> d_bscratch_b1(gdn_verify_tree_branch_scratch_floats(1, kMaxSlotsB1));
+
+        // 4a. Single-session FP32 across ALL tree shapes (both explicit slots AND auto-derived nullptr slots!).
+        for (const auto& tc : cases) {
+            const int N = static_cast<int>(tc.parent.size());
+            const int tree_stride = N + 2;
+            const int stash_stride = N + 4;
+            std::vector<float> h_qkvz(static_cast<size_t>(N) * kGdnQkvzDim);
+            std::vector<float> h_ba(static_cast<size_t>(N) * 64u);
+            for (auto& v : h_qkvz) v = dist(rng);
+            for (auto& v : h_ba)   v = dist(rng) * 0.5f;
+
+            std::vector<int32_t> sv(static_cast<size_t>(N)), ld(static_cast<size_t>(N));
+            const int peak = compute_gdn_tree_slots(tc.parent.data(), N, sv.data(), ld.data());
+            if (peak > kMaxSlotsB1) throw std::runtime_error("unexpected peak slots > 8");
+
+            std::vector<int32_t> hp(static_cast<size_t>(tree_stride), 99);
+            std::vector<int32_t> hsv(static_cast<size_t>(tree_stride), 99);
+            std::vector<int32_t> hld(static_cast<size_t>(tree_stride), 99);
+            std::copy(tc.parent.begin(), tc.parent.end(), hp.begin());
+            std::copy(sv.begin(), sv.end(), hsv.begin());
+            std::copy(ld.begin(), ld.end(), hld.begin());
+
+            DevBuf<float> d_qkvz(h_qkvz.size()), d_ba(h_ba.size());
+            DevBuf<float> d_cs(kConvElems), d_ss(kSsmElems);
+            DevBuf<float> d_stash(gdn_verify_layer_stash_floats(stash_stride));
+            DevBuf<float> d_q(static_cast<size_t>(N) * kGdnNumKHeads * kGdnHeadDim);
+            DevBuf<float> d_o(static_cast<size_t>(N) * kGdnInnerSize);
+            DevBuf<float> d_out(static_cast<size_t>(N) * kGdnInnerSize);
+            DevBuf<BlockQ8_1> d_oq8(static_cast<size_t>(N) * (kGdnInnerSize / 32));
+            DevBuf<int32_t> d_par(hp.size()), d_sv(hsv.size()), d_ld(hld.size());
+            d_qkvz.upload(h_qkvz.data()); d_ba.upload(h_ba.data());
+            d_par.upload(hp.data()); d_sv.upload(hsv.data()); d_ld.upload(hld.data());
+
+            // Precompute sequential B=1 fused 1-launch outputs for every node!
+            std::vector<float> h_ref_all(static_cast<size_t>(N) * kGdnInnerSize);
+            std::vector<BlockQ8_1> h_ref_q8_all(static_cast<size_t>(N) * (kGdnInnerSize / 32));
+            for (int i = 0; i < N; ++i) {
+                d_ref_cs.upload(h_cs0.data());
+                d_ref_ss.upload(h_ss0.data());
+                for (int32_t u : path_to_node(tc.parent, i)) {
+                    d_ref_qkvz.upload(h_qkvz.data() + static_cast<size_t>(u) * kGdnQkvzDim);
+                    d_ref_ba.upload(h_ba.data() + static_cast<size_t>(u) * 64u);
+                    gdn_step_forward(d_ref_qkvz.ptr, d_ref_ba.ptr,
+                                     d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                     d_ref_cs.ptr, d_ref_ss.ptr, d_ref_out.ptr,
+                                     ref_sc, 1, 1, kRmsEps);
+                }
+                hip_check(hipDeviceSynchronize(), "gdn seq ref");
+                d_ref_out.download(h_ref_all.data() + static_cast<size_t>(i) * kGdnInnerSize);
+                d_ref_oq8.download(h_ref_q8_all.data() + static_cast<size_t>(i) * (kGdnInnerSize / 32));
+            }
+
+            // Mode 0: explicit d_save_slot/d_load_slot; Mode 1: auto-derived nullptr slots!
+            for (int slot_mode = 0; slot_mode < 2; ++slot_mode) {
+                d_cs.upload(h_cs0.data());
+                d_ss.upload(h_ss0.data());
+                d_out.zero();
+                const bool zero_sc = (slot_mode == 0) && tc.allow_zero_scratch;
+                gdn_verify_step_readonly_tree(
+                    d_qkvz.ptr, d_ba.ptr,
+                    d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                    d_cs.ptr, kConvElems,
+                    d_ss.ptr, nullptr, kSsmElems,
+                    nullptr,
+                    d_par.ptr,
+                    (slot_mode == 0) ? d_sv.ptr : nullptr,
+                    (slot_mode == 0) ? d_ld.ptr : nullptr,
+                    tree_stride,
+                    zero_sc ? nullptr : d_bscratch_b1.ptr,
+                    zero_sc ? 0 : kMaxSlotsB1,
+                    d_stash.ptr, stash_stride,
+                    d_q.ptr, d_o.ptr, d_out.ptr, d_oq8.ptr,
+                    1, N, kRmsEps);
+                hip_check(hipDeviceSynchronize(), "gdn tree verify");
+
+                // Read-only state check
+                std::vector<float> cs_chk(kConvElems), ss_chk(kSsmElems);
+                d_cs.download(cs_chk.data()); d_ss.download(ss_chk.data());
+                check_bit_exact_f32(h_cs0, cs_chk, std::string("GDN readonly conv ") + tc.name);
+                check_bit_exact_f32(h_ss0, ss_chk, std::string("GDN readonly ssm ") + tc.name);
+
+                // Bit-exact out & byte-exact out_q8 check vs sequential B=1 fused 1-launch!
+                std::vector<float> h_out_got(h_ref_all.size());
+                std::vector<BlockQ8_1> h_q8_got(h_ref_q8_all.size());
+                d_out.download(h_out_got.data());
+                d_oq8.download(h_q8_got.data());
+                const std::string tag = std::string("GDN FP32 tree ") + tc.name +
+                                        (slot_mode == 0 ? " (explicit)" : " (auto)");
+                check_bit_exact_f32(h_ref_all, h_out_got, tag + " out");
+                check_bytes_exact(h_ref_q8_all.data(), h_q8_got.data(),
+                                  h_q8_got.size() * sizeof(BlockQ8_1), tag + " out_q8");
+            }
+        }
+
+        // 4b. Multi-layer (3L) x multi-session (n_seqs=4) FP32 verify + deferred commit + continue step + HIP Graph!
+        {
+            constexpr int L = 3, S = 4, N = 8, kMaxSess = 5, kSlots = 4;
+            const size_t conv_layer_stride = kConvElems;
+            const size_t ssm_layer_stride  = kSsmElems;
+            const size_t conv_sess_stride  = static_cast<size_t>(L) * conv_layer_stride + 64u;
+            const size_t ssm_sess_stride   = static_cast<size_t>(L) * ssm_layer_stride + 128u;
+            const int stash_stride_toks    = S * N;
+            const size_t stash_layer_fl    = gdn_verify_layer_stash_floats(stash_stride_toks);
+            const std::vector<uint32_t> h_sids = {2u, 0u, 4u, 1u}; // slot 3 unused
+
+            std::vector<float> h_cs_pool0(static_cast<size_t>(kMaxSess) * conv_sess_stride);
+            std::vector<float> h_ss_pool0(static_cast<size_t>(kMaxSess) * ssm_sess_stride);
+            for (auto& v : h_cs_pool0) v = dist(rng);
+            for (auto& v : h_ss_pool0) v = dist(rng) * 0.12f;
+
+            std::vector<std::vector<float>> h_qkvz_l(L, std::vector<float>(static_cast<size_t>(S * N) * kGdnQkvzDim));
+            std::vector<std::vector<float>> h_ba_l(L, std::vector<float>(static_cast<size_t>(S * N) * 64u));
+            for (int l = 0; l < L; ++l) {
+                for (auto& v : h_qkvz_l[l]) v = dist(rng);
+                for (auto& v : h_ba_l[l])   v = dist(rng) * 0.5f;
+            }
+            std::vector<float> h_cont_qkvz(kGdnQkvzDim), h_cont_ba(64);
+            for (auto& v : h_cont_qkvz) v = dist(rng);
+            for (auto& v : h_cont_ba)   v = dist(rng) * 0.5f;
+
+            DevBuf<float> d_cs_pool(h_cs_pool0.size()), d_ss_pool(h_ss_pool0.size());
+            DevBuf<float> d_qkvz_all(static_cast<size_t>(L * S * N) * kGdnQkvzDim);
+            DevBuf<float> d_ba_all(static_cast<size_t>(L * S * N) * 64u);
+            for (int l = 0; l < L; ++l) {
+                hip_check(hipMemcpy(d_qkvz_all.ptr + static_cast<size_t>(l * S * N) * kGdnQkvzDim,
+                                    h_qkvz_l[l].data(), h_qkvz_l[l].size() * sizeof(float),
+                                    hipMemcpyHostToDevice), "H2D qkvz_l");
+                hip_check(hipMemcpy(d_ba_all.ptr + static_cast<size_t>(l * S * N) * 64u,
+                                    h_ba_l[l].data(), h_ba_l[l].size() * sizeof(float),
+                                    hipMemcpyHostToDevice), "H2D ba_l");
+            }
+            // Single-layer shared branch scratch across all L=3 layers!
+            DevBuf<float> d_bscratch(gdn_verify_tree_branch_scratch_floats(S, kSlots));
+            DevBuf<float> d_stash_all(static_cast<size_t>(L) * stash_layer_fl);
+            DevBuf<float> d_q(static_cast<size_t>(S * N) * kGdnNumKHeads * kGdnHeadDim);
+            DevBuf<float> d_o(static_cast<size_t>(S * N) * kGdnInnerSize);
+            DevBuf<float> d_out_all(static_cast<size_t>(L * S * N) * kGdnInnerSize);
+            DevBuf<BlockQ8_1> d_oq8(static_cast<size_t>(S * N) * (kGdnInnerSize / 32));
+            DevBuf<uint32_t> d_sids(S);
+            DevBuf<int32_t> d_par(S * N), d_sv(S * N), d_ld(S * N), d_acc(S * N), d_nacc(S);
+            d_sids.upload(h_sids.data());
+
+            // Capture verify (3 layers sharing 1 branch scratch) + deferred commit into HIP Graph!
+            hipStream_t gst = nullptr;
+            hip_check(hipStreamCreate(&gst), "gdn graph stream");
+            hipGraph_t graw = nullptr;
+            hipGraphExec_t gexec = nullptr;
+            hip_check(hipStreamBeginCapture(gst, hipStreamCaptureModeThreadLocal), "gdn begin capture");
+            for (int l = 0; l < L; ++l) {
+                gdn_verify_step_readonly_tree(
+                    d_qkvz_all.ptr + static_cast<size_t>(l * S * N) * kGdnQkvzDim,
+                    d_ba_all.ptr + static_cast<size_t>(l * S * N) * 64u,
+                    d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                    d_cs_pool.ptr + static_cast<size_t>(l) * conv_layer_stride, conv_sess_stride,
+                    d_ss_pool.ptr + static_cast<size_t>(l) * ssm_layer_stride, nullptr, ssm_sess_stride,
+                    d_sids.ptr, d_par.ptr, d_sv.ptr, d_ld.ptr, N,
+                    d_bscratch.ptr, kSlots,
+                    d_stash_all.ptr + static_cast<size_t>(l) * stash_layer_fl, stash_stride_toks,
+                    d_q.ptr, d_o.ptr,
+                    d_out_all.ptr + static_cast<size_t>(l * S * N) * kGdnInnerSize,
+                    d_oq8.ptr, S, N, kRmsEps, gst);
+            }
+            gdn_commit_all_layers_device_tree(
+                d_ss_pool.ptr, nullptr, ssm_layer_stride, ssm_sess_stride,
+                d_cs_pool.ptr, conv_layer_stride, conv_sess_stride,
+                d_sids.ptr, d_stash_all.ptr, stash_layer_fl, stash_stride_toks,
+                d_acc.ptr, N, d_nacc.ptr, L, S, N, gst);
+            hip_check(hipStreamEndCapture(gst, &graw), "gdn end capture");
+            hip_check(hipGraphInstantiate(&gexec, graw, nullptr, nullptr, 0), "gdn instantiate");
+            (void)hipGraphDestroy(graw);
+
+            // Replay twice with different tree shapes & differing winning path lengths per session!
+            const int tree_sets[2][4] = {{0, 1, 2, 3}, {3, 2, 1, 0}};
+            const int nacc_sets[2][4] = {{1, 3, 2, 4}, {4, 3, 1, 5}};
+            DevBuf<float> d_cq(kGdnQkvzDim), d_cb(64), d_co_got(kGdnInnerSize), d_co_ref(kGdnInnerSize);
+            d_cq.upload(h_cont_qkvz.data()); d_cb.upload(h_cont_ba.data());
+
+            for (int rep = 0; rep < 2; ++rep) {
+                std::vector<int32_t> hp(S * N), hsv(S * N), hld(S * N), ha(S * N, 0), hn(S);
+                for (int b = 0; b < S; ++b) {
+                    const auto& tc = cases[static_cast<size_t>(tree_sets[rep][b])];
+                    std::copy(tc.parent.begin(), tc.parent.end(), hp.begin() + b * N);
+                    const int pk = compute_gdn_tree_slots(tc.parent.data(), N,
+                                                          hsv.data() + b * N, hld.data() + b * N);
+                    if (pk > kSlots) throw std::runtime_error("unexpected peak > kSlots in DFS batch");
+                    hn[b] = nacc_sets[rep][b];
+                    for (int k = 0; k < hn[b]; ++k) ha[b * N + k] = tc.winning_path[static_cast<size_t>(k)];
+                }
+                d_cs_pool.upload(h_cs_pool0.data());
+                d_ss_pool.upload(h_ss_pool0.data());
+                d_par.upload(hp.data()); d_sv.upload(hsv.data()); d_ld.upload(hld.data());
+                d_acc.upload(ha.data()); d_nacc.upload(hn.data());
+
+                hip_check(hipGraphLaunch(gexec, gst), "gdn graph launch");
+                hip_check(hipStreamSynchronize(gst), "gdn graph sync");
+
+                std::vector<float> h_out_got(d_out_all.count), h_cs_got(h_cs_pool0.size()), h_ss_got(h_ss_pool0.size());
+                d_out_all.download(h_out_got.data());
+                d_cs_pool.download(h_cs_got.data());
+                d_ss_pool.download(h_ss_got.data());
+
+                // Unused session slot 3 untouched!
+                check_bytes_exact(h_cs_pool0.data() + 3u * conv_sess_stride,
+                                  h_cs_got.data() + 3u * conv_sess_stride,
+                                  static_cast<size_t>(L) * conv_layer_stride * sizeof(float),
+                                  "GDN unused session conv untouched");
+                check_bytes_exact(h_ss_pool0.data() + 3u * ssm_sess_stride,
+                                  h_ss_got.data() + 3u * ssm_sess_stride,
+                                  static_cast<size_t>(L) * ssm_layer_stride * sizeof(float),
+                                  "GDN unused session ssm untouched");
+
+                std::vector<float> out_ref(kGdnInnerSize), out_got(kGdnInnerSize);
+                std::vector<float> cs_ref(kConvElems), ss_ref(kSsmElems), cs_sl(kConvElems), ss_sl(kSsmElems);
+                for (int l = 0; l < L; ++l) {
+                    for (int b = 0; b < S; ++b) {
+                        const auto& tc = cases[static_cast<size_t>(tree_sets[rep][b])];
+                        const size_t sid = static_cast<size_t>(h_sids[b]);
+                        const size_t cs_off = sid * conv_sess_stride + static_cast<size_t>(l) * conv_layer_stride;
+                        const size_t ss_off = sid * ssm_sess_stride  + static_cast<size_t>(l) * ssm_layer_stride;
+
+                        // Check leaf outputs along winning path + every other branch leaf
+                        for (int i = 0; i < N; ++i) {
+                            d_ref_cs.upload(h_cs_pool0.data() + cs_off);
+                            d_ref_ss.upload(h_ss_pool0.data() + ss_off);
+                            for (int32_t u : path_to_node(tc.parent, i)) {
+                                const size_t row = static_cast<size_t>(b * N + u);
+                                d_ref_qkvz.upload(h_qkvz_l[l].data() + row * kGdnQkvzDim);
+                                d_ref_ba.upload(h_ba_l[l].data() + row * 64u);
+                                gdn_step_forward(d_ref_qkvz.ptr, d_ref_ba.ptr,
+                                                 d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                                 d_ref_cs.ptr, d_ref_ss.ptr, d_ref_out.ptr,
+                                                 ref_sc, 1, 1, kRmsEps);
+                            }
+                            hip_check(hipDeviceSynchronize(), "gdn batch node ref");
+                            d_ref_out.download(out_ref.data());
+                            const size_t goff = static_cast<size_t>((l * S + b) * N + i) * kGdnInnerSize;
+                            std::memcpy(out_got.data(), h_out_got.data() + goff, kGdnInnerSize * sizeof(float));
+                            check_bit_exact_f32(out_ref, out_got, "GDN FP32 graph batch verify");
+                        }
+
+                        // Check committed conv_state & ssm_state + continue step!
+                        d_ref_cs.upload(h_cs_pool0.data() + cs_off);
+                        d_ref_ss.upload(h_ss_pool0.data() + ss_off);
+                        for (int k = 0; k < hn[b]; ++k) {
+                            const size_t row = static_cast<size_t>(b * N + ha[b * N + k]);
+                            d_ref_qkvz.upload(h_qkvz_l[l].data() + row * kGdnQkvzDim);
+                            d_ref_ba.upload(h_ba_l[l].data() + row * 64u);
+                            gdn_step_forward(d_ref_qkvz.ptr, d_ref_ba.ptr,
+                                             d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                             d_ref_cs.ptr, d_ref_ss.ptr, d_ref_out.ptr,
+                                             ref_sc, 1, 1, kRmsEps);
+                        }
+                        hip_check(hipDeviceSynchronize(), "gdn batch commit ref");
+                        d_ref_cs.download(cs_ref.data()); d_ref_ss.download(ss_ref.data());
+                        std::memcpy(cs_sl.data(), h_cs_got.data() + cs_off, kConvElems * sizeof(float));
+                        std::memcpy(ss_sl.data(), h_ss_got.data() + ss_off, kSsmElems * sizeof(float));
+                        check_bit_exact_f32(cs_ref, cs_sl, "GDN FP32 graph batch commit conv");
+                        check_bit_exact_f32(ss_ref, ss_sl, "GDN FP32 graph batch commit ssm");
+
+                        // Continue step after commit!
+                        gdn_step_forward(d_cq.ptr, d_cb.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                         d_cs_pool.ptr + cs_off, d_ss_pool.ptr + ss_off,
+                                         d_co_got.ptr, ref_sc, 1, 1, kRmsEps);
+                        gdn_step_forward(d_cq.ptr, d_cb.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                         d_ref_cs.ptr, d_ref_ss.ptr,
+                                         d_co_ref.ptr, ref_sc, 1, 1, kRmsEps);
+                        hip_check(hipDeviceSynchronize(), "gdn batch continue");
+                        d_co_got.download(out_got.data()); d_co_ref.download(out_ref.data());
+                        check_bit_exact_f32(out_ref, out_got, "GDN FP32 graph continue out");
+                    }
+                }
+            }
+            (void)hipGraphExecDestroy(gexec);
+            (void)hipStreamDestroy(gst);
+        }
+
+        // 4c. BF16 ssm_state multi-layer (2L) x multi-session (n_seqs=4) tree verify + commit!
+        // Checks 0.0e+00 bit-exact vs existing linear BF16 verify/commit along every root-to-leaf / winning path!
+        {
+            constexpr int L = 2, S = 4, N = 8, kSlots = 4;
+            const size_t conv_layer_stride = kConvElems;
+            const size_t ssm_layer_stride  = kSsmElems;
+            const size_t conv_sess_stride  = static_cast<size_t>(L) * conv_layer_stride;
+            const size_t ssm_sess_stride   = static_cast<size_t>(L) * ssm_layer_stride;
+            const int stash_stride_toks    = S * N;
+            const size_t stash_layer_fl    = gdn_verify_layer_stash_floats(stash_stride_toks);
+            const std::vector<uint32_t> h_sids = {3u, 1u, 0u, 2u};
+
+            std::vector<float> h_cs0_b(static_cast<size_t>(S) * conv_sess_stride);
+            std::vector<uint16_t> h_ss0_bf16(static_cast<size_t>(S) * ssm_sess_stride);
+            for (auto& v : h_cs0_b) v = dist(rng);
+            for (auto& v : h_ss0_bf16) v = f32_to_bf16(dist(rng) * 0.12f);
+
+            std::vector<float> h_qkvz(static_cast<size_t>(L * S * N) * kGdnQkvzDim);
+            std::vector<float> h_ba(static_cast<size_t>(L * S * N) * 64u);
+            for (auto& v : h_qkvz) v = dist(rng);
+            for (auto& v : h_ba)   v = dist(rng) * 0.5f;
+
+            const int t_idx[4] = {0, 1, 2, 3};
+            const int n_acc[4] = {2, 3, 3, 4};
+            std::vector<int32_t> hp(S * N), ha(S * N, 0), hn(S);
+            for (int b = 0; b < S; ++b) {
+                const auto& tc = cases[static_cast<size_t>(t_idx[b])];
+                std::copy(tc.parent.begin(), tc.parent.end(), hp.begin() + b * N);
+                hn[b] = n_acc[b];
+                for (int k = 0; k < hn[b]; ++k) ha[b * N + k] = tc.winning_path[static_cast<size_t>(k)];
+            }
+
+            DevBuf<float> d_cs(h_cs0_b.size()), d_qkvz(h_qkvz.size()), d_ba(h_ba.size());
+            DevBuf<uint16_t> d_ss_bf16(h_ss0_bf16.size());
+            DevBuf<float> d_bscratch(gdn_verify_tree_branch_scratch_floats(S, kSlots));
+            DevBuf<float> d_stash(static_cast<size_t>(L) * stash_layer_fl);
+            DevBuf<float> d_q(static_cast<size_t>(S * N) * kGdnNumKHeads * kGdnHeadDim);
+            DevBuf<float> d_o(static_cast<size_t>(S * N) * kGdnInnerSize);
+            DevBuf<float> d_out(static_cast<size_t>(L * S * N) * kGdnInnerSize);
+            DevBuf<uint32_t> d_sids(S);
+            DevBuf<int32_t> d_par(S * N), d_acc(S * N), d_nacc(S);
+            d_cs.upload(h_cs0_b.data()); d_ss_bf16.upload(h_ss0_bf16.data());
+            d_qkvz.upload(h_qkvz.data()); d_ba.upload(h_ba.data());
+            d_sids.upload(h_sids.data()); d_par.upload(hp.data());
+            d_acc.upload(ha.data()); d_nacc.upload(hn.data());
+
+            // Exercise auto-derived slots (nullptr, nullptr) with BF16 state + d_sess_ids!
+            for (int l = 0; l < L; ++l) {
+                gdn_verify_step_readonly_tree(
+                    d_qkvz.ptr + static_cast<size_t>(l * S * N) * kGdnQkvzDim,
+                    d_ba.ptr + static_cast<size_t>(l * S * N) * 64u,
+                    d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                    d_cs.ptr + static_cast<size_t>(l) * conv_layer_stride, conv_sess_stride,
+                    nullptr, d_ss_bf16.ptr + static_cast<size_t>(l) * ssm_layer_stride, ssm_sess_stride,
+                    d_sids.ptr, d_par.ptr, nullptr, nullptr, N,
+                    d_bscratch.ptr, kSlots,
+                    d_stash.ptr + static_cast<size_t>(l) * stash_layer_fl, stash_stride_toks,
+                    d_q.ptr, d_o.ptr,
+                    d_out.ptr + static_cast<size_t>(l * S * N) * kGdnInnerSize,
+                    nullptr, S, N, kRmsEps);
+            }
+            hip_check(hipDeviceSynchronize(), "gdn bf16 tree verify");
+
+            // Check BF16 state untouched before commit!
+            std::vector<uint16_t> bf16_chk(h_ss0_bf16.size());
+            d_ss_bf16.download(bf16_chk.data());
+            check_bytes_exact(h_ss0_bf16.data(), bf16_chk.data(),
+                              bf16_chk.size() * sizeof(uint16_t), "GDN BF16 readonly ssm");
+
+            gdn_commit_all_layers_device_tree(
+                nullptr, d_ss_bf16.ptr, ssm_layer_stride, ssm_sess_stride,
+                d_cs.ptr, conv_layer_stride, conv_sess_stride,
+                d_sids.ptr, d_stash.ptr, stash_layer_fl, stash_stride_toks,
+                d_acc.ptr, N, d_nacc.ptr, L, S, N);
+            hip_check(hipDeviceSynchronize(), "gdn bf16 tree commit");
+
+            std::vector<float> h_out_got(d_out.count), h_cs_got(h_cs0_b.size());
+            d_out.download(h_out_got.data());
+            d_cs.download(h_cs_got.data());
+            d_ss_bf16.download(bf16_chk.data());
+
+            // Compare against linear gdn_verify_step_readonly / gdn_commit_all_layers_device along winning path!
+            DevBuf<float> dl_cs(kConvElems), dl_qkvz(static_cast<size_t>(N) * kGdnQkvzDim),
+                          dl_ba(static_cast<size_t>(N) * 64u),
+                          dl_stash(kGdnVerifyLayerStashFloats),
+                          dl_q(static_cast<size_t>(N) * kGdnNumKHeads * kGdnHeadDim),
+                          dl_o(static_cast<size_t>(N) * kGdnInnerSize),
+                          dl_out(static_cast<size_t>(N) * kGdnInnerSize);
+            DevBuf<uint16_t> dl_ss(kSsmElems);
+            DevBuf<int32_t> dl_na(1);
+            for (int l = 0; l < L; ++l) {
+                for (int b = 0; b < S; ++b) {
+                    const auto& tc = cases[static_cast<size_t>(t_idx[b])];
+                    const int P = static_cast<int>(tc.winning_path.size());
+                    std::vector<float> pq(static_cast<size_t>(P) * kGdnQkvzDim), pb(static_cast<size_t>(P) * 64u);
+                    for (int k = 0; k < P; ++k) {
+                        const size_t row = static_cast<size_t>((l * S + b) * N + tc.winning_path[static_cast<size_t>(k)]);
+                        std::memcpy(pq.data() + static_cast<size_t>(k) * kGdnQkvzDim,
+                                    h_qkvz.data() + row * kGdnQkvzDim, kGdnQkvzDim * sizeof(float));
+                        std::memcpy(pb.data() + static_cast<size_t>(k) * 64u,
+                                    h_ba.data() + row * 64u, 64u * sizeof(float));
+                    }
+                    const size_t sid = static_cast<size_t>(h_sids[b]);
+                    const size_t cs_off = sid * conv_sess_stride + static_cast<size_t>(l) * conv_layer_stride;
+                    const size_t ss_off = sid * ssm_sess_stride  + static_cast<size_t>(l) * ssm_layer_stride;
+                    dl_cs.upload(h_cs0_b.data() + cs_off);
+                    dl_ss.upload(h_ss0_bf16.data() + ss_off);
+                    dl_qkvz.upload(pq.data(), pq.size());
+                    dl_ba.upload(pb.data(), pb.size());
+                    gdn_verify_step_readonly(
+                        dl_qkvz.ptr, dl_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                        dl_cs.ptr, nullptr, dl_ss.ptr,
+                        dl_stash.ptr, dl_q.ptr, dl_o.ptr, dl_out.ptr, nullptr, P, kRmsEps);
+                    const int32_t na = hn[b];
+                    dl_na.upload(&na);
+                    gdn_commit_all_layers_device(
+                        nullptr, dl_ss.ptr, kSsmElems, dl_cs.ptr, kConvElems,
+                        dl_stash.ptr, dl_na.ptr, 1, P);
+                    hip_check(hipDeviceSynchronize(), "gdn bf16 linear ref");
+
+                    // 1. Verify 0.0e+00 bit-exact BF16 tree verify for EVERY node against sequential B=1
+                    // fused 1-launch FP32 recurrence seeded from the exact dequantized BF16 initial state!
+                    std::vector<float> ss0_deq(kSsmElems);
+                    for (size_t e = 0; e < kSsmElems; ++e) ss0_deq[e] = bf16_to_f32(h_ss0_bf16[ss_off + e]);
+                    std::vector<float> b1_ref(kGdnInnerSize);
+                    for (int i = 0; i < N; ++i) {
+                        d_ref_cs.upload(h_cs0_b.data() + cs_off);
+                        d_ref_ss.upload(ss0_deq.data());
+                        for (int32_t u : path_to_node(tc.parent, i)) {
+                            const size_t row = static_cast<size_t>((l * S + b) * N + u);
+                            d_ref_qkvz.upload(h_qkvz.data() + row * kGdnQkvzDim);
+                            d_ref_ba.upload(h_ba.data() + row * 64u);
+                            gdn_step_forward(d_ref_qkvz.ptr, d_ref_ba.ptr,
+                                             d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                             d_ref_cs.ptr, d_ref_ss.ptr, d_ref_out.ptr,
+                                             ref_sc, 1, 1, kRmsEps);
+                        }
+                        hip_check(hipDeviceSynchronize(), "gdn bf16 deq seq ref");
+                        d_ref_out.download(b1_ref.data());
+                        const size_t row = static_cast<size_t>((l * S + b) * N + i);
+                        std::vector<float> vg(h_out_got.begin() + static_cast<ptrdiff_t>(row * kGdnInnerSize),
+                                              h_out_got.begin() + static_cast<ptrdiff_t>((row + 1) * kGdnInnerSize));
+                        char lbl[96];
+                        std::snprintf(lbl, sizeof(lbl), "GDN BF16 tree vs deq B=1 (l=%d b=%d i=%d)", l, b, i);
+                        check_bit_exact_f32(b1_ref, vg, lbl);
+                    }
+                    // 2. Check closeness vs legacy gdn_verify_step_readonly (kv_part FMA order differs slightly).
+                    std::vector<float> ref_po(static_cast<size_t>(P) * kGdnInnerSize);
+                    dl_out.download(ref_po.data(), ref_po.size());
+                    for (int k = 0; k < P; ++k) {
+                        const size_t row = static_cast<size_t>((l * S + b) * N + tc.winning_path[static_cast<size_t>(k)]);
+                        std::vector<float> vr(ref_po.begin() + static_cast<ptrdiff_t>(k * kGdnInnerSize),
+                                              ref_po.begin() + static_cast<ptrdiff_t>((k + 1) * kGdnInnerSize));
+                        std::vector<float> vg(h_out_got.begin() + static_cast<ptrdiff_t>(row * kGdnInnerSize),
+                                              h_out_got.begin() + static_cast<ptrdiff_t>((row + 1) * kGdnInnerSize));
+                        const auto em = compare_vecs(vr, vg);
+                        if (em.max_abs > 5e-6f || em.rel_l2 > 5e-6f) {
+                            char buf[160];
+                            std::snprintf(buf, sizeof(buf),
+                                          "GDN BF16 tree verify vs legacy linear exceeded 5e-6 (l=%d b=%d k=%d max=%.3e rel=%.3e)",
+                                          l, b, k, em.max_abs, em.rel_l2);
+                            throw std::runtime_error(buf);
+                        }
+                    }
+                    // Verify 100% byte-exact BF16 committed state + conv_state vs linear commit!
+                    std::vector<uint16_t> ref_bf16(kSsmElems);
+                    std::vector<float> ref_cs(kConvElems);
+                    dl_ss.download(ref_bf16.data());
+                    dl_cs.download(ref_cs.data());
+                    check_bytes_exact(ref_bf16.data(), bf16_chk.data() + ss_off,
+                                      kSsmElems * sizeof(uint16_t), "GDN BF16 tree commit ssm");
+                    check_bytes_exact(ref_cs.data(), h_cs_got.data() + cs_off,
+                                      kConvElems * sizeof(float), "GDN BF16 tree commit conv");
+                    // Continue 1 step in BF16 state mode after commit -> 0.0e+00 bit-exact!
+                    d_ref_qkvz.upload(h_qkvz.data());
+                    d_ref_ba.upload(h_ba.data());
+                    gdn_step_forward(d_ref_qkvz.ptr, d_ref_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                     d_cs.ptr + cs_off, nullptr, d_ref_out.ptr,
+                                     ref_sc, 1, 1, kRmsEps, nullptr, d_ss_bf16.ptr + ss_off);
+                    hip_check(hipDeviceSynchronize(), "gdn bf16 cont got");
+                    std::vector<float> cont_got(kGdnInnerSize), cont_ref(kGdnInnerSize);
+                    d_ref_out.download(cont_got.data());
+                    gdn_step_forward(d_ref_qkvz.ptr, d_ref_ba.ptr, d_cw.ptr, d_sa.ptr, d_sb.ptr, d_sn.ptr,
+                                     dl_cs.ptr, nullptr, d_ref_out.ptr,
+                                     ref_sc, 1, 1, kRmsEps, nullptr, dl_ss.ptr);
+                    hip_check(hipDeviceSynchronize(), "gdn bf16 cont ref");
+                    d_ref_out.download(cont_ref.data());
+                    check_bit_exact_f32(cont_ref, cont_got, "GDN BF16 continue out");
+                }
+            }
+        }
+    }
+
+    std::printf("  PASS (9 tree shapes incl. N=12 & reuse, PLE hash+conv, GDN FP32+out_q8+BF16, 4-sess HIP Graph, commit+continue: 0.0e+00 bit-exact!)\n");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto info = g4::gpu_arch::query_gpu_arch();
         std::printf("=== Qwen4-35B-A3B Phase 3A HC / PLE / GDN / MoE Unit Tests ===\n");
         std::printf("Active GPU: dev=%d arch=%s wave=%d\n", info.device_id, info.gcn_arch_name, info.warp_size);
+
+        bool tree_only = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--tree-only") == 0) tree_only = true;
+        }
+        if (tree_only) {
+            test_tree_ple_and_gdn();
+            std::printf("=== TREE TESTS PASSED (100%%) ===\n");
+            return 0;
+        }
 
         test_ple_hash_and_cache();
         test_ple_gpu_forward_and_dilated_conv();
         test_hyper_connections();
         test_hc_epilogue_and_1barrier();
         test_gated_deltanet();
+        test_tree_ple_and_gdn();
         test_moe_router_shared_and_buckets();
         test_gdn_bf16_state_drift();
         bench_b1_decode_micro();

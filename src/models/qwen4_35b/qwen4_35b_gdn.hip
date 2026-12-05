@@ -851,6 +851,501 @@ void gdn_commit_conv_all_layers_batch_sessions_kernel(float* __restrict__ conv_s
 }
 
 // ============================================================================
+// Tree Verify & Winning-Path Deferred Commit Kernels (DFlash 2 Mini-Tree)
+// ============================================================================
+
+// Read-only 2D-parallel float4 conv1d (k=4) + SiLU + exact 4-wave L2-norm prep over a
+// topologically sorted tree (parent[0] = -1, -1 <= parent[i] < i).
+// Walks d_parent for taps (t-1, t-2, t-3), falling back to conv_state above root.
+// Grid: (64 heads, (tokens_per_seq + 3) / 4, n_seqs), Block: (32 lanes, 4 tokens/CTA).
+template <bool UseSessIds>
+__global__ __launch_bounds__(128)
+void gdn_conv1d_silu_l2norm_prep_tree_kernel(const float* __restrict__ qkv_mixed,
+                                             int qkv_row_stride,
+                                             const float* __restrict__ ba_raw,
+                                             const float* __restrict__ ssm_conv1d,
+                                             const float* __restrict__ ssm_a,
+                                             const float* __restrict__ ssm_dt_bias,
+                                             const float* __restrict__ conv_state,
+                                             size_t conv_session_stride_floats,
+                                             const uint32_t* __restrict__ d_sess_ids,
+                                             const int32_t* __restrict__ d_parent,
+                                             int tree_stride,
+                                             float* __restrict__ q_out,
+                                             float* __restrict__ k_out,
+                                             float* __restrict__ v_out,
+                                             float* __restrict__ beta_out,
+                                             float* __restrict__ gate_out,
+                                             float* __restrict__ qkv_stash_out,
+                                             int tokens_per_seq,
+                                             float eps) {
+    const int head_blk = static_cast<int>(blockIdx.x); // 0..63
+    const int t        = static_cast<int>(blockIdx.y) * 4 + static_cast<int>(threadIdx.y);
+    const int seq      = static_cast<int>(blockIdx.z);
+    if (t >= tokens_per_seq) return;
+
+    const int lane   = static_cast<int>(threadIdx.x); // 0..31
+    const int ch     = head_blk * kGdnHeadDim + lane * 4;
+    const size_t sid = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
+
+    const float4* cw4 = reinterpret_cast<const float4*>(ssm_conv1d) + ch;
+    const float4 w0 = cw4[0];
+    const float4 w1 = cw4[1];
+    const float4 w2 = cw4[2];
+    const float4 w3 = cw4[3];
+
+    const float* state_seq    = conv_state + sid * conv_session_stride_floats;
+    const size_t seq_tok_base = static_cast<size_t>(seq) * static_cast<size_t>(tokens_per_seq);
+    const size_t stride       = static_cast<size_t>(qkv_row_stride);
+    const int32_t* parent_seq = d_parent + static_cast<size_t>(seq) * static_cast<size_t>(tree_stride);
+
+    auto step_back = [&](int cur) -> int {
+        return (cur >= 0) ? parent_seq[cur] : (cur - 1);
+    };
+    const int n2 = step_back(t);  // tap t-1 (node idx >= 0, or -1 -> slot 2)
+    const int n1 = step_back(n2); // tap t-2 (node idx >= 0, or -1..-2 -> slot 2..1)
+    const int n0 = step_back(n1); // tap t-3 (node idx >= 0, or -1..-3 -> slot 2..0)
+
+    auto load_tap = [&](int src) -> float4 {
+        if (src < 0) {
+            return dev_load_f4(state_seq + static_cast<size_t>(3 + src) * kGdnConvChannels + ch);
+        }
+        return dev_load_f4(qkv_mixed + (seq_tok_base + static_cast<size_t>(src)) * stride + ch);
+    };
+
+    const float4 x0 = load_tap(n0);
+    const float4 x1 = load_tap(n1);
+    const float4 x2 = load_tap(n2);
+    const float4 x3 = load_tap(t);
+
+    const size_t row = seq_tok_base + static_cast<size_t>(t);
+    dev_store_f4(qkv_stash_out + row * kGdnConvChannels + ch, x3);
+
+    float4 val;
+    val.x = dev_silu(w0.x * x0.x + w0.y * x1.x + w0.z * x2.x + w0.w * x3.x);
+    val.y = dev_silu(w1.x * x0.y + w1.y * x1.y + w1.z * x2.y + w1.w * x3.y);
+    val.z = dev_silu(w2.x * x0.z + w2.y * x1.z + w2.z * x2.z + w2.w * x3.z);
+    val.w = dev_silu(w3.x * x0.w + w3.y * x1.w + w3.z * x2.w + w3.w * x3.w);
+
+    if (head_blk < 32) {
+        // Exact B=1 gdn_step_fused_1launch_decode_kernel 4-wave L2-norm reduction tree (0 ULP diff).
+        float s0 = val.x * val.x;
+        float s1 = val.y * val.y;
+        float s2 = val.z * val.z;
+        float s3 = val.w * val.w;
+        s0 += __shfl_xor(s0, 4, 32); s1 += __shfl_xor(s1, 4, 32); s2 += __shfl_xor(s2, 4, 32); s3 += __shfl_xor(s3, 4, 32);
+        s0 += __shfl_xor(s0, 2, 32); s1 += __shfl_xor(s1, 2, 32); s2 += __shfl_xor(s2, 2, 32); s3 += __shfl_xor(s3, 2, 32);
+        s0 += __shfl_xor(s0, 1, 32); s1 += __shfl_xor(s1, 1, 32); s2 += __shfl_xor(s2, 1, 32); s3 += __shfl_xor(s3, 1, 32);
+        float sq = (s0 + s2) + (s1 + s3);
+        sq += __shfl_xor(sq, 8, 32);
+        sq += __shfl_xor(sq, 16, 32);
+        sq = __shfl(sq, 0, 32);
+        const float inv = rsqrtf(sq + eps);
+        val.x *= inv;
+        val.y *= inv;
+        val.z *= inv;
+        val.w *= inv;
+        if (head_blk < kGdnNumKHeads) {
+            dev_store_f4(q_out + (row * kGdnNumKHeads + head_blk) * kGdnHeadDim + lane * 4, val);
+        } else {
+            const int kh = head_blk - kGdnNumKHeads;
+            dev_store_f4(k_out + (row * kGdnNumKHeads + kh) * kGdnHeadDim + lane * 4, val);
+        }
+        if (head_blk == 0) {
+            const float* ba_row = ba_raw + row * (2u * kGdnNumVHeads);
+            beta_out[row * kGdnNumVHeads + lane] = dev_sigmoid(ba_row[lane]);
+            gate_out[row * kGdnNumVHeads + lane] =
+                dev_softplus(ba_row[kGdnNumVHeads + lane] + ssm_dt_bias[lane]) * ssm_a[lane];
+        }
+    } else {
+        const int vh = head_blk - 32;
+        dev_store_f4(v_out + (row * kGdnNumVHeads + vh) * kGdnHeadDim + lane * 4, val);
+    }
+}
+
+// Read-only register-resident tree GDN recurrence using single-layer shared FP32 branch scratch
+// [n_seqs, max_branch_slots, 32, 128, 128]. Straight chains perform zero branch scratch R/W.
+// Grid: (32 V-heads, n_seqs, 8 col_tiles), Block: (32 lanes, 4 warps).
+template <bool StateBf16, bool UseSessIds>
+__global__ __launch_bounds__(128, 2)
+void gdn_recurrence_128_tree_kernel(const float* __restrict__ q,
+                                    const float* __restrict__ k,
+                                    const float* __restrict__ v,
+                                    const float* __restrict__ beta,
+                                    const float* __restrict__ gate,
+                                    const typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state,
+                                    size_t ssm_session_stride_elems,
+                                    const uint32_t* __restrict__ d_sess_ids,
+                                    const int32_t* __restrict__ d_parent,
+                                    const int32_t* __restrict__ d_save_slot,
+                                    const int32_t* __restrict__ d_load_slot,
+                                    int tree_stride,
+                                    float* __restrict__ d_branch_scratch,
+                                    int max_branch_slots,
+                                    float* __restrict__ o_out,
+                                    int tokens_per_seq) {
+    constexpr int kColsPerWarp          = 4;
+    constexpr int kLanesPerCol          = 8;
+    constexpr int kWarpsPerCta          = 4;
+    constexpr int kColsPerCta           = kColsPerWarp * kWarpsPerCta; // 16
+    constexpr float kAttnScale          = 0.08838834764831845f;        // 1.0f / sqrtf(128.0f)
+    constexpr size_t kStatePerSlotElems = static_cast<size_t>(kGdnNumVHeads) * kGdnHeadDim * kGdnHeadDim;
+
+    const int h_v  = static_cast<int>(blockIdx.x); // 0..31
+    const int seq  = static_cast<int>(blockIdx.y);
+    const int tile = static_cast<int>(blockIdx.z); // 0..7
+    const int h_qk = h_v & 15;                     // exact modulo head-sharing h_v % 16
+
+    const int lane        = static_cast<int>(threadIdx.x); // 0..31
+    const int warp        = static_cast<int>(threadIdx.y); // 0..3
+    const int tid         = warp * 32 + lane;
+    const int col_in_warp = lane >> 3;
+    const int lane_in_col = lane & 7;
+    const int j           = tile * kColsPerCta + warp * kColsPerWarp + col_in_warp;
+
+    __shared__ alignas(16) float s_k[kGdnHeadDim];
+    __shared__ alignas(16) float s_q[kGdnHeadDim];
+    __shared__ int32_t s_parent[kTreeVerifyMaxNodes];
+    __shared__ int32_t s_save[kTreeVerifyMaxNodes];
+    __shared__ int32_t s_load[kTreeVerifyMaxNodes];
+    __shared__ int32_t s_last[kTreeVerifyMaxNodes];
+    __shared__ int32_t s_node_slot[kTreeVerifyMaxNodes];
+
+    const size_t tree_base = static_cast<size_t>(seq) * static_cast<size_t>(tree_stride);
+    const bool have_slots  = (d_save_slot != nullptr) && (d_load_slot != nullptr);
+    if (tid < tokens_per_seq) {
+        s_parent[tid] = d_parent[tree_base + static_cast<size_t>(tid)];
+        if (have_slots) {
+            s_save[tid] = d_save_slot[tree_base + static_cast<size_t>(tid)];
+            s_load[tid] = (tid == 0) ? -1 : d_load_slot[tree_base + static_cast<size_t>(tid)];
+            if (tid == 0) s_parent[0] = 0; // root state is preloaded above; suppresses loop peeling
+        }
+    }
+
+    const size_t sid = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
+    const size_t head_row_off =
+        static_cast<size_t>(h_v) * (kGdnHeadDim * kGdnHeadDim) + static_cast<size_t>(j) * kGdnHeadDim;
+    const auto* s_row = ssm_state + sid * ssm_session_stride_elems + head_row_off;
+
+    float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
+    float4 s1 = dev_load_state4<StateBf16>(s_row, lane_in_col + 8);
+    float4 s2 = dev_load_state4<StateBf16>(s_row, lane_in_col + 16);
+    float4 s3 = dev_load_state4<StateBf16>(s_row, lane_in_col + 24);
+
+    __syncthreads();
+    if (!have_slots) {
+        if (tid == 0) {
+            for (int i = 0; i < tokens_per_seq; ++i) {
+                s_last[i]      = -1;
+                s_node_slot[i] = -1;
+            }
+            for (int i = 0; i < tokens_per_seq; ++i) {
+                const int p = s_parent[i];
+                if (p >= 0 && p < i) {
+                    s_last[p] = i;
+                }
+            }
+            uint32_t free_mask = ~0u;
+            for (int i = 0; i < tokens_per_seq; ++i) {
+                int lslot = -1;
+                const int p = s_parent[i];
+                if (p >= 0 && p < i) {
+                    const int ps = s_node_slot[p];
+                    if (p != i - 1) {
+                        lslot = ps;
+                    }
+                    if (i == s_last[p] && ps >= 0) {
+                        free_mask |= (1u << static_cast<uint32_t>(ps));
+                    }
+                }
+                s_load[i] = lslot;
+                int sslot = -1;
+                if (s_last[i] > i + 1 && free_mask != 0u) {
+                    sslot = __ffs(static_cast<int>(free_mask)) - 1;
+                    free_mask &= ~(1u << static_cast<uint32_t>(sslot));
+                    s_node_slot[i] = sslot;
+                }
+                s_save[i] = sslot;
+            }
+            s_parent[0] = 0;
+            s_load[0]   = -1;
+        }
+        __syncthreads();
+    }
+
+    const float4* sk4 = reinterpret_cast<const float4*>(s_k);
+    const float4* sq4 = reinterpret_cast<const float4*>(s_q);
+    const size_t seq_tok_base = static_cast<size_t>(seq) * static_cast<size_t>(tokens_per_seq);
+    const size_t seq_slot_base = static_cast<size_t>(seq) * static_cast<size_t>(max_branch_slots);
+
+    #pragma clang loop unroll(disable)
+    for (int t = 0; t < tokens_per_seq; ++t) {
+        const int lslot = s_load[t];
+        if (lslot >= 0 && lslot < max_branch_slots) {
+            const float* b_row = d_branch_scratch +
+                                 (seq_slot_base + static_cast<size_t>(lslot)) * kStatePerSlotElems +
+                                 head_row_off;
+            const float4* b4 = reinterpret_cast<const float4*>(b_row);
+            s0 = b4[lane_in_col + 0];
+            s1 = b4[lane_in_col + 8];
+            s2 = b4[lane_in_col + 16];
+            s3 = b4[lane_in_col + 24];
+        } else if (s_parent[t] < 0) {
+            s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
+            s1 = dev_load_state4<StateBf16>(s_row, lane_in_col + 8);
+            s2 = dev_load_state4<StateBf16>(s_row, lane_in_col + 16);
+            s3 = dev_load_state4<StateBf16>(s_row, lane_in_col + 24);
+        }
+
+        const size_t row    = seq_tok_base + static_cast<size_t>(t);
+        const size_t qk_off = (row * kGdnNumKHeads + static_cast<size_t>(h_qk)) * kGdnHeadDim;
+        const size_t v_off  = (row * kGdnNumVHeads + static_cast<size_t>(h_v)) * kGdnHeadDim;
+        const size_t bg_off = row * kGdnNumVHeads + static_cast<size_t>(h_v);
+
+        s_k[tid] = k[qk_off + tid];
+        s_q[tid] = q[qk_off + tid];
+        __syncthreads();
+
+        const float beta_val = beta[bg_off];
+        const float g_val    = expf(gate[bg_off]);
+
+        const float4 k0 = sk4[lane_in_col + 0];
+        const float4 k1 = sk4[lane_in_col + 8];
+        const float4 k2 = sk4[lane_in_col + 16];
+        const float4 k3 = sk4[lane_in_col + 24];
+
+        const float kv_part   = dot4(s0, k0) + dot4(s1, k1) + dot4(s2, k2) + dot4(s3, k3);
+        const float kv_col    = subwarp_reduce_sum<kLanesPerCol>(kv_part);
+        const float delta_col = (v[v_off + j] - g_val * kv_col) * beta_val;
+
+        float attn_part = 0.0f;
+        {
+            const float4 q0 = sq4[lane_in_col + 0];
+            s0.x = g_val * s0.x + k0.x * delta_col;
+            s0.y = g_val * s0.y + k0.y * delta_col;
+            s0.z = g_val * s0.z + k0.z * delta_col;
+            s0.w = g_val * s0.w + k0.w * delta_col;
+            attn_part += dot4(s0, q0);
+
+            const float4 q1 = sq4[lane_in_col + 8];
+            s1.x = g_val * s1.x + k1.x * delta_col;
+            s1.y = g_val * s1.y + k1.y * delta_col;
+            s1.z = g_val * s1.z + k1.z * delta_col;
+            s1.w = g_val * s1.w + k1.w * delta_col;
+            attn_part += dot4(s1, q1);
+
+            const float4 q2 = sq4[lane_in_col + 16];
+            s2.x = g_val * s2.x + k2.x * delta_col;
+            s2.y = g_val * s2.y + k2.y * delta_col;
+            s2.z = g_val * s2.z + k2.z * delta_col;
+            s2.w = g_val * s2.w + k2.w * delta_col;
+            attn_part += dot4(s2, q2);
+
+            const float4 q3 = sq4[lane_in_col + 24];
+            s3.x = g_val * s3.x + k3.x * delta_col;
+            s3.y = g_val * s3.y + k3.y * delta_col;
+            s3.z = g_val * s3.z + k3.z * delta_col;
+            s3.w = g_val * s3.w + k3.w * delta_col;
+            attn_part += dot4(s3, q3);
+        }
+
+        const float attn_col = subwarp_reduce_sum<kLanesPerCol>(attn_part) * kAttnScale;
+        if (lane_in_col == 0) {
+            o_out[v_off + j] = attn_col;
+        }
+
+        const int sslot = s_save[t];
+        if (sslot >= 0 && sslot < max_branch_slots) {
+            float* b_row = d_branch_scratch +
+                           (seq_slot_base + static_cast<size_t>(sslot)) * kStatePerSlotElems +
+                           head_row_off;
+            float4* b4 = reinterpret_cast<float4*>(b_row);
+            b4[lane_in_col + 0]  = s0;
+            b4[lane_in_col + 8]  = s1;
+            b4[lane_in_col + 16] = s2;
+            b4[lane_in_col + 24] = s3;
+        }
+
+        if (t + 1 < tokens_per_seq) {
+            __syncthreads();
+        }
+    }
+}
+
+// Multi-session deferred SSM commit across (num_layers x n_seqs) along winning accepted path.
+// Grid: (32 V-heads, num_layers * n_seqs, 8 col_tiles), Block: (32, 4).
+template <bool StateBf16, bool UseSessIds>
+__global__ __launch_bounds__(128, 2)
+void gdn_commit_ssm_all_layers_tree_kernel(
+    typename GdnStateStorage<StateBf16>::Elem* __restrict__ ssm_state_base,
+    size_t ssm_layer_stride_elems,
+    size_t ssm_session_stride_elems,
+    const uint32_t* __restrict__ d_sess_ids,
+    const float* __restrict__ all_layers_stash,
+    size_t stash_layer_stride_floats,
+    int stash_stride_tokens,
+    const int32_t* __restrict__ d_accept_nodes,
+    int accept_stride,
+    const int32_t* __restrict__ d_n_accept,
+    int n_seqs,
+    int verify_tokens_per_seq) {
+    constexpr int kColsPerWarp = 4;
+    constexpr int kLanesPerCol = 8;
+    constexpr int kColsPerCta  = 16;
+
+    const int ly_seq = static_cast<int>(blockIdx.y);
+    const int layer  = ly_seq / n_seqs;
+    const int seq    = ly_seq - layer * n_seqs;
+
+    int steps = d_n_accept[seq];
+    if (steps <= 0) return;
+    if (steps > verify_tokens_per_seq) steps = verify_tokens_per_seq;
+    if (steps > accept_stride)         steps = accept_stride;
+
+    const size_t sid = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
+    const int h_v    = static_cast<int>(blockIdx.x); // 0..31
+    const int tile   = static_cast<int>(blockIdx.z); // 0..7
+    const int h_qk   = h_v & 15;
+
+    const int lane        = static_cast<int>(threadIdx.x); // 0..31
+    const int warp        = static_cast<int>(threadIdx.y); // 0..3
+    const int tid         = warp * 32 + lane;
+    const int col_in_warp = lane >> 3;
+    const int lane_in_col = lane & 7;
+    const int j           = tile * kColsPerCta + warp * kColsPerWarp + col_in_warp;
+
+    auto* s_row = ssm_state_base +
+                  sid * ssm_session_stride_elems +
+                  static_cast<size_t>(layer) * ssm_layer_stride_elems +
+                  static_cast<size_t>(h_v) * (kGdnHeadDim * kGdnHeadDim) +
+                  static_cast<size_t>(j) * kGdnHeadDim;
+
+    float4 s0 = dev_load_state4<StateBf16>(s_row, lane_in_col + 0);
+    float4 s1 = dev_load_state4<StateBf16>(s_row, lane_in_col + 8);
+    float4 s2 = dev_load_state4<StateBf16>(s_row, lane_in_col + 16);
+    float4 s3 = dev_load_state4<StateBf16>(s_row, lane_in_col + 24);
+
+    const size_t st          = static_cast<size_t>(stash_stride_tokens);
+    const float* layer_stash = all_layers_stash + static_cast<size_t>(layer) * stash_layer_stride_floats;
+    const float* k_base      = layer_stash + st * kGdnConvChannels;
+    const float* v_base      = k_base + st * (kGdnNumKHeads * kGdnHeadDim);
+    const float* beta_base   = v_base + st * (kGdnNumVHeads * kGdnHeadDim);
+    const float* gate_base   = beta_base + st * kGdnNumVHeads;
+
+    const size_t seq_tok_base = static_cast<size_t>(seq) * static_cast<size_t>(verify_tokens_per_seq);
+    const int32_t* accept_seq = d_accept_nodes + static_cast<size_t>(seq) * static_cast<size_t>(accept_stride);
+
+    __shared__ alignas(16) float s_k[kGdnHeadDim];
+    const float4* sk4 = reinterpret_cast<const float4*>(s_k);
+
+    for (int t = 0; t < steps; ++t) {
+        const int node      = accept_seq[t];
+        const size_t row    = seq_tok_base + static_cast<size_t>(node);
+        const size_t qk_off = (row * kGdnNumKHeads + static_cast<size_t>(h_qk)) * kGdnHeadDim;
+        const size_t v_off  = (row * kGdnNumVHeads + static_cast<size_t>(h_v)) * kGdnHeadDim;
+        const size_t bg_off = row * kGdnNumVHeads + static_cast<size_t>(h_v);
+
+        s_k[tid] = k_base[qk_off + tid];
+        __syncthreads();
+
+        const float beta_val = beta_base[bg_off];
+        const float g_val    = expf(gate_base[bg_off]);
+
+        const float4 k0 = sk4[lane_in_col + 0];
+        const float4 k1 = sk4[lane_in_col + 8];
+        const float4 k2 = sk4[lane_in_col + 16];
+        const float4 k3 = sk4[lane_in_col + 24];
+
+        const float kv_part   = dot4(s0, k0) + dot4(s1, k1) + dot4(s2, k2) + dot4(s3, k3);
+        const float kv_col    = subwarp_reduce_sum<kLanesPerCol>(kv_part);
+        const float delta_col = (v_base[v_off + j] - g_val * kv_col) * beta_val;
+
+        s0.x = g_val * s0.x + k0.x * delta_col;
+        s0.y = g_val * s0.y + k0.y * delta_col;
+        s0.z = g_val * s0.z + k0.z * delta_col;
+        s0.w = g_val * s0.w + k0.w * delta_col;
+
+        s1.x = g_val * s1.x + k1.x * delta_col;
+        s1.y = g_val * s1.y + k1.y * delta_col;
+        s1.z = g_val * s1.z + k1.z * delta_col;
+        s1.w = g_val * s1.w + k1.w * delta_col;
+
+        s2.x = g_val * s2.x + k2.x * delta_col;
+        s2.y = g_val * s2.y + k2.y * delta_col;
+        s2.z = g_val * s2.z + k2.z * delta_col;
+        s2.w = g_val * s2.w + k2.w * delta_col;
+
+        s3.x = g_val * s3.x + k3.x * delta_col;
+        s3.y = g_val * s3.y + k3.y * delta_col;
+        s3.z = g_val * s3.z + k3.z * delta_col;
+        s3.w = g_val * s3.w + k3.w * delta_col;
+
+        if (t + 1 < steps) {
+            __syncthreads();
+        }
+    }
+
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 0,  s0);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 8,  s1);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 16, s2);
+    dev_store_state4<StateBf16>(s_row, lane_in_col + 24, s3);
+}
+
+// Multi-session deferred conv_state commit across (num_layers x n_seqs) along winning accepted path.
+// Grid: (16, num_layers * n_seqs), Block: 128.
+template <bool UseSessIds>
+__global__ __launch_bounds__(128)
+void gdn_commit_conv_all_layers_tree_kernel(float* __restrict__ conv_state_base,
+                                            size_t conv_layer_stride_floats,
+                                            size_t conv_session_stride_floats,
+                                            const uint32_t* __restrict__ d_sess_ids,
+                                            const float* __restrict__ all_layers_stash,
+                                            size_t stash_layer_stride_floats,
+                                            const int32_t* __restrict__ d_accept_nodes,
+                                            int accept_stride,
+                                            const int32_t* __restrict__ d_n_accept,
+                                            int n_seqs,
+                                            int verify_tokens_per_seq) {
+    const int ch4 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (ch4 >= (kGdnConvChannels >> 2)) return;
+    const int ch = ch4 * 4;
+
+    const int ly_seq = static_cast<int>(blockIdx.y);
+    const int layer  = ly_seq / n_seqs;
+    const int seq    = ly_seq - layer * n_seqs;
+
+    int steps = d_n_accept[seq];
+    if (steps <= 0) return;
+    if (steps > verify_tokens_per_seq) steps = verify_tokens_per_seq;
+    if (steps > accept_stride)         steps = accept_stride;
+
+    const size_t sid          = UseSessIds ? static_cast<size_t>(d_sess_ids[seq]) : static_cast<size_t>(seq);
+    float* state_layer        = conv_state_base +
+                                sid * conv_session_stride_floats +
+                                static_cast<size_t>(layer) * conv_layer_stride_floats;
+    const float* qkv_stash    = all_layers_stash +
+                                static_cast<size_t>(layer) * stash_layer_stride_floats +
+                                static_cast<size_t>(seq) * static_cast<size_t>(verify_tokens_per_seq) * kGdnConvChannels;
+    const int32_t* accept_seq = d_accept_nodes + static_cast<size_t>(seq) * static_cast<size_t>(accept_stride);
+
+    auto load_end = [&](int idx) -> float4 {
+        if (idx < 0) {
+            return dev_load_f4(state_layer + static_cast<size_t>(3 + idx) * kGdnConvChannels + ch);
+        }
+        const int node = accept_seq[idx];
+        return dev_load_f4(qkv_stash + static_cast<size_t>(node) * kGdnConvChannels + ch);
+    };
+
+    const float4 s0 = load_end(steps - 3);
+    const float4 s1 = load_end(steps - 2);
+    const float4 s2 = load_end(steps - 1);
+
+    dev_store_f4(state_layer + 0u * kGdnConvChannels + ch, s0);
+    dev_store_f4(state_layer + 1u * kGdnConvChannels + ch, s1);
+    dev_store_f4(state_layer + 2u * kGdnConvChannels + ch, s2);
+}
+
+// ============================================================================
 // Kernel 2b-1L: Phase 4C Single-Launch Fused GDN Decode (T == 1)
 // Fuses conv1d(k=4)+SiLU+L2-norm(q/k)+beta/gate directly into the recurrence prologue,
 // eliminating 30 kernel launches/token + all global q/k/v/beta/gate R+W!
@@ -2791,6 +3286,278 @@ void gdn_commit_all_layers_device_batch_sessions(float* ssm_state_base,
                        d_sess_ids, d_all_layers_stash, stash_layer_stride_floats,
                        d_n_accept, n_seqs, verify_tokens_per_seq);
     hip_check(hipGetLastError(), "gdn_commit_conv_all_layers_batch_sessions");
+}
+
+int compute_gdn_tree_slots(const int32_t* parent,
+                           int num_nodes,
+                           int32_t* out_save_slot,
+                           int32_t* out_load_slot) {
+    if (num_nodes <= 0) return 0;
+    if (num_nodes > kTreeVerifyMaxNodes) {
+        throw std::invalid_argument("compute_gdn_tree_slots: num_nodes > kTreeVerifyMaxNodes");
+    }
+    if (!parent || !out_save_slot || !out_load_slot) {
+        throw std::invalid_argument("compute_gdn_tree_slots: null pointer");
+    }
+
+    int32_t last_child[kTreeVerifyMaxNodes];
+    int32_t node_slot[kTreeVerifyMaxNodes];
+    for (int i = 0; i < num_nodes; ++i) {
+        last_child[i] = -1;
+        node_slot[i]  = -1;
+    }
+    for (int i = 0; i < num_nodes; ++i) {
+        const int32_t p = parent[i];
+        if (p < -1 || p >= i) {
+            throw std::invalid_argument(
+                "compute_gdn_tree_slots: parent must be topologically sorted (-1 <= parent[i] < i)");
+        }
+        if (p >= 0) {
+            last_child[p] = i;
+        }
+    }
+
+    uint32_t free_mask = ~0u;
+    int peak_slots     = 0;
+    for (int i = 0; i < num_nodes; ++i) {
+        int32_t lslot = -1;
+        const int32_t p = parent[i];
+        if (p >= 0) {
+            const int32_t ps = node_slot[p];
+            if (p != i - 1) {
+                lslot = ps;
+            }
+            if (i == last_child[p] && ps >= 0) {
+                free_mask |= (1u << static_cast<uint32_t>(ps));
+            }
+        }
+        out_load_slot[i] = lslot;
+
+        int32_t sslot = -1;
+        if (last_child[i] > i + 1) {
+            const int bit = __builtin_ctz(free_mask);
+            free_mask &= ~(1u << static_cast<uint32_t>(bit));
+            sslot        = static_cast<int32_t>(bit);
+            node_slot[i] = sslot;
+            if (bit + 1 > peak_slots) {
+                peak_slots = bit + 1;
+            }
+        }
+        out_save_slot[i] = sslot;
+    }
+    return peak_slots;
+}
+
+void gdn_verify_step_readonly_tree(const float* qkvz,
+                                   const float* ba_raw,
+                                   const float* ssm_conv1d,
+                                   const float* ssm_a,
+                                   const float* ssm_dt_bias,
+                                   const float* ssm_norm,
+                                   const float* conv_state_layer_base,
+                                   size_t conv_session_stride_floats,
+                                   const float* ssm_state_layer_base,
+                                   const uint16_t* ssm_state_bf16_layer_base,
+                                   size_t ssm_session_stride_elems,
+                                   const uint32_t* d_sess_ids,
+                                   const int32_t* d_parent,
+                                   const int32_t* d_save_slot,
+                                   const int32_t* d_load_slot,
+                                   int tree_stride,
+                                   float* d_branch_scratch,
+                                   int max_branch_slots,
+                                   float* layer_stash_out,
+                                   int stash_stride_tokens,
+                                   float* q_scratch,
+                                   float* o_scratch,
+                                   float* out,
+                                   g4::quant::BlockQ8_1* out_q8_opt,
+                                   int n_seqs,
+                                   int tokens_per_seq,
+                                   float eps,
+                                   hipStream_t stream) {
+    if (n_seqs <= 0 || tokens_per_seq <= 0) return;
+    if (tokens_per_seq > kTreeVerifyMaxNodes) {
+        throw std::invalid_argument("gdn_verify_step_readonly_tree: tokens_per_seq > kTreeVerifyMaxNodes");
+    }
+    if (tree_stride < tokens_per_seq) {
+        throw std::invalid_argument("gdn_verify_step_readonly_tree: tree_stride < tokens_per_seq");
+    }
+    if (max_branch_slots < 0) {
+        throw std::invalid_argument("gdn_verify_step_readonly_tree: max_branch_slots < 0");
+    }
+    if (max_branch_slots > 0 && !d_branch_scratch) {
+        throw std::invalid_argument("gdn_verify_step_readonly_tree: null d_branch_scratch with max_branch_slots > 0");
+    }
+    if (stash_stride_tokens < n_seqs * tokens_per_seq) {
+        throw std::invalid_argument("gdn_verify_step_readonly_tree: stash_stride_tokens < n_seqs * tokens_per_seq");
+    }
+    if (!qkvz || !ba_raw || !ssm_conv1d || !ssm_a || !ssm_dt_bias || !ssm_norm ||
+        !conv_state_layer_base || (!ssm_state_layer_base && !ssm_state_bf16_layer_base) ||
+        !d_parent || !layer_stash_out || !q_scratch || !o_scratch || !out) {
+        throw std::invalid_argument("gdn_verify_step_readonly_tree: null pointer");
+    }
+
+    const size_t st   = static_cast<size_t>(stash_stride_tokens);
+    float* qkv_stash  = layer_stash_out;
+    float* k_stash    = qkv_stash  + st * kGdnConvChannels;
+    float* v_stash    = k_stash    + st * (kGdnNumKHeads * kGdnHeadDim);
+    float* beta_stash = v_stash    + st * (kGdnNumVHeads * kGdnHeadDim);
+    float* gate_stash = beta_stash + st * kGdnNumVHeads;
+
+    const bool use_sess = (d_sess_ids != nullptr);
+    const dim3 prep_grid(64u, static_cast<unsigned>((tokens_per_seq + 3) / 4), static_cast<unsigned>(n_seqs));
+    const dim3 prep_block(32u, 4u, 1u);
+
+    // 1. Read-only tree conv1d (k=4) + SiLU + L2-norm + stash qkv_mixed/k/v/beta/gate.
+    if (use_sess) {
+        hipLaunchKernelGGL((gdn_conv1d_silu_l2norm_prep_tree_kernel<true>),
+                           prep_grid, prep_block, 0, stream,
+                           qkvz, kGdnQkvzDim, ba_raw, ssm_conv1d, ssm_a, ssm_dt_bias,
+                           conv_state_layer_base, conv_session_stride_floats, d_sess_ids,
+                           d_parent, tree_stride,
+                           q_scratch, k_stash, v_stash, beta_stash, gate_stash, qkv_stash,
+                           tokens_per_seq, eps);
+    } else {
+        hipLaunchKernelGGL((gdn_conv1d_silu_l2norm_prep_tree_kernel<false>),
+                           prep_grid, prep_block, 0, stream,
+                           qkvz, kGdnQkvzDim, ba_raw, ssm_conv1d, ssm_a, ssm_dt_bias,
+                           conv_state_layer_base, conv_session_stride_floats, nullptr,
+                           d_parent, tree_stride,
+                           q_scratch, k_stash, v_stash, beta_stash, gate_stash, qkv_stash,
+                           tokens_per_seq, eps);
+    }
+    hip_check(hipGetLastError(), "gdn_verify_prep_readonly_tree");
+
+    // 2. Read-only tree recurrence using shared FP32 branch scratch (ssm_state untouched!).
+    const dim3 rec_grid(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u);
+    const dim3 rec_block(32u, 4u, 1u);
+    if (ssm_state_bf16_layer_base != nullptr) {
+        if (use_sess) {
+            hipLaunchKernelGGL((gdn_recurrence_128_tree_kernel<true, true>),
+                               rec_grid, rec_block, 0, stream,
+                               q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                               ssm_state_bf16_layer_base, ssm_session_stride_elems, d_sess_ids,
+                               d_parent, d_save_slot, d_load_slot, tree_stride,
+                               d_branch_scratch, max_branch_slots, o_scratch, tokens_per_seq);
+        } else {
+            hipLaunchKernelGGL((gdn_recurrence_128_tree_kernel<true, false>),
+                               rec_grid, rec_block, 0, stream,
+                               q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                               ssm_state_bf16_layer_base, ssm_session_stride_elems, nullptr,
+                               d_parent, d_save_slot, d_load_slot, tree_stride,
+                               d_branch_scratch, max_branch_slots, o_scratch, tokens_per_seq);
+        }
+    } else {
+        if (use_sess) {
+            hipLaunchKernelGGL((gdn_recurrence_128_tree_kernel<false, true>),
+                               rec_grid, rec_block, 0, stream,
+                               q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                               ssm_state_layer_base, ssm_session_stride_elems, d_sess_ids,
+                               d_parent, d_save_slot, d_load_slot, tree_stride,
+                               d_branch_scratch, max_branch_slots, o_scratch, tokens_per_seq);
+        } else {
+            hipLaunchKernelGGL((gdn_recurrence_128_tree_kernel<false, false>),
+                               rec_grid, rec_block, 0, stream,
+                               q_scratch, k_stash, v_stash, beta_stash, gate_stash,
+                               ssm_state_layer_base, ssm_session_stride_elems, nullptr,
+                               d_parent, d_save_slot, d_load_slot, tree_stride,
+                               d_branch_scratch, max_branch_slots, o_scratch, tokens_per_seq);
+        }
+    }
+    hip_check(hipGetLastError(), "gdn_verify_recurrence_readonly_tree");
+
+    // 3. Fused Gated RMSNorm (+ optional BlockQ8_1 emission) across all n_seqs * tokens_per_seq rows.
+    gdn_gated_rmsnorm(o_scratch, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                      out, n_seqs, tokens_per_seq, eps, stream, nullptr, out_q8_opt);
+}
+
+void gdn_commit_all_layers_device_tree(float* ssm_state_base,
+                                       uint16_t* ssm_state_bf16_base,
+                                       size_t ssm_layer_stride_elems,
+                                       size_t ssm_session_stride_elems,
+                                       float* conv_state_base,
+                                       size_t conv_layer_stride_floats,
+                                       size_t conv_session_stride_floats,
+                                       const uint32_t* d_sess_ids,
+                                       const float* d_all_layers_stash,
+                                       size_t stash_layer_stride_floats,
+                                       int stash_stride_tokens,
+                                       const int32_t* d_accept_nodes,
+                                       int accept_stride,
+                                       const int32_t* d_n_accept,
+                                       int num_layers,
+                                       int n_seqs,
+                                       int verify_tokens_per_seq,
+                                       hipStream_t stream) {
+    if (num_layers <= 0 || n_seqs <= 0 || verify_tokens_per_seq <= 0) return;
+    if (accept_stride < 1) {
+        throw std::invalid_argument("gdn_commit_all_layers_device_tree: accept_stride < 1");
+    }
+    if (stash_stride_tokens < n_seqs * verify_tokens_per_seq) {
+        throw std::invalid_argument("gdn_commit_all_layers_device_tree: stash_stride_tokens too small");
+    }
+    if ((!ssm_state_base && !ssm_state_bf16_base) || !conv_state_base ||
+        !d_all_layers_stash || !d_accept_nodes || !d_n_accept) {
+        throw std::invalid_argument("gdn_commit_all_layers_device_tree: null pointer");
+    }
+
+    const bool use_sess    = (d_sess_ids != nullptr);
+    const unsigned ly_seqs = static_cast<unsigned>(num_layers) * static_cast<unsigned>(n_seqs);
+    const dim3 ssm_grid(static_cast<unsigned>(kGdnNumVHeads), ly_seqs, 8u);
+    const dim3 ssm_block(32u, 4u, 1u);
+
+    if (ssm_state_bf16_base != nullptr) {
+        if (use_sess) {
+            hipLaunchKernelGGL((gdn_commit_ssm_all_layers_tree_kernel<true, true>),
+                               ssm_grid, ssm_block, 0, stream,
+                               ssm_state_bf16_base, ssm_layer_stride_elems, ssm_session_stride_elems,
+                               d_sess_ids, d_all_layers_stash, stash_layer_stride_floats,
+                               stash_stride_tokens, d_accept_nodes, accept_stride, d_n_accept,
+                               n_seqs, verify_tokens_per_seq);
+        } else {
+            hipLaunchKernelGGL((gdn_commit_ssm_all_layers_tree_kernel<true, false>),
+                               ssm_grid, ssm_block, 0, stream,
+                               ssm_state_bf16_base, ssm_layer_stride_elems, ssm_session_stride_elems,
+                               nullptr, d_all_layers_stash, stash_layer_stride_floats,
+                               stash_stride_tokens, d_accept_nodes, accept_stride, d_n_accept,
+                               n_seqs, verify_tokens_per_seq);
+        }
+    } else {
+        if (use_sess) {
+            hipLaunchKernelGGL((gdn_commit_ssm_all_layers_tree_kernel<false, true>),
+                               ssm_grid, ssm_block, 0, stream,
+                               ssm_state_base, ssm_layer_stride_elems, ssm_session_stride_elems,
+                               d_sess_ids, d_all_layers_stash, stash_layer_stride_floats,
+                               stash_stride_tokens, d_accept_nodes, accept_stride, d_n_accept,
+                               n_seqs, verify_tokens_per_seq);
+        } else {
+            hipLaunchKernelGGL((gdn_commit_ssm_all_layers_tree_kernel<false, false>),
+                               ssm_grid, ssm_block, 0, stream,
+                               ssm_state_base, ssm_layer_stride_elems, ssm_session_stride_elems,
+                               nullptr, d_all_layers_stash, stash_layer_stride_floats,
+                               stash_stride_tokens, d_accept_nodes, accept_stride, d_n_accept,
+                               n_seqs, verify_tokens_per_seq);
+        }
+    }
+    hip_check(hipGetLastError(), "gdn_commit_ssm_all_layers_tree");
+
+    if (use_sess) {
+        hipLaunchKernelGGL((gdn_commit_conv_all_layers_tree_kernel<true>),
+                           dim3(16u, ly_seqs), dim3(128u), 0, stream,
+                           conv_state_base, conv_layer_stride_floats, conv_session_stride_floats,
+                           d_sess_ids, d_all_layers_stash, stash_layer_stride_floats,
+                           d_accept_nodes, accept_stride, d_n_accept,
+                           n_seqs, verify_tokens_per_seq);
+    } else {
+        hipLaunchKernelGGL((gdn_commit_conv_all_layers_tree_kernel<false>),
+                           dim3(16u, ly_seqs), dim3(128u), 0, stream,
+                           conv_state_base, conv_layer_stride_floats, conv_session_stride_floats,
+                           nullptr, d_all_layers_stash, stash_layer_stride_floats,
+                           d_accept_nodes, accept_stride, d_n_accept,
+                           n_seqs, verify_tokens_per_seq);
+    }
+    hip_check(hipGetLastError(), "gdn_commit_conv_all_layers_tree");
 }
 
 } // namespace g4::qwen4

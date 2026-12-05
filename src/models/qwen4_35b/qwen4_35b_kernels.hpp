@@ -63,6 +63,7 @@ constexpr int kGdnConvChannels    = 2 * kGdnNumKHeads * kGdnHeadDim + kGdnInnerS
 constexpr int kGdnQkvzDim         = kGdnConvChannels + kGdnInnerSize; // 12288
 constexpr int kGdnConvKernel      = 4;
 constexpr int kGdnConvHistory     = kGdnConvKernel - 1; // 3
+constexpr int kTreeVerifyMaxNodes = 16;
 
 constexpr int kMoeNumExperts      = 256;
 constexpr int kMoeTopK            = 8;
@@ -384,6 +385,18 @@ void compute_ple_row_ids(const int32_t* tokens,
                          const PleHashConfig& cfg,
                          int32_t* out_row_ids);
 
+// Computes exact 16 PLE row IDs per node for a topologically sorted tree without mutating
+// `saved_hist` (0..num_nodes-1, parent[0] == -1, -1 <= parent[i] < i).
+// Walks parent[i] (p-1) and parent[parent[i]] (p-2), falling back to saved_hist.prev1 / prev2
+// when climbing above root. Only ple_eos_id (248044) or missing (< 0) cuts context; tokens[i]
+// is never cut. out_row_ids must have capacity >= num_nodes * cfg.num_heads.
+void compute_ple_row_ids_tree(const int32_t* tokens,
+                              const int32_t* parent,
+                              int num_nodes,
+                              const PleTokenHistory& saved_hist,
+                              const PleHashConfig& cfg,
+                              int32_t* out_row_ids);
+
 // Host-side exact IQ4_NL row dequantizer (128 elements = 4 blocks = 72 bytes).
 void dequant_iq4_nl_row_f32(const uint8_t* src72, float* dst128) noexcept;
 void dequant_iq4_nl_row_f16(const uint8_t* src72, uint16_t* dst128) noexcept;
@@ -592,6 +605,39 @@ void ple_conv_state_commit_device_batch_sessions(const float* normed,
                                                  int tokens_per_seq,
                                                  int channels = kHcHidden,
                                                  hipStream_t stream = nullptr);
+
+// Multi-session (n_seqs=1..4, tokens_per_seq=1..16) read-only tree verify PLE dilated conv1d
+// (kernel=4, dilation=3, history=9) + SiLU + res_hc add (HIP-Graph safe).
+// Walks d_parent[seq * tree_stride + i] (tree_stride >= tokens_per_seq) for taps -3, -6, -9,
+// falling back to read-only conv_state above root. d_sess_ids may be nullptr (sid = seq).
+void ple_dilated_conv1d_silu_add_verify_tree(const float* normed,
+                                             const float* gated,
+                                             const uint16_t* ple_conv1d_f16,
+                                             const float* conv_state_base,
+                                             size_t conv_session_stride_floats,
+                                             const uint32_t* d_sess_ids,
+                                             const int32_t* d_parent,
+                                             int tree_stride,
+                                             float* res_hc_inplace,
+                                             int n_seqs,
+                                             int tokens_per_seq,
+                                             int channels = kHcHidden,
+                                             hipStream_t stream = nullptr);
+
+// Multi-session (n_seqs=1..4) HIP-Graph-safe deferred commit of PLE dilated conv_state along
+// each session's winning accepted path d_accept_nodes[seq * accept_stride + 0 .. d_n_accept[seq] - 1].
+// d_sess_ids may be nullptr (sid = seq).
+void ple_conv_state_commit_device_tree(const float* normed,
+                                       float* conv_state_base,
+                                       size_t conv_session_stride_floats,
+                                       const uint32_t* d_sess_ids,
+                                       const int32_t* d_accept_nodes,
+                                       int accept_stride,
+                                       const int32_t* d_n_accept,
+                                       int n_seqs,
+                                       int tokens_per_seq,
+                                       int channels = kHcHidden,
+                                       hipStream_t stream = nullptr);
 
 // Scratch pointers for ple_forward.
 // Required capacities for `tokens`:
@@ -808,6 +854,90 @@ void gdn_commit_all_layers_device_batch_sessions(float* ssm_state_base,
                                                  int n_seqs,
                                                  int verify_tokens_per_seq,
                                                  hipStream_t stream = nullptr);
+
+// Single-layer shared FP32 branch-state scratch capacity (in floats) for tree GDN verify:
+//   [max_seqs, max_branch_slots, 32, 128, 128] FP32 (2 MiB per (seq, slot)).
+// Shared across all 30 GDN layers sequentially on the verify stream.
+// DFS-ordered trees of N nodes require <= floor((N - 1) / 2) slots (<=3 for N<=8, <=7 for N<=16).
+constexpr size_t gdn_verify_tree_branch_scratch_floats(int max_seqs,
+                                                       int max_branch_slots) noexcept {
+    if (max_seqs <= 0 || max_branch_slots <= 0) return 0;
+    return static_cast<size_t>(max_seqs) *
+           static_cast<size_t>(max_branch_slots) *
+           static_cast<size_t>(kGdnNumVHeads) *
+           static_cast<size_t>(kGdnHeadDim) *
+           static_cast<size_t>(kGdnHeadDim);
+}
+
+// Host helper computing minimal-reuse save/load branch slots for a topologically sorted tree
+// (0..num_nodes-1, parent[0] == -1, -1 <= parent[i] < i). Returns peak branch slot count used.
+// Slot reuse on the same node is valid because recurrence loads before updating and saves after.
+int compute_gdn_tree_slots(const int32_t* parent,
+                           int num_nodes,
+                           int32_t* out_save_slot,
+                           int32_t* out_load_slot);
+
+// Multi-session (n_seqs=1..4, tokens_per_seq=1..16) read-only tree verify GDN step (HIP-Graph safe):
+//   - Leaves conv_state and ssm_state (FP32 or BF16) untouched.
+//   - Conv1D (k=4) walks d_parent[seq * tree_stride + i], falling back to conv_state above root.
+//   - Recurrence traverses nodes 0..tokens_per_seq-1 in order; saves post-node FP32 S[32,128,128]
+//     into d_branch_scratch when save_slot[i] >= 0 and restores pre-node FP32 S when load_slot[i] >= 0
+//     (or reloads committed ssm_state if parent[i] < 0 for i > 0).
+//   - If d_save_slot == nullptr || d_load_slot == nullptr, optimal slots are derived on-device from
+//     d_parent in LDS.
+//   - Stashes (qkv_mixed, k, v, beta, gate) in existing gdn_verify_layer_stash_floats layout at stride
+//     stash_stride_tokens (>= n_seqs * tokens_per_seq) and emits gated RMSNorm out (+ optional out_q8_opt).
+//   - d_sess_ids may be nullptr (sid = seq). d_branch_scratch may be nullptr iff max_branch_slots == 0.
+void gdn_verify_step_readonly_tree(const float* qkvz,
+                                   const float* ba_raw,
+                                   const float* ssm_conv1d,
+                                   const float* ssm_a,
+                                   const float* ssm_dt_bias,
+                                   const float* ssm_norm,
+                                   const float* conv_state_layer_base,
+                                   size_t conv_session_stride_floats,
+                                   const float* ssm_state_layer_base,
+                                   const uint16_t* ssm_state_bf16_layer_base,
+                                   size_t ssm_session_stride_elems,
+                                   const uint32_t* d_sess_ids,
+                                   const int32_t* d_parent,
+                                   const int32_t* d_save_slot,
+                                   const int32_t* d_load_slot,
+                                   int tree_stride,
+                                   float* d_branch_scratch,
+                                   int max_branch_slots,
+                                   float* layer_stash_out,
+                                   int stash_stride_tokens,
+                                   float* q_scratch,
+                                   float* o_scratch,
+                                   float* out,
+                                   g4::quant::BlockQ8_1* out_q8_opt,
+                                   int n_seqs,
+                                   int tokens_per_seq,
+                                   float eps = kRmsEps,
+                                   hipStream_t stream = nullptr);
+
+// 2-launch HIP-Graph-safe deferred commit across all (num_layers x n_seqs) GDN states along each
+// session's winning accepted path d_accept_nodes[seq * accept_stride + 0 .. d_n_accept[seq] - 1].
+// Supports both FP32 and BF16 ssm_state; d_sess_ids may be nullptr (sid = seq).
+void gdn_commit_all_layers_device_tree(float* ssm_state_base,
+                                       uint16_t* ssm_state_bf16_base,
+                                       size_t ssm_layer_stride_elems,
+                                       size_t ssm_session_stride_elems,
+                                       float* conv_state_base,
+                                       size_t conv_layer_stride_floats,
+                                       size_t conv_session_stride_floats,
+                                       const uint32_t* d_sess_ids,
+                                       const float* d_all_layers_stash,
+                                       size_t stash_layer_stride_floats,
+                                       int stash_stride_tokens,
+                                       const int32_t* d_accept_nodes,
+                                       int accept_stride,
+                                       const int32_t* d_n_accept,
+                                       int num_layers,
+                                       int n_seqs,
+                                       int verify_tokens_per_seq,
+                                       hipStream_t stream = nullptr);
 
 // Phase 5B Ultra-Prefill 1-WMMA FP16 Chunked WY Gated DeltaNet with fused sigmoid(z) Gated RMSNorm
 // epilogue and optional FP16 output emit (eliminates gdn_gated_rmsnorm launch & [T, 4096] o round-trip).
