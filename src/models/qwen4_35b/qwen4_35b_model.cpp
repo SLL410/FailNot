@@ -334,6 +334,7 @@ struct DecodeArenaLayout {
     uint64_t o_top_weights = 0;
     uint64_t o_expert_offsets = 0;
     uint64_t o_sorted_tok = 0;
+    uint64_t o_sorted_weights = 0;
     uint64_t o_slot_to_sorted = 0;
     uint64_t o_active_experts = 0;
     uint64_t o_num_active = 0;
@@ -435,6 +436,7 @@ DecodeArenaLayout compute_decode_arena_layout(const ModelOptions& o) {
     L.o_top_weights = f32_b(kExpertsUsed);
     L.o_expert_offsets = take((kExperts + 1u) * sizeof(int32_t));
     L.o_sorted_tok = take(Assign * sizeof(int32_t));
+    L.o_sorted_weights = take(Assign * sizeof(float));
     L.o_slot_to_sorted = take(Assign * sizeof(int32_t));
     L.o_active_experts = take(kExperts * sizeof(int32_t));
     L.o_num_active = take(sizeof(int32_t));
@@ -1416,6 +1418,7 @@ struct DFlash2VerifyArenaLayout {
     uint64_t o_top_weights = 0;
     uint64_t o_expert_offsets = 0;
     uint64_t o_sorted_tok = 0;
+    uint64_t o_sorted_weights = 0;
     uint64_t o_slot_to_sorted = 0;
     uint64_t o_active_experts = 0;
     uint64_t o_num_active = 0;
@@ -1520,6 +1523,7 @@ DFlash2VerifyArenaLayout compute_dflash2_verify_arena_layout(const ModelOptions&
     L.o_top_weights      = alloc(Assign * sizeof(float));
     L.o_expert_offsets   = alloc((kExperts + 1u) * sizeof(int32_t));
     L.o_sorted_tok       = alloc(Assign * sizeof(int32_t));
+    L.o_sorted_weights   = alloc(Assign * sizeof(float));
     L.o_slot_to_sorted   = alloc(Assign * sizeof(int32_t));
     L.o_active_experts   = alloc(kExperts * sizeof(int32_t));
     L.o_num_active       = alloc(sizeof(int32_t));
@@ -1787,6 +1791,10 @@ public:
           moe_prefill_scatter_(env_flag_qwen4("G4_QWEN4_MOE_SCATTER", false)),
           moe_gpu_bucket_(env_flag_qwen4("G4_QWEN4_GPU_BUCKET", true)),
           use_batch_moe_bucket_(env_flag_qwen4("G4_QWEN4_BATCH_MOE_BUCKET", true)),
+          use_batch_moe_bucket_explicit_(std::getenv("G4_QWEN4_BATCH_MOE_BUCKET") != nullptr),
+          // Default OFF: deterministic k_moe_verify_down_f32_512 preserves 256/256 greedy parity and is
+          // 0.05-0.21 ms faster at B=1/2 without GL2C unsafeAtomicAdd contention; opt-in via env=1.
+          use_moe_down_gather_(env_flag_qwen4("G4_QWEN4_MOE_DOWN_GATHER", false)),
           gdn_fast_wmma_(env_flag_qwen4("G4_QWEN4_GDN_FAST_WMMA", true)),
           use_moe_pf_f16_(env_flag_qwen4("G4_QWEN4_MOE_PF_F16", true)),
           use_hc_f16_(env_flag_qwen4("G4_QWEN4_HC_F16", true)),
@@ -2992,6 +3000,7 @@ private:
         d_top_weights_ = static_cast<float*>(ptr_at(L.o_top_weights));
         d_expert_offsets_ = static_cast<int32_t*>(ptr_at(L.o_expert_offsets));
         d_sorted_tok_ = static_cast<int32_t*>(ptr_at(L.o_sorted_tok));
+        d_sorted_weights_ = static_cast<float*>(ptr_at(L.o_sorted_weights));
         d_slot_to_sorted_ = static_cast<int32_t*>(ptr_at(L.o_slot_to_sorted));
         d_active_experts_ = static_cast<int32_t*>(ptr_at(L.o_active_experts));
         d_num_active_ = static_cast<int32_t*>(ptr_at(L.o_num_active));
@@ -4886,31 +4895,53 @@ private:
                 lw.ffn_gate_exps.dtype == lw.ffn_up_exps.dtype &&
                 is_quantized_dtype(lw.ffn_gate_exps.dtype);
             const bool can_down_q8 = use_q8 && is_quantized_dtype(lw.ffn_down_exps.dtype);
+            // At B=2 with 256 experts (top-8), expected overlap is ~0.25 experts/layer so direct MoE
+            // avoids 2 bucket/gather launches per layer (+2.4% measured on 7900 XTX) unless explicitly forced.
+            const int min_bucket_b = use_batch_moe_bucket_explicit_ ? 2 : 3;
             const bool can_bucket_q8 = use_batch_moe_bucket_ && moe_gpu_bucket_ &&
-                can_gate_up_q8 && can_down_q8 && (B >= 2);
+                can_gate_up_q8 && can_down_q8 && (B >= min_bucket_b);
             const bool fused_moe_q8 = moe_down_prequant_ && can_gate_up_q8 && can_down_q8 && ((kExpertFfn % 32u) == 0u);
             const bool gate_up_nt = moe_use_nt(lw.ffn_gate_exps.dtype);
             const bool down_nt = moe_use_nt(lw.ffn_down_exps.dtype);
             if (can_bucket_q8) {
                 const int total_assign = B * static_cast<int>(kExpertsUsed);
                 const int max_active = std::min<int>(total_assign, static_cast<int>(kExperts));
-                qwen4::moe_build_buckets_gpu(
-                    d_top_ids_, d_top_weights_, d_expert_offsets_, d_sorted_tok_,
-                    nullptr, d_slot_to_sorted_,
-                    B, kExperts, kExpertsUsed, stream_.s,
-                    d_active_experts_, d_num_active_);
-                quant::quant_moe_verify_gate_up_silu(
-                    lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_,
-                    d_expert_offsets_, d_sorted_tok_,
-                    d_active_experts_, d_num_active_,
-                    d_moe_hidden_, max_active, stream_.s);
-                quant::quant_moe_verify_down_f32(
-                    lw.ffn_down_exps, d_moe_hidden_, d_expert_offsets_,
-                    d_active_experts_, d_num_active_,
-                    d_moe_down_out_, max_active, stream_.s);
-                qwen4::moe_gather_weighted_sum(
-                    d_moe_down_out_, d_slot_to_sorted_, d_top_weights_,
-                    d_block_out_, B, kExpertsUsed, kH, stream_.s);
+                if (use_moe_down_gather_ && is_moe_down_gather_dtype(lw.ffn_down_exps.dtype)) {
+                    qwen4::moe_build_buckets_gpu(
+                        d_top_ids_, d_top_weights_, d_expert_offsets_, d_sorted_tok_,
+                        d_sorted_weights_, nullptr,
+                        B, kExperts, kExpertsUsed, stream_.s,
+                        d_active_experts_, d_num_active_,
+                        d_block_out_, B * static_cast<int>(kH));
+                    quant::quant_moe_verify_gate_up_silu(
+                        lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_,
+                        d_expert_offsets_, d_sorted_tok_,
+                        d_active_experts_, d_num_active_,
+                        d_moe_hidden_, max_active, stream_.s);
+                    quant::quant_moe_verify_down_gather_f32(
+                        lw.ffn_down_exps, d_moe_hidden_, d_expert_offsets_,
+                        d_sorted_tok_, d_sorted_weights_,
+                        d_active_experts_, d_num_active_,
+                        d_block_out_, B, max_active, /*zero_out=*/false, stream_.s);
+                } else {
+                    qwen4::moe_build_buckets_gpu(
+                        d_top_ids_, d_top_weights_, d_expert_offsets_, d_sorted_tok_,
+                        nullptr, d_slot_to_sorted_,
+                        B, kExperts, kExpertsUsed, stream_.s,
+                        d_active_experts_, d_num_active_);
+                    quant::quant_moe_verify_gate_up_silu(
+                        lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_,
+                        d_expert_offsets_, d_sorted_tok_,
+                        d_active_experts_, d_num_active_,
+                        d_moe_hidden_, max_active, stream_.s);
+                    quant::quant_moe_verify_down_f32(
+                        lw.ffn_down_exps, d_moe_hidden_, d_expert_offsets_,
+                        d_active_experts_, d_num_active_,
+                        d_moe_down_out_, max_active, stream_.s);
+                    qwen4::moe_gather_weighted_sum(
+                        d_moe_down_out_, d_slot_to_sorted_, d_top_weights_,
+                        d_block_out_, B, kExpertsUsed, kH, stream_.s);
+                }
             } else if (fused_moe_q8) {
                 quant::quant_moe_gate_up_silu_q8_1_nt(lw.ffn_gate_exps, lw.ffn_up_exps, d_mixed_q8_, d_top_ids_,
                                                       nullptr, B, kExpertsUsed, gate_up_nt, stream_.s, d_moe_hidden_q8_);
@@ -5734,8 +5765,24 @@ private:
         void clear() noexcept { valid = false; n_sessions = 0; block_size = 0; }
     };
 
+    static constexpr bool is_moe_down_gather_dtype(quant::GgmlType t) noexcept {
+        switch (t) {
+            case quant::GgmlType::IQ3_XXS:
+            case quant::GgmlType::IQ3_S:
+            case quant::GgmlType::IQ4_XS:
+            case quant::GgmlType::IQ4_NL:
+            case quant::GgmlType::Q4_K:
+            case quant::GgmlType::Q5_K:
+            case quant::GgmlType::Q6_K:
+            case quant::GgmlType::Q8_0:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     static int resolve_dflash2_k_mode() noexcept {
-        // 0 = auto adaptive K in {4, 6, 8}; positive value = fixed K in 2..8.
+        // 0 = auto adaptive K (default; bandwidth-optimal per batch size S); positive value = fixed K in 2..8.
         if (const char* v = std::getenv("G4_DFLASH2_K"); v && *v) {
             if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) return 0;
             const long parsed = std::strtol(v, nullptr, 10);
@@ -5743,7 +5790,7 @@ private:
                 return static_cast<int>(parsed);
             }
         }
-        return static_cast<int>(kDFlash2BlockSize); // default K=8 (A/B benchmarked vs 4/6/auto)
+        return 0; // auto adaptive K: B=1 in {4,6,8}, B=2 in {4,6}, B=4 in {3,4}
     }
 
     int choose_dflash2_block_size(uint32_t session, uint32_t max_allowed_k) const noexcept {
@@ -5752,10 +5799,11 @@ private:
         if (dflash2_k_mode_ > 0) {
             return std::min(dflash2_k_mode_, cap);
         }
+        // Thresholds are strictly below each smaller K so EMA can step up smoothly without hysteresis deadlock.
         const float ema = (session < dflash2_ema_accept_.size()) ? dflash2_ema_accept_[session] : 3.0f;
         int want = 8;
-        if (ema < 1.85f)      want = 4;
-        else if (ema < 2.65f) want = 6;
+        if (ema < 2.55f)      want = 4;
+        else if (ema < 3.65f) want = 6;
         return std::min(want, cap);
     }
 
@@ -5765,15 +5813,18 @@ private:
         if (dflash2_k_mode_ > 0) {
             return std::min(dflash2_k_mode_, cap);
         }
-        float max_ema = 0.0f;
+        float sum_ema = 0.0f;
         for (int s = 0; s < S; ++s) {
             const uint32_t sid = sess_ids[s];
-            const float e = (sid < dflash2_ema_accept_.size()) ? dflash2_ema_accept_[sid] : 3.0f;
-            if (e > max_ema) max_ema = e;
+            sum_ema += (sid < dflash2_ema_accept_.size()) ? dflash2_ema_accept_[sid] : 3.0f;
         }
-        int want = 8;
-        if (max_ema < 1.85f)      want = 4;
-        else if (max_ema < 2.65f) want = 6;
+        const float mean_ema = (S > 0) ? (sum_ema / static_cast<float>(S)) : 3.0f;
+        int want = 4;
+        if (S <= 2) {
+            want = (mean_ema < 2.45f) ? 4 : 6;
+        } else {
+            want = (mean_ema < 2.05f) ? 3 : 4;
+        }
         return std::min(want, cap);
     }
 
@@ -5847,6 +5898,7 @@ private:
         dv_top_weights_       = static_cast<float*>(ptr_at(L.o_top_weights));
         dv_expert_offsets_    = static_cast<int32_t*>(ptr_at(L.o_expert_offsets));
         dv_sorted_tok_        = static_cast<int32_t*>(ptr_at(L.o_sorted_tok));
+        dv_sorted_weights_    = static_cast<float*>(ptr_at(L.o_sorted_weights));
         dv_slot_to_sorted_    = static_cast<int32_t*>(ptr_at(L.o_slot_to_sorted));
         dv_active_experts_    = static_cast<int32_t*>(ptr_at(L.o_active_experts));
         dv_num_active_        = static_cast<int32_t*>(ptr_at(L.o_num_active));
@@ -6244,23 +6296,42 @@ private:
         if (moe_gpu_bucket_ && can_bucket_q8 && B >= 2) {
             const int total_assign = B * static_cast<int>(kExpertsUsed);
             const int max_active = std::min<int>(total_assign, static_cast<int>(kExperts));
-            qwen4::moe_build_buckets_gpu(
-                dv_top_ids_, dv_top_weights_, dv_expert_offsets_, dv_sorted_tok_,
-                nullptr, dv_slot_to_sorted_,
-                B, kExperts, kExpertsUsed, stream_.s,
-                dv_active_experts_, dv_num_active_);
-            quant::quant_moe_verify_gate_up_silu(
-                lw.ffn_gate_exps, lw.ffn_up_exps, dv_mixed_q8_,
-                dv_expert_offsets_, dv_sorted_tok_,
-                dv_active_experts_, dv_num_active_,
-                dv_moe_inter_f32_, max_active, stream_.s);
-            quant::quant_moe_verify_down_f32(
-                lw.ffn_down_exps, dv_moe_inter_f32_, dv_expert_offsets_,
-                dv_active_experts_, dv_num_active_,
-                dv_moe_down_out_, max_active, stream_.s);
-            qwen4::moe_gather_weighted_sum(
-                dv_moe_down_out_, dv_slot_to_sorted_, dv_top_weights_,
-                dv_block_out_, B, kExpertsUsed, kH, stream_.s);
+            if (use_moe_down_gather_ && is_moe_down_gather_dtype(lw.ffn_down_exps.dtype)) {
+                qwen4::moe_build_buckets_gpu(
+                    dv_top_ids_, dv_top_weights_, dv_expert_offsets_, dv_sorted_tok_,
+                    dv_sorted_weights_, nullptr,
+                    B, kExperts, kExpertsUsed, stream_.s,
+                    dv_active_experts_, dv_num_active_,
+                    dv_block_out_, B * static_cast<int>(kH));
+                quant::quant_moe_verify_gate_up_silu(
+                    lw.ffn_gate_exps, lw.ffn_up_exps, dv_mixed_q8_,
+                    dv_expert_offsets_, dv_sorted_tok_,
+                    dv_active_experts_, dv_num_active_,
+                    dv_moe_inter_f32_, max_active, stream_.s);
+                quant::quant_moe_verify_down_gather_f32(
+                    lw.ffn_down_exps, dv_moe_inter_f32_, dv_expert_offsets_,
+                    dv_sorted_tok_, dv_sorted_weights_,
+                    dv_active_experts_, dv_num_active_,
+                    dv_block_out_, B, max_active, /*zero_out=*/false, stream_.s);
+            } else {
+                qwen4::moe_build_buckets_gpu(
+                    dv_top_ids_, dv_top_weights_, dv_expert_offsets_, dv_sorted_tok_,
+                    nullptr, dv_slot_to_sorted_,
+                    B, kExperts, kExpertsUsed, stream_.s,
+                    dv_active_experts_, dv_num_active_);
+                quant::quant_moe_verify_gate_up_silu(
+                    lw.ffn_gate_exps, lw.ffn_up_exps, dv_mixed_q8_,
+                    dv_expert_offsets_, dv_sorted_tok_,
+                    dv_active_experts_, dv_num_active_,
+                    dv_moe_inter_f32_, max_active, stream_.s);
+                quant::quant_moe_verify_down_f32(
+                    lw.ffn_down_exps, dv_moe_inter_f32_, dv_expert_offsets_,
+                    dv_active_experts_, dv_num_active_,
+                    dv_moe_down_out_, max_active, stream_.s);
+                qwen4::moe_gather_weighted_sum(
+                    dv_moe_down_out_, dv_slot_to_sorted_, dv_top_weights_,
+                    dv_block_out_, B, kExpertsUsed, kH, stream_.s);
+            }
         } else {
             const bool gate_up_nt = moe_use_nt(lw.ffn_gate_exps.dtype);
             const bool down_nt = moe_use_nt(lw.ffn_down_exps.dtype);
@@ -7651,6 +7722,8 @@ private:
     bool moe_prefill_scatter_ = true;
     bool moe_gpu_bucket_ = true;
     bool use_batch_moe_bucket_ = true;
+    bool use_batch_moe_bucket_explicit_ = false;
+    bool use_moe_down_gather_ = false;
     bool gdn_fast_wmma_ = true;
     bool use_moe_pf_f16_ = true;
     bool use_hc_f16_ = true;
@@ -7813,6 +7886,7 @@ private:
     float* d_top_weights_ = nullptr;
     int32_t* d_expert_offsets_ = nullptr;
     int32_t* d_sorted_tok_ = nullptr;
+    float* d_sorted_weights_ = nullptr;
     int32_t* d_slot_to_sorted_ = nullptr;
     int32_t* d_active_experts_ = nullptr;
     int32_t* d_num_active_ = nullptr;
@@ -7992,6 +8066,7 @@ private:
     float* dv_top_weights_ = nullptr;
     int32_t* dv_expert_offsets_ = nullptr;
     int32_t* dv_sorted_tok_ = nullptr;
+    float* dv_sorted_weights_ = nullptr;
     int32_t* dv_slot_to_sorted_ = nullptr;
     int32_t* dv_active_experts_ = nullptr;
     int32_t* dv_num_active_ = nullptr;
