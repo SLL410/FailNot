@@ -6360,8 +6360,7 @@ private:
         FfnHandoff handoff{};
         for (uint32_t l = 1u; l < kTrunkLayers; ++l) {
             const uint32_t next_l = l + 1u;
-            const bool next_is_capture = (next_l >= 20u && next_l <= 36u && ((next_l - 20u) & 3u) == 0u);
-            const bool defer_combine = (next_l < kTrunkLayers) ? (!next_is_capture) : want_logits;
+            const bool defer_combine = (next_l < kTrunkLayers) ? true : want_logits;
             handoff = emit_verify_layer_batch(l, sess_ids, S, K, handoff, defer_combine);
         }
         if (want_logits) {

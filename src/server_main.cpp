@@ -519,6 +519,7 @@ struct ServerConfig {
     bool kv_pool_auto = false;
     g4::gpu::LinearBackend linear_backend = g4::gpu::LinearBackend::packed4;
     bool default_thinking = false;
+    bool default_thinking_explicit = false;
     uint32_t default_thinking_budget = 0;
     uint32_t default_max_tokens = 32768;
     bool prefix_cache = true;
@@ -1854,7 +1855,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
             }
         }
 
-        bool preserve_thinking = false;
+        bool preserve_thinking = (tok.family() == g4::TokenizerFamily::qwen_bpe);
         bool explicit_enable_thinking = false;
         bool budget_disabled_thinking = false;
         std::string reasoning_effort;
@@ -1875,6 +1876,8 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         if (const auto* re = body.find("reasoning_effort"); re && re->is_string()) {
             reasoning_effort = re->as_string();
         }
+        // OpenAI compatibility: map reasoning_effort="none" -> official Qwen4 "off".
+        if (reasoning_effort == "none") reasoning_effort = "off";
         if (const auto* tb = number_field("thinking_budget"); tb) {
             const int64_t v = request_integer(*tb, "thinking_budget", std::numeric_limits<int64_t>::min(), UINT32_MAX);
             if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; budget_disabled_thinking = true; }
@@ -1884,15 +1887,31 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
             if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; budget_disabled_thinking = true; }
             else { job->enable_thinking = true; job->thinking_budget = static_cast<uint32_t>(v); }
         }
-        if (budget_disabled_thinking || (explicit_enable_thinking && !job->enable_thinking)) {
+        if (budget_disabled_thinking) {
+            if (!reasoning_effort.empty() && reasoning_effort != "off") {
+                throw std::invalid_argument(
+                    "conflicting thinking settings: thinking_budget<=0 with reasoning_effort=" + reasoning_effort);
+            }
             job->enable_thinking = false;
             job->thinking_budget = 0;
             reasoning_effort = "off";
+        } else if (explicit_enable_thinking && !job->enable_thinking) {
+            if (!reasoning_effort.empty() && reasoning_effort != "off") {
+                throw std::invalid_argument(
+                    "conflicting thinking settings: enable_thinking=false with reasoning_effort=" + reasoning_effort);
+            }
+            job->thinking_budget = 0;
+            reasoning_effort = "off";
+        } else if (explicit_enable_thinking && job->enable_thinking) {
+            if (reasoning_effort == "off") {
+                throw std::invalid_argument(
+                    "conflicting thinking settings: enable_thinking=true with reasoning_effort=off");
+            }
         } else if (!reasoning_effort.empty()) {
             if (reasoning_effort == "off") {
-                if (!explicit_enable_thinking) job->enable_thinking = false;
-            } else if (!explicit_enable_thinking &&
-                       (reasoning_effort == "low" || reasoning_effort == "high" || reasoning_effort == "xhigh")) {
+                job->enable_thinking = false;
+                job->thinking_budget = 0;
+            } else if (reasoning_effort == "low" || reasoning_effort == "high" || reasoning_effort == "xhigh") {
                 job->enable_thinking = true;
             }
         }
@@ -1906,6 +1925,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                 *msgs_val, allow_images, cfg.vision_max_tokens, cfg.image_limits, /*allow_local_paths=*/false);
             g4::ChatTemplateOptions copts;
             copts.enable_thinking = job->enable_thinking;
+            copts.enable_thinking_explicit = explicit_enable_thinking;
             copts.preserve_thinking = preserve_thinking;
             copts.reasoning_effort = reasoning_effort;
             if (const auto* tools_val = body.find("tools"); tools_val && tools_val->is_array()) {
@@ -2422,11 +2442,16 @@ int main(int argc, char** argv) {
                 cfg.model_opts.paged_kv = true;
                 if (v == "auto") { cfg.kv_pool_auto = true; cfg.model_opts.kv_pool_tokens = 0; }
                 else { cfg.kv_pool_auto = false; cfg.model_opts.kv_pool_tokens = parse_u32(v); }
-            } else if (a == "--thinking") cfg.default_thinking = true;
-            else if (a == "--no-thinking") cfg.default_thinking = false;
-            else if (a == "--thinking-budget") {
+            } else if (a == "--thinking") {
+                cfg.default_thinking = true;
+                cfg.default_thinking_explicit = true;
+            } else if (a == "--no-thinking") {
+                cfg.default_thinking = false;
+                cfg.default_thinking_explicit = true;
+            } else if (a == "--thinking-budget") {
                 cfg.default_thinking_budget = parse_u32(value());
                 cfg.default_thinking = (cfg.default_thinking_budget > 0);
+                cfg.default_thinking_explicit = true;
             } else if (a == "--greedy") {
                 cfg.model_opts.sampling.greedy = true;
                 cfg.model_opts.sampling.temperature = 0.f;
@@ -2609,6 +2634,11 @@ int main(int argc, char** argv) {
         }
 
         g4::Tokenizer tokenizer(*reader);
+        // Official Qwen4 chat template defaults to thinking ON (effort="high") when CLI omits --thinking/--no-thinking;
+        // Gemma 4 preserves its official default (thinking OFF).
+        if (!cfg.default_thinking_explicit && tokenizer.family() == g4::TokenizerFamily::qwen_bpe) {
+            cfg.default_thinking = true;
+        }
         g4::gpu::set_linear_backend(cfg.linear_backend);
         g4::Model model(*reader, cfg.model_opts);
         // Release the GGUF file mapping immediately after Tokenizer and Model

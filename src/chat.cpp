@@ -1224,6 +1224,11 @@ std::string resolve_qwen_effort(const ChatTemplateOptions& opts) {
         return "off";
     }
     if (opts.reasoning_effort == "xhigh" || opts.reasoning_effort == "high" || opts.reasoning_effort == "low") {
+        if (opts.enable_thinking_explicit && !opts.enable_thinking) {
+            throw std::invalid_argument(
+                "Chat: conflicting thinking settings: enable_thinking=false with reasoning_effort=" +
+                opts.reasoning_effort);
+        }
         return opts.reasoning_effort;
     }
     throw std::invalid_argument(

@@ -403,9 +403,111 @@ void test_multimodal_image_chat_and_prefix_cache() {
     std::cout << "[PASS] multimodal image decode/preprocess + hash + opt-in chat + prefix-cache safety\n";
 }
 
+void test_qwen_chat_offline() {
+    require(g4::strip_qwen_thinking("<think>secret</think>answer") == "answer",
+            "strip_qwen_thinking strips balanced think block");
+    require(g4::strip_qwen_thinking("prefix <think>a</think> mid <think>b</think> suffix") == "prefix  mid  suffix",
+            "strip_qwen_thinking strips multiple think blocks");
+
+    auto tc = g4::parse_qwen_tool_call(
+        "\n<function=get_weather>\n<parameter=city>\nSeoul\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n",
+        0);
+    require(tc.has_value(), "parse_qwen_tool_call parses XML function block");
+    require(tc->name == "get_weather", "parse_qwen_tool_call extracts name");
+    auto args = g4::parse_json(tc->arguments_json);
+    require(args.find("city") && args.find("city")->as_string() == "Seoul", "parse_qwen_tool_call string param");
+    require(args.find("days") && args.find("days")->as_int() == 3, "parse_qwen_tool_call numeric JSON param");
+    std::cout << "[PASS] Qwen4 offline thinking strip + tool call XML parser\n";
+}
+
+void test_qwen_model_chat_template(const g4::Tokenizer& tok) {
+    // 1. Official Qwen4 reasoning_effort values: xhigh, high, low, off.
+    const std::vector<g4::ChatMessage> msgs{{"user", "Hello", "", {}, "", ""}};
+    for (const char* eff : {"xhigh", "high", "low", "off"}) {
+        g4::ChatTemplateOptions opts;
+        opts.enable_thinking = (std::string_view(eff) != "off");
+        opts.enable_thinking_explicit = true;
+        opts.reasoning_effort = eff;
+        const auto ids = g4::encode_qwen_chat(tok, msgs, opts);
+        const std::string s = tok.decode(ids, g4::DecodePolicy::all_special);
+        require(s.find(std::string("Reasoning effort is set to ") + eff + ".") != std::string::npos,
+                (std::string("Qwen4 effort header for ") + eff).c_str());
+        if (std::string_view(eff) == "off") {
+            require(s.ends_with("<|im_start|>assistant\n<think></think>"), "Qwen4 effort=off closes <think>");
+            require(!g4::chat_starts_in_thinking(tok, opts), "Qwen4 effort=off does not start in thinking");
+        } else {
+            require(s.ends_with("<|im_start|>assistant\n<think>"), "Qwen4 thinking effort leaves <think> open");
+            require(g4::chat_starts_in_thinking(tok, opts), "Qwen4 thinking effort starts in thinking");
+        }
+    }
+
+    // 2. Auto-resolution when enable_thinking is not explicitly set (matches Jinja enable_thinking is none).
+    {
+        g4::ChatTemplateOptions opts;
+        opts.enable_thinking = false;
+        opts.enable_thinking_explicit = false;
+        opts.reasoning_effort = "high";
+        const auto ids = g4::encode_qwen_chat(tok, msgs, opts);
+        const std::string s = tok.decode(ids, g4::DecodePolicy::all_special);
+        require(s.find("Reasoning effort is set to high.") != std::string::npos,
+                "omitted enable_thinking allows reasoning_effort=high");
+    }
+
+    // 3. Conflict rejection: enable_thinking=true + effort=off, AND explicit enable_thinking=false + effort!=off.
+    {
+        bool threw = false;
+        try {
+            g4::ChatTemplateOptions opts;
+            opts.enable_thinking = true;
+            opts.enable_thinking_explicit = true;
+            opts.reasoning_effort = "off";
+            (void)g4::encode_qwen_chat(tok, msgs, opts);
+        } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "Qwen4 rejects enable_thinking=true with reasoning_effort=off");
+    }
+    for (const char* eff : {"low", "high", "xhigh"}) {
+        bool threw = false;
+        try {
+            g4::ChatTemplateOptions opts;
+            opts.enable_thinking = false;
+            opts.enable_thinking_explicit = true;
+            opts.reasoning_effort = eff;
+            (void)g4::encode_qwen_chat(tok, msgs, opts);
+        } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, (std::string("Qwen4 rejects explicit enable_thinking=false with reasoning_effort=") + eff).c_str());
+    }
+
+    // 4. preserve_thinking=true retains prior assistant reasoning before last user turn; false drops it.
+    {
+        const std::vector<g4::ChatMessage> hist{
+            {"user", "First?", "", {}, "", ""},
+            {"assistant", "One.", "prior thought", {}, "", ""},
+            {"user", "Second?", "", {}, "", ""}
+        };
+        g4::ChatTemplateOptions keep_opts;
+        keep_opts.enable_thinking = true;
+        keep_opts.preserve_thinking = true;
+        const std::string kept = tok.decode(g4::encode_qwen_chat(tok, hist, keep_opts), g4::DecodePolicy::all_special);
+        require(kept.find("<think>prior thought</think>One.") != std::string::npos,
+                "Qwen4 preserve_thinking=true keeps historical reasoning");
+
+        g4::ChatTemplateOptions drop_opts;
+        drop_opts.enable_thinking = true;
+        drop_opts.preserve_thinking = false;
+        const std::string dropped = tok.decode(g4::encode_qwen_chat(tok, hist, drop_opts), g4::DecodePolicy::all_special);
+        require(dropped.find("<think></think>One.") != std::string::npos,
+                "Qwen4 preserve_thinking=false strips historical reasoning");
+    }
+    std::cout << "[PASS] Qwen4 official chat template effort/conflict/preserve_thinking rules\n";
+}
+
 void test_model_chat_thinking_budget_and_tools(const std::string& model_path) {
     g4::GgufReader reader(model_path);
     g4::Tokenizer tok(reader);
+    if (tok.family() == g4::TokenizerFamily::qwen_bpe) {
+        test_qwen_model_chat_template(tok);
+        return;
+    }
 
     // 1. Verify Thinking OFF matches encode_chat_user bit-for-bit.
     {
@@ -667,6 +769,7 @@ int main(int argc, char** argv) {
     try {
         test_json();
         test_tool_call_dsl_and_strip();
+        test_qwen_chat_offline();
         test_multimodal_image_chat_and_prefix_cache();
         if (argc > 1) {
             test_model_chat_thinking_budget_and_tools(argv[1]);

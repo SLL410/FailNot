@@ -51,8 +51,9 @@ struct ChatMessage {
 };
 
 struct ChatTemplateOptions {
-    bool enable_thinking = false;   // Official Gemma 4 template default is false.
-    bool preserve_thinking = false; // Preserve prior thinking on assistant turns with tool_calls.
+    bool enable_thinking = false;          // Official Gemma 4 template default is false.
+    bool enable_thinking_explicit = false; // True when caller explicitly set enable_thinking (enforces Qwen4 effort conflicts).
+    bool preserve_thinking = false;        // Preserve prior thinking on assistant turns (Qwen4 server defaults true).
     bool add_generation_prompt = true;
     std::vector<ToolDefinition> tools;
     // Optional Qwen4 reasoning effort: "" (auto: "high" when enable_thinking else "off"),
