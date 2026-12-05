@@ -94,6 +94,7 @@ constexpr uint32_t kVocab = 248320;
 constexpr uint32_t kMaxContext = 1048576;
 constexpr uint32_t kMaxSessions = 4;
 constexpr uint32_t kMaxPenaltyTokens = 512;
+constexpr size_t kRecentTokenCapacity = 2048;
 constexpr uint32_t kPleIoThreads = 8;
 constexpr uint64_t kUploadStagingBytes = 64ull << 20;
 
@@ -1737,6 +1738,7 @@ public:
           use_hc_f16_(env_flag_qwen4("G4_QWEN4_HC_F16", true)),
           use_hc_gate_f16_(env_flag_qwen4("G4_QWEN4_HC_GATE_F16", true)),
           use_blas_f16_in_(env_flag_qwen4("G4_QWEN4_BLAS_F16_IN", true)),
+          use_router_fp32_(env_flag_qwen4("G4_QWEN4_ROUTER_FP32", true)),
           use_pf_concurrent_shexp_(env_flag_qwen4("G4_QWEN4_PF_CONCURRENT_SHEXP", true)),
           use_output_soa_(env_flag_qwen4("G4_QWEN4_OUTPUT_SOA", true)),
           use_dense_soa_(env_flag_qwen4("G4_QWEN4_DENSE_SOA", true)),
@@ -1828,7 +1830,7 @@ public:
         failed_sessions_.assign(options_.sessions, false);
         session_sampling_.assign(options_.sessions, options_.sampling);
         recent_tokens_.resize(options_.sessions);
-        for (auto& rt : recent_tokens_) rt.reserve(2048u);
+        for (auto& rt : recent_tokens_) rt.reserve(kRecentTokenCapacity);
         ple_hist_.resize(options_.sessions);
         for (uint32_t s = 0; s < options_.sessions; ++s) {
             reset_session_buffers(s);
@@ -1836,10 +1838,6 @@ public:
         hip_check(hipStreamSynchronize(stream_.s), "init sync");
 
         dflash2_profile_enabled_ = env_flag_qwen4("G4_DFLASH2_PROFILE", false);
-        if (!options_.dflash2_model_path.empty()) {
-            GgufReader df_reader(options_.dflash2_model_path);
-            attach_dflash2_impl(df_reader);
-        }
         healthy_.store(true, std::memory_order_release);
     }
 
@@ -1915,16 +1913,8 @@ public:
         hip_check(hipStreamSynchronize(stream_.s), "reset post-sync");
     }
 
-    void attach_mtp(const GgufReader& mtp_gguf, const MtpOptions& opts = {}) override {
-        (void)opts;
-        require_healthy();
-        if (!is_dflash2_model(mtp_gguf)) {
-            throw std::invalid_argument(
-                "Qwen4-35B-A3B only supports DFlash 2 draft checkpoints (general.architecture='dflash' + selector_hidden.weight)");
-        }
-        flush_dflash2_async();
-        hip_check(hipStreamSynchronize(stream_.s), "attach_dflash2 pre-sync");
-        attach_dflash2_impl(mtp_gguf);
+    void attach_mtp(const GgufReader&, const MtpOptions&) override {
+        throw std::invalid_argument("Qwen4-35B-A3B native inference does not support draft checkpoints");
     }
 
     bool has_mtp() const noexcept override { return dflash2_ != nullptr; }
@@ -2699,6 +2689,10 @@ private:
         paged_kv_ = options_.effective_paged_kv();
         max_blocks_ = (options_.context + kCompressRatio - 1u) / kCompressRatio;
         const bool has_bms = kv_transform_has_bms(options_.kv_transform);
+        if (has_bms) {
+            bms_stage_arena_ = DevBuffer(times64(options_.sessions,
+                times64(kFullAttnLayers, qwen4::qsa_bms_stage_bytes())));
+        }
 
         if (paged_kv_) {
             total_kv_pages_ = inspection_.global_kv_pages;
@@ -3035,6 +3029,11 @@ private:
         v.v_fmt = kv_v_fmt_;
         v.kv_transform = options_.kv_transform;
         const bool has_bms = kv_transform_has_bms(options_.kv_transform);
+        if (has_bms) {
+            const size_t layer = size_t(session) * kFullAttnLayers + fa_idx;
+            v.bms_stage = static_cast<float*>(bms_stage_arena_.p) +
+                layer * (qwen4::qsa_bms_stage_bytes() / sizeof(float));
+        }
         if (paged_kv_) {
             v.cache_k = paged_k_layers_[fa_idx];
             v.cache_v = paged_v_layers_[fa_idx];
@@ -3422,12 +3421,18 @@ private:
     // Sampling & Penalty State Helpers
     // ========================================================================
 
-    void record_recent_token(uint32_t session, uint32_t token) {
-        auto& q = recent_tokens_[session];
-        q.push_back(token);
-        if (q.size() > 2048u) {
-            q.erase(q.begin(), q.begin() + static_cast<std::ptrdiff_t>(q.size() - 1024u));
+    void record_recent_tokens(uint32_t session, std::span<const uint32_t> tokens) {
+        auto& history = recent_tokens_[session];
+        tokens = tokens.last(std::min(tokens.size(), kRecentTokenCapacity));
+        const size_t keep = kRecentTokenCapacity - tokens.size();
+        if (history.size() > keep) {
+            history.erase(history.begin(), history.end() - keep);
         }
+        history.insert(history.end(), tokens.begin(), tokens.end());
+    }
+
+    void record_recent_token(uint32_t session, uint32_t token) {
+        record_recent_tokens(session, std::span(&token, 1));
     }
 
     bool all_rows_greedy(const uint32_t* sessions, int B) const noexcept {
@@ -3470,7 +3475,7 @@ private:
                     ? std::min<size_t>(hist.size(), opt.repeat_last_n)
                     : hist.size();
                 std::unordered_map<uint32_t, uint32_t> counts;
-                counts.reserve(win);
+                counts.reserve(std::min<size_t>(win, kMaxPenaltyTokens));
                 for (size_t i = hist.size() - win; i < hist.size(); ++i) {
                     counts[hist[i]] += 1u;
                 }
@@ -4169,7 +4174,7 @@ private:
 
             if (run_unified) {
                 // Phase 5A Single-Stage Unified hipGraph + Coherent Pinned Poll PLE:
-                // 1. Kick off async 8-thread NVMe PLE fetch into coherent pinned FP16 mailbox.
+                // 1. Kick off async 8-thread NVMe PLE fetch into coherent pinned FP32 mailbox.
                 const uint32_t step_seq = ++ple_step_seq_;
                 const uint64_t ple_gen = start_ple_fetch_decode_coherent(row_ids, step_seq);
                 if (ple_gen != 0) {
@@ -4731,6 +4736,14 @@ private:
             });
 
             timed_op(profile_.pf.qsa_attn_us, [&]() {
+                if (kv_transform_has_bms(kv_view.kv_transform)) {
+                    qwen4::qsa_bms_prefill(
+                        q_gate_raw, k_in, v_in, lw.attn_q_norm, lw.attn_k_norm,
+                        q_out, gate_out, kv_view, idx_q_raw, idx_k_raw,
+                        lw.indexer_q_norm, lw.indexer_k_norm, idx_q_out, idx_view,
+                        start_pos, T, attn_out, pf_qsa_ws_, pf_qsa_ws_bytes_, stream_.s);
+                    return;
+                }
                 qwen4::qsa_qkv_prep_and_store_prefill(
                     q_gate_raw, k_in, v_in, lw.attn_q_norm, lw.attn_k_norm,
                     q_out, gate_out, kv_view,
@@ -4817,7 +4830,12 @@ private:
             moe_gpu_bucket_;
 
         timed_op(profile_.pf.router_bucket_us, [&]() {
-            if (use_blas_f16) {
+            if (use_router_fp32_ && lw.ffn_gate_inp.dtype == quant::GgmlType::F32 && ((kH & 3u) == 0u)) {
+                qwen4::moe_router_f32_prefill_tiled(
+                    reinterpret_cast<const float*>(lw.ffn_gate_inp.expert_ptr()),
+                    pf_mixed_, pf_router_logits_, T, int(kExperts), int(kH),
+                    stream_.s);
+            } else if (use_blas_f16) {
                 quant_blas_->gemm_f16_in(lw.ffn_gate_inp, pf_mixed_f16_, pf_router_logits_, T, stream_.s);
             } else {
                 linear_prefill(lw.ffn_gate_inp, pf_mixed_, pf_router_logits_, T);
@@ -5137,8 +5155,8 @@ private:
                 tok_i32_buf.resize(static_cast<size_t>(T));
                 for (int i = 0; i < T; ++i) {
                     tok_i32_buf[i] = static_cast<int32_t>(tokens[cursor + static_cast<size_t>(i)]);
-                    record_recent_token(session, tokens[cursor + static_cast<size_t>(i)]);
                 }
+                record_recent_tokens(session, tokens.subspan(cursor, static_cast<size_t>(T)));
                 row_ids_buf.resize(static_cast<size_t>(T) * kPleNumHeads);
                 qwen4::compute_ple_row_ids(tok_i32_buf.data(), T, ple_hist_[session], ple_cfg_, row_ids_buf.data());
                 const uint64_t ple_gen = start_ple_fetch_prefill(row_ids_buf.data(), T, slot, slot_ple_h2d_pending[slot]);
@@ -6534,6 +6552,7 @@ private:
     bool use_hc_f16_ = true;
     bool use_hc_gate_f16_ = true;
     bool use_blas_f16_in_ = true;
+    bool use_router_fp32_ = true;
     bool use_pf_concurrent_shexp_ = true;
     bool use_output_soa_ = true;
     bool use_dense_soa_ = true;
@@ -6601,6 +6620,7 @@ private:
 
     // Full-attention KV + Compact QSA Indexer cache
     DevBuffer kv_arena_;
+    DevBuffer bms_stage_arena_;
     KvFormat kv_k_fmt_ = KvFormat::f16;
     KvFormat kv_v_fmt_ = KvFormat::f16;
     bool paged_kv_ = false;
@@ -6894,6 +6914,9 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
     }
     if (o.vision_max_tokens > 0) {
         throw std::invalid_argument("vision_max_tokens is not supported on Qwen4-35B-A3B (text-only)");
+    }
+    if (!o.dflash2_model_path.empty()) {
+        throw std::invalid_argument("Qwen4-35B-A3B native inference does not support draft checkpoints");
     }
     if (o.prefill_backend == PrefillBackend::ggml) {
         throw std::invalid_argument("ggml prefill is not supported on Qwen4-35B-A3B");
@@ -7204,8 +7227,10 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
     out.offload_experts_per_layer = k_off;
 
     const bool has_bms = kv_transform_has_bms(o.kv_transform);
-    const uint64_t recurrent_ple_total = times64(
-        uint64_t(o.sessions), recurrent_and_ple_state_bytes_per_session(resolve_gdn_state_bf16_qwen4()));
+    const uint64_t bms_stage_per_session = has_bms
+        ? times64(kFullAttnLayers, qwen4::qsa_bms_stage_bytes()) : 0ull;
+    const uint64_t session_state_total = times64(o.sessions, plus64(
+        recurrent_and_ple_state_bytes_per_session(resolve_gdn_state_bf16_qwen4()), bms_stage_per_session));
     if (o.effective_paged_kv()) {
         const uint64_t pages = paged_kv_pages_for_options_qwen4(o);
         if (pages > std::numeric_limits<uint32_t>::max()) {
@@ -7227,7 +7252,7 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
         const uint64_t global_total = times64(uint64_t(kFullAttnLayers), per_layer);
         const uint64_t pt_bytes = aligned256(times64(
             times64(uint64_t(o.sessions), uint64_t(kv_pages_for_tokens(o.context))), sizeof(int32_t)));
-        out.kv_bytes = plus64(plus64(recurrent_ple_total, global_total), pt_bytes);
+        out.kv_bytes = plus64(plus64(session_state_total, global_total), pt_bytes);
     } else {
         const uint64_t g_k_layer = aligned256(times64(uint64_t(o.context), kv_token_bytes(kv_k_fmt, kKvH, kHeadDim)));
         const uint64_t g_v_layer = aligned256(times64(uint64_t(o.context), kv_token_bytes(kv_v_fmt, kKvH, kHeadDim)));
@@ -7244,7 +7269,7 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
             plus64(plus64(g_k_layer, g_v_layer), idx_pool_layer),
             plus64(times64(2u, bms_mu_bytes), bms_seal_bytes));
         const uint64_t per_sess_global = times64(uint64_t(kFullAttnLayers), per_layer);
-        out.kv_bytes = plus64(recurrent_ple_total, times64(uint64_t(o.sessions), per_sess_global));
+        out.kv_bytes = plus64(session_state_total, times64(uint64_t(o.sessions), per_sess_global));
     }
 
     const DecodeArenaLayout dec_layout = compute_decode_arena_layout(o);
@@ -7253,14 +7278,6 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
     if (o.prefill_backend != PrefillBackend::sequential) {
         out.workspace_bytes = plus64(out.workspace_bytes, pf_layout.total_bytes);
         out.workspace_bytes = plus64(out.workspace_bytes, quant::QuantBlas::workspace_bytes);
-    }
-    if (!o.dflash2_model_path.empty()) {
-        const auto df_insp = inspect_dflash2(o.dflash2_model_path);
-        const auto df_arena = compute_dflash2_verify_arena_layout(o);
-        out.mtp_weight_bytes = df_insp.total_weight_bytes;
-        out.mtp_scratch_bytes = plus64(
-            times64(uint64_t(o.sessions), df_insp.kv_bytes_per_session),
-            df_arena.total_bytes);
     }
     (void)out.total_bytes();
     return out;

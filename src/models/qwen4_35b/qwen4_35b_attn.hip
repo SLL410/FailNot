@@ -46,41 +46,10 @@ inline bool stream_is_capturing(hipStream_t stream) noexcept {
     return status != hipStreamCaptureStatusNone;
 }
 
-inline KvTransformFlags to_kv_transform_flags(KvTransform t) noexcept {
-    switch (t) {
-        case KvTransform::none:         return KvTransformFlags::None;
-        case KvTransform::hadamard:     return KvTransformFlags::Hadamard;
-        case KvTransform::bms:          return KvTransformFlags::Bms;
-        case KvTransform::hadamard_bms: return KvTransformFlags::HadamardBms;
-    }
-    return KvTransformFlags::None;
-}
+constexpr size_t kBmsTensorFloats = qsa_bms_stage_bytes() / (2 * sizeof(float));
 
-inline KvTransformMode to_kv_transform_mode(const QsaKvCacheView& kv) noexcept {
-    return KvTransformMode{to_kv_transform_flags(kv.kv_transform), kv.k_fmt, kv.v_fmt};
-}
-
-inline KvTransformCacheView to_xform_cache_view(const QsaKvCacheView& kv) noexcept {
-    KvTransformCacheView v{};
-    v.cache_k = kv.cache_k;
-    v.cache_v = kv.cache_v;
-    v.k_fmt = kv.k_fmt;
-    v.v_fmt = kv.v_fmt;
-    v.page_table = kv.page_table;
-    v.page_table_stride = kv.page_table_stride;
-    v.session_id = kv.session_id;
-    v.capacity_tokens = kv.capacity_tokens;
-    v.num_kv_heads = uint32_t(kQsaNumKvHeads);
-    return v;
-}
-
-inline KvBmsMetaView to_bms_meta_view(const QsaKvCacheView& kv) noexcept {
-    KvBmsMetaView m{};
-    m.mu_k = kv.bms_mu_k;
-    m.mu_v = kv.bms_mu_v;
-    m.sealed = kv.bms_sealed;
-    m.num_kv_heads = uint32_t(kQsaNumKvHeads);
-    return m;
+inline bool bms_has_stage(const QsaKvCacheView& kv) noexcept {
+    return kv.bms_stage && kv.bms_mu_k && kv.bms_mu_v && kv.bms_sealed;
 }
 
 // Per-device cached cooperative launch capability check (safe across heterogeneous multi-GPU).
@@ -1309,15 +1278,13 @@ void qsa_bms_clear_session_sealed_kernel(
     }
 }
 
-// Opt-in transform helper for Q/K/V/idx_q prep (applies FWHT-256 in strided registers when ApplyHadamard,
-// and optionally skips KV writes inside fully-contained 64-token prefill pages sealed directly from FP32).
+// Store ordinary per-row KV for the current page's queries. BMS also retains
+// the transformed FP32 inputs so sealing never reads quantized rows.
 template <KvFormat KFmt, KvFormat VFmt, bool ApplyHadamard, bool HasBms>
 __device__ __forceinline__ void qkv_prep_head_wave_transform(
     int kind,
     uint32_t tok,
     uint32_t pos,
-    uint32_t skip_kv_begin,
-    uint32_t skip_kv_end,
     const float* __restrict__ q_gate_raw,
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
@@ -1328,8 +1295,7 @@ __device__ __forceinline__ void qkv_prep_head_wave_transform(
     unsigned char* __restrict__ cache_k,
     unsigned char* __restrict__ cache_v,
     const int32_t* __restrict__ kv_pt,
-    uint16_t* __restrict__ bms_mu_k,
-    uint16_t* __restrict__ bms_mu_v,
+    float* __restrict__ bms_stage,
     uint8_t* __restrict__ bms_sealed,
     const float* __restrict__ idx_q_raw,
     const float* __restrict__ idx_q_norm_w,
@@ -1379,11 +1345,6 @@ __device__ __forceinline__ void qkv_prep_head_wave_transform(
     }
 
     if (kind < kQsaNumHeads + kQsaNumKvHeads) {
-        if constexpr (HasBms) {
-            if (tok >= skip_kv_begin && tok < skip_kv_end) {
-                return;
-            }
-        }
         const int kh = kind - kQsaNumHeads;
         const size_t src_off = (size_t(tok) * kQsaNumKvHeads + size_t(kh)) * kQsaHeadDim;
         const float* __restrict__ k_src = k_in + src_off;
@@ -1432,18 +1393,15 @@ __device__ __forceinline__ void qkv_prep_head_wave_transform(
         store_head_row_wave32_d256<VFmt>(vv, v_dst, lane);
 
         if constexpr (HasBms) {
-            const size_t meta_idx = size_t(phys_page) * kQsaNumKvHeads + size_t(kh);
-            if (bms_sealed != nullptr && lane == 0) {
-                bms_sealed[meta_idx] = 0u;
+            const size_t stage_row = (size_t(in_page) * kQsaNumKvHeads + size_t(kh)) * kQsaHeadDim;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                bms_stage[stage_row + (b << 5) + lane] = kv[b];
+                bms_stage[kBmsTensorFloats + stage_row + (b << 5) + lane] = vv[b];
             }
-            if (in_page == 0u) {
-                const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-                if (bms_mu_k != nullptr) {
-                    reinterpret_cast<uint4*>(bms_mu_k + meta_idx * kQsaHeadDim)[lane] = zero4;
-                }
-                if (bms_mu_v != nullptr) {
-                    reinterpret_cast<uint4*>(bms_mu_v + meta_idx * kQsaHeadDim)[lane] = zero4;
-                }
+            if (in_page == 0u && lane == 0) {
+                const size_t meta_idx = size_t(phys_page) * kQsaNumKvHeads + size_t(kh);
+                bms_sealed[meta_idx] = 0u;
             }
         }
         return;
@@ -1490,37 +1448,30 @@ void qsa_qkv_prep_prefill_transform_kernel(
     unsigned char* __restrict__ cache_k,
     unsigned char* __restrict__ cache_v,
     const int32_t* __restrict__ kv_pt,
-    uint16_t* __restrict__ bms_mu_k,
-    uint16_t* __restrict__ bms_mu_v,
+    float* __restrict__ bms_stage,
     uint8_t* __restrict__ bms_sealed,
     const float* __restrict__ idx_q_raw,
     const float* __restrict__ idx_q_norm_w,
     float* __restrict__ idx_q_out,
     uint32_t start_pos,
-    uint32_t skip_kv_begin,
-    uint32_t skip_kv_end,
     float log2_theta_scale) {
     const int kind = blockIdx.x;
     const uint32_t tok = blockIdx.y;
     const uint32_t pos = start_pos + tok;
     qkv_prep_head_wave_transform<KFmt, VFmt, ApplyHadamard, HasBms>(
-        kind, tok, pos, skip_kv_begin, skip_kv_end,
+        kind, tok, pos,
         q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
         q_out, gate_out, cache_k, cache_v, kv_pt,
-        bms_mu_k, bms_mu_v, bms_sealed,
+        bms_stage, bms_sealed,
         idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
 }
 
-// Direct-from-FP32 64-token page-seal BMS kernel for prefill:
-// Avoids double quantization on Q8_0/Q4_0 by computing RMSNorm + IMRoPE(64) + optional FWHT-256
-// and subtracting FP16-rounded page means in FP32 before quantizing residuals into cache_k/cache_v!
-// Grid: (num_full_pages, 2 kv_heads), Block: 256 (8 waves x 32 lanes, 8 tokens/wave).
-template <KvFormat KFmt, KvFormat VFmt, bool ApplyHadamard>
+// Both prefill and decode call this before overwriting the stage at a page
+// boundary. Every query in the previous page has already consumed ordinary KV.
+template <KvFormat KFmt, KvFormat VFmt>
 __global__ __launch_bounds__(256)
-void qsa_kv_seal_bms_prefill_kernel(
-    const float* __restrict__ k_in,
-    const float* __restrict__ v_in,
-    const float* __restrict__ k_norm_w,
+void qsa_bms_seal_previous_page_kernel(
+    const float* __restrict__ bms_stage,
     unsigned char* __restrict__ cache_k,
     unsigned char* __restrict__ cache_v,
     const int32_t* __restrict__ kv_pt,
@@ -1528,166 +1479,83 @@ void qsa_kv_seal_bms_prefill_kernel(
     uint16_t* __restrict__ bms_mu_v,
     uint8_t* __restrict__ bms_sealed,
     uint32_t start_pos,
-    uint32_t first_full_page,
-    float log2_theta_scale) {
-    const uint32_t tid  = threadIdx.x;
-    const int lane      = int(tid & 31u);
-    const int wave      = int(tid >> 5);
-    const uint32_t lp   = first_full_page + blockIdx.x;
-    const int kh        = int(blockIdx.y);
-    const uint32_t p0   = lp << kKvPageShift;
-    const uint32_t tok0 = p0 - start_pos;
+    const uint32_t* __restrict__ device_pos) {
+    const uint32_t pos = device_pos ? device_pos[0] : start_pos;
+    if (pos == 0u || (pos & kKvPageMask) != 0u) return;
+
+    const uint32_t lp = (pos >> kKvPageShift) - 1u;
     const uint32_t phys_page = kv_pt ? uint32_t(kv_pt[lp]) : lp;
-    const uint32_t base_slot = phys_page << kKvPageShift;
-    const size_t meta_idx = size_t(phys_page) * kQsaNumKvHeads + size_t(kh);
+    const size_t kh = blockIdx.y;
+    const size_t meta_idx = size_t(phys_page) * kQsaNumKvHeads + kh;
+    const bool value = blockIdx.x != 0u;
 
-    constexpr size_t k_row_bytes = kv_head_row_bytes(KFmt, uint32_t(kQsaHeadDim));
-    constexpr size_t v_row_bytes = kv_head_row_bytes(VFmt, uint32_t(kQsaHeadDim));
-    constexpr size_t k_tok_bytes = size_t(kQsaNumKvHeads) * k_row_bytes;
-    constexpr size_t v_tok_bytes = size_t(kQsaNumKvHeads) * v_row_bytes;
+    constexpr size_t stage_token_stride = kQsaNumKvHeads * kQsaHeadDim;
+    const float* stage = bms_stage + kh * kQsaHeadDim + (value ? kBmsTensorFloats : 0u);
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
 
-    __shared__ float s_sum[8][kQsaHeadDim]; // 8 KiB LDS
-
-    // --- K tensor: 2-pass exact FP32 BMS + optional FWHT-256 ---
-    {
-        float sum_k[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t j = uint32_t(wave) * 8u + r;
-            const uint32_t tok = tok0 + j;
-            const uint32_t pos = p0 + j;
-            const float* __restrict__ k_src =
-                k_in + (size_t(tok) * kQsaNumKvHeads + size_t(kh)) * kQsaHeadDim;
-            float kv[8];
-            float ss = 0.0f;
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                const float x = k_src[(b << 5) + lane];
-                kv[b] = x;
-                ss = fmaf(x, x, ss);
-            }
-            const float inv_rms = rsqrtf(wave_sum(ss) * (1.0f / float(kQsaHeadDim)) + kQsaRmsEps);
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                kv[b] = kv[b] * inv_rms * k_norm_w[(b << 5) + lane];
-            }
-            apply_imrope64_pair(kv[0], kv[1], pos, lane, log2_theta_scale);
-            if constexpr (ApplyHadamard) {
-                fwht_256_wave32_strided(kv, lane);
-            }
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) sum_k[b] += kv[b];
+    // Keep the original FP32 reduction tree and FP16 rounding of page means.
+    __shared__ float sums[8][kQsaHeadDim];
+    for (int b = 0; b < 8; ++b) {
+        const int d = (b << 5) + lane;
+        float sum = 0.0f;
+        for (int r = 0; r < 8; ++r) {
+            const size_t row = size_t(wave * 8 + r);
+            sum += stage[row * stage_token_stride + d];
         }
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            s_sum[wave][(b << 5) + lane] = sum_k[b];
-        }
-        __syncthreads();
-
-        {
-            const float tot =
-                ((s_sum[0][tid] + s_sum[1][tid]) + (s_sum[2][tid] + s_sum[3][tid])) +
-                ((s_sum[4][tid] + s_sum[5][tid]) + (s_sum[6][tid] + s_sum[7][tid]));
-            const __half mu_h = __float2half_rn(tot * (1.0f / float(kKvPageTokens)));
-            reinterpret_cast<__half*>(bms_mu_k + meta_idx * kQsaHeadDim)[tid] = mu_h;
-            s_sum[0][tid] = __half2float(mu_h);
-        }
-        __syncthreads();
-
-        float mu_k[8];
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) mu_k[b] = s_sum[0][(b << 5) + lane];
-
-        unsigned char* __restrict__ k_page =
-            cache_k + size_t(base_slot) * k_tok_bytes + size_t(kh) * k_row_bytes;
-        for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t j = uint32_t(wave) * 8u + r;
-            const uint32_t tok = tok0 + j;
-            const uint32_t pos = p0 + j;
-            const float* __restrict__ k_src =
-                k_in + (size_t(tok) * kQsaNumKvHeads + size_t(kh)) * kQsaHeadDim;
-            float kv[8];
-            float ss = 0.0f;
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                const float x = k_src[(b << 5) + lane];
-                kv[b] = x;
-                ss = fmaf(x, x, ss);
-            }
-            const float inv_rms = rsqrtf(wave_sum(ss) * (1.0f / float(kQsaHeadDim)) + kQsaRmsEps);
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                kv[b] = kv[b] * inv_rms * k_norm_w[(b << 5) + lane];
-            }
-            apply_imrope64_pair(kv[0], kv[1], pos, lane, log2_theta_scale);
-            if constexpr (ApplyHadamard) {
-                fwht_256_wave32_strided(kv, lane);
-            }
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) kv[b] -= mu_k[b];
-            store_head_row_wave32_d256<KFmt>(kv, k_page + size_t(j) * k_tok_bytes, lane);
-        }
+        sums[wave][d] = sum;
     }
     __syncthreads();
 
-    // --- V tensor: 2-pass exact FP32 BMS + optional FWHT-256 ---
-    {
-        float sum_v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t j = uint32_t(wave) * 8u + r;
-            const uint32_t tok = tok0 + j;
-            const float* __restrict__ v_src =
-                v_in + (size_t(tok) * kQsaNumKvHeads + size_t(kh)) * kQsaHeadDim;
-            float vv[8];
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) vv[b] = v_src[(b << 5) + lane];
-            if constexpr (ApplyHadamard) {
-                fwht_256_wave32_strided(vv, lane);
-            }
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) sum_v[b] += vv[b];
-        }
+    const float total = ((sums[0][tid] + sums[1][tid]) + (sums[2][tid] + sums[3][tid])) +
+                        ((sums[4][tid] + sums[5][tid]) + (sums[6][tid] + sums[7][tid]));
+    const __half mean = __float2half_rn(total * (1.0f / float(kKvPageTokens)));
+    uint16_t* mu = value ? bms_mu_v : bms_mu_k;
+    reinterpret_cast<__half*>(mu + meta_idx * kQsaHeadDim)[tid] = mean;
+    sums[0][tid] = __half2float(mean);
+    __syncthreads();
+
+    float mean_f32[8];
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        mean_f32[b] = sums[0][(b << 5) + lane];
+    }
+
+    for (int r = 0; r < 8; ++r) {
+        const size_t row = size_t(wave * 8 + r);
+        float residual[8];
         #pragma unroll
         for (int b = 0; b < 8; ++b) {
-            s_sum[wave][(b << 5) + lane] = sum_v[b];
+            residual[b] = stage[row * stage_token_stride + (b << 5) + lane] - mean_f32[b];
         }
-        __syncthreads();
-
-        {
-            const float tot =
-                ((s_sum[0][tid] + s_sum[1][tid]) + (s_sum[2][tid] + s_sum[3][tid])) +
-                ((s_sum[4][tid] + s_sum[5][tid]) + (s_sum[6][tid] + s_sum[7][tid]));
-            const __half mu_h = __float2half_rn(tot * (1.0f / float(kKvPageTokens)));
-            reinterpret_cast<__half*>(bms_mu_v + meta_idx * kQsaHeadDim)[tid] = mu_h;
-            s_sum[0][tid] = __half2float(mu_h);
-        }
-        __syncthreads();
-
-        float mu_v[8];
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) mu_v[b] = s_sum[0][(b << 5) + lane];
-
-        unsigned char* __restrict__ v_page =
-            cache_v + size_t(base_slot) * v_tok_bytes + size_t(kh) * v_row_bytes;
-        for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t j = uint32_t(wave) * 8u + r;
-            const uint32_t tok = tok0 + j;
-            const float* __restrict__ v_src =
-                v_in + (size_t(tok) * kQsaNumKvHeads + size_t(kh)) * kQsaHeadDim;
-            float vv[8];
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) vv[b] = v_src[(b << 5) + lane];
-            if constexpr (ApplyHadamard) {
-                fwht_256_wave32_strided(vv, lane);
-            }
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) vv[b] -= mu_v[b];
-            store_head_row_wave32_d256<VFmt>(vv, v_page + size_t(j) * v_tok_bytes, lane);
+        const size_t cache_row = ((size_t(phys_page) << kKvPageShift) + row) * kQsaNumKvHeads + kh;
+        if (value) {
+            constexpr size_t row_bytes = kv_head_row_bytes(VFmt, uint32_t(kQsaHeadDim));
+            store_head_row_wave32_d256<VFmt>(residual, cache_v + cache_row * row_bytes, lane);
+        } else {
+            constexpr size_t row_bytes = kv_head_row_bytes(KFmt, uint32_t(kQsaHeadDim));
+            store_head_row_wave32_d256<KFmt>(residual, cache_k + cache_row * row_bytes, lane);
         }
     }
 
-    if (tid == 0u && bms_sealed != nullptr) {
-        bms_sealed[meta_idx] = 1u;
-    }
+    // Readers execute after this kernel completes for both K and V.
+    if (!value && tid == 0) bms_sealed[meta_idx] = 1u;
+}
+
+template <KvFormat KFmt, KvFormat VFmt>
+void launch_bms_seal_previous_page(
+    const QsaKvCacheView& kv,
+    const int32_t* kv_pt,
+    uint32_t start_pos,
+    const uint32_t* device_pos,
+    hipStream_t stream) {
+    hipLaunchKernelGGL(
+        (qsa_bms_seal_previous_page_kernel<KFmt, VFmt>),
+        dim3(2u, uint32_t(kQsaNumKvHeads)), dim3(256), 0, stream,
+        kv.bms_stage, static_cast<unsigned char*>(kv.cache_k), static_cast<unsigned char*>(kv.cache_v),
+        kv_pt, kv.bms_mu_k, kv.bms_mu_v, kv.bms_sealed, start_pos, device_pos);
+    hip_check(hipGetLastError());
 }
 
 template <KvFormat KFmt, KvFormat VFmt, bool ApplyHadamard, bool HasBms>
@@ -1703,8 +1571,7 @@ void qsa_qkv_prep_decode_transform_kernel(
     unsigned char* __restrict__ cache_k,
     unsigned char* __restrict__ cache_v,
     const int32_t* __restrict__ kv_pt,
-    uint16_t* __restrict__ bms_mu_k,
-    uint16_t* __restrict__ bms_mu_v,
+    float* __restrict__ bms_stage,
     uint8_t* __restrict__ bms_sealed,
     const float* __restrict__ idx_q_raw,
     const float* __restrict__ idx_k_raw,
@@ -1723,10 +1590,10 @@ void qsa_qkv_prep_decode_transform_kernel(
 
     if (kind < kQsaNumHeads + kQsaNumKvHeads + kQsaIdxNumHeads) {
         qkv_prep_head_wave_transform<KFmt, VFmt, ApplyHadamard, HasBms>(
-            kind, 0u, pos, 0u, 0u,
+            kind, 0u, pos,
             q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
             q_out, gate_out, cache_k, cache_v, kv_pt,
-            bms_mu_k, bms_mu_v, bms_sealed,
+            bms_stage, bms_sealed,
             idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
         return;
     }
@@ -7673,6 +7540,13 @@ void qsa_qkv_prep_and_store_prefill(
         ? uint32_t(kQsaNumHeads + kQsaNumKvHeads + kQsaIdxNumHeads)
         : uint32_t(kQsaNumHeads + kQsaNumKvHeads);
 
+    const bool has_bms = kv_transform_has_bms(kv_cache.kv_transform);
+    if (has_bms) {
+        require(bms_has_stage(kv_cache),
+                "qsa_qkv_prep_and_store_prefill: BMS requires FP32 staging and page metadata");
+        require(uint32_t(tokens) <= kKvPageTokens - (start_pos & kKvPageMask),
+                "qsa_qkv_prep_and_store_prefill: use qsa_bms_prefill for multi-page BMS");
+    }
     if (kv_cache.kv_transform == KvTransform::none) {
         dispatch_kv_formats(kv_cache.k_fmt, kv_cache.v_fmt, [&]<KvFormat KF, KvFormat VF>() {
             hipLaunchKernelGGL(
@@ -7692,25 +7566,10 @@ void qsa_qkv_prep_and_store_prefill(
         hip_check(hipGetLastError());
     } else {
         const bool has_hadamard = kv_transform_has_hadamard(kv_cache.kv_transform);
-        const bool has_bms      = kv_transform_has_bms(kv_cache.kv_transform);
-        if (has_bms) {
-            require(kv_cache.bms_mu_k && kv_cache.bms_mu_v && kv_cache.bms_sealed,
-                    "qsa_qkv_prep_and_store_prefill: BMS transform requires bms_mu_k/mu_v/sealed");
-        }
-        const uint32_t end_pos         = start_pos + uint32_t(tokens);
-        const uint32_t first_full_page = (start_pos + kKvPageMask) >> kKvPageShift;
-        const uint32_t end_full_page   = end_pos >> kKvPageShift;
-        const uint32_t num_full_pages  = (has_bms && end_full_page > first_full_page)
-            ? (end_full_page - first_full_page)
-            : 0u;
-        const uint32_t skip_kv_begin = (num_full_pages > 0u)
-            ? ((first_full_page << kKvPageShift) - start_pos)
-            : 0u;
-        const uint32_t skip_kv_end = (num_full_pages > 0u)
-            ? ((end_full_page << kKvPageShift) - start_pos)
-            : 0u;
-
         dispatch_kv_formats(kv_cache.k_fmt, kv_cache.v_fmt, [&]<KvFormat KF, KvFormat VF>() {
+            if (has_bms && start_pos != 0u && (start_pos & kKvPageMask) == 0u) {
+                launch_bms_seal_previous_page<KF, VF>(kv_cache, kv_pt, start_pos, nullptr, stream);
+            }
             auto launch_prep = [&]<bool H, bool B>() {
                 hipLaunchKernelGGL(
                     (qsa_qkv_prep_prefill_transform_kernel<KF, VF, H, B>),
@@ -7723,47 +7582,15 @@ void qsa_qkv_prep_and_store_prefill(
                     static_cast<unsigned char*>(kv_cache.cache_k),
                     static_cast<unsigned char*>(kv_cache.cache_v),
                     kv_pt,
-                    kv_cache.bms_mu_k, kv_cache.bms_mu_v, kv_cache.bms_sealed,
+                    kv_cache.bms_stage, kv_cache.bms_sealed,
                     idx_q_raw, idx_q_norm_w, idx_q_out,
-                    start_pos, skip_kv_begin, skip_kv_end, log2_theta_scale);
+                    start_pos, log2_theta_scale);
                 hip_check(hipGetLastError());
-                if constexpr (B) {
-                    if (num_full_pages > 0u) {
-                        hipLaunchKernelGGL(
-                            (qsa_kv_seal_bms_prefill_kernel<KF, VF, H>),
-                            dim3(num_full_pages, uint32_t(kQsaNumKvHeads)),
-                            dim3(256),
-                            0,
-                            stream,
-                            k_in, v_in, k_norm_w,
-                            static_cast<unsigned char*>(kv_cache.cache_k),
-                            static_cast<unsigned char*>(kv_cache.cache_v),
-                            kv_pt,
-                            kv_cache.bms_mu_k, kv_cache.bms_mu_v, kv_cache.bms_sealed,
-                            start_pos, first_full_page, log2_theta_scale);
-                        hip_check(hipGetLastError());
-                    }
-                }
             };
             if (has_hadamard && has_bms)      launch_prep.template operator()<true, true>();
             else if (has_hadamard)            launch_prep.template operator()<true, false>();
             else                              launch_prep.template operator()<false, true>();
         });
-
-        // If a previously partial leading page completed within this chunk, seal it in-place.
-        if (has_bms && (start_pos & kKvPageMask) != 0u) {
-            const uint32_t lead_page = start_pos >> kKvPageShift;
-            if (end_pos >= ((lead_page + 1u) << kKvPageShift)) {
-                kv_page_seal_bms_inplace(
-                    to_xform_cache_view(kv_cache),
-                    to_bms_meta_view(kv_cache),
-                    to_kv_transform_mode(kv_cache),
-                    lead_page,
-                    1u,
-                    /*apply_hadamard_on_read=*/false,
-                    stream);
-            }
-        }
     }
 
     if (idx_k_raw) {
@@ -7862,10 +7689,13 @@ void qsa_qkv_prep_and_store_decode(
         const bool has_hadamard = kv_transform_has_hadamard(kv_cache.kv_transform);
         const bool has_bms      = kv_transform_has_bms(kv_cache.kv_transform);
         if (has_bms) {
-            require(kv_cache.bms_mu_k && kv_cache.bms_mu_v && kv_cache.bms_sealed,
-                    "qsa_qkv_prep_and_store_decode: BMS transform requires bms_mu_k/mu_v/sealed");
+            require(bms_has_stage(kv_cache),
+                    "qsa_qkv_prep_and_store_decode: BMS requires FP32 staging and page metadata");
         }
         dispatch_kv_formats(kv_cache.k_fmt, kv_cache.v_fmt, [&]<KvFormat KF, KvFormat VF>() {
+            if (has_bms) {
+                launch_bms_seal_previous_page<KF, VF>(kv_cache, kv_pt, 0u, device_pos, stream);
+            }
             auto launch_dec = [&]<bool H, bool B>() {
                 hipLaunchKernelGGL(
                     (qsa_qkv_prep_decode_transform_kernel<KF, VF, H, B>),
@@ -7878,7 +7708,7 @@ void qsa_qkv_prep_and_store_decode(
                     static_cast<unsigned char*>(kv_cache.cache_k),
                     static_cast<unsigned char*>(kv_cache.cache_v),
                     kv_pt,
-                    kv_cache.bms_mu_k, kv_cache.bms_mu_v, kv_cache.bms_sealed,
+                    kv_cache.bms_stage, kv_cache.bms_sealed,
                     idx_q_raw, idx_k_raw, idx_q_norm_w, idx_k_norm_w, idx_q_out,
                     idx_cache ? idx_cache->k_pooled : nullptr,
                     idx_cache ? idx_cache->tail_k_raw : nullptr,
@@ -7892,16 +7722,6 @@ void qsa_qkv_prep_and_store_decode(
             else                              launch_dec.template operator()<false, true>();
         });
         hip_check(hipGetLastError());
-
-        if (has_bms) {
-            // HIP-Graph capture-safe page seal (seals page on (pos & 63) == 63, instant no-op on other 63 steps).
-            kv_page_seal_bms_decode_if_full(
-                to_xform_cache_view(kv_cache),
-                to_bms_meta_view(kv_cache),
-                to_kv_transform_mode(kv_cache),
-                device_pos,
-                stream);
-        }
     }
 }
 
@@ -8419,12 +8239,7 @@ void qsa_prep_select_and_attn_decode(
 
         const bool has_hadamard = kv_transform_has_hadamard(kv_cache.kv_transform);
         const bool has_bms      = kv_transform_has_bms(kv_cache.kv_transform);
-        if (has_bms) {
-            require(kv_cache.bms_mu_k && kv_cache.bms_mu_v && kv_cache.bms_sealed,
-                    "qsa_prep_select_and_attn_decode: BMS transform requires bms_mu_k/mu_v/sealed");
-        }
-
-        // 1. Prep + rotate + store unsealed KV + update idx_k + HIP-Graph-safe seal-if-full.
+        // 1. Seal the previous BMS page if needed, then prepare QKV and update the indexer.
         qsa_qkv_prep_and_store_decode(
             q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
             q_scratch, gate_fallback, kv_cache,
@@ -8500,6 +8315,8 @@ void qsa_prefill_attn_with_selection(
     const bool has_hadamard  = kv_transform_has_hadamard(kv_cache.kv_transform);
     const bool has_bms       = kv_transform_has_bms(kv_cache.kv_transform);
     if (has_bms) {
+        require(u_tokens <= kKvPageTokens - (start_pos & kKvPageMask),
+                "qsa_prefill_attn_with_selection: BMS queries must stay within one page");
         require(kv_cache.bms_mu_k && kv_cache.bms_mu_v && kv_cache.bms_sealed,
                 "qsa_prefill_attn_with_selection: BMS transform requires bms_mu_k/mu_v/sealed");
     }
@@ -8710,6 +8527,77 @@ void qsa_prefill_attn(
     qsa_top512_select_prefill(scores_buf, max_vis, start_pos, tokens, selected_buf, counts_buf, stream);
     qsa_prefill_attn_with_selection(
         q, gate, kv_cache, start_pos, tokens, selected_buf, counts_buf, out, stream);
+}
+
+void qsa_bms_prefill(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* gate_out,
+    const QsaKvCacheView& kv_cache,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
+    float* idx_q_out,
+    const QsaIndexerCacheView& idx_cache,
+    uint32_t start_pos,
+    int tokens,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    hipStream_t stream) {
+    require(tokens > 0 && out, "qsa_bms_prefill: invalid tokens/output");
+    require(kv_transform_has_bms(kv_cache.kv_transform) && bms_has_stage(kv_cache),
+            "qsa_bms_prefill: BMS requires FP32 staging and page metadata");
+
+    const uint32_t end_pos = start_pos + uint32_t(tokens);
+    require(end_pos > start_pos, "qsa_bms_prefill: position overflow");
+    if (!kv_cache.page_table && kv_cache.capacity_tokens > 0) {
+        require(end_pos <= kv_cache.capacity_tokens, "qsa_bms_prefill: linear KV capacity exceeded");
+    }
+    const uint32_t end_blocks = qsa_completed_blocks(end_pos);
+    if (end_blocks > uint32_t(kQsaTopKBlocks)) {
+        require(idx_q_raw && idx_k_raw && idx_cache.k_pooled,
+                "qsa_bms_prefill: null indexer inputs above 2048 tokens");
+        require(workspace && workspace_bytes >= qsa_prefill_workspace_bytes(1, end_blocks),
+                "qsa_bms_prefill: workspace too small");
+    }
+
+    constexpr size_t q_stride = kQsaNumHeads * kQsaHeadDim;
+    constexpr size_t kv_stride = kQsaNumKvHeads * kQsaHeadDim;
+    constexpr size_t idx_q_stride = kQsaIdxNumHeads * kQsaIdxHeadDim;
+    auto row_at = [](auto* base, size_t row_offset) {
+        return base ? base + row_offset : nullptr;
+    };
+
+    for (uint32_t pos = start_pos; pos < end_pos;) {
+        const uint32_t rows_in_page = kKvPageTokens - (pos & kKvPageMask);
+        int rows = int(std::min(end_pos - pos, rows_in_page));
+        while (rows > 1) {
+            const uint32_t blocks = qsa_completed_blocks(pos + uint32_t(rows));
+            if (blocks <= uint32_t(kQsaTopKBlocks) ||
+                qsa_prefill_workspace_bytes(rows, blocks) <= workspace_bytes) break;
+            rows /= 2;
+        }
+
+        const size_t offset = pos - start_pos;
+        float* q = row_at(q_out, offset * q_stride);
+        float* gate = row_at(gate_out, offset * q_stride);
+        float* idx_q = row_at(idx_q_out, offset * idx_q_stride);
+        qsa_qkv_prep_and_store_prefill(
+            row_at(q_gate_raw, offset * 2 * q_stride),
+            row_at(k_in, offset * kv_stride), row_at(v_in, offset * kv_stride),
+            q_norm_w, k_norm_w, q, gate, kv_cache,
+            row_at(idx_q_raw, offset * idx_q_stride), row_at(idx_k_raw, offset * kQsaIdxHeadDim),
+            idx_q_norm_w, idx_k_norm_w, idx_q, &idx_cache, pos, rows, stream);
+        qsa_prefill_attn(q, gate, idx_q, kv_cache, idx_cache, pos, rows,
+                         out + offset * q_stride, workspace, workspace_bytes, stream);
+        pos += uint32_t(rows);
+    }
 }
 
 void qsa_snapshot_tails_all_layers(

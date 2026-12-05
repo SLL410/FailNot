@@ -41,9 +41,8 @@ public:
     void set_fast_mode(bool skip_lo) noexcept;
     bool skip_lo() const noexcept;
 
-    // deterministic = true: skip live hipEventElapsedTime candidate races and always pick
-    // the first valid hipBLASLt heuristic algorithm for 100% cross-process bit-exactness.
-    // Defaults to env G4_QWEN4_BLAS_DETERMINISTIC (default false).
+    // Skip candidate timing and select the first supported hipBLASLt heuristic algorithm.
+    // Without a caller override, G4_QWEN4_BLAS_DETERMINISTIC controls this (default false).
     void set_deterministic(bool deterministic) noexcept;
     bool deterministic() const noexcept;
 

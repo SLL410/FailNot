@@ -840,6 +840,18 @@ void moe_router_f32_fused_decode(const float* w_router_f32,
                                  uint32_t* done_counter = nullptr,
                                  bool non_temporal = false);
 
+// Bit-exact 4-token weight-shared FP32 prefill router projection:
+//   logits_out[t, e] = dot(w_router_f32[e, :], x[t, :])
+// Shares each F32 router weight float4 load across 4 tokens while preserving per-token
+// vector-load, FMA, and wave32 reduction order identically to fp32_ref (0 VGPR spills).
+void moe_router_f32_prefill_tiled(const float* w_router_f32,
+                                  const float* x,
+                                  float* logits_out,
+                                  int tokens,
+                                  int num_experts = kMoeNumExperts,
+                                  int d_model = kHidden,
+                                  hipStream_t stream = nullptr);
+
 // High-BW 2-launch fused Q8_0 Shared Expert decode + optional gated residual add into out:
 //   if add_residual == true:  out += sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate(x)) * up(x))
 //   if add_residual == false: out  = sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate(x)) * up(x))

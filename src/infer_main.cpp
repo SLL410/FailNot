@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
             } else if (a == "--help" || a == "-h") {
                 std::cout << "[--model PATH|NAME|auto] [--model-dir DIR] [--mmproj PATH|NAME|auto] [--mmproj-dir DIR] [--list-models]\n"
                           << "[--gpu auto|N] [--devices 0,1,...] [--list-gpus]\n"
-                          << "[--mtp-model PATH|NAME|auto] [--dflash2-model PATH] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--fast | --no-fast] [--no-keqv-kv]\n"
+                          << "[--mtp-model PATH|NAME|auto] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--fast | --no-fast] [--no-keqv-kv]\n"
                           << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
                           << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..512] [--ple-cache-mib N] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"
@@ -376,6 +376,9 @@ int main(int argc, char** argv) {
         std::unique_ptr<g4::GgufReader> mtp_reader;
         std::optional<g4::MtpInspection> mtp_plan;
         if (!mtp_model_path.empty()) {
+            if (reader->get_string("general.architecture") == "qwen4exp") {
+                throw std::invalid_argument("Qwen4-35B-A3B native inference does not support draft checkpoints");
+            }
             if (auto resolved_mtp = registry.resolve_mtp(mtp_model_path, target_hidden_dim)) {
                 mtp_model_path = resolved_mtp->string();
             }

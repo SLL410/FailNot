@@ -2227,7 +2227,6 @@ void print_help() {
         << "  --kv-pool-tokens N|auto      Shared global KV pool size (implies --paged-kv)\n"
         << "  --no-keqv-kv                 Disable single-tensor k_eq_v global KV sharing (dual K/V fallback)\n"
         << "  --mtp-model PATH|NAME|auto   Optional Gemma 4 26B/31B MTP assistant GGUF (path, name/stem, or auto)\n"
-        << "  --dflash2-model PATH         Optional Qwen4-35B-A3B DFlash 2 draft GGUF (omitted = OFF, zero overhead)\n"
         << "  --mtp-draft-tokens 1..15     Speculative tokens per MTP round (26B: 1..7 default 4; 31B: 1..15 default 6)\n"
         << "  --mtp-min-prob F             Early-stop MTP drafting below max draft prob F in [0,1] (default: 0.0)\n"
         << "  --no-mtp-graph               Disable HIP Graph capture for MTP draft passes\n"
@@ -2508,6 +2507,9 @@ int main(int argc, char** argv) {
         std::unique_ptr<g4::GgufReader> mtp_reader;
         uint64_t mtp_reserve_bytes = 0;
         if (!cfg.mtp_model_path.empty()) {
+            if (reader->get_string("general.architecture") == "qwen4exp") {
+                throw std::invalid_argument("Qwen4-35B-A3B native inference does not support draft checkpoints");
+            }
             if (auto resolved_mtp = cfg.registry->resolve_mtp(cfg.mtp_model_path, target_hidden_dim)) {
                 cfg.mtp_model_path = resolved_mtp->string();
             }

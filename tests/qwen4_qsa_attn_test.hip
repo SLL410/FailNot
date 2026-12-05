@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -2617,22 +2618,27 @@ void test_phase5a_graphed_5trial_bench() {
 }
 
 // ============================================================================
-// Test 10: Opt-In KV Transform (hadamard / bms / hadamard_bms) Prefill + Decode
-//          Parity across f32 & f16, 64-token page seal boundary & QSA 2052/2055!
+// Test 10: FP32 and FP16 transform parity across QSA's sparse transition.
+// Test 11: K8V4 causal prefix and page boundary parity for BMS modes.
 // ============================================================================
-void test_kv_transform_qsa_parity() {
-    std::printf("[Test 10] Opt-in KV Transform (hadamard/bms/hadamard_bms) QSA prefill+decode parity...\n");
+void test_kv_transform_qsa_parity(bool causal_k8v4 = false) {
+    std::printf("%s\n", causal_k8v4
+        ? "[Test 11] K8V4 BMS causal prefix and page boundary parity..."
+        : "[Test 10] Opt-in KV transforms across prefill, decode and sparse QSA...");
     Rng rng(987654ULL);
 
-    constexpr uint32_t kSeq = 2056u; // 32 full 64-tok pages + 8 trailing tok -> triggers QSA 2052 eviction!
-    constexpr uint32_t kPages = (kSeq + kKvPageTokens - 1u) / kKvPageTokens;
-    constexpr uint32_t kMaxBlocks = (kSeq + 3u) >> 2;
+    const uint32_t seq = causal_k8v4 ? 132u : 2056u;
+    const uint32_t pages = (seq + kKvPageTokens - 1u) / kKvPageTokens;
+    const uint32_t max_blocks = (seq + 3u) >> 2;
+    constexpr size_t q_stride = kQsaNumHeads * kQsaHeadDim;
+    constexpr size_t kv_stride = kQsaNumKvHeads * kQsaHeadDim;
+    constexpr size_t idx_q_stride = kQsaIdxNumHeads * kQsaIdxHeadDim;
 
-    std::vector<float> h_qg(size_t(kSeq) * kQsaNumHeads * 2 * kQsaHeadDim);
-    std::vector<float> h_k(size_t(kSeq) * kQsaNumKvHeads * kQsaHeadDim);
-    std::vector<float> h_v(size_t(kSeq) * kQsaNumKvHeads * kQsaHeadDim);
-    std::vector<float> h_iq(size_t(kSeq) * kQsaIdxNumHeads * kQsaIdxHeadDim);
-    std::vector<float> h_ik(size_t(kSeq) * kQsaIdxHeadDim);
+    std::vector<float> h_qg(size_t(seq) * kQsaNumHeads * 2 * kQsaHeadDim);
+    std::vector<float> h_k(size_t(seq) * kQsaNumKvHeads * kQsaHeadDim);
+    std::vector<float> h_v(size_t(seq) * kQsaNumKvHeads * kQsaHeadDim);
+    std::vector<float> h_iq(size_t(seq) * kQsaIdxNumHeads * kQsaIdxHeadDim);
+    std::vector<float> h_ik(size_t(seq) * kQsaIdxHeadDim);
     std::vector<float> h_qw(kQsaHeadDim), h_kw(kQsaHeadDim);
     std::vector<float> h_iqw(kQsaIdxHeadDim), h_ikw(kQsaIdxHeadDim);
     auto fill_u = [&](std::vector<float>& v, float lo, float hi) {
@@ -2648,20 +2654,20 @@ void test_kv_transform_qsa_parity() {
     fill_u(h_iqw, 0.7f, 1.3f);
     fill_u(h_ikw, 0.7f, 1.3f);
 
-    std::vector<int32_t> h_pt(kPages);
-    for (uint32_t p = 0; p < kPages; ++p) h_pt[p] = int32_t(kPages - 1u - p);
+    std::vector<int32_t> h_pt(pages);
+    for (uint32_t p = 0; p < pages; ++p) h_pt[p] = int32_t(pages - 1u - p);
 
     float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr, *d_iq = nullptr, *d_ik = nullptr;
     float *d_qw = nullptr, *d_kw = nullptr, *d_iqw = nullptr, *d_ikw = nullptr;
-    float *d_qout = nullptr, *d_gout = nullptr, *d_iqout = nullptr, *d_out = nullptr, *d_dec_out = nullptr;
+    float *d_qout = nullptr, *d_gout = nullptr, *d_iqout = nullptr, *d_out = nullptr;
     int32_t* d_pt = nullptr;
     uint16_t* d_kp = nullptr;
     float* d_tail = nullptr;
     uint32_t* d_pos = nullptr;
     void* d_pf_ws = nullptr;
     void* d_dec_ws = nullptr;
-    const size_t pf_ws_bytes = qsa_prefill_workspace_bytes(int(kSeq), kMaxBlocks);
-    const size_t dec_ws_bytes = qsa_decode_workspace_bytes(kMaxBlocks, 32);
+    const size_t pf_ws_bytes = qsa_prefill_workspace_bytes(int(seq), max_blocks);
+    const size_t dec_ws_bytes = qsa_decode_workspace_bytes(max_blocks, 32);
 
     CHECK_HIP(hipMalloc(&d_qg, h_qg.size() * sizeof(float)));
     CHECK_HIP(hipMalloc(&d_k,  h_k.size()  * sizeof(float)));
@@ -2672,13 +2678,12 @@ void test_kv_transform_qsa_parity() {
     CHECK_HIP(hipMalloc(&d_kw, h_kw.size() * sizeof(float)));
     CHECK_HIP(hipMalloc(&d_iqw, h_iqw.size() * sizeof(float)));
     CHECK_HIP(hipMalloc(&d_ikw, h_ikw.size() * sizeof(float)));
-    CHECK_HIP(hipMalloc(&d_qout, size_t(kSeq) * kQsaNumHeads * kQsaHeadDim * sizeof(float)));
-    CHECK_HIP(hipMalloc(&d_gout, size_t(kSeq) * kQsaNumHeads * kQsaHeadDim * sizeof(float)));
-    CHECK_HIP(hipMalloc(&d_iqout, size_t(kSeq) * kQsaIdxNumHeads * kQsaIdxHeadDim * sizeof(float)));
-    CHECK_HIP(hipMalloc(&d_out, size_t(kSeq) * kQsaNumHeads * kQsaHeadDim * sizeof(float)));
-    CHECK_HIP(hipMalloc(&d_dec_out, kQsaNumHeads * kQsaHeadDim * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_qout, size_t(seq) * kQsaNumHeads * kQsaHeadDim * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_gout, size_t(seq) * kQsaNumHeads * kQsaHeadDim * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_iqout, size_t(seq) * kQsaIdxNumHeads * kQsaIdxHeadDim * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_out, size_t(seq) * kQsaNumHeads * kQsaHeadDim * sizeof(float)));
     CHECK_HIP(hipMalloc(&d_pt, h_pt.size() * sizeof(int32_t)));
-    CHECK_HIP(hipMalloc(&d_kp, size_t(kPages) * qsa_idx_pooled_page_bytes()));
+    CHECK_HIP(hipMalloc(&d_kp, size_t(pages) * qsa_idx_pooled_page_bytes()));
     CHECK_HIP(hipMalloc(&d_tail, qsa_idx_tail_bytes()));
     CHECK_HIP(hipMalloc(&d_pos, sizeof(uint32_t)));
     CHECK_HIP(hipMalloc(&d_pf_ws, pf_ws_bytes));
@@ -2697,125 +2702,206 @@ void test_kv_transform_qsa_parity() {
 
     uint16_t *d_mu_k = nullptr, *d_mu_v = nullptr;
     uint8_t* d_sealed = nullptr;
-    const size_t mu_bytes = size_t(kPages) * kQsaNumKvHeads * kQsaHeadDim * sizeof(uint16_t);
-    const size_t seal_bytes = size_t(kPages) * kQsaNumKvHeads;
+    const size_t mu_bytes = size_t(pages) * kQsaNumKvHeads * kQsaHeadDim * sizeof(uint16_t);
+    const size_t seal_bytes = size_t(pages) * kQsaNumKvHeads;
     CHECK_HIP(hipMalloc(&d_mu_k, mu_bytes));
     CHECK_HIP(hipMalloc(&d_mu_v, mu_bytes));
     CHECK_HIP(hipMalloc(&d_sealed, seal_bytes));
+    float* d_bms_stage = nullptr;
+    CHECK_HIP(hipMalloc(&d_bms_stage, qsa_bms_stage_bytes()));
 
-    for (KvFormat fmt : {KvFormat::f32, KvFormat::f16}) {
-        const size_t kv_bytes = size_t(kPages) * qsa_kv_page_bytes(fmt);
+    const std::vector<KvFormat> k_formats = causal_k8v4
+        ? std::vector{KvFormat::q8_0} : std::vector{KvFormat::f32, KvFormat::f16};
+    for (KvFormat k_fmt : k_formats) {
+        const KvFormat v_fmt = causal_k8v4 ? KvFormat::q4_0 : k_fmt;
+        const size_t k_bytes = size_t(pages) * qsa_kv_page_bytes(k_fmt);
+        const size_t v_bytes = size_t(pages) * qsa_kv_page_bytes(v_fmt);
         void *d_ck = nullptr, *d_cv = nullptr;
-        CHECK_HIP(hipMalloc(&d_ck, kv_bytes));
-        CHECK_HIP(hipMalloc(&d_cv, kv_bytes));
+        CHECK_HIP(hipMalloc(&d_ck, k_bytes));
+        CHECK_HIP(hipMalloc(&d_cv, v_bytes));
 
-        auto run_prefill_and_decode = [&](KvTransform xform, std::vector<float>& out_pf, std::vector<float>& out_dec) {
-            CHECK_HIP(hipMemset(d_ck, 0, kv_bytes));
-            CHECK_HIP(hipMemset(d_cv, 0, kv_bytes));
-            CHECK_HIP(hipMemset(d_kp, 0, size_t(kPages) * qsa_idx_pooled_page_bytes()));
+        auto run = [&](KvTransform transform, std::initializer_list<uint32_t> prefill_chunks) {
+            CHECK_HIP(hipMemset(d_ck, 0, k_bytes));
+            CHECK_HIP(hipMemset(d_cv, 0, v_bytes));
+            CHECK_HIP(hipMemset(d_kp, 0, size_t(pages) * qsa_idx_pooled_page_bytes()));
             CHECK_HIP(hipMemset(d_tail, 0, qsa_idx_tail_bytes()));
+            CHECK_HIP(hipMemset(d_mu_k, 0, mu_bytes));
+            CHECK_HIP(hipMemset(d_mu_v, 0, mu_bytes));
             CHECK_HIP(hipMemset(d_sealed, 0, seal_bytes));
-            qsa_decode_workspace_init(d_dec_ws, dec_ws_bytes, kMaxBlocks, 32, nullptr);
+            qsa_decode_workspace_init(d_dec_ws, dec_ws_bytes, max_blocks, 32, nullptr);
 
+            const bool has_bms = kv_transform_has_bms(transform);
             QsaKvCacheView kv{};
             kv.cache_k = d_ck; kv.cache_v = d_cv;
-            kv.k_fmt = fmt; kv.v_fmt = fmt;
-            kv.page_table = d_pt; kv.page_table_stride = kPages;
-            kv.kv_transform = xform;
-            if (kv_transform_has_bms(xform)) {
-                kv.bms_mu_k = d_mu_k; kv.bms_mu_v = d_mu_v; kv.bms_sealed = d_sealed;
+            kv.k_fmt = k_fmt; kv.v_fmt = v_fmt;
+            kv.page_table = d_pt; kv.page_table_stride = pages;
+            kv.kv_transform = transform;
+            if (has_bms) {
+                kv.bms_mu_k = d_mu_k;
+                kv.bms_mu_v = d_mu_v;
+                kv.bms_sealed = d_sealed;
+                kv.bms_stage = d_bms_stage;
             }
             QsaIndexerCacheView ic{};
             ic.k_pooled = d_kp; ic.tail_k_raw = d_tail;
-            ic.page_table = d_pt; ic.page_table_stride = kPages;
+            ic.page_table = d_pt; ic.page_table_stride = pages;
 
-            // Prefill 0..2051 in 2 chunks (1000 + 1052 -> exercises partial page boundary sealing + dense WMMA + sparse 2052!)
-            const uint32_t c0 = 1000u;
-            const uint32_t c1 = 1052u; // total 2052
-            qsa_qkv_prep_and_store_prefill(
-                d_qg, d_k, d_v, d_qw, d_kw, d_qout, d_gout, kv,
-                d_iq, d_ik, d_iqw, d_ikw, d_iqout, &ic, 0u, int(c0));
-            qsa_prefill_attn(d_qout, d_gout, d_iqout, kv, ic, 0u, int(c0), d_out, d_pf_ws, pf_ws_bytes);
+            uint32_t pos = 0u;
+            for (const uint32_t rows : prefill_chunks) {
+                const size_t q_off = size_t(pos) * q_stride;
+                const size_t kv_off = size_t(pos) * kv_stride;
+                const size_t idx_q_off = size_t(pos) * idx_q_stride;
+                const float* ik = d_ik + size_t(pos) * kQsaIdxHeadDim;
+                if (has_bms) {
+                    qsa_bms_prefill(
+                        d_qg + 2 * q_off, d_k + kv_off, d_v + kv_off, d_qw, d_kw,
+                        d_qout + q_off, d_gout + q_off, kv,
+                        d_iq + idx_q_off, ik, d_iqw, d_ikw, d_iqout + idx_q_off,
+                        ic, pos, int(rows), d_out + q_off, d_pf_ws, pf_ws_bytes);
+                } else {
+                    qsa_qkv_prep_and_store_prefill(
+                        d_qg + 2 * q_off, d_k + kv_off, d_v + kv_off, d_qw, d_kw,
+                        d_qout + q_off, d_gout + q_off, kv,
+                        d_iq + idx_q_off, ik, d_iqw, d_ikw, d_iqout + idx_q_off,
+                        &ic, pos, int(rows));
+                    qsa_prefill_attn(
+                        d_qout + q_off, d_gout + q_off, d_iqout + idx_q_off, kv, ic,
+                        pos, int(rows), d_out + q_off, d_pf_ws, pf_ws_bytes);
+                }
+                pos += rows;
+            }
 
-            qsa_qkv_prep_and_store_prefill(
-                d_qg + size_t(c0) * kQsaNumHeads * 2 * kQsaHeadDim,
-                d_k  + size_t(c0) * kQsaNumKvHeads * kQsaHeadDim,
-                d_v  + size_t(c0) * kQsaNumKvHeads * kQsaHeadDim,
-                d_qw, d_kw,
-                d_qout + size_t(c0) * kQsaNumHeads * kQsaHeadDim,
-                d_gout + size_t(c0) * kQsaNumHeads * kQsaHeadDim,
-                kv,
-                d_iq + size_t(c0) * kQsaIdxNumHeads * kQsaIdxHeadDim,
-                d_ik + size_t(c0) * kQsaIdxHeadDim,
-                d_iqw, d_ikw,
-                d_iqout + size_t(c0) * kQsaIdxNumHeads * kQsaIdxHeadDim,
-                &ic, c0, int(c1));
-            qsa_prefill_attn(
-                d_qout + size_t(c0) * kQsaNumHeads * kQsaHeadDim,
-                d_gout + size_t(c0) * kQsaNumHeads * kQsaHeadDim,
-                d_iqout + size_t(c0) * kQsaIdxNumHeads * kQsaIdxHeadDim,
-                kv, ic, c0, int(c1),
-                d_out + size_t(c0) * kQsaNumHeads * kQsaHeadDim, d_pf_ws, pf_ws_bytes);
-
-            out_pf.resize(size_t(c0 + c1) * kQsaNumHeads * kQsaHeadDim);
-            CHECK_HIP(hipDeviceSynchronize());
-            CHECK_HIP(hipMemcpy(out_pf.data(), d_out, out_pf.size() * sizeof(float), hipMemcpyDeviceToHost));
-
-            // Now run 4 T=1 decode steps (pos = 2052, 2053, 2054, 2055) via fused qsa_prep_select_and_attn_decode!
-            out_dec.resize(4u * kQsaNumHeads * kQsaHeadDim);
-            for (uint32_t step = 0; step < 4u; ++step) {
-                const uint32_t pos = 2052u + step;
+            for (; pos < seq; ++pos) {
                 CHECK_HIP(hipMemcpy(d_pos, &pos, sizeof(uint32_t), hipMemcpyHostToDevice));
                 qsa_prep_select_and_attn_decode(
-                    d_qg + size_t(pos) * kQsaNumHeads * 2 * kQsaHeadDim,
-                    d_k  + size_t(pos) * kQsaNumKvHeads * kQsaHeadDim,
-                    d_v  + size_t(pos) * kQsaNumKvHeads * kQsaHeadDim,
-                    d_qw, d_kw, kv,
-                    d_iq + size_t(pos) * kQsaIdxNumHeads * kQsaIdxHeadDim,
-                    d_ik + size_t(pos) * kQsaIdxHeadDim,
-                    d_iqw, d_ikw, ic,
-                    d_pos, kMaxBlocks, d_dec_out, d_dec_ws, dec_ws_bytes, 32);
-                CHECK_HIP(hipDeviceSynchronize());
-                CHECK_HIP(hipMemcpy(out_dec.data() + size_t(step) * kQsaNumHeads * kQsaHeadDim,
-                                    d_dec_out, kQsaNumHeads * kQsaHeadDim * sizeof(float), hipMemcpyDeviceToHost));
+                    d_qg + size_t(pos) * 2 * q_stride,
+                    d_k + size_t(pos) * kv_stride, d_v + size_t(pos) * kv_stride, d_qw, d_kw, kv,
+                    d_iq + size_t(pos) * idx_q_stride, d_ik + size_t(pos) * kQsaIdxHeadDim,
+                    d_iqw, d_ikw, ic, d_pos, max_blocks, d_out + size_t(pos) * q_stride,
+                    d_dec_ws, dec_ws_bytes, 32);
             }
+
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> out(size_t(seq) * q_stride);
+            CHECK_HIP(hipMemcpy(out.data(), d_out, out.size() * sizeof(float), hipMemcpyDeviceToHost));
+            return out;
         };
 
-        std::vector<float> ref_pf, ref_dec;
-        run_prefill_and_decode(KvTransform::none, ref_pf, ref_dec);
+        if (causal_k8v4) {
+            auto copy_cache = [](const void* device_ptr, size_t bytes) {
+                std::vector<uint8_t> data(bytes);
+                CHECK_HIP(hipMemcpy(data.data(), device_ptr, bytes, hipMemcpyDeviceToHost));
+                return data;
+            };
+            constexpr size_t prefix = 32;
+            constexpr size_t suffix_values = prefix * kv_stride;
+            std::vector<float> future_k(suffix_values), future_v(suffix_values);
+            for (size_t i = 0; i < suffix_values; ++i) {
+                future_k[i] = -h_k[suffix_values + i];
+                future_v[i] = -h_v[suffix_values + i];
+            }
 
-        const float tol = (fmt == KvFormat::f32) ? 5e-5f : 5e-4f;
-        for (KvTransform xf : {KvTransform::hadamard, KvTransform::bms, KvTransform::hadamard_bms}) {
-            std::vector<float> got_pf, got_dec;
-            run_prefill_and_decode(xf, got_pf, got_dec);
-            const auto epf = compare_vecs(got_pf.data(), ref_pf.data(), ref_pf.size());
-            const auto edec = compare_vecs(got_dec.data(), ref_dec.data(), ref_dec.size());
-            std::printf("  [%s %s] prefill_max=%.2e decode_max=%.2e\n",
-                        kv_format_name(fmt), kv_transform_name(xf), double(epf.max_abs), double(edec.max_abs));
-            CHECK_TRUE(epf.max_abs < tol, "fmt=%s xf=%s prefill_max=%g >= %g",
-                       kv_format_name(fmt), kv_transform_name(xf), double(epf.max_abs), double(tol));
-            CHECK_TRUE(edec.max_abs < tol, "fmt=%s xf=%s decode_max=%g >= %g",
-                       kv_format_name(fmt), kv_transform_name(xf), double(edec.max_abs), double(tol));
+            for (KvTransform xf : {KvTransform::bms, KvTransform::hadamard_bms}) {
+                const auto batch = run(xf, {seq});
+                const auto batch_k = copy_cache(d_ck, k_bytes);
+                const auto batch_v = copy_cache(d_cv, v_bytes);
+                const auto batch_mu_k = copy_cache(d_mu_k, mu_bytes);
+                const auto batch_mu_v = copy_cache(d_mu_v, mu_bytes);
+                const auto batch_sealed = copy_cache(d_sealed, seal_bytes);
+                const char* name = kv_transform_name(xf);
+                for (uint32_t p = 0; p < pages; ++p) {
+                    for (int kh = 0; kh < kQsaNumKvHeads; ++kh) {
+                        const size_t slot = size_t(h_pt[p]) * kQsaNumKvHeads + size_t(kh);
+                        CHECK_TRUE(batch_sealed[slot] == uint8_t(p + 1 < pages),
+                                   "%s unexpected sealed flag for logical page %u", name, p);
+                    }
+                }
+
+                // Verify the plain BMS value mean against its original FP32 rows.
+                if (xf == KvTransform::bms) {
+                    for (int d = 0; d < kQsaHeadDim; ++d) {
+                        float sum = 0.0f;
+                        for (uint32_t row = 0; row < kKvPageTokens; ++row) {
+                            sum += h_v[size_t(row) * kv_stride + size_t(d)];
+                        }
+                        const size_t offset = size_t(h_pt[0]) * kQsaNumKvHeads * kQsaHeadDim + size_t(d);
+                        uint16_t mean_bits = 0;
+                        std::memcpy(&mean_bits, batch_mu_v.data() + offset * sizeof(mean_bits), sizeof(mean_bits));
+                        CHECK_TRUE(std::fabs(f16_bits_to_f32(mean_bits) - f32_round_f16(sum / kKvPageTokens)) < 8e-5f,
+                                   "%s value mean differs from FP32 input at column %d", name, d);
+                    }
+                }
+
+                const auto stream = run(xf, {31u, 33u, 3u, 60u, 1u, 4u});
+                const auto check_cache_parity = [&]() {
+                    CHECK_TRUE(copy_cache(d_ck, k_bytes) == batch_k &&
+                               copy_cache(d_cv, v_bytes) == batch_v &&
+                               copy_cache(d_mu_k, mu_bytes) == batch_mu_k &&
+                               copy_cache(d_mu_v, mu_bytes) == batch_mu_v &&
+                               copy_cache(d_sealed, seal_bytes) == batch_sealed,
+                               "%s page cache differs from batch prefill", name);
+                };
+                check_cache_parity();
+                const auto decode = run(xf, {61u});
+                check_cache_parity();
+                const auto stream_error = compare_vecs(stream.data(), batch.data(), batch.size());
+                const auto decode_error = compare_vecs(decode.data(), batch.data(), batch.size());
+                CHECK_TRUE(stream_error.max_abs < 5e-6f, "%s stream parity max=%g", name, double(stream_error.max_abs));
+                CHECK_TRUE(decode_error.max_abs < 5e-6f, "%s decode parity max=%g", name, double(decode_error.max_abs));
+
+                const size_t bytes = suffix_values * sizeof(float);
+                CHECK_HIP(hipMemcpy(d_k + suffix_values, future_k.data(), bytes, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v + suffix_values, future_v.data(), bytes, hipMemcpyHostToDevice));
+                const auto changed_future = run(xf, {seq});
+                CHECK_HIP(hipMemcpy(d_k + suffix_values, h_k.data() + suffix_values, bytes, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v + suffix_values, h_v.data() + suffix_values, bytes, hipMemcpyHostToDevice));
+
+                const auto prefix_error = compare_vecs(changed_future.data(), batch.data(), prefix * q_stride);
+                CHECK_TRUE(prefix_error.max_abs == 0.0f, "%s future K/V changed the prefix by %g", name,
+                           double(prefix_error.max_abs));
+                const auto suffix_error = compare_vecs(changed_future.data() + prefix * q_stride,
+                                                       batch.data() + prefix * q_stride, prefix * q_stride);
+                CHECK_TRUE(suffix_error.max_abs > 1e-3f, "%s changed input had no effect on its own queries", name);
+                std::printf("  [%s] prefix_max=%.2e stream_max=%.2e decode_max=%.2e\n",
+                            name, double(prefix_error.max_abs), double(stream_error.max_abs),
+                            double(decode_error.max_abs));
+            }
+        } else {
+            // Prefill across an unaligned page and decode through the sparse QSA boundary.
+            const auto baseline = run(KvTransform::none, {1000u, 1052u});
+            const float tol = (k_fmt == KvFormat::f32) ? 5e-5f : 5e-4f;
+            for (KvTransform xf : {KvTransform::hadamard, KvTransform::bms, KvTransform::hadamard_bms}) {
+                const auto got = run(xf, {1000u, 1052u});
+                const auto err = compare_vecs(got.data(), baseline.data(), baseline.size());
+                std::printf("  [%s %s] max=%.2e\n", kv_format_name(k_fmt), kv_transform_name(xf), double(err.max_abs));
+                CHECK_TRUE(err.max_abs < tol, "fmt=%s xf=%s max=%g >= %g",
+                           kv_format_name(k_fmt), kv_transform_name(xf), double(err.max_abs), double(tol));
+            }
         }
 
         CHECK_HIP(hipFree(d_ck));
         CHECK_HIP(hipFree(d_cv));
     }
 
+    CHECK_HIP(hipFree(d_bms_stage));
     CHECK_HIP(hipFree(d_mu_k)); CHECK_HIP(hipFree(d_mu_v)); CHECK_HIP(hipFree(d_sealed));
     CHECK_HIP(hipFree(d_qg)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
     CHECK_HIP(hipFree(d_iq)); CHECK_HIP(hipFree(d_ik));
     CHECK_HIP(hipFree(d_qw)); CHECK_HIP(hipFree(d_kw)); CHECK_HIP(hipFree(d_iqw)); CHECK_HIP(hipFree(d_ikw));
     CHECK_HIP(hipFree(d_qout)); CHECK_HIP(hipFree(d_gout)); CHECK_HIP(hipFree(d_iqout));
-    CHECK_HIP(hipFree(d_out)); CHECK_HIP(hipFree(d_dec_out));
+    CHECK_HIP(hipFree(d_out));
     CHECK_HIP(hipFree(d_pt)); CHECK_HIP(hipFree(d_kp)); CHECK_HIP(hipFree(d_tail));
     CHECK_HIP(hipFree(d_pos)); CHECK_HIP(hipFree(d_pf_ws)); CHECK_HIP(hipFree(d_dec_ws));
-    std::printf("  PASS [Test 10]: all KV transform modes exact across prefill+decode+QSA2052!\n");
+    std::printf("  PASS [Test %d]\n", causal_k8v4 ? 11 : 10);
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bms-causal") == 0) {
+        test_kv_transform_qsa_parity(true);
+        return 0;
+    }
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
     std::printf("Running Qwen4 QSA Attention Unit Tests on %s (%s, warpSize=%d)\n",
@@ -2831,6 +2917,7 @@ int main() {
     test_phase5a_fused_parity();
     test_phase5a_graphed_5trial_bench();
     test_kv_transform_qsa_parity();
+    test_kv_transform_qsa_parity(true);
 
     std::printf("ALL QWEN4 QSA ATTENTION TESTS PASSED!\n");
     return 0;

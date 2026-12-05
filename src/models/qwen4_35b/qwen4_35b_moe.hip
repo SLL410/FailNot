@@ -2196,4 +2196,114 @@ void moe_gather_weighted_sum(const float* expert_outs,
     }
 }
 
+// ============================================================================
+// Bit-Exact Weight-Shared FP32 Prefill Router Projection (TileRows = 4/8/16)
+// ============================================================================
+// Each wave32 owns one expert row e and accumulates TileRows independent tokens,
+// reading each float4 weight chunk once and reusing it across all TileRows tokens.
+// Every token retains the exact float4 load, 4-way FMA, and wave32 __shfl_xor
+// reduction order of quant_gemv_decode(..., GemvActMode::fp32_ref).
+namespace {
+
+template <int TileRows>
+__global__ __launch_bounds__(128)
+void moe_router_f32_prefill_tiled_kernel(const float* __restrict__ weights,
+                                         const float* __restrict__ input,
+                                         float* __restrict__ logits,
+                                         int tokens,
+                                         int num_experts,
+                                         int d_vec4) {
+    const int wave = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int e    = static_cast<int>(blockIdx.x) * 4 + wave;
+    if (e >= num_experts) return;
+
+    const int base = static_cast<int>(blockIdx.y) * TileRows;
+    const float4* __restrict__ w = reinterpret_cast<const float4*>(weights) +
+                                   static_cast<size_t>(e) * static_cast<size_t>(d_vec4);
+    const float4* __restrict__ x = reinterpret_cast<const float4*>(input) +
+                                   static_cast<size_t>(base) * static_cast<size_t>(d_vec4);
+
+    float sums[TileRows];
+#pragma unroll
+    for (int r = 0; r < TileRows; ++r) {
+        sums[r] = 0.0f;
+    }
+
+    if (base + TileRows <= tokens) {
+        for (int i = lane; i < d_vec4; i += 32) {
+            const float4 v = w[i];
+#pragma unroll
+            for (int r = 0; r < TileRows; ++r) {
+                const float4 a = x[static_cast<size_t>(r) * static_cast<size_t>(d_vec4) + i];
+                sums[r] = __builtin_fmaf(v.x, a.x, sums[r]);
+                sums[r] = __builtin_fmaf(v.y, a.y, sums[r]);
+                sums[r] = __builtin_fmaf(v.z, a.z, sums[r]);
+                sums[r] = __builtin_fmaf(v.w, a.w, sums[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < TileRows; ++r) {
+            float sum = sums[r];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum += __shfl_xor(sum, off, 32);
+            }
+            if (lane == 0) {
+                logits[static_cast<size_t>(base + r) * static_cast<size_t>(num_experts) + e] = sum;
+            }
+        }
+    } else {
+        const int rem = tokens - base;
+        for (int i = lane; i < d_vec4; i += 32) {
+            const float4 v = w[i];
+#pragma unroll
+            for (int r = 0; r < TileRows; ++r) {
+                if (r < rem) {
+                    const float4 a = x[static_cast<size_t>(r) * static_cast<size_t>(d_vec4) + i];
+                    sums[r] = __builtin_fmaf(v.x, a.x, sums[r]);
+                    sums[r] = __builtin_fmaf(v.y, a.y, sums[r]);
+                    sums[r] = __builtin_fmaf(v.z, a.z, sums[r]);
+                    sums[r] = __builtin_fmaf(v.w, a.w, sums[r]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < TileRows; ++r) {
+            if (r < rem) {
+                float sum = sums[r];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    sum += __shfl_xor(sum, off, 32);
+                }
+                if (lane == 0) {
+                    logits[static_cast<size_t>(base + r) * static_cast<size_t>(num_experts) + e] = sum;
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+void moe_router_f32_prefill_tiled(const float* w_router_f32,
+                                  const float* x,
+                                  float* logits_out,
+                                  int tokens,
+                                  int num_experts,
+                                  int d_model,
+                                  hipStream_t stream) {
+    if (tokens <= 0 || num_experts <= 0 || d_model <= 0) return;
+    if ((d_model & 3) != 0) {
+        throw std::invalid_argument("moe_router_f32_prefill_tiled: d_model must be a multiple of 4");
+    }
+    const int d_vec4 = d_model >> 2;
+    const unsigned gx = static_cast<unsigned>((num_experts + 3) / 4);
+    const unsigned gy = static_cast<unsigned>((tokens + 3) / 4);
+    hipLaunchKernelGGL((moe_router_f32_prefill_tiled_kernel<4>),
+                       dim3(gx, gy), dim3(128u), 0, stream,
+                       w_router_f32, x, logits_out, tokens, num_experts, d_vec4);
+    hip_check(hipGetLastError(), "moe_router_f32_prefill_tiled4");
+}
+
 } // namespace g4::qwen4

@@ -64,6 +64,11 @@ constexpr size_t qsa_kv_page_bytes(KvFormat fmt) noexcept {
     return size_t(kKvPageTokens) * kv_token_bytes(fmt, uint32_t(kQsaNumKvHeads), uint32_t(kQsaHeadDim));
 }
 
+// One FP32 K and V page per BMS session and layer, reused after sealing.
+constexpr size_t qsa_bms_stage_bytes() noexcept {
+    return 2 * qsa_kv_page_bytes(KvFormat::f32);
+}
+
 // Bytes per 64-token physical page for compact pooled indexer keys (16 blocks x 128 FP16 = 4096 B).
 // Amortized cost across 10 full-attention layers: 64 B/tok/layer = 640 B/tok (0.625 KiB/tok).
 constexpr size_t qsa_idx_pooled_page_bytes() noexcept {
@@ -161,6 +166,7 @@ struct QsaKvCacheView {
     uint16_t*      bms_mu_k          = nullptr; // FP16 [max_physical_pages, 2, 256]
     uint16_t*      bms_mu_v          = nullptr; // FP16 [max_physical_pages, 2, 256]
     uint8_t*       bms_sealed        = nullptr; // U8   [max_physical_pages, 2]
+    float*         bms_stage         = nullptr; // FP32 [2 (K/V), 64, 2, 256], owned by this session and layer
 };
 
 // Clear BMS sealed flags for every physical page currently mapped in a session's page table row.
@@ -273,6 +279,7 @@ void qsa_qkv_and_idx_decode_q8_0_bf16(
 // - idx_k_raw  : [tokens, 128]      FP32 (optional; if nullptr, indexer pooling is skipped)
 // - idx_q_norm_w / idx_k_norm_w : [128] FP32
 // - idx_q_out  : [tokens, 4 * 128]  FP32 (RMSNorm + IMRoPE(64) indexer Q)
+// In BMS mode, append and attend one logical page at a time via qsa_bms_prefill.
 void qsa_qkv_prep_and_store_prefill(
     const float* q_gate_raw,
     const float* k_in,
@@ -294,7 +301,8 @@ void qsa_qkv_prep_and_store_prefill(
 
 // HIP-Graph capture-safe single-token decode entry point (reads position from device_pos[0]).
 // Executes Q/gate split + QK RMSNorm + IMRoPE(64) + paged KV append + idx_q prep +
-// rolling tail / 4-token block pooling in ONE single kernel launch.
+// rolling tail / 4-token block pooling in one kernel launch. BMS first seals the
+// previous page at the first append to a new page.
 void qsa_qkv_prep_and_store_decode(
     const float* q_gate_raw,
     const float* k_in,
@@ -484,6 +492,32 @@ void qsa_prefill_attn(
     const float* gate,
     const float* idx_q,
     const QsaKvCacheView& kv_cache,
+    const QsaIndexerCacheView& idx_cache,
+    uint32_t start_pos,
+    int tokens,
+    float* out,
+    void* workspace,
+    size_t workspace_bytes,
+    hipStream_t stream = nullptr);
+
+// Append and attend a BMS prefill chunk in causal order. Completes each page's
+// queries before staging rows for the next page. Requires qsa_bms_stage_bytes()
+// of persistent storage in kv_cache.bms_stage and supports the same bounded
+// sparse workspace as a single-token qsa_prefill_attn call at the chunk end.
+void qsa_bms_prefill(
+    const float* q_gate_raw,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* gate_out,
+    const QsaKvCacheView& kv_cache,
+    const float* idx_q_raw,
+    const float* idx_k_raw,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
+    float* idx_q_out,
     const QsaIndexerCacheView& idx_cache,
     uint32_t start_pos,
     int tokens,
