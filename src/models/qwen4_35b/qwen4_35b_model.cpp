@@ -1367,8 +1367,12 @@ struct Qwen4ProfileStats {
 
 struct DFlash2VerifyConfig {
     bool tree = false;
+    bool overlap_ple_lookup = false;
+    bool large_dense_nt = true;
     float p_min = 0.0f;
+    float native_b4_cutoff = 0.0f;
     int tree_nodes = static_cast<int>(kDFlash2BlockSize);
+    int tree_block_size = 0;
 
     bool uses_dynamic_selector() const noexcept { return tree || p_min > 0.0f; }
 
@@ -1381,6 +1385,15 @@ struct DFlash2VerifyConfig {
 DFlash2VerifyConfig read_dflash2_verify_config(const ModelOptions& options) {
     DFlash2VerifyConfig cfg{};
     cfg.tree = env_flag_qwen4("G4_DFLASH2_TREE", false);
+    cfg.overlap_ple_lookup = env_flag_qwen4("G4_DFLASH2_PLE_OVERLAP", false);
+    cfg.large_dense_nt = env_flag_qwen4("G4_DFLASH2_VERIFY_DENSE_NT", true);
+    if (const char* v = std::getenv("G4_DFLASH2_NATIVE_B4_TOK_S"); v && *v) {
+        char* end = nullptr;
+        cfg.native_b4_cutoff = std::strtof(v, &end);
+        if (*end != '\0' || !std::isfinite(cfg.native_b4_cutoff) || cfg.native_b4_cutoff < 0.0f) {
+            throw std::invalid_argument("G4_DFLASH2_NATIVE_B4_TOK_S requires a finite nonnegative rate");
+        }
+    }
     if (const char* v = std::getenv("G4_DFLASH2_P_MIN"); v && *v) {
         char* end = nullptr;
         cfg.p_min = std::strtof(v, &end);
@@ -1399,6 +1412,14 @@ DFlash2VerifyConfig read_dflash2_verify_config(const ModelOptions& options) {
                 throw std::invalid_argument("G4_DFLASH2_TREE_NODES must be in [2, 16]");
             }
             cfg.tree_nodes = static_cast<int>(n);
+        }
+        if (const char* v = std::getenv("G4_DFLASH2_TREE_K"); v && *v) {
+            char* end = nullptr;
+            const long k = std::strtol(v, &end, 10);
+            if (*end != '\0' || k < 2 || k > static_cast<long>(kDFlash2BlockSize)) {
+                throw std::invalid_argument("G4_DFLASH2_TREE_K must be in [2, 8]");
+            }
+            cfg.tree_block_size = static_cast<int>(k);
         }
     }
     return cfg;
@@ -2083,6 +2104,7 @@ public:
             dflash2_->reset_session(static_cast<int>(session));
             pending_draft_[session].clear();
             pending_batch_draft_.clear();
+            dflash2_native_only_[session] = false;
             if (session < dflash2_ema_accept_.size()) dflash2_ema_accept_[session] = 3.0f;
         }
         valid_logits_ = false;
@@ -2170,7 +2192,9 @@ public:
     std::vector<uint32_t> step_burst(uint32_t session, uint32_t token, uint32_t max_remaining) override {
         require_healthy();
         if (max_remaining == 0u) return {};
-        if (!dflash2_) return {step(session, token)};
+        if (!dflash2_ || (session < options_.sessions && dflash2_native_only_[session])) {
+            return {step(session, token)};
+        }
         return run_dflash2_step_burst(session, token, max_remaining);
     }
 
@@ -2465,6 +2489,23 @@ public:
         }
 
         const auto dec_start = std::chrono::steady_clock::now();
+        const bool time_dflash2_pilot = dflash2_ && n == kMaxSessions &&
+            dflash2_verify_cfg_.native_b4_cutoff > 0.0f &&
+            kv_k_fmt_ == KvFormat::f16 && kv_v_fmt_ == KvFormat::f16 &&
+            options_.kv_transform == KvTransform::none &&
+            std::ranges::all_of(requests, [&](const GenerationRequest& req) {
+                const auto& sampling = session_sampling_[req.session];
+                return sampling.is_greedy() && !sampling.has_penalties();
+            });
+        constexpr int kNativePilotRounds = 8;
+        constexpr int kNativeReviewRounds = 16;
+        auto pilot_start = dec_start;
+        uint64_t pilot_start_emitted = dflash2_emitted_;
+        int pilot_rounds = 0;
+        double chain_rate = 0.0;
+        bool initial_pilot = true;
+        bool force_ema = time_dflash2_pilot && dflash2_verify_cfg_.tree;
+        bool native_only = false;
         std::vector<DecodeInput> step_in;
         std::vector<size_t> step_idx;
         std::vector<uint32_t> step_rem;
@@ -2483,10 +2524,11 @@ public:
                 }
             }
             if (step_in.empty()) break;
-            if (dflash2_ != nullptr) {
+            if (dflash2_ != nullptr && !native_only) {
                 if (step_in.size() == 1u) {
                     const size_t i = step_idx[0];
-                    const auto burst = run_dflash2_step_burst(step_in[0].session, step_in[0].token, step_rem[0]);
+                    const auto burst = run_dflash2_step_burst(
+                        step_in[0].session, step_in[0].token, step_rem[0], force_ema);
                     const auto now = std::chrono::steady_clock::now();
                     const double elapsed = std::chrono::duration<double>(now - dec_start).count();
                     if (burst.empty()) {
@@ -2508,7 +2550,7 @@ public:
                         }
                     }
                 } else {
-                    const auto bursts = run_dflash2_batch_burst(step_in, step_rem);
+                    const auto bursts = run_dflash2_batch_burst(step_in, step_rem, force_ema);
                     const auto now = std::chrono::steady_clock::now();
                     const double elapsed = std::chrono::duration<double>(now - dec_start).count();
                     for (size_t k = 0; k < step_idx.size(); ++k) {
@@ -2532,8 +2574,44 @@ public:
                             }
                         }
                     }
+                    const int window_rounds = initial_pilot ? kNativePilotRounds : kNativeReviewRounds;
+                    if (time_dflash2_pilot && step_in.size() == n && ++pilot_rounds == window_rounds &&
+                        std::ranges::all_of(active, [](bool live) { return live; })) {
+                        const double seconds = std::chrono::duration<double>(now - pilot_start).count();
+                        const double rate = static_cast<double>(dflash2_emitted_ - pilot_start_emitted) / seconds;
+                        const double cutoff = dflash2_verify_cfg_.native_b4_cutoff;
+                        if (!initial_pilot) {
+                            native_only = rate < cutoff;
+                            if (native_only && dflash2_profile_enabled_) {
+                                std::fprintf(stderr, "[Qwen4-DFlash2-Dispatch] selected=native review=%.2f cutoff=%.2f tok/s\n",
+                                             rate, cutoff);
+                            }
+                        } else if (force_ema && rate < cutoff) {
+                            chain_rate = rate;
+                            force_ema = false;
+                            flush_dflash2_async();
+                        } else {
+                            initial_pilot = false;
+                            const bool tried_tree = dflash2_verify_cfg_.tree && !force_ema;
+                            const double tree_rate = tried_tree ? rate : 0.0;
+                            if (!tried_tree) chain_rate = rate;
+                            native_only = std::max(tree_rate, chain_rate) < cutoff;
+                            if (dflash2_profile_enabled_) {
+                                const char* path = native_only ? "native" : (tried_tree ? "tree" : "chain");
+                                std::fprintf(stderr, "[Qwen4-DFlash2-Dispatch] selected=%s chain=%.2f tree=%.2f cutoff=%.2f tok/s\n",
+                                             path, chain_rate, tree_rate, cutoff);
+                            }
+                        }
+                        pilot_rounds = 0;
+                        pilot_start = std::chrono::steady_clock::now();
+                        pilot_start_emitted = dflash2_emitted_;
+                    }
                 }
                 continue;
+            }
+            if (native_only) {
+                // Native steps do not append the target taps to the draft KV ring.
+                for (const auto& in : step_in) dflash2_native_only_[in.session] = true;
             }
             const auto next = step_batch_impl(step_in, /*want_logits=*/false);
             const auto now = std::chrono::steady_clock::now();
@@ -5598,6 +5676,9 @@ private:
         }
         flush_dflash2_async();
         if (dflash2_ && session < pending_draft_.size()) pending_draft_[session].clear();
+        const bool capture_for_draft = dflash2_ && !dflash2_native_only_[session];
+        const size_t df_tail_start = capture_for_draft && tokens.size() > kDFlash2SlidingWindow
+            ? tokens.size() - kDFlash2SlidingWindow : 0u;
         const uint32_t start = positions_[session];
         validate_request(options_.context - start, tokens, 0, kVocab);
 
@@ -5611,13 +5692,10 @@ private:
         if (options_.prefill_backend == PrefillBackend::sequential || tokens.size() == 1u) {
             std::vector<float> host_row;
             if (sink) host_row.resize(kVocab);
-            const size_t df_tail_start = (dflash2_ && tokens.size() > kDFlash2SlidingWindow)
-                ? (tokens.size() - kDFlash2SlidingWindow)
-                : 0u;
             for (size_t i = 0; i < tokens.size(); ++i) {
                 const bool is_last = (i + 1u == tokens.size());
                 const bool need_logits = is_last || (sink != nullptr);
-                const bool capture_df = (dflash2_ != nullptr && i >= df_tail_start);
+                const bool capture_df = capture_for_draft && i >= df_tail_start;
                 auto run_one = [&](bool want_logits_step) {
                     if (capture_df) {
                         (void)run_verify_single_and_capture(session, tokens[i], /*want_sample=*/false, want_logits_step);
@@ -5741,11 +5819,7 @@ private:
                 });
                 hip_check(hipEventRecord(ev_ple_consumed_.e, stream_.s), "record ple_consumed");
                 prev_ple_consumed_pending = true;
-                const size_t df_tail_start = (dflash2_ && tokens.size() > kDFlash2SlidingWindow)
-                    ? (tokens.size() - kDFlash2SlidingWindow)
-                    : 0u;
-                const bool df_capture_chunk =
-                    (dflash2_ != nullptr) && (cursor + static_cast<size_t>(T) > df_tail_start);
+                const bool df_capture_chunk = capture_for_draft && cursor + static_cast<size_t>(T) > df_tail_start;
                 const size_t df_cap_off = (df_capture_chunk && df_tail_start > cursor)
                     ? (df_tail_start - cursor)
                     : 0u;
@@ -6289,6 +6363,7 @@ private:
         const auto& lw = layers_[l];
         const auto hc_sc = verify_hc_scratch();
         const int B = S * K;
+        const bool dense_nt = use_mall_nt_ && (B <= 8 || dflash2_verify_cfg_.large_dense_nt);
         const bool use_q8 = (act_mode_ == quant::GemvActMode::q8_1_dp4a);
         quant::BlockQ8_1* mixed_q8_opt = use_q8 ? dv_mixed_q8_ : nullptr;
         uint32_t* hc_bar = use_hc_1launch_ ? dv_hc_grid_bar_ : nullptr;
@@ -6318,7 +6393,7 @@ private:
             } else {
                 decode_linear_maybe_q8(lw.attn_qkv_gate, dv_mixed_, mixed_q8_opt, dv_qkvz_, B, false);
                 decode_linear_maybe_q8(lw.ssm_beta_alpha, dv_mixed_, mixed_q8_opt, dv_ba_, B,
-                                       use_mall_nt_ && lw.ssm_beta_alpha.dtype == quant::GgmlType::Q8_0);
+                                       dense_nt && lw.ssm_beta_alpha.dtype == quant::GgmlType::Q8_0);
             }
             const size_t ssm_elem_bytes = use_gdn_state_bf16_ ? sizeof(uint16_t) : sizeof(float);
             const int stash_stride_toks = static_cast<int>(dv_max_verify_tokens_);
@@ -6348,7 +6423,7 @@ private:
             }
             decode_linear_maybe_q8(lw.ssm_out, dv_gdn_out_,
                                    want_gdn_q8 ? dv_gdn_out_q8_ : nullptr, dv_block_out_, B,
-                                   use_mall_nt_ && lw.ssm_out.dtype == quant::GgmlType::Q8_0);
+                                   dense_nt && lw.ssm_out.dtype == quant::GgmlType::Q8_0);
         } else {
             const uint32_t fa = full_attn_layer_index(l);
             const bool want_attn_q8 = use_q8 && is_quantized_dtype(lw.attn_output.dtype);
@@ -6371,7 +6446,7 @@ private:
                 if (can_qsa_qkv) {
                     quant::quant_gemv_decode_q8_0_qkv(
                         lw.attn_q, lw.attn_k, lw.attn_v, dv_mixed_q8_,
-                        dv_qkvz_, dv_qsa_k_, dv_qsa_v_, B, stream_.s, use_mall_nt_);
+                        dv_qkvz_, dv_qsa_k_, dv_qsa_v_, B, stream_.s, dense_nt);
                 } else {
                     decode_linear_maybe_q8(lw.attn_q, dv_mixed_, mixed_q8_opt, dv_qkvz_, B);
                     decode_linear_maybe_q8(lw.attn_k, dv_mixed_, mixed_q8_opt, dv_qsa_k_, B);
@@ -6428,7 +6503,7 @@ private:
             }
             decode_linear_maybe_q8(lw.attn_output, dv_qsa_attn_out_,
                                    want_attn_q8 ? dv_attn_out_q8_ : nullptr, dv_block_out_, B,
-                                   use_mall_nt_ && lw.attn_output.dtype == quant::GgmlType::Q8_0);
+                                   dense_nt && lw.attn_output.dtype == quant::GgmlType::Q8_0);
         }
 
         // 3. FFN HC combine + norm + mix (1-launch 64x512 for B in {1,2,4}; weight-shared fused for B<=32!)
@@ -6467,7 +6542,7 @@ private:
                     lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
                     lw.ffn_gate_inp_shexp, dv_mixed_, dv_mixed_q8_,
                     dv_shexp_down_out_, dv_shexp_gate_scalar_, dv_shexp_hidden_,
-                    B, aux_stream_.s, /*add_residual=*/false, use_mall_nt_);
+                    B, aux_stream_.s, /*add_residual=*/false, dense_nt);
                 hip_check(hipEventRecord(ev_join_.e, aux_stream_.s), "verify ffn join rec");
                 ffn_bo2_opt = dv_shexp_down_out_;
             }
@@ -6475,7 +6550,7 @@ private:
                 qwen4::moe_router_f32_fused_decode(
                     static_cast<const float*>(lw.ffn_gate_inp.ptr), dv_mixed_,
                     dv_top_ids_, dv_top_weights_, dv_router_logits_,
-                    B, kExperts, kH, kExpertsUsed, stream_.s, dv_router_done_cnt_, use_mall_nt_);
+                    B, kExperts, kH, kExpertsUsed, stream_.s, dv_router_done_cnt_, dense_nt);
             } else {
                 quant::quant_gemv_decode(lw.ffn_gate_inp, dv_mixed_, dv_router_logits_, B, stream_.s, false, act_mode_);
                 qwen4::moe_router_softmax_topk(dv_router_logits_, dv_top_ids_, dv_top_weights_, B, kExperts, kExpertsUsed, stream_.s);
@@ -6552,7 +6627,7 @@ private:
                 lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
                 lw.ffn_gate_inp_shexp, dv_mixed_, dv_mixed_q8_,
                 dv_block_out_, dv_shexp_gate_scalar_, dv_shexp_hidden_,
-                B, stream_.s, /*add_residual=*/true, use_mall_nt_);
+                B, stream_.s, /*add_residual=*/true, dense_nt);
         } else {
             qwen4::SharedExpertScratch ssc{};
             ssc.gate_scalar = dv_shexp_gate_scalar_;
@@ -7004,8 +7079,10 @@ private:
                                                      uint32_t ctx, uint32_t max_output) const noexcept {
         const uint32_t cap = std::min(ctx, max_output);
         if (dflash2_verify_cfg_.tree) {
-            const int nodes = std::min(dflash2_verify_cfg_.node_budget(S), static_cast<int>(ctx));
-            return {static_cast<int>(std::min({cap, kDFlash2BlockSize, static_cast<uint32_t>(nodes)})), nodes};
+            const int nodes = static_cast<int>(std::min(ctx, static_cast<uint32_t>(dflash2_verify_cfg_.node_budget(S))));
+            const int block_size = dflash2_verify_cfg_.tree_block_size > 0
+                ? dflash2_verify_cfg_.tree_block_size : std::min<int>(kDFlash2BlockSize, nodes);
+            return {static_cast<int>(std::min(cap, static_cast<uint32_t>(block_size))), nodes};
         }
         const int K = S == 1 ? choose_dflash2_block_size(sess_ids[0], cap)
                              : choose_dflash2_batch_block_size(sess_ids, S, cap);
@@ -7137,10 +7214,14 @@ private:
 
             valid_logits_ = false;
             batch_rows_ = 0;
-            const auto ple_start = dflash2_profile_enabled_
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const uint64_t ple_gen = start_ple_fetch_verify(row_ids.data(), V, hv_ple_emb_);
-            if (ple_gen) ple_guard.arm(ple_pool_.get(), ple_gen);
+            std::chrono::steady_clock::time_point ple_start{};
+            uint64_t ple_gen = 0;
+            const auto start_ple = [&] {
+                if (dflash2_profile_enabled_) ple_start = std::chrono::steady_clock::now();
+                ple_gen = start_ple_fetch_verify(row_ids.data(), V, hv_ple_emb_);
+                if (ple_gen) ple_guard.arm(ple_pool_.get(), ple_gen);
+            };
+            if (!dflash2_verify_cfg_.overlap_ple_lookup) start_ple();
             if (dflash2_commit_pending_) {
                 hip_check(hipStreamWaitEvent(stream_.s, ev_commit_done_.e, 0), "selector verify wait for commit");
             }
@@ -7162,6 +7243,8 @@ private:
             if (dflash2_profile_enabled_) {
                 hip_check(hipEventRecord(ev_df_l0_done_.e, stream_.s), "selector L0 done");
             }
+            // Layer 0 only needs the token and position metadata.
+            if (dflash2_verify_cfg_.overlap_ple_lookup) start_ple();
             finish_ple_fetch_and_h2d_verify(ple_gen, V, hv_ple_emb_, dv_ple_emb_);
             ple_guard.disarm();
             hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "selector verify wait for PLE");
@@ -7270,11 +7353,13 @@ private:
             if (dflash2_profile_enabled_) {
                 hip_check(hipEventRecord(ev_df_draft_end_.e, stream_.s), "selector inject/draft end");
                 dflash2_draft_ev_armed_ = true;
-                dflash2_sum_round_ms_ += std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - round_start).count();
             }
             hip_check(hipEventRecord(ev_draft_done_.e, stream_.s), "selector inject/draft done");
             dflash2_draft_pending_ = true;
+            if (dflash2_profile_enabled_) {
+                dflash2_sum_round_ms_ += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - round_start).count();
+            }
             return emitted;
         } catch (...) {
             pending.clear();
@@ -7286,7 +7371,8 @@ private:
         }
     }
 
-    std::vector<uint32_t> run_dflash2_step_burst(uint32_t session, uint32_t token, uint32_t max_remaining) {
+    std::vector<uint32_t> run_dflash2_step_burst(uint32_t session, uint32_t token,
+                                                uint32_t max_remaining, bool force_ema = false) {
         if (session >= options_.sessions) throw std::out_of_range("session ID");
         if (failed_sessions_[session]) throw std::logic_error("reset failed session before decode");
         if (token >= kVocab) throw std::invalid_argument("token ID outside vocabulary");
@@ -7306,7 +7392,7 @@ private:
         const bool want_greedy = sopt.is_greedy();
         const float want_temp = want_greedy ? 0.0f : sopt.temperature;
         const bool fast_greedy = want_greedy && !sopt.has_penalties();
-        if (fast_greedy && dflash2_verify_cfg_.uses_dynamic_selector()) {
+        if (fast_greedy && !force_ema && dflash2_verify_cfg_.uses_dynamic_selector()) {
             const DecodeInput input{session, token};
             auto emitted = run_dflash2_selector_burst(std::span(&input, 1), std::span(&max_remaining, 1));
             return std::move(emitted.front());
@@ -7671,7 +7757,8 @@ private:
     // + independent per-session lossless acceptance, rollback, deferred commit & overlapped pre-draft!
     std::vector<std::vector<uint32_t>> run_dflash2_batch_burst(
         const std::vector<DecodeInput>& inputs,
-        const std::vector<uint32_t>& max_rem) {
+        const std::vector<uint32_t>& max_rem,
+        bool force_ema = false) {
         const int S = static_cast<int>(inputs.size());
         if (S < 2 || S > static_cast<int>(dv_max_sessions_)) {
             throw std::invalid_argument("run_dflash2_batch_burst: invalid session count");
@@ -7699,7 +7786,7 @@ private:
                 all_fast_greedy = false;
             }
         }
-        if (all_fast_greedy && dflash2_verify_cfg_.uses_dynamic_selector()) {
+        if (all_fast_greedy && !force_ema && dflash2_verify_cfg_.uses_dynamic_selector()) {
             return run_dflash2_selector_burst(inputs, max_rem);
         }
         if (min_ctx_rem < 2u) {
@@ -8556,6 +8643,7 @@ private:
     std::vector<float> dflash2_ema_accept_;
     int dflash2_k_mode_ = static_cast<int>(kDFlash2BlockSize);
     DFlash2VerifyConfig dflash2_verify_cfg_{};
+    std::array<bool, kMaxSessions> dflash2_native_only_{};
     DFlash2Proposal* dv_proposals_ = nullptr;
     DFlash2Proposal* hv_proposals_ = nullptr;
     int32_t* dv_accept_nodes_ = nullptr;
