@@ -63,8 +63,11 @@ struct ProbeArgs {
     std::string model_path = "qwen4/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf";
     std::string dflash2_model_path;
     std::string ref_dir = "/home/user/.gemini/antigravity/brain/3d641f7c-153d-40c6-be94-27b6e5f71528/scratch/qwen4_gate0";
-    std::string mode = "parity";
+    std::string mode = "parity"; // parity | bench | audit | determinism | teacher-forced | dflash2-parity | dflash2-bench | batch-bench | dflash2-batch-parity | dflash2-batch-bench | all
     int dflash2_steps = 256;
+    uint32_t sessions = 1;
+    size_t dflash2_long_ctx = 5120;
+    std::string dflash2_workload = "all"; // all | code | enko | longctx
     std::string prefill_backend = "wmma"; // wmma | sequential | rocblas
     uint32_t prefill_chunk = 1024;
     int prefill_passes = 1;
@@ -148,6 +151,9 @@ ProbeArgs parse_args(int argc, char** argv) {
         if (k == "--model") a.model_path = need();
         else if (k == "--dflash2-model") a.dflash2_model_path = need();
         else if (k == "--dflash2-steps") a.dflash2_steps = std::stoi(need());
+        else if (k == "--sessions") a.sessions = static_cast<uint32_t>(std::stoul(need()));
+        else if (k == "--dflash2-long-ctx") a.dflash2_long_ctx = static_cast<size_t>(std::stoull(need()));
+        else if (k == "--dflash2-workload") a.dflash2_workload = need();
         else if (k == "--ref-dir") a.ref_dir = need();
         else if (k == "--mode") a.mode = need();
         else if (k == "--prefill-backend") a.prefill_backend = need();
@@ -191,9 +197,13 @@ ProbeArgs parse_args(int argc, char** argv) {
             std::cout
                 << "usage: precision_qwen4_probe [options]\n"
                 << "  --model <path>              Qwen4-35B shard-1 GGUF path\n"
-                << "  --dflash2-steps <N>         Tokens to generate in dflash2-parity/dflash2-bench (default: 256)\n"
+                << "  --dflash2-model <path>      Optional DFlash 2 draft GGUF path\n"
+                << "  --dflash2-steps <N>         Tokens to generate per session in dflash2/batch modes (default: 256)\n"
+                << "  --sessions <1..4>           Concurrent sessions for batch-bench / dflash2-batch-* (default: 1)\n"
+                << "  --dflash2-long-ctx <N>      Target prompt length for LongCtx workload (default: 5120; e.g. 16384)\n"
+                << "  --dflash2-workload <name>   Filter workload: all|code|enko|longctx (default: all)\n"
                 << "  --ref-dir <dir>             Gate 0 reference oracle directory\n"
-                << "  --mode parity|bench|audit|determinism|determinism-digest|teacher-forced|all (default: parity)\n"
+                << "  --mode parity|bench|audit|determinism|determinism-digest|teacher-forced|dflash2-parity|dflash2-bench|batch-bench|dflash2-batch-parity|dflash2-batch-bench|all (default: parity)\n"
                 << "       determinism compares 3 fresh processes (Linux), then runs same-instance checks\n"
                 << "       determinism-digest emits a single digest over 256 batched prefill logit rows\n"
                 << "  --prefill-backend wmma|sequential|rocblas (default: wmma)\n"
@@ -231,11 +241,13 @@ ProbeArgs parse_args(int argc, char** argv) {
     }
     if (a.mode != "parity" && a.mode != "bench" && a.mode != "audit" &&
         a.mode != "determinism" && a.mode != "determinism-digest" && a.mode != "teacher-forced" &&
-        a.mode != "dflash2-parity" && a.mode != "dflash2-bench" && a.mode != "all") {
+        a.mode != "dflash2-parity" && a.mode != "dflash2-bench" &&
+        a.mode != "batch-bench" && a.mode != "dflash2-batch-parity" && a.mode != "dflash2-batch-bench" &&
+        a.mode != "all") {
         throw std::invalid_argument("unsupported --mode: " + a.mode);
     }
-    if (!a.dflash2_model_path.empty() || a.mode == "dflash2-parity" || a.mode == "dflash2-bench") {
-        throw std::invalid_argument("Qwen4-35B-A3B native inference does not support draft checkpoints");
+    if (a.sessions < 1u || a.sessions > 4u) {
+        throw std::invalid_argument("--sessions must be in 1..4");
     }
     if (a.prefill_passes < 1 || a.prefill_passes > 3) {
         throw std::invalid_argument("--prefill-passes must be in 1..3");
@@ -1346,6 +1358,47 @@ std::vector<uint32_t> encode_qwen_chat_prompt(const g4::Tokenizer& tok, const st
     return out;
 }
 
+std::vector<uint32_t> encode_qwen_chat_prompt_exact(const g4::Tokenizer& tok,
+                                                    const std::string& header,
+                                                    const std::string& para,
+                                                    size_t target_tokens) {
+    const std::string prefix_str = "<|im_start|>user\n" + header;
+    const std::string suffix_str = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    auto to_u32 = [](const std::vector<g4::TokenId>& ids) {
+        std::vector<uint32_t> out;
+        out.reserve(ids.size());
+        for (auto id : ids) {
+            if (id < 0) throw std::runtime_error("negative token id from tokenizer");
+            out.push_back(static_cast<uint32_t>(id));
+        }
+        return out;
+    };
+    const auto suffix_toks = to_u32(tok.encode(suffix_str, /*add_bos=*/false, /*parse_special=*/true));
+    const auto base_toks = to_u32(tok.encode(prefix_str, /*add_bos=*/false, /*parse_special=*/true));
+    const auto one_toks = to_u32(tok.encode(prefix_str + para, /*add_bos=*/false, /*parse_special=*/true));
+    const size_t per_para = std::max<size_t>(1u, one_toks.size() - base_toks.size());
+    const size_t user_target = (target_tokens > suffix_toks.size() + base_toks.size())
+        ? (target_tokens - suffix_toks.size())
+        : (base_toks.size() + per_para);
+    const size_t need = (user_target > base_toks.size())
+        ? ((user_target - base_toks.size() + per_para - 1u) / per_para + 2u)
+        : 1u;
+    std::string full_user;
+    full_user.reserve(prefix_str.size() + need * para.size());
+    full_user += prefix_str;
+    for (size_t i = 0; i < need; ++i) full_user += para;
+    auto user_toks = to_u32(tok.encode(full_user, /*add_bos=*/false, /*parse_special=*/true));
+    while (user_toks.size() < user_target) {
+        full_user += para;
+        user_toks = to_u32(tok.encode(full_user, /*add_bos=*/false, /*parse_special=*/true));
+    }
+    if (user_toks.size() > user_target) {
+        user_toks.resize(user_target);
+    }
+    user_toks.insert(user_toks.end(), suffix_toks.begin(), suffix_toks.end());
+    return user_toks;
+}
+
 std::vector<DFlash2Workload> build_dflash2_workloads(const g4::Tokenizer& tok, size_t long_ctx_target) {
     const std::string code_prompt =
         "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
@@ -1367,7 +1420,7 @@ std::vector<DFlash2Workload> build_dflash2_workloads(const g4::Tokenizer& tok, s
         "corrupt recurrent memories or rolling indexer buffers, ensuring exact lossless token parity with standard "
         "autoregressive generation across both short prompts and multi-thousand-token contexts.";
 
-    std::string long_body =
+    const std::string long_body =
         "You are reviewing an engineering design document for a distributed storage cluster. "
         "Read the following telemetry and architecture logs carefully, then write a structured summary "
         "identifying the root cause of tail-latency spikes, the exact consensus protocol parameters, and "
@@ -1378,11 +1431,7 @@ std::vector<DFlash2Workload> build_dflash2_workloads(const g4::Tokenizer& tok, s
         "1200ms election timeout, 64 MiB write-ahead log segments, and batched fsync windows of 4 milliseconds. "
         "When snapshot streaming overlaps with level-2 SSTable merges, read queues saturate the PCIe Gen4 lane "
         "and cause follower append-entries RPC timeouts unless I/O bandwidth is rate-limited to 850 MB/s.\n";
-    std::vector<uint32_t> long_prompt = encode_qwen_chat_prompt(tok, long_body);
-    while (long_prompt.size() < long_ctx_target) {
-        long_body += para;
-        long_prompt = encode_qwen_chat_prompt(tok, long_body);
-    }
+    std::vector<uint32_t> long_prompt = encode_qwen_chat_prompt_exact(tok, long_body, para, long_ctx_target);
 
     return {
         {"Code", encode_qwen_chat_prompt(tok, code_prompt)},
@@ -1547,9 +1596,18 @@ void run_dflash2_bench(g4::Model& model, const g4::Tokenizer& tok, const ProbeAr
         g4::GgufReader df_reader(a.dflash2_model_path);
         model.attach_mtp(df_reader);
     }
-    const auto workloads = build_dflash2_workloads(tok, 5120u);
+    const auto all_w = build_dflash2_workloads(tok, a.dflash2_long_ctx);
+    std::vector<DFlash2Workload> workloads;
+    for (const auto& w : all_w) {
+        if (a.dflash2_workload == "all" ||
+            (a.dflash2_workload == "code" && w.name == "Code") ||
+            (a.dflash2_workload == "enko" && w.name == "EN->KO") ||
+            (a.dflash2_workload == "longctx" && w.name == "LongCtx")) {
+            workloads.push_back(w);
+        }
+    }
     for (const auto& w : workloads) {
-        // Warmup (also captures B=8 verify + commit HIP Graphs)
+        // Warmup (also captures verify + commit HIP Graphs)
         {
             double warm_sec = 0.0;
             uint64_t r = 0, d = 0, ac = 0, em = 0;
@@ -1585,6 +1643,273 @@ void run_dflash2_bench(g4::Model& model, const g4::Tokenizer& tok, const ProbeAr
                     w.name.c_str(), w.prompt.size(), a.bench_trials,
                     med_tps, *mn_tps, *mx_tps, med_tau, med_tr);
     }
+}
+
+struct MultiBatchWorkload {
+    std::string name;
+    std::vector<std::vector<uint32_t>> prompts; // 4 genuinely distinct prompts (zero artificial expert dedup!)
+};
+
+std::vector<MultiBatchWorkload> build_multibatch_workloads(const g4::Tokenizer& tok,
+                                                           size_t long_ctx_target,
+                                                           const std::string& filter) {
+    const std::array<std::string, 4> code_prompts = {
+        "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
+        "self-contained thread-safe LRU cache class LRUCache<K, V> with TTL expiration, O(1) get/put/erase "
+        "operations using std::unordered_map, std::list, and std::mutex, lazy expiration eviction, and a unit test main().",
+        "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
+        "lock-free single-producer single-consumer ring buffer SpscRingBuffer<T, Capacity> using std::atomic "
+        "acquire/release semantics, cache-line padding, try_push/try_pop/bulk_pop, and a multi-threaded unit test main().",
+        "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
+        "in-memory B+Tree map BPlusTree<K, V, Order> supporting insert, find, range_scan, leaf node splitting, "
+        "linked leaf traversal, and a verification unit test main().",
+        "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
+        "work-stealing thread pool ThreadPool with std::future task submission, graceful shutdown, per-worker "
+        "deques, exception propagation, and a parallel merge-sort unit test main()."
+    };
+    const std::array<std::string, 4> enko_prompts = {
+        "Translate the following technical passage accurately and naturally into Korean. Output only the Korean translation.\n\n"
+        "Modern GPU inference engines for large sparse Mixture-of-Experts language models face a fundamental "
+        "bandwidth bottleneck during autoregressive decoding. Reading quantized weights from high-bandwidth memory "
+        "dominates single-token latency, whereas speculative decoding verifies multiple candidate tokens in one forward pass.",
+        "Translate the following technical passage accurately and naturally into Korean. Output only the Korean translation.\n\n"
+        "Distributed consensus protocols such as Raft separate leader election, log replication, and safety invariants "
+        "to simplify fault-tolerant state machine design. Under high NVMe compaction loads, network jitter can trigger "
+        "spurious election timeouts unless heartbeat intervals and disk bandwidth quotas are carefully tuned together.",
+        "Translate the following technical passage accurately and naturally into Korean. Output only the Korean translation.\n\n"
+        "Hardware-aware sparse attention combines coarse block-level indexing with exact dense inner products over "
+        "only the highest-scoring context windows. By retaining sliding recurrent memories alongside periodic full "
+        "attention layers, hybrid transformers maintain linear memory scaling while preserving long-range recall.",
+        "Translate the following technical passage accurately and naturally into Korean. Output only the Korean translation.\n\n"
+        "Compiler register allocation directly governs occupancy on wide SIMD graphics processors. When an inner "
+        "dequantization loop exceeds available vector registers, spilling temporary values to scratch memory causes "
+        "severe bandwidth amplification and collapses sustained arithmetic throughput."
+    };
+    const std::array<std::string, 4> log_clusters = {
+        "cluster-west-04", "cluster-east-11", "cluster-eu-07", "cluster-ap-19"
+    };
+
+    std::vector<MultiBatchWorkload> out;
+    if (filter == "all" || filter == "code") {
+        MultiBatchWorkload w;
+        w.name = "Code";
+        for (const auto& p : code_prompts) w.prompts.push_back(encode_qwen_chat_prompt(tok, p));
+        out.push_back(std::move(w));
+    }
+    if (filter == "all" || filter == "enko") {
+        MultiBatchWorkload w;
+        w.name = "EN->KO";
+        for (const auto& p : enko_prompts) w.prompts.push_back(encode_qwen_chat_prompt(tok, p));
+        out.push_back(std::move(w));
+    }
+    if (filter == "all" || filter == "longctx") {
+        MultiBatchWorkload w;
+        w.name = "LongCtx";
+        for (size_t s = 0; s < 4; ++s) {
+            const std::string body =
+                "You are reviewing an engineering design document for distributed storage cluster " +
+                log_clusters[s] + ". Summarize the root cause of tail-latency spikes and list three concrete remediations.\n\n";
+            const std::string para =
+                "Section log entry (" + log_clusters[s] + "): Node shard-" + std::to_string(s + 1) +
+                " reported p99 write amplification of 3." + std::to_string(40 + s * 3) +
+                "x during level-2 SSTable compaction under mixed NVMe random reads. The Raft group uses a " +
+                std::to_string(150 + s * 10) + "ms heartbeat interval, " + std::to_string(1200 + s * 50) +
+                "ms election timeout, 64 MiB WAL segments, and 4ms batched fsync windows.\n";
+            w.prompts.push_back(encode_qwen_chat_prompt_exact(tok, body, para, long_ctx_target));
+        }
+        out.push_back(std::move(w));
+    }
+    return out;
+}
+
+void run_batch_bench(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a, bool with_dflash2) {
+    if (with_dflash2) {
+        if (a.dflash2_model_path.empty()) {
+            throw std::invalid_argument("--mode dflash2-batch-bench requires --dflash2-model <path>");
+        }
+        if (!model.has_mtp()) {
+            g4::GgufReader df_reader(a.dflash2_model_path);
+            model.attach_mtp(df_reader);
+        }
+    }
+    const uint32_t S = a.sessions;
+    const auto workloads = build_multibatch_workloads(tok, a.dflash2_long_ctx, a.dflash2_workload);
+    const char* tag = with_dflash2 ? "Bench-DFlash2-Batch" : "Bench-Batch";
+
+    for (const auto& w : workloads) {
+        std::vector<g4::GenerationRequest> reqs;
+        reqs.reserve(S);
+        for (uint32_t s = 0; s < S; ++s) {
+            reqs.push_back(g4::GenerationRequest{s, w.prompts[s], static_cast<uint32_t>(a.dflash2_steps)});
+        }
+        // Warmup (captures HIP graphs for B=S)
+        {
+            std::vector<g4::GenerationRequest> wreqs = reqs;
+            for (auto& r : wreqs) r.max_output = static_cast<uint32_t>(std::min(32, a.dflash2_steps));
+            (void)model.generate_batch(wreqs);
+        }
+
+        std::vector<double> agg_tps_list;
+        std::vector<double> tau_list;
+        std::vector<double> tr_list;
+        for (int trial = 0; trial < a.bench_trials; ++trial) {
+            const auto st0 = model.mtp_stats();
+            const auto results = model.generate_batch(reqs);
+            const auto st1 = model.mtp_stats();
+            size_t total_dec_toks = 0;
+            double max_dec_sec = 0.0;
+            double total_pf_sec = 0.0;
+            size_t total_pf_toks = 0;
+            for (uint32_t s = 0; s < S; ++s) {
+                if (results[s].tokens.size() > 1u) total_dec_toks += results[s].tokens.size() - 1u;
+                max_dec_sec = std::max(max_dec_sec, results[s].decode_seconds);
+                total_pf_sec += results[s].prefill_seconds;
+                total_pf_toks += w.prompts[s].size();
+            }
+            const double agg_tps = (max_dec_sec > 0.0) ? (static_cast<double>(total_dec_toks) / max_dec_sec) : 0.0;
+            const double per_sess_tps = agg_tps / static_cast<double>(S);
+            const double pf_tps = (total_pf_sec > 0.0) ? (static_cast<double>(total_pf_toks) / total_pf_sec) : 0.0;
+            const uint64_t rounds = st1.rounds - st0.rounds;
+            const uint64_t drafted = st1.drafted_tokens - st0.drafted_tokens;
+            const uint64_t accepted = st1.accepted_tokens - st0.accepted_tokens;
+            const uint64_t emitted = st1.emitted_tokens - st0.emitted_tokens;
+            const double tau_per_sess = (rounds > 0) ? (static_cast<double>(emitted) / (static_cast<double>(rounds) * S)) : 1.0;
+            const double acc_pct = (drafted > 0) ? (100.0 * static_cast<double>(accepted) / static_cast<double>(drafted)) : 0.0;
+            const double t_round_ms = (rounds > 0) ? (max_dec_sec * 1000.0 / static_cast<double>(rounds)) : 0.0;
+            agg_tps_list.push_back(agg_tps);
+            tau_list.push_back(tau_per_sess);
+            tr_list.push_back(t_round_ms);
+            std::printf("[%s B=%u %-7s P=%zu] trial=%d/%d dec_toks=%zu elapsed=%.4fs "
+                        "agg=%.2f tok/s (%.2f/sess) pp=%.1f tok/s",
+                        tag, S, w.name.c_str(), w.prompts[0].size(),
+                        trial + 1, a.bench_trials, total_dec_toks, max_dec_sec,
+                        agg_tps, per_sess_tps, pf_tps);
+            if (with_dflash2) {
+                std::printf(" rounds=%llu tau/sess=%.3f acc=%.1f%% T_round=%.3fms",
+                            static_cast<unsigned long long>(rounds), tau_per_sess, acc_pct, t_round_ms);
+            }
+            std::printf("\n");
+        }
+        const double med_tps = median_of(agg_tps_list);
+        const auto [mn_tps, mx_tps] = std::minmax_element(agg_tps_list.begin(), agg_tps_list.end());
+        std::printf("[%s-Summary B=%u %-7s P=%zu] trials=%d median=%.2f tok/s (%.2f/sess) min=%.2f max=%.2f",
+                    tag, S, w.name.c_str(), w.prompts[0].size(), a.bench_trials,
+                    med_tps, med_tps / static_cast<double>(S), *mn_tps, *mx_tps);
+        if (with_dflash2) {
+            std::printf(" tau/sess=%.3f T_round=%.3fms", median_of(tau_list), median_of(tr_list));
+        }
+        std::printf("\n");
+    }
+}
+
+bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const ProbeArgs& a) {
+    if (a.dflash2_model_path.empty()) {
+        throw std::invalid_argument("--mode dflash2-batch-parity requires --dflash2-model <path>");
+    }
+    const uint32_t S = a.sessions;
+    const auto workloads = build_multibatch_workloads(tok, a.dflash2_long_ctx, a.dflash2_workload);
+
+    // 1. Collect exact non-drafter reference outputs (generate_batch BEFORE attaching DFlash 2).
+    std::vector<std::vector<g4::GenerationResult>> ref_all;
+    ref_all.reserve(workloads.size());
+    for (const auto& w : workloads) {
+        std::vector<g4::GenerationRequest> reqs;
+        for (uint32_t s = 0; s < S; ++s) {
+            reqs.push_back(g4::GenerationRequest{s, w.prompts[s], static_cast<uint32_t>(a.dflash2_steps)});
+        }
+        const auto res = model.generate_batch(reqs);
+        size_t total_toks = 0;
+        double max_sec = 0.0;
+        for (uint32_t s = 0; s < S; ++s) {
+            if (res[s].tokens.size() > 1u) total_toks += res[s].tokens.size() - 1u;
+            max_sec = std::max(max_sec, res[s].decode_seconds);
+        }
+        const double tps = (max_sec > 0.0) ? (static_cast<double>(total_toks) / max_sec) : 0.0;
+        std::printf("[DFlash2-Batch-Ref B=%u %-7s P=%zu] dec_toks=%zu agg=%.2f tok/s\n",
+                    S, w.name.c_str(), w.prompts[0].size(), total_toks, tps);
+        ref_all.push_back(res);
+    }
+
+    // 2. Attach DFlash 2 and verify 100% lossless per-session parity!
+    g4::GgufReader df_reader(a.dflash2_model_path);
+    model.attach_mtp(df_reader);
+    bool all_pass = true;
+    for (size_t wi = 0; wi < workloads.size(); ++wi) {
+        const auto& w = workloads[wi];
+        const auto& refs = ref_all[wi];
+        std::vector<g4::GenerationRequest> reqs;
+        for (uint32_t s = 0; s < S; ++s) {
+            reqs.push_back(g4::GenerationRequest{s, w.prompts[s], static_cast<uint32_t>(a.dflash2_steps)});
+        }
+        const auto st0 = model.mtp_stats();
+        const auto got = model.generate_batch(reqs);
+        const auto st1 = model.mtp_stats();
+        const uint64_t rounds = st1.rounds - st0.rounds;
+        const uint64_t emitted = st1.emitted_tokens - st0.emitted_tokens;
+        const uint64_t drafted = st1.drafted_tokens - st0.drafted_tokens;
+        const uint64_t accepted = st1.accepted_tokens - st0.accepted_tokens;
+        size_t total_dec = 0;
+        double max_sec = 0.0;
+        bool w_pass = true;
+        for (uint32_t s = 0; s < S; ++s) {
+            if (got[s].tokens.size() > 1u) total_dec += got[s].tokens.size() - 1u;
+            max_sec = std::max(max_sec, got[s].decode_seconds);
+            const auto& rtok = refs[s].tokens;
+            const auto& gtok = got[s].tokens;
+            size_t exact = 0;
+            int first_diff = -1;
+            const size_t ml = std::min(rtok.size(), gtok.size());
+            for (size_t i = 0; i < ml; ++i) {
+                if (rtok[i] == gtok[i]) ++exact;
+                else if (first_diff < 0) first_diff = static_cast<int>(i);
+            }
+            const bool spass = (rtok.size() == gtok.size()) && (exact == rtok.size());
+            w_pass = w_pass && spass;
+            std::printf("  [%s] sess=%u match=%zu/%zu (got=%zu)",
+                        spass ? "PASS" : "FAIL", s, exact, rtok.size(), gtok.size());
+            if (first_diff >= 0) {
+                std::printf(" first_diff@%d(ref=%u,got=%u)", first_diff, rtok[first_diff], gtok[first_diff]);
+            }
+            std::printf("\n");
+        }
+        const double tps = (max_sec > 0.0) ? (static_cast<double>(total_dec) / max_sec) : 0.0;
+        const double tau_s = (rounds > 0) ? (static_cast<double>(emitted) / (static_cast<double>(rounds) * S)) : 0.0;
+        const double acc_pct = (drafted > 0) ? (100.0 * static_cast<double>(accepted) / static_cast<double>(drafted)) : 0.0;
+        std::printf("[%s] DFlash2-Batch-Parity B=%u workload=%-7s tau/sess=%.3f acc=%.1f%% rounds=%llu agg=%.2f tok/s\n",
+                    w_pass ? "PASS" : "FAIL", S, w.name.c_str(), tau_s, acc_pct,
+                    static_cast<unsigned long long>(rounds), tps);
+        all_pass = all_pass && w_pass;
+    }
+
+    // 3. Non-greedy rejection sampling multi-session smoke test.
+    if (!workloads.empty()) {
+        g4::SamplingOptions ng{};
+        ng.greedy = false;
+        ng.temperature = 0.6f;
+        ng.top_k = 64;
+        ng.top_p = 0.95f;
+        ng.min_p = 0.05f;
+        ng.seed = 54321;
+        model.set_sampling(ng);
+        std::vector<g4::GenerationRequest> reqs;
+        for (uint32_t s = 0; s < S; ++s) {
+            reqs.push_back(g4::GenerationRequest{s, workloads[0].prompts[s], 64u});
+        }
+        const auto st0 = model.mtp_stats();
+        const auto got = model.generate_batch(reqs);
+        const auto st1 = model.mtp_stats();
+        bool ok = (st1.rounds > st0.rounds);
+        for (uint32_t s = 0; s < S; ++s) ok = ok && (got[s].tokens.size() >= 2u);
+        std::printf("[%s] DFlash2-Batch-NonGreedySmoke B=%u rounds=%llu emitted=%llu\n",
+                    ok ? "PASS" : "FAIL", S,
+                    static_cast<unsigned long long>(st1.rounds - st0.rounds),
+                    static_cast<unsigned long long>(st1.emitted_tokens - st0.emitted_tokens));
+        all_pass = all_pass && ok;
+        g4::SamplingOptions gr{};
+        gr.greedy = true;
+        model.set_sampling(gr);
+    }
+    return all_pass;
 }
 
 } // namespace
@@ -1656,7 +1981,7 @@ int main(int argc, char** argv) {
 
         g4::ModelOptions opt{};
         opt.context = a.context;
-        opt.sessions = 1;
+        opt.sessions = a.sessions;
         opt.diagnostic_name = "qwen4_gate3_probe";
         opt.kv_format = parse_kv_format_arg(a.kv_format);
         if (!a.kv_k_format.empty()) opt.kv_k_format = parse_kv_format_arg(a.kv_k_format);
@@ -1670,7 +1995,7 @@ int main(int argc, char** argv) {
         opt.ple_cache_mib = a.ple_cache_mib;
         opt.auto_offload = false;
         opt.sampling.greedy = true;
-        if (!a.dflash2_model_path.empty() && a.mode != "dflash2-parity") {
+        if (!a.dflash2_model_path.empty() && a.mode != "dflash2-parity" && a.mode != "dflash2-batch-parity") {
             opt.dflash2_model_path = a.dflash2_model_path;
         }
 
@@ -1715,6 +2040,15 @@ int main(int argc, char** argv) {
         }
         if (a.mode == "dflash2-bench") {
             run_dflash2_bench(model, tok, a);
+        }
+        if (a.mode == "batch-bench") {
+            run_batch_bench(model, tok, a, /*with_dflash2=*/false);
+        }
+        if (a.mode == "dflash2-batch-parity") {
+            all_ok = run_dflash2_batch_parity(model, tok, a) && all_ok;
+        }
+        if (a.mode == "dflash2-batch-bench") {
+            run_batch_bench(model, tok, a, /*with_dflash2=*/true);
         }
         return all_ok ? 0 : 1;
     } catch (const std::exception& e) {

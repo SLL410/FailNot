@@ -105,7 +105,7 @@ struct ModelOptions {
     uint32_t cpu_threads = 0;
     uint64_t ple_cache_mib = 0;
     SamplingOptions sampling{};
-    // Reserved for DFlash 2. Native inference rejects nonempty paths.
+    // Optional opt-in DFlash 2 speculative draft checkpoint path (Qwen4-35B-A3B only; empty = OFF, zero overhead).
     std::string dflash2_model_path;
     // Multi-GPU extension seam (default: ParallelMode::single, zero single-GPU overhead).
     ParallelConfig parallel{};

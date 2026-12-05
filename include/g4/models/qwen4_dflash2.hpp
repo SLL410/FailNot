@@ -42,6 +42,8 @@ constexpr double   kDFlash2RopeFreqBase   = 10000000.0;
 constexpr float    kDFlash2RmsEps         = 1e-6f;
 constexpr uint32_t kDFlash2BlockSize      = 8;
 constexpr uint32_t kDFlash2DraftTokens    = kDFlash2BlockSize - 1; // 7
+constexpr uint32_t kDFlash2MaxBlockSize   = 16;
+constexpr uint32_t kDFlash2MaxBatchTokens = 32; // up to B=4 x K=8, B=2 x K=16, or B=1 x K=16
 constexpr uint32_t kDFlash2ConvKernelSize = 2;
 constexpr uint32_t kDFlash2ConvGroupSize  = 16;
 constexpr uint32_t kDFlash2ConvGroups     = kDFlash2Hidden / kDFlash2ConvGroupSize; // 128
@@ -140,6 +142,22 @@ using DFlash2LmHeadTopKQ8Fn = std::function<void(
     float* d_unary_vals,
     hipStream_t stream)>;
 
+// Multi-session batch draft / inject descriptors (1 <= n_sessions <= 4, n_sessions * block_size <= 32).
+struct DFlash2BatchSessionInput {
+    int session = 0;
+    int anchor_token_id = 0;
+    int pos_start = 0;
+    bool greedy = true;
+    float temperature = 1.0f;
+    uint64_t rng_seed = 0;
+};
+
+struct DFlash2BatchInjectInput {
+    int session = 0;
+    int pos_start = 0;
+    int n_tokens = 0;
+};
+
 class DFlash2Engine {
 public:
     explicit DFlash2Engine(const GgufReader& r, const DFlash2Options& opts = {});
@@ -230,8 +248,40 @@ public:
                      uint64_t rng_seed,
                      hipStream_t stream = nullptr);
 
-    // Device pointer to the most recent top-16 candidate IDs [7, 16] (int32) written by draft_block
-    // (corresponds 1:1 with d_draft_probs_opt[7, 16] for non-greedy target rejection sampling).
+    // Multi-session batched target hidden injection (total_tokens = sum(inputs[i].n_tokens) <= 32):
+    // Reads fc.weight + 5-layer K/V weights ONCE across all sessions in a single weight-shared pass.
+    void inject_target_hidden_batch(const DFlash2BatchInjectInput* inputs,
+                                    int n_sessions,
+                                    const float* d_aux_hidden,
+                                    int total_tokens,
+                                    hipStream_t stream = nullptr);
+
+    // Multi-session / flexible-K batched draft pass (n_sessions in 1..4, block_size in 2..16,
+    // n_sessions * block_size <= 32):
+    //   - Runs ONE HIP-Graph-captured 5-layer draft pass reading all draft weights ONCE.
+    //   - Compacts all n_sessions * (block_size - 1) draft rows contiguously into BlockQ8_1.
+    //   - Invokes lm_head_topk_q8_fn ONCE across all n_sessions * (block_size - 1) draft rows.
+    //   - Runs 1-launch parallel selector_walk across all n_sessions sessions.
+    void draft_block_batch(const DFlash2BatchSessionInput* inputs,
+                           int n_sessions,
+                           int block_size,
+                           const quant::TensorRef& target_tok_embd,
+                           const DFlash2LmHeadTopKQ8Fn& lm_head_topk_q8_fn,
+                           int* d_draft_tokens_out,
+                           float* d_draft_probs_opt,
+                           hipStream_t stream = nullptr);
+
+    // Multi-session / flexible-K fallback accepting a generic target LM head callback.
+    void draft_block_batch(const DFlash2BatchSessionInput* inputs,
+                           int n_sessions,
+                           int block_size,
+                           const quant::TensorRef& target_tok_embd,
+                           const DFlash2LmHeadFn& lm_head_fn,
+                           int* d_draft_tokens_out,
+                           float* d_draft_probs_opt,
+                           hipStream_t stream = nullptr);
+
+    // Device pointer to the most recent top-16 candidate IDs [n_sessions * (block_size - 1), 16] (int32).
     const int32_t* last_cand_ids_device() const noexcept;
 
     // Device pointer to the most recent post-output_norm hidden states [8, 2048] FP32 (for parity tests).
@@ -264,6 +314,29 @@ struct alignas(8) DFlash2InjectDeviceParams {
     int32_t _pad;
 };
 
+struct alignas(16) DFlash2BatchSessionParams {
+    int32_t  session_id;
+    int32_t  anchor_token_id;
+    int32_t  pos_start;
+    int32_t  ctx_pos_begin;
+    int32_t  greedy;
+    float    temperature;
+    uint64_t rng_seed;
+};
+
+struct alignas(16) DFlash2BatchDraftDeviceParams {
+    DFlash2BatchSessionParams sess[kDFlash2MaxSessions];
+};
+
+struct alignas(8) DFlash2BatchInjectTokenMeta {
+    int32_t session_id;
+    int32_t pos;
+};
+
+struct alignas(16) DFlash2BatchInjectDeviceParams {
+    DFlash2BatchInjectTokenMeta tok[kDFlash2MaxBatchTokens];
+};
+
 constexpr int kDFlash2AttnSplits = 8;
 
 // Standard RMSNorm: out[t, d] = x[t, d] * rsqrt(mean(x[t]^2) + eps) * w[d].
@@ -293,7 +366,28 @@ void conv_2tap(const float* hidden,
                int hidden_size,
                int group_size,
                int side,
-               hipStream_t stream = nullptr);
+               hipStream_t stream = nullptr,
+               int block_size = 0);
+
+// Fused 2-tap dynamic conv (side=1) + residual add + next RMSNorm (+ optional BlockQ8_1 +
+// optional compaction of non-anchor rows t_loc in [1..block_size-1] for multi-session LM head/selector).
+void conv_2tap_res_rmsnorm(const float* hidden,
+                           const float* dynamic,
+                           const float* base,
+                           const float* residual,
+                           const float* norm_w,
+                           float* out_res_opt,
+                           float* out_norm_opt,
+                           quant::BlockQ8_1* out_q8_opt,
+                           float* out_compact_f32_opt,
+                           quant::BlockQ8_1* out_compact_q8_opt,
+                           int n_tokens,
+                           int block_size,
+                           int hidden_size,
+                           int group_size,
+                           int side,
+                           float eps,
+                           hipStream_t stream = nullptr);
 
 // Headwise RMSNorm + NeoX-128 RoPE on K, then FP16 write of K & V into circular ring
 // k_ring/v_ring layout: [kv_heads=2, sliding_window=2048, head_dim=128] FP16.
@@ -462,6 +556,78 @@ void fill_block_tokens(uint32_t* d_tokens,
                        int block_size,
                        hipStream_t stream = nullptr,
                        const DFlash2DraftDeviceParams* d_params_opt = nullptr);
+
+void kv_inject_ring_batch(const float* k_raw,
+                          const float* v_raw,
+                          const float* k_norm_w,
+                          __half* kv_arena,
+                          size_t sess_stride_halves,
+                          size_t layer_k_off_halves,
+                          size_t layer_v_off_halves,
+                          int n_tokens,
+                          int kv_heads,
+                          int head_dim,
+                          int sliding_window,
+                          float rms_eps,
+                          double rope_freq_base,
+                          const DFlash2BatchInjectDeviceParams* d_batch_params,
+                          hipStream_t stream = nullptr);
+
+void qk_norm_rope_batch(float* q_blk,
+                        float* k_blk,
+                        const float* q_norm_w,
+                        const float* k_norm_w,
+                        int n_sessions,
+                        int block_size,
+                        int q_heads,
+                        int kv_heads,
+                        int head_dim,
+                        float rms_eps,
+                        double rope_freq_base,
+                        const DFlash2BatchDraftDeviceParams* d_batch_params,
+                        hipStream_t stream = nullptr);
+
+void causal_swa_attn_split_gqa8_batch(const float* q_blk,
+                                      const float* k_blk,
+                                      const float* v_blk,
+                                      const __half* kv_arena,
+                                      size_t sess_stride_halves,
+                                      size_t layer_k_off_halves,
+                                      size_t layer_v_off_halves,
+                                      float* split_m,
+                                      float* split_l,
+                                      float* split_o,
+                                      float* out,
+                                      quant::BlockQ8_1* out_q8_opt,
+                                      int n_sessions,
+                                      int block_size,
+                                      int q_heads,
+                                      int kv_heads,
+                                      int head_dim,
+                                      int sliding_window,
+                                      const DFlash2BatchDraftDeviceParams* d_batch_params,
+                                      hipStream_t stream = nullptr);
+
+void selector_walk_batch(const int32_t* cand_ids,
+                         const float* unary_vals,
+                         const float* gate,
+                         const quant::TensorRef& selector_predecessor,
+                         const quant::TensorRef& selector_successor,
+                         int* draft_tokens_out,
+                         float* draft_probs_opt,
+                         int n_sessions,
+                         int n_draft,
+                         int top_k,
+                         int rank,
+                         const DFlash2BatchDraftDeviceParams* d_batch_params,
+                         hipStream_t stream = nullptr);
+
+void fill_block_tokens_batch(uint32_t* d_tokens,
+                             uint32_t mask_token_id,
+                             int n_sessions,
+                             int block_size,
+                             const DFlash2BatchDraftDeviceParams* d_batch_params,
+                             hipStream_t stream = nullptr);
 
 } // namespace dflash2_ops
 
