@@ -4685,7 +4685,26 @@ __device__ __forceinline__ void lm_head_dot_row_b(const uint8_t* __restrict__ w,
     }
 }
 
-template <GgmlType Type, bool IsSoA, bool RowLocal, bool NonTemporal, int StaticB>
+__device__ __forceinline__ detail::LoraBVector lm_head_load_lora_b(
+        const LoraOutputEpilogue& lora, int row, int lane) {
+    const int rank_start = 8 * lane;
+    if (rank_start >= lora.rank_pad) return {};
+    return detail::lora_load_b8(lora.lora_b, static_cast<size_t>(row) * lora.rank_pad + rank_start,
+                                lora.b_dtype);
+}
+
+__device__ __forceinline__ float lm_head_lora_delta(
+        const LoraOutputEpilogue& lora, const detail::LoraBVector& b, int token, int lane) {
+    const int rank_start = 8 * lane;
+    float sum = 0.0f;
+    if (rank_start < lora.rank_pad)
+        sum = detail::lora_dot_b8(b, lora.z + static_cast<size_t>(token) * lora.rank_pad + rank_start);
+    return subwarp_reduce_sum<32>(sum);
+}
+
+// The parameter pack is empty for the original no-adapter kernels, including their kernel ABI.
+template <GgmlType Type, bool IsSoA, bool RowLocal, bool NonTemporal, int StaticB,
+          bool HasLora = false, typename... Epilogue>
 __global__ __launch_bounds__(256)
 void k_gemv_lm_head_topk16_stage1(const uint8_t* __restrict__ w_soa,
                                   const BlockQ8_1* __restrict__ x_q8_global,
@@ -4693,7 +4712,7 @@ void k_gemv_lm_head_topk16_stage1(const uint8_t* __restrict__ w_soa,
                                   int32_t* __restrict__ partial_ids,
                                   int rows, int cols,
                                   float logit_scale,
-                                  int runtime_batch) {
+                                  int runtime_batch, Epilogue... epilogue) {
     constexpr int kB = (StaticB > 0) ? StaticB : 8;
     constexpr bool kExactB = (StaticB > 0);
     constexpr int kChunks = 192;
@@ -4741,11 +4760,16 @@ void k_gemv_lm_head_topk16_stage1(const uint8_t* __restrict__ w_soa,
         lm_head_dot_row_b<Type, IsSoA, RowLocal, NonTemporal, kB, kExactB>(
             w_soa, rp, x_q8_global, row, rows, cols, num_blk32, num_sb, total_sb,
             lane, t_base, rem_b, acc);
+        const LoraOutputEpilogue lora{epilogue...};
+        detail::LoraBVector lora_b;
+        if constexpr (HasLora) lora_b = lm_head_load_lora_b(lora, row, lane);
 
 #pragma unroll
         for (int b = 0; b < kB; ++b) {
             if (kExactB || b < rem_b) {
-                const float val = subwarp_reduce_sum<32>(acc[b]) * logit_scale;
+                float sum = subwarp_reduce_sum<32>(acc[b]);
+                if constexpr (HasLora) sum += lm_head_lora_delta(lora, lora_b, t_base + b, lane);
+                const float val = sum * logit_scale;
                 int hit = 0;
                 if (lane == 0) {
                     hit = q6k_is_better_cand(val, row, s_min_v[wave][b], s_min_i[wave][b]) ? 1 : 0;
@@ -4923,14 +4947,15 @@ void k_q6_K_topk16_stage2(const float* __restrict__ partial_vals,
 
 // Register-resident LM-head + exact finite-checked argmax stage 1 (Q6_K/Q8_0/Q5_K/Q4_K, B=1..32).
 // Keeps best_v/best_i in registers (0 LDS in the row loop -> full 8-wave/SIMD speed!).
-template <GgmlType Type, bool IsSoA, bool RowLocal, bool NonTemporal, int MaxB, bool ExactB>
+template <GgmlType Type, bool IsSoA, bool RowLocal, bool NonTemporal, int MaxB, bool ExactB,
+          bool HasLora = false, typename... Epilogue>
 __global__ __launch_bounds__(256)
 void k_gemv_lm_head_argmax_stage1(const uint8_t* __restrict__ w_soa,
                                   const BlockQ8_1* __restrict__ x_q8_global,
                                   float* __restrict__ partial_vals,
                                   int32_t* __restrict__ partial_ids,
                                   int rows, int cols,
-                                  int runtime_batch) {
+                                  int runtime_batch, Epilogue... epilogue) {
     constexpr int kChunks = 192;
     const int chunk  = static_cast<int>(blockIdx.x);
     const int t_base = static_cast<int>(blockIdx.y) * MaxB;
@@ -4965,11 +4990,15 @@ void k_gemv_lm_head_argmax_stage1(const uint8_t* __restrict__ w_soa,
         lm_head_dot_row_b<Type, IsSoA, RowLocal, NonTemporal, MaxB, ExactB>(
             w_soa, rp, x_q8_global, row, rows, cols, num_blk32, num_sb, total_sb,
             lane, t_base, rem_b, acc);
+        const LoraOutputEpilogue lora{epilogue...};
+        detail::LoraBVector lora_b;
+        if constexpr (HasLora) lora_b = lm_head_load_lora_b(lora, row, lane);
 
 #pragma unroll
         for (int b = 0; b < MaxB; ++b) {
             if (ExactB || b < rem_b) {
-                const float sum = subwarp_reduce_sum<32>(acc[b]);
+                float sum = subwarp_reduce_sum<32>(acc[b]);
+                if constexpr (HasLora) sum += lm_head_lora_delta(lora, lora_b, t_base + b, lane);
                 if (lane == 0) {
                     if (!isfinite(sum)) {
                         best_v[b] = NAN;
@@ -13367,6 +13396,15 @@ void quant_moe_gate_up_silu_q8_1_nt(const TensorRef& w_gate,
     hip_check(hipGetLastError(), "quant_moe_gate_up_silu_q8_1_nt");
 }
 
+static void validate_lora_epilogue(const LoraOutputEpilogue* lora) {
+    if (!lora) return;
+    if (!lora->lora_b || !lora->z ||
+        reinterpret_cast<uintptr_t>(lora->lora_b) % 16 != 0 ||
+        lora->rank_pad < 8 || lora->rank_pad % 8 != 0 || lora->rank_pad > kLoraFusedMaxRankPad ||
+        (lora->b_dtype != GgmlType::F16 && lora->b_dtype != GgmlType::BF16 && lora->b_dtype != GgmlType::F32))
+        throw std::invalid_argument("LM-head LoRA epilogue requires aligned B, Z, supported dtype, and padded rank in 8..256");
+}
+
 void quant_gemv_decode_q6_K_soa_q8_1_topk16(const TensorRef& w_soa,
                                             const BlockQ8_1* x_q8,
                                             int32_t* cand_ids_out,
@@ -13375,7 +13413,8 @@ void quant_gemv_decode_q6_K_soa_q8_1_topk16(const TensorRef& w_soa,
                                             int batch,
                                             float logit_scale,
                                             hipStream_t stream,
-                                            bool non_temporal) {
+                                            bool non_temporal,
+                                            const LoraOutputEpilogue* lora) {
     validate_tensor_ref(w_soa, "quant_gemv_decode_lm_head_q8_1_topk16");
     if (w_soa.dtype != GgmlType::Q6_K && w_soa.dtype != GgmlType::Q8_0 &&
         w_soa.dtype != GgmlType::Q5_K && w_soa.dtype != GgmlType::Q4_K) {
@@ -13391,12 +13430,29 @@ void quant_gemv_decode_q6_K_soa_q8_1_topk16(const TensorRef& w_soa,
     if ((w_soa.cols % k_req) != 0) {
         throw std::invalid_argument("quant_gemv_decode_lm_head_q8_1_topk16: cols not aligned to block size");
     }
+    validate_lora_epilogue(lora);
     const auto* wp = static_cast<const uint8_t*>(w_soa.ptr);
     const size_t part_elems = static_cast<size_t>(batch) * 192u * 16u;
     auto* p_vals = static_cast<float*>(workspace);
     auto* p_ids  = reinterpret_cast<int32_t*>(p_vals + part_elems);
 
     auto launch_typed = [&]<GgmlType Type, bool IsSoA, bool RL, bool NT>() {
+        if (lora) {
+            auto launch_lora = [&]<int StaticB>() {
+                const unsigned gy = StaticB > 0 ? 1u : static_cast<unsigned>((batch + 7) / 8);
+                hipLaunchKernelGGL(
+                    (k_gemv_lm_head_topk16_stage1<Type, IsSoA, RL, NT, StaticB, true, LoraOutputEpilogue>),
+                    dim3(192u, gy), dim3(256u), 0, stream,
+                    wp, x_q8, p_vals, p_ids, w_soa.rows, w_soa.cols, logit_scale, batch, *lora);
+            };
+            switch (batch) {
+                case 1: launch_lora.template operator()<1>(); break;
+                case 2: launch_lora.template operator()<2>(); break;
+                case 4: launch_lora.template operator()<4>(); break;
+                default: launch_lora.template operator()<0>(); break;
+            }
+            return;
+        }
         if (batch == 1) {
             hipLaunchKernelGGL((k_gemv_lm_head_topk16_stage1<Type, IsSoA, RL, NT, 1>),
                                dim3(192u, 1u), dim3(256u), 0, stream,
@@ -13474,8 +13530,9 @@ void quant_gemv_decode_lm_head_q8_1_topk16(const TensorRef& w,
                                            int batch,
                                            float logit_scale,
                                            hipStream_t stream,
-                                           bool non_temporal) {
-    quant_gemv_decode_q6_K_soa_q8_1_topk16(w, x_q8, cand_ids_out, unary_vals_out, workspace, batch, logit_scale, stream, non_temporal);
+                                           bool non_temporal,
+                                            const LoraOutputEpilogue* lora) {
+    quant_gemv_decode_q6_K_soa_q8_1_topk16(w, x_q8, cand_ids_out, unary_vals_out, workspace, batch, logit_scale, stream, non_temporal, lora);
 }
 
 void quant_gemv_decode_q6_K_soa_q8_1_argmax(const TensorRef& w_soa,
@@ -13484,7 +13541,8 @@ void quant_gemv_decode_q6_K_soa_q8_1_argmax(const TensorRef& w_soa,
                                             void* workspace,
                                             int batch,
                                             hipStream_t stream,
-                                            bool non_temporal) {
+                                            bool non_temporal,
+                                            const LoraOutputEpilogue* lora) {
     validate_tensor_ref(w_soa, "quant_gemv_decode_lm_head_q8_1_argmax");
     if (w_soa.dtype != GgmlType::Q6_K && w_soa.dtype != GgmlType::Q8_0 &&
         w_soa.dtype != GgmlType::Q5_K && w_soa.dtype != GgmlType::Q4_K) {
@@ -13500,12 +13558,29 @@ void quant_gemv_decode_q6_K_soa_q8_1_argmax(const TensorRef& w_soa,
     if ((w_soa.cols % k_req) != 0) {
         throw std::invalid_argument("quant_gemv_decode_lm_head_q8_1_argmax: cols not aligned to block size");
     }
+    validate_lora_epilogue(lora);
     const auto* wp = static_cast<const uint8_t*>(w_soa.ptr);
     const size_t part_elems = static_cast<size_t>(batch) * 192u;
     auto* p_vals = static_cast<float*>(workspace);
     auto* p_ids  = reinterpret_cast<int32_t*>(p_vals + part_elems);
 
     auto launch_typed = [&]<GgmlType Type, bool IsSoA, bool RL, bool NT>() {
+        if (lora) {
+            auto launch_lora = [&]<int MaxB, bool ExactB>() {
+                const unsigned gy = static_cast<unsigned>((batch + MaxB - 1) / MaxB);
+                hipLaunchKernelGGL(
+                    (k_gemv_lm_head_argmax_stage1<Type, IsSoA, RL, NT, MaxB, ExactB, true, LoraOutputEpilogue>),
+                    dim3(192u, gy), dim3(256u), 0, stream,
+                    wp, x_q8, p_vals, p_ids, w_soa.rows, w_soa.cols, batch, *lora);
+            };
+            switch (batch) {
+                case 1: launch_lora.template operator()<1, true>(); break;
+                case 2: launch_lora.template operator()<2, true>(); break;
+                case 4: launch_lora.template operator()<4, true>(); break;
+                default: launch_lora.template operator()<8, false>(); break;
+            }
+            return;
+        }
         if (batch == 1) {
             hipLaunchKernelGGL((k_gemv_lm_head_argmax_stage1<Type, IsSoA, RL, NT, 1, true>),
                                dim3(192u, 1u), dim3(256u), 0, stream, wp, x_q8, p_vals, p_ids, w_soa.rows, w_soa.cols, 1);
@@ -13572,8 +13647,9 @@ void quant_gemv_decode_lm_head_q8_1_argmax(const TensorRef& w,
                                            void* workspace,
                                            int batch,
                                            hipStream_t stream,
-                                           bool non_temporal) {
-    quant_gemv_decode_q6_K_soa_q8_1_argmax(w, x_q8, out_ids, workspace, batch, stream, non_temporal);
+                                           bool non_temporal,
+                                            const LoraOutputEpilogue* lora) {
+    quant_gemv_decode_q6_K_soa_q8_1_argmax(w, x_q8, out_ids, workspace, batch, stream, non_temporal, lora);
 }
 
 void quant_moe_down_weighted_sum_q8_1_nt(const TensorRef& w_down,

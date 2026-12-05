@@ -5,6 +5,7 @@
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/model_registry.hpp"
+#include "g4/models/qwen4_35b.hpp"
 #include "g4/tokenizer.hpp"
 #include "g4/vision.hpp"
 #include <hip/hip_runtime.h>
@@ -151,7 +152,16 @@ int main(int argc, char** argv) {
             else if (a == "--list-gpus") list_gpus = true;
             else if (a == "--mtp-model") mtp_model_path = value();
             else if (a == "--dflash2-model") options.dflash2_model_path = value();
-            else if (a == "--mtp-draft-tokens") {
+            else if (a == "--lora") {
+                options.lora_path = value();
+                if (options.lora_path.empty()) throw std::invalid_argument("--lora requires a non-empty path");
+            } else if (a == "--lora-scale") {
+                const auto scale = value();
+                if (scale.empty()) throw std::invalid_argument("--lora-scale must be finite");
+                options.lora_scale = real_number(scale);
+                if (!std::isfinite(options.lora_scale))
+                    throw std::invalid_argument("--lora-scale must be finite");
+            } else if (a == "--mtp-draft-tokens") {
                 const uint32_t k = number(value());
                 if (k < 1u || k > 15u) throw std::invalid_argument("--mtp-draft-tokens must be 1..15");
                 mtp_opts.draft_tokens = k;
@@ -292,7 +302,7 @@ int main(int argc, char** argv) {
             } else if (a == "--help" || a == "-h") {
                 std::cout << "[--model PATH|NAME|auto] [--model-dir DIR] [--mmproj PATH|NAME|auto] [--mmproj-dir DIR] [--list-models]\n"
                           << "[--gpu auto|N] [--devices 0,1,...] [--list-gpus]\n"
-                          << "[--mtp-model PATH|NAME|auto] [--dflash2-model PATH] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--fast | --no-fast] [--no-keqv-kv]\n"
+                          << "[--mtp-model PATH|NAME|auto] [--dflash2-model PATH] [--lora PATH] [--lora-scale F] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--fast | --no-fast] [--no-keqv-kv]\n"
                           << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
                           << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..512] [--ple-cache-mib N] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"
@@ -372,6 +382,8 @@ int main(int argc, char** argv) {
         }
         std::cerr << "[startup] opening GGUF " << path << "..." << std::endl;
         auto reader = std::make_unique<g4::GgufReader>(path);
+        if (!options.lora_path.empty() && !g4::is_qwen4_35b(*reader))
+            throw std::invalid_argument("--lora is only supported on Qwen4-35B-A3B");
         const uint32_t target_hidden_dim = read_model_embedding_length(*reader);
         std::unique_ptr<g4::GgufReader> mtp_reader;
         std::optional<g4::MtpInspection> mtp_plan;

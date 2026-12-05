@@ -466,6 +466,58 @@ void quant_moe_down_weighted_sum_q8_1_nt(const TensorRef& w_down,
                                          hipStream_t stream = nullptr,
                                          bool add_residual = false);
 
+constexpr int kLoraFusedMaxRankPad = 256;
+
+// B is [vocab, rank_pad], padded to a multiple of eight, and Z is [batch, rank_pad].
+struct LoraOutputEpilogue {
+    const void* lora_b = nullptr;
+    const float* z = nullptr;
+    int rank_pad = 0;
+    GgmlType b_dtype = GgmlType::F16;
+};
+
+#if defined(__HIPCC__)
+namespace detail {
+
+__device__ __forceinline__ float lora_16_to_float(uint16_t bits, GgmlType dtype) {
+    if (dtype == GgmlType::BF16) return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+    __half_raw raw;
+    raw.x = bits;
+    return __half2float(static_cast<__half>(raw));
+}
+
+struct LoraBVector {
+    float values[8];
+};
+
+__device__ __forceinline__ LoraBVector lora_load_b8(const void* b, size_t at, GgmlType dtype) {
+    if (dtype == GgmlType::F32) {
+        const auto* p = reinterpret_cast<const float4*>(static_cast<const float*>(b) + at);
+        const float4 lo = p[0];
+        const float4 hi = p[1];
+        return {{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w}};
+    }
+    const auto packed = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(b) + at);
+    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+    LoraBVector out;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        out.values[2 * j] = lora_16_to_float(static_cast<uint16_t>(words[j]), dtype);
+        out.values[2 * j + 1] = lora_16_to_float(static_cast<uint16_t>(words[j] >> 16), dtype);
+    }
+    return out;
+}
+
+__device__ __forceinline__ float lora_dot_b8(const LoraBVector& weight, const float* z) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sum = __builtin_fmaf(weight.values[j], z[j], sum);
+    return sum;
+}
+
+} // namespace detail
+#endif
+
 // Fused LM-head projection + exact descending top-16 selection for DFlash 2 draft (B <= 32).
 // Supports Q6_K (SoA/packed), Q8_0 (SoA/packed), Q5_K, and Q4_K weights.
 // Reads LM-head weights ONCE across all batch rows and never materializes the [batch, vocab] logit matrix.
@@ -478,7 +530,8 @@ void quant_gemv_decode_q6_K_soa_q8_1_topk16(const TensorRef& w_soa,
                                             int batch,
                                             float logit_scale,
                                             hipStream_t stream = nullptr,
-                                            bool non_temporal = false);
+                                            bool non_temporal = false,
+                                            const LoraOutputEpilogue* lora = nullptr);
 
 // Dtype-general alias for quant_gemv_decode_q6_K_soa_q8_1_topk16 (Q6_K/Q8_0/Q5_K/Q4_K, B <= 32).
 void quant_gemv_decode_lm_head_q8_1_topk16(const TensorRef& w,
@@ -489,7 +542,8 @@ void quant_gemv_decode_lm_head_q8_1_topk16(const TensorRef& w,
                                            int batch,
                                            float logit_scale,
                                            hipStream_t stream = nullptr,
-                                           bool non_temporal = false);
+                                           bool non_temporal = false,
+                                            const LoraOutputEpilogue* lora = nullptr);
 
 // Fused LM-head projection + exact finite-checked greedy argmax (B <= 32).
 // Supports Q6_K (SoA/packed), Q8_0 (SoA/packed), Q5_K, and Q4_K weights.
@@ -501,7 +555,8 @@ void quant_gemv_decode_q6_K_soa_q8_1_argmax(const TensorRef& w_soa,
                                             void* workspace,
                                             int batch,
                                             hipStream_t stream = nullptr,
-                                            bool non_temporal = false);
+                                            bool non_temporal = false,
+                                            const LoraOutputEpilogue* lora = nullptr);
 
 // Dtype-general alias for quant_gemv_decode_q6_K_soa_q8_1_argmax (Q6_K/Q8_0/Q5_K/Q4_K, B <= 32).
 void quant_gemv_decode_lm_head_q8_1_argmax(const TensorRef& w,
@@ -510,6 +565,7 @@ void quant_gemv_decode_lm_head_q8_1_argmax(const TensorRef& w,
                                            void* workspace,
                                            int batch,
                                            hipStream_t stream = nullptr,
-                                           bool non_temporal = false);
+                                           bool non_temporal = false,
+                                            const LoraOutputEpilogue* lora = nullptr);
 
 } // namespace g4::quant

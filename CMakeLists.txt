@@ -28,6 +28,7 @@ message(STATUS "Configuring model engines: Gemma4-26B=${G4_ENABLE_GEMMA4_26B}, G
 set(G4_MODEL "" CACHE FILEPATH "Optional local GGUF for integration tests")
 set(G4_MODEL_31B "" CACHE FILEPATH "Optional local Gemma 4 31B GGUF for integration tests")
 set(G4_MODEL_QWEN4 "" CACHE FILEPATH "Optional local Qwen4 35B-A3B GGUF for integration tests")
+set(G4_LORA_QWEN4 "" CACHE FILEPATH "Optional local Qwen4 multilingual fix GGUF adapter for GPU tests")
 set(G4_MTP_MODEL "" CACHE FILEPATH "Optional local Gemma 4 31B MTP GGUF for integration tests")
 set(G4_MTP_MODEL_26B "" CACHE FILEPATH "Optional local Gemma 4 26B-A4B MTP GGUF for integration tests")
 set(G4_GGML_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp checkout for optional upstream HIP operators")
@@ -35,7 +36,7 @@ set(G4_GGML_BUILD_DIR "" CACHE PATH "Built llama.cpp directory for optional upst
 include(CTest)
 find_package(Threads REQUIRED)
 
-add_library(g4_core src/gguf.cpp src/scheduler.cpp src/memory.cpp src/model_registry.cpp src/gpu_select.cpp)
+add_library(g4_core src/gguf.cpp src/lora.cpp src/scheduler.cpp src/memory.cpp src/model_registry.cpp src/gpu_select.cpp)
 target_include_directories(g4_core PUBLIC include)
 target_compile_options(g4_core PRIVATE ${G4_CXX_WARN_FLAGS})
 if(G4_SANITIZE)
@@ -237,6 +238,7 @@ if(G4_ENABLE_HIP)
       src/quant/lut_tables.hip
       src/quant/dequant_fp16.hip
       src/quant/gemv_decode.hip
+      src/quant/lora.hip
       src/quant/quant_blas.cpp)
     target_include_directories(g4_quant PUBLIC include)
     target_link_libraries(g4_quant PUBLIC hip::host ${G4_HIPBLASLT} g4_core)
@@ -484,6 +486,15 @@ if(G4_ENABLE_HIP)
       target_link_libraries(quant_parity_bench PRIVATE g4_quant)
       target_compile_options(quant_parity_bench PRIVATE ${G4_HIP_WARN_FLAGS})
       add_test(NAME quant_parity_bench COMMAND quant_parity_bench)
+
+      add_executable(qwen4_lora_test tests/qwen4_lora_test.hip)
+      target_link_libraries(qwen4_lora_test PRIVATE g4_quant)
+      target_compile_options(qwen4_lora_test PRIVATE ${G4_HIP_WARN_FLAGS})
+      add_test(NAME qwen4_lora COMMAND qwen4_lora_test)
+      if(G4_LORA_QWEN4)
+        add_test(NAME qwen4_lora_real COMMAND qwen4_lora_test --real "${G4_LORA_QWEN4}")
+        set_tests_properties(qwen4_lora_real PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
 
       add_executable(qwen4_hc_ple_gdn_test tests/qwen4_hc_ple_gdn_test.hip)
       target_include_directories(qwen4_hc_ple_gdn_test PRIVATE src/models/qwen4_35b)

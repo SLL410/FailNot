@@ -107,6 +107,8 @@ struct ModelOptions {
     SamplingOptions sampling{};
     // Optional opt-in DFlash 2 speculative draft checkpoint path (Qwen4-35B-A3B only; empty = OFF, zero overhead).
     std::string dflash2_model_path;
+    std::string lora_path;
+    float lora_scale = 1.0f;
     // Multi-GPU extension seam (default: ParallelMode::single, zero single-GPU overhead).
     ParallelConfig parallel{};
 };

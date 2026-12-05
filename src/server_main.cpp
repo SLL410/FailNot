@@ -5,6 +5,7 @@
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/model_registry.hpp"
+#include "g4/models/qwen4_35b.hpp"
 #include "g4/tokenizer.hpp"
 #include "g4/vision.hpp"
 
@@ -2248,6 +2249,8 @@ void print_help() {
         << "  --no-keqv-kv                 Disable single-tensor k_eq_v global KV sharing (dual K/V fallback)\n"
         << "  --mtp-model PATH|NAME|auto   Optional Gemma 4 26B/31B MTP assistant GGUF (path, name/stem, or auto)\n"
         << "  --dflash2-model PATH         Optional Qwen4-35B-A3B DFlash 2 draft GGUF (omitted = OFF, zero overhead)\n"
+        << "  --lora PATH                  Optional Qwen4-35B-A3B GGUF LoRA adapter\n"
+        << "  --lora-scale F               LoRA scale (default 1)\n"
         << "  --mtp-draft-tokens 1..15     Speculative tokens per MTP round (26B: 1..7 default 4; 31B: 1..15 default 6)\n"
         << "  --mtp-min-prob F             Early-stop MTP drafting below max draft prob F in [0,1] (default: 0.0)\n"
         << "  --no-mtp-graph               Disable HIP Graph capture for MTP draft passes\n"
@@ -2346,7 +2349,16 @@ int main(int argc, char** argv) {
             else if (a == "--model" || a == "-m") cfg.model_path = value();
             else if (a == "--mtp-model") cfg.mtp_model_path = value();
             else if (a == "--dflash2-model") cfg.model_opts.dflash2_model_path = value();
-            else if (a == "--mtp-draft-tokens") {
+            else if (a == "--lora") {
+                cfg.model_opts.lora_path = value();
+                if (cfg.model_opts.lora_path.empty()) throw std::invalid_argument("--lora requires a non-empty path");
+            } else if (a == "--lora-scale") {
+                const auto scale = value();
+                if (scale.empty()) throw std::invalid_argument("--lora-scale must be finite");
+                cfg.model_opts.lora_scale = parse_f32(scale);
+                if (!std::isfinite(cfg.model_opts.lora_scale))
+                    throw std::invalid_argument("--lora-scale must be finite");
+            } else if (a == "--mtp-draft-tokens") {
                 const uint32_t k = parse_u32(value());
                 if (k < 1u || k > 15u) throw std::invalid_argument("--mtp-draft-tokens must be 1..15");
                 cfg.mtp_opts.draft_tokens = k;
@@ -2526,6 +2538,8 @@ int main(int argc, char** argv) {
 
         std::cerr << "[startup] opening GGUF " << cfg.model_path << "..." << std::endl;
         auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);
+        if (!cfg.model_opts.lora_path.empty() && !g4::is_qwen4_35b(*reader))
+            throw std::invalid_argument("--lora is only supported on Qwen4-35B-A3B");
         const uint32_t target_hidden_dim = read_model_embedding_length(*reader);
         if (cfg.fast_mode) {
             set_env_if_unset("G4_ULTRA_FAST", "1");
