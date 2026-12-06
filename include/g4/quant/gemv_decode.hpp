@@ -13,12 +13,15 @@
 namespace g4::quant {
 
 enum class GemvActMode : uint8_t {
-    // High-bandwidth default: on-the-fly block_q8_1 activation quantization +
+    // High-bandwidth legacy mode: on-the-fly block_q8_1 activation quantization +
     // RDNA3/RDNA4 native v_dot4_i32_iu8 (sudot4/dp4a). F16/BF16/F32 use direct FP32.
     q8_1_dp4a = 0,
     // Exact FP32-activation reference path (no activation quantization) for
     // numerical parity checks and ultra-sensitive layers.
     fp32_ref  = 1,
+    // High-precision FP16-activation path using RDNA3/RDNA4 native v_dot2_f32_f16 (fdot2):
+    // IEEE-754 RNE FP16 activations with FP32 accumulation (~-80% decode KLD vs q8_1_dp4a).
+    f16_fdot2 = 2,
 };
 
 // Number of lock-free partial sum-of-squares slots per batch row emitted by HcCombineEpilogue
@@ -193,6 +196,8 @@ void quant_moe_gate_up_silu_q8_1(const TensorRef& w_gate,
 //     acc = sum_{k=0..top_k-1} expert_weights[b*top_k + k] *
 //           dot(w_down[expert_ids[b*top_k + k], r], hidden[(b*top_k + k) * d_ff])
 //     out[b * d_model + r] = add_residual ? (out[b * d_model + r] + acc) : acc
+// An optional cold_outputs array provides unweighted [batch, top_k, d_model]
+// projections for slots whose expert ID is -1.
 // Zero intermediate [top_k, d_model] buffer and zero global atomics. Supports all 21 types.
 void quant_moe_down_weighted_sum(const TensorRef& w_down,
                                  const float* hidden,
@@ -205,7 +210,8 @@ void quant_moe_down_weighted_sum(const TensorRef& w_down,
                                  bool add_residual = false,
                                  GemvActMode mode = GemvActMode::q8_1_dp4a,
                                  bool non_temporal = false,
-                                 const HcCombineEpilogue* hc_epilogue = nullptr);
+                                 const HcCombineEpilogue* hc_epilogue = nullptr,
+                                 const float* cold_outputs = nullptr);
 
 // Pre-quantized BlockQ8_1 variant of quant_moe_down_weighted_sum (zero hidden quantization,
 // zero h_lds; hidden_q8 has shape [batch * top_k, d_ff/32]). Supports all 18 quantized types.
@@ -217,7 +223,8 @@ void quant_moe_down_weighted_sum_q8_1(const TensorRef& w_down,
                                       int batch,
                                       int top_k,
                                       hipStream_t stream = nullptr,
-                                      bool add_residual = false);
+                                      bool add_residual = false,
+                                      const float* cold_outputs = nullptr);
 
 // ============================================================================
 // Tier 2 Single-Launch Fused Batched-MoE Quantized Prefill Kernels (ALL 21 Types)
@@ -464,7 +471,8 @@ void quant_moe_down_weighted_sum_q8_1_nt(const TensorRef& w_down,
                                          int top_k,
                                          bool non_temporal,
                                          hipStream_t stream = nullptr,
-                                         bool add_residual = false);
+                                         bool add_residual = false,
+                                         const float* cold_outputs = nullptr);
 
 constexpr int kLoraFusedMaxRankPad = 256;
 

@@ -141,6 +141,7 @@ struct HcMixScratch {
     float* lo_inject = nullptr;
     float* lo_silu = nullptr;
     float* gate = nullptr;
+    __half* xn_f16 = nullptr; // optional [tokens, hc * d_model] FP16 buffer for D5 f16_fdot2 decode HC
 };
 
 // Complete Hyper-Connection mix (handles both per-layer hc_attn/hc_ffn with inject != nullptr
@@ -273,6 +274,69 @@ void hc_mix_from_res_rmssq_decode_q8_0(const float* res_hc,
                                        g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
                                        g4::quant::BlockQ8_1* mixed_q8_out = nullptr,
                                        bool non_temporal = false);
+
+// D5 FP16-activation v_dot2_f32_f16 (f16_fdot2) Hyper-Connections support query.
+// Returns true for hc==4, d_model==2048, low_rank==256, w_down in {Q8_0 (packed/SoA), Q6_K (packed/SoA),
+// Q5_K, Q4_K}, and w_up in {Q8_0 (packed/SoA), Q6_K (packed/SoA), Q5_K, Q4_K, BF16}.
+bool hc_is_f16_supported(const g4::quant::TensorRef& w_down_or_down_inject,
+                         const g4::quant::TensorRef& w_up,
+                         int hc = kHcCount,
+                         int d_model = kHidden,
+                         int low_rank = kHcLowRank) noexcept;
+
+// D5 FP16-activation v_dot2_f32_f16 (f16_fdot2) fused decode Hyper-Connections (B = 1..32):
+//   [Optional exact FP32 Combine: res_hc += (block_out + block_out2_opt) * 2*sigmoid(inject_in_opt)]
+//   -> Exact FP32 Grouped RMSNorm (stores FP32 xn + FP16 xn_f16, zero BlockQ8_1 amax shuffle/divide!)
+//   -> fdot2 hc_down (+ inject split) -> FP32 lo_silu -> fdot2 hc_up + FP32 xn sigmoid mix
+//   -> FP32 mixed_out + optional __half* mixed_f16_out.
+// Uses 1-launch 64x512 super-fused kernel for B in {1, 2, 4} and single-pass TileB=16 (gy = ceil(B/16),
+// non_temporal gated on gy == 1) for B=3 or B>=5, preserving 0.0e+00 bit-exact B=1 == B=2..32 parity.
+// Requires xn_f16 buffer via xn_f16_scratch_opt or scratch.xn_f16 (falls back to scratch.gate alias if provided).
+void hc_combine_norm_mix_decode_f16(float* res_hc_inplace,
+                                    const float* block_out_opt,
+                                    const float* block_out2_opt,
+                                    const float* inject_in_opt,
+                                    const float* w_norm,
+                                    const g4::quant::TensorRef& w_down_or_down_inject,
+                                    const g4::quant::TensorRef& w_up,
+                                    float* mixed_out,
+                                    float* inject_out, // nullptr for output_hc_mix
+                                    const HcMixScratch& scratch,
+                                    uint32_t* grid_bar,
+                                    int tokens,
+                                    int hc = kHcCount,
+                                    int d_model = kHidden,
+                                    int low_rank = kHcLowRank,
+                                    float eps = kRmsEps,
+                                    hipStream_t stream = nullptr,
+                                    __half* mixed_f16_out = nullptr,
+                                    bool non_temporal = false,
+                                    __half* xn_f16_scratch_opt = nullptr);
+
+// D5 Phase-0-Free, Single-Barrier B=1 Decode HC consuming HcF16Epilogue outputs:
+//   partial_rms_sq_in[64, 4] + pre-inv_rms y_f16_in[4, 2048] + in-place updated res_hc[4, 2048].
+// Supports ALL active HC weight dtypes {Q8_0 (packed/SoA), Q6_K (packed/SoA), Q5_K, Q4_K} for w_down
+// and {Q8_0 (packed/SoA), Q6_K (packed/SoA), Q5_K, Q4_K, BF16} for w_up.
+// Falls back cleanly to hc_combine_norm_mix_decode_f16 if shapes/dtypes/tokens/residency don't match.
+void hc_mix_from_res_rmssq_decode_f16(const float* res_hc,
+                                      const float* partial_rms_sq_in,
+                                      const __half* y_f16_in,
+                                      const float* w_norm,
+                                      const g4::quant::TensorRef& w_down_or_down_inject,
+                                      const g4::quant::TensorRef& w_up,
+                                      float* mixed_out,
+                                      float* inject_out, // nullptr for output_hc_mix
+                                      const HcMixScratch& scratch,
+                                      uint32_t* grid_bar,
+                                      int tokens,
+                                      int hc = kHcCount,
+                                      int d_model = kHidden,
+                                      int low_rank = kHcLowRank,
+                                      float eps = kRmsEps,
+                                      hipStream_t stream = nullptr,
+                                      __half* mixed_f16_out = nullptr,
+                                      bool non_temporal = false,
+                                      __half* xn_f16_scratch_opt = nullptr);
 
 // Phase 5B Ultra-Prefill FP16-X Hyper-Connections pipeline (halves xn/lo_silu activation traffic
 // and feeds FP16 inputs directly into QuantBlas::gemm_f16_in and FP16 WMMA MoE_pf):
@@ -793,7 +857,8 @@ void gdn_verify_step_readonly(const float* qkvz,
                               g4::quant::BlockQ8_1* out_q8_opt,
                               int tokens,
                               float eps = kRmsEps,
-                              hipStream_t stream = nullptr);
+                              hipStream_t stream = nullptr,
+                              __half* out_f16_opt = nullptr);
 
 // 2-launch batched commit across all num_layers (30) GDN layers on aux_stream_:
 // Advances ssm_state (FP32 or BF16) and conv_state by n_accept = d_n_accept[0] (in 1..8) steps
@@ -834,7 +899,8 @@ void gdn_verify_step_readonly_batch_sessions(const float* qkvz,
                                              int n_seqs,
                                              int tokens_per_seq,
                                              float eps = kRmsEps,
-                                             hipStream_t stream = nullptr);
+                                             hipStream_t stream = nullptr,
+                                             __half* out_f16_opt = nullptr);
 
 // 2-launch batched commit across all (num_layers x n_seqs) GDN states reading per-session
 // d_n_accept[seq] (in 1..16) and per-session d_sess_ids[seq] (HIP-Graph safe).
@@ -915,7 +981,8 @@ void gdn_verify_step_readonly_tree(const float* qkvz,
                                    int n_seqs,
                                    int tokens_per_seq,
                                    float eps = kRmsEps,
-                                   hipStream_t stream = nullptr);
+                                   hipStream_t stream = nullptr,
+                                   __half* out_f16_opt = nullptr);
 
 // 2-launch HIP-Graph-safe deferred commit across all (num_layers x n_seqs) GDN states along each
 // session's winning accepted path d_accept_nodes[seq * accept_stride + 0 .. d_n_accept[seq] - 1].
@@ -1012,7 +1079,8 @@ void gdn_step_forward(const float* qkvz,
                       int tokens,
                       float eps = kRmsEps,
                       hipStream_t stream = nullptr,
-                      uint16_t* ssm_state_bf16 = nullptr);
+                      uint16_t* ssm_state_bf16 = nullptr,
+                      __half* out_f16_opt = nullptr);
 
 // Multi-session 1-launch fused GDN decode (T=1/seq across n_seqs sessions):
 // Indexes per-session conv_state and ssm_state (FP32 or BF16) via d_sess_ids[seq] while
@@ -1034,24 +1102,56 @@ void gdn_step_forward_batch_sessions(const float* qkvz,
                                      const GdnStepScratch& scratch,
                                      int n_seqs,
                                      float eps = kRmsEps,
-                                     hipStream_t stream = nullptr);
+                                     hipStream_t stream = nullptr,
+                                     __half* out_f16_opt = nullptr);
 
 // ============================================================================
 // 4. MoE Router, Shared Expert & Prefill Bucketing (src/models/qwen4_35b/qwen4_35b_moe.hip)
 // ============================================================================
+
+constexpr int      kRouteCounterLayers     = 40;
+constexpr int      kRouteCounterLayerSize  = kMoeNumExperts;                           // 256
+constexpr uint32_t kRouteCounterBankElems  = static_cast<uint32_t>(kRouteCounterLayers * kMoeNumExperts); // 10240
+constexpr uint32_t kRouteCounterTotalElems = 2u * kRouteCounterBankElems;              // 20480
+
+// Double-buffered, HIP-graph-safe device control block for exact 40x256 logical expert route counting.
+// Graphs capture a fixed `uint32_t* hits_banks` (contiguous [2, bank_stride], e.g. 2 * 40 * 256) and
+// a fixed `const RouteCounterCtrl* d_ctrl`. Host rotates `active_bank` (0 <-> 1) or updates `enabled` /
+// `sample_mask` / `step_ticket` via async H2D without recapturing HIP graphs.
+// Keep prefill and decode counts separate by allocating distinct (hits_banks, d_ctrl) pairs per phase.
+//
+// Uniform scalar predicate (single 16B scalar load -> near-zero cost when disabled or skipped):
+//   should_count = (ctrl->enabled != 0u) && ((ctrl->step_ticket & ctrl->sample_mask) == 0u)
+//   - Always-on (prefill / offload mailbox): enabled=1, sample_mask=0 -> counts every logical assignment once.
+//   - Bounded 1/N sampling (all-resident decode, N power-of-2 e.g. 8): enabled=1, sample_mask=N-1,
+//     calling moe_route_counter_advance_step(d_ctrl, stream) once per decode step before layer 0.
+//   - Disabled: enabled=0 -> skips all counter atomics.
+// Target element: hits_banks + (ctrl->active_bank & 1u) * bank_stride + layer_offset + logical_id.
+struct alignas(16) RouteCounterCtrl {
+    uint32_t active_bank = 0u; // 0 or 1 (masked with & 1u on device)
+    uint32_t enabled     = 1u; // 0 => skip atomics; non-zero => active
+    uint32_t sample_mask = 0u; // 0 => count every step; (2^k - 1) => count iff (step_ticket & sample_mask) == 0
+    uint32_t step_ticket = 0u; // monotonic step counter (advanced via moe_route_counter_advance_step or host)
+};
+static_assert(sizeof(RouteCounterCtrl) == 16, "RouteCounterCtrl must be 16-byte POD");
 
 // Fused 256-expert softmax + top-8 selection (lower expert ID wins ties) + weight renormalization:
 //   probs = softmax(logits[t, :])
 //   select top_k largest probs -> top_ids[t, k], top_weights[t, k] = p_k / max(sum(p), 2^-14)
 // Optimized 1-wave32-per-token zero-LDS zero-spill path for num_experts==256, top_k==8;
 // supports general num_experts <= 1024, top_k <= 32 via LDS fallback.
+// Optional trailing route counter args fuse exact logical hit counting with zero extra launches.
 void moe_router_softmax_topk(const float* logits,
                              int32_t* top_ids,
                              float* top_weights,
                              int tokens,
                              int num_experts = kMoeNumExperts,
                              int top_k = kMoeTopK,
-                             hipStream_t stream = nullptr);
+                             hipStream_t stream = nullptr,
+                             uint32_t* route_hits_banks = nullptr,
+                             const RouteCounterCtrl* d_route_ctrl = nullptr,
+                             uint32_t route_bank_stride = kRouteCounterBankElems,
+                             uint32_t route_layer_offset = 0u);
 
 // High-BW fused F32 router projection [num_experts, d_model] + softmax + top-k + renorm
 // for decode (tokens <= 4, num_experts == 256, top_k == 8, d_model % 4 == 0).
@@ -1059,6 +1159,8 @@ void moe_router_softmax_topk(const float* logits,
 //   done_counter:   optional zero-initialized device uint32_t[tokens] for 1-launch last-CTA
 //                   fused epilogue (self-resets to 0 for hipGraph replay!). When nullptr,
 //                   runs deterministic 2-launch high-BW F32 GEMV + softmax/topk.
+// Optional trailing route counter args fuse exact logical hit counting (counted once whether
+// done_counter is null or non-null).
 void moe_router_f32_fused_decode(const float* w_router_f32,
                                  const float* x,
                                  int32_t* top_ids,
@@ -1070,7 +1172,11 @@ void moe_router_f32_fused_decode(const float* w_router_f32,
                                  int top_k = kMoeTopK,
                                  hipStream_t stream = nullptr,
                                  uint32_t* done_counter = nullptr,
-                                 bool non_temporal = false);
+                                 bool non_temporal = false,
+                                 uint32_t* route_hits_banks = nullptr,
+                                 const RouteCounterCtrl* d_route_ctrl = nullptr,
+                                 uint32_t route_bank_stride = kRouteCounterBankElems,
+                                 uint32_t route_layer_offset = 0u);
 
 // Bit-exact 4-token weight-shared FP32 prefill router projection:
 //   logits_out[t, e] = dot(w_router_f32[e, :], x[t, :])
@@ -1131,7 +1237,61 @@ void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
                                       uint32_t* fallback_router_done,
                                       hipStream_t stream = nullptr,
                                       bool non_temporal = false,
-                                      int tokens = 1);
+                                      int tokens = 1,
+                                      uint32_t* route_hits_banks = nullptr,
+                                      const RouteCounterCtrl* d_route_ctrl = nullptr,
+                                      uint32_t route_bank_stride = kRouteCounterBankElems,
+                                      uint32_t route_layer_offset = 0u);
+
+// D5 FP16-activation v_dot2_f32_f16 (f16_fdot2) 2-launch fused Shared Expert decode (B = 1..32):
+//   - Exact FP32 gate_scalar = sigmoid(dot(w_gate_inp_shexp, x_f32))
+//   - fdot2 gate/up + SiLU -> __half scratch_hidden_f16[tokens, d_ff] (consumes x_f16, or casts x_f32 if nullptr)
+//   - fdot2 down * gate_scalar (+ optional residual add into moe_out_inplace)
+// Supports {Q8_0 (packed/SoA), Q6_K (packed/SoA), Q5_K, Q4_K} with TileB=16 single-pass
+// (non_temporal gated on gy == 1) and 0.0e+00 B=1 == B=2..32 parity.
+void shared_expert_decode_fused_f16(const g4::quant::TensorRef& w_gate_shexp,
+                                    const g4::quant::TensorRef& w_up_shexp,
+                                    const g4::quant::TensorRef& w_down_shexp,
+                                    const float* w_gate_inp_shexp,
+                                    const float* x_f32,
+                                    const __half* x_f16, // optional (nullptr casts x_f32 -> f16 in LDS)
+                                    float* moe_out_inplace,
+                                    float* scratch_gate_scalar,
+                                    __half* scratch_hidden_f16,
+                                    int tokens,
+                                    hipStream_t stream = nullptr,
+                                    bool add_residual = true,
+                                    bool non_temporal = false);
+
+// D5 1-Launch Super-Fused B in {1, 2, 4} Decode Exact-FP32 Router + f16_fdot2 Shared Expert (128 CTAs x 256T):
+//   Phase 0: Exact FP32 Router GEMV [256, 2048] + fdot2 SharedExp gate/up+SiLU -> __half + exact FP32 gate_scalar
+//   Barrier: self-resetting 2-word L2 grid barrier (grid_bar[0..1], zero-initialized once)
+//   Phase 1: fdot2 SharedExp down * gate_scalar -> shexp_out [B, 2048] AND Router softmax+top-8+renorm
+//            overlapped across CTA 33 waves 0..B-1.
+// Falls back cleanly to moe_router_f32_fused_decode + shared_expert_decode_fused_f16 for B=3, B>4,
+// null grid_bar/x_f16, or non-resident devices with 0.0e+00 parity across B=1..32.
+void moe_router_and_shexp_decode_f16(const float* w_router_f32,
+                                     const g4::quant::TensorRef& w_gate_shexp,
+                                     const g4::quant::TensorRef& w_up_shexp,
+                                     const g4::quant::TensorRef& w_down_shexp,
+                                     const float* w_gate_inp_shexp,
+                                     const float* x_f32,
+                                     const __half* x_f16,
+                                     float* scratch_router_logits,
+                                     int32_t* top_ids,
+                                     float* top_weights,
+                                     float* scratch_gate_scalar,
+                                     __half* scratch_hidden_f16,
+                                     float* shexp_out,
+                                     uint32_t* grid_bar,
+                                     uint32_t* fallback_router_done,
+                                     hipStream_t stream = nullptr,
+                                     bool non_temporal = false,
+                                     int tokens = 1,
+                                     uint32_t* route_hits_banks = nullptr,
+                                     const RouteCounterCtrl* d_route_ctrl = nullptr,
+                                     uint32_t route_bank_stride = kRouteCounterBankElems,
+                                     uint32_t route_layer_offset = 0u);
 
 // Computes per-token shared expert sigmoid scalar gate:
 //   shared_gate_out[t] = sigmoid(dot(w_gate_inp_shexp, x[t]))
@@ -1255,5 +1415,121 @@ void moe_gather_weighted_sum(const float* expert_outs,
                              int top_k = kMoeTopK,
                              int d_model = kHidden,
                              hipStream_t stream = nullptr);
+
+// ============================================================================
+// 5. Elastic/Static Expert Offload & Coherent Mailbox Kernels (decode B <= 4)
+// ============================================================================
+// Allocated in hipHostMallocCoherent | hipHostMallocMapped uncached system memory.
+// Separate 64-byte cache lines avoid false sharing between GPU request publication
+// and CPU completion publication.
+struct alignas(64) Qwen4OffloadMailboxLayer {
+    alignas(64) uint32_t req_seq;
+    uint32_t batch;
+    uint32_t cold_count;
+    uint32_t has_q8;
+    uint32_t abort_flag;
+    uint32_t _pad_req[11];
+    int32_t  cold_phys[4 * kMoeTopK];
+    int32_t  cold_slots[4 * kMoeTopK];
+
+    alignas(64) uint32_t done_seq;
+    uint32_t completed_count;
+    uint32_t _pad_done[14];
+
+    alignas(64) float input_f32[4 * kHidden];
+    alignas(64) quant::BlockQ8_1 input_q8[4 * (kHidden / 32)];
+    alignas(64) float output_f32[4 * kMoeTopK * kHidden];
+};
+static_assert(sizeof(quant::BlockQ8_1) % 4 == 0, "BlockQ8_1 must be 4-byte aligned in size");
+static_assert(offsetof(Qwen4OffloadMailboxLayer, done_seq) % 64 == 0, "done_seq cacheline alignment");
+static_assert(offsetof(Qwen4OffloadMailboxLayer, input_f32) % 64 == 0, "input_f32 cacheline alignment");
+static_assert(offsetof(Qwen4OffloadMailboxLayer, input_q8) % 64 == 0, "input_q8 cacheline alignment");
+static_assert(offsetof(Qwen4OffloadMailboxLayer, output_f32) % 64 == 0, "output_f32 cacheline alignment");
+
+// Increments GPU step sequence number (wrapping 0 -> 1 so 0 remains the idle sentinel).
+void moe_offload_increment_step(uint32_t* d_step_seq, hipStream_t stream = nullptr);
+
+// Remaps logical expert IDs -> physical slots via d_perm (may alias top_ids == out_ids),
+// optionally increments live logical hit counters, and optionally masks slots >= *d_hot_count_opt to -1.
+// When d_route_ctrl != nullptr, d_expert_hits_opt is treated as hits_banks_base and indexed via
+// (d_route_ctrl->active_bank & 1u) * route_bank_stride + route_layer_offset + logical (HIP-graph safe).
+void moe_offload_remap_and_count(const int32_t* top_ids,
+                                 const int32_t* d_perm,
+                                 const uint32_t* d_hot_count_opt,
+                                 uint32_t* d_expert_hits_opt,
+                                 int32_t* out_ids,
+                                 int count,
+                                 int num_experts = kMoeNumExperts,
+                                 hipStream_t stream = nullptr,
+                                 const RouteCounterCtrl* d_route_ctrl = nullptr,
+                                 uint32_t route_bank_stride = kRouteCounterBankElems,
+                                 uint32_t route_layer_offset = 0u);
+
+// Graph-capturable decode dispatch: remaps logical IDs via d_perm, increments logical hits,
+// writes -1 to out_perm_ids for cold slots (>= *d_hot_count), and when cold > 0 copies
+// input_f32 (and optional input_q8_opt) into mb_dev and publishes req_seq with system release.
+// When d_route_ctrl != nullptr, d_expert_hits is treated as hits_banks_base (HIP-graph safe bank swap).
+void moe_offload_mailbox_dispatch(const int32_t* top_ids,
+                                  const float* input_f32,
+                                  const quant::BlockQ8_1* input_q8_opt,
+                                  const int32_t* d_perm,
+                                  const uint32_t* d_hot_count,
+                                  uint32_t* d_expert_hits,
+                                  int32_t* out_perm_ids,
+                                  uint32_t* d_has_cold,
+                                  const uint32_t* d_step_seq,
+                                  Qwen4OffloadMailboxLayer* mb_dev,
+                                  int batch,
+                                  int hidden_dim = kHidden,
+                                  hipStream_t stream = nullptr,
+                                  const uint32_t* d_timeout_flag = nullptr,
+                                  const RouteCounterCtrl* d_route_ctrl = nullptr,
+                                  uint32_t route_bank_stride = kRouteCounterBankElems,
+                                  uint32_t route_layer_offset = 0u);
+
+// Standalone exact logical route counter (fallback / comparison vs fused router counting).
+// Targets: hits_banks + bank * bank_stride + layer_offset + logical_id.
+//   - When d_ctrl != nullptr: uses d_ctrl->{active_bank, enabled, sample_mask, step_ticket}.
+//   - Otherwise: uses bank = (d_active_bank != nullptr) ? (*d_active_bank & 1u) : 0u;
+//     when sample_stride > 1u, counts assignments with (idx % sample_stride) == 0u.
+void moe_count_logical_routes(const int32_t* top_ids,
+                              uint32_t* hits_banks,
+                              const uint32_t* d_active_bank,
+                              uint32_t bank_stride,
+                              uint32_t layer_offset,
+                              int n_assign,
+                              int num_experts = kMoeNumExperts,
+                              hipStream_t stream = nullptr,
+                              uint32_t sample_stride = 1u,
+                              const RouteCounterCtrl* d_ctrl = nullptr);
+
+// HIP-graph-safe 1-thread increment of d_ctrl->step_ticket (invoke once per step before layer 0
+// so all 40 layers observe the same sampling decision under bounded 1/N sampling).
+void moe_route_counter_advance_step(RouteCounterCtrl* d_ctrl,
+                                    hipStream_t stream = nullptr);
+
+// Zeroes bank (bank_idx & 1u) of hits_banks (equivalent to hipMemsetAsync on that bank slice).
+void moe_route_counter_zero_bank(uint32_t* hits_banks,
+                                 uint32_t bank_idx,
+                                 uint32_t bank_stride = kRouteCounterBankElems,
+                                 hipStream_t stream = nullptr);
+
+// HIP-graph-safe zeroing of the currently INACTIVE bank (1u - (d_ctrl->active_bank & 1u)).
+void moe_route_counter_zero_inactive_bank(uint32_t* hits_banks,
+                                          const RouteCounterCtrl* d_ctrl,
+                                          uint32_t bank_stride = kRouteCounterBankElems,
+                                          hipStream_t stream = nullptr);
+
+// Graph-capturable decode join: returns immediately if *d_has_cold == 0; otherwise polls
+// mb_dev->done_seq == *d_step_seq and copies the compact CPU rows to their original expert slots.
+void moe_offload_mailbox_wait_copy(const uint32_t* d_has_cold,
+                                  const uint32_t* d_step_seq,
+                                  const Qwen4OffloadMailboxLayer* mb_dev,
+                                  float* cold_outputs,
+                                  uint32_t* d_timeout_flag,
+                                  int batch,
+                                  int hidden_dim = kHidden,
+                                  hipStream_t stream = nullptr,
+                                  uint64_t max_spins = 500000000ull);
 
 } // namespace g4::qwen4

@@ -27,6 +27,7 @@ struct JsonValue {
     using Variant = std::variant<std::nullptr_t, bool, int64_t, double, std::string, Array, Object>;
 
     Variant v = nullptr;
+    std::vector<std::string> object_key_order;
 
     JsonValue() = default;
     JsonValue(std::nullptr_t) : v(nullptr) {}
@@ -83,8 +84,8 @@ struct JsonValue {
     }
 };
 
-JsonValue parse_json(std::string_view input);
-std::string dump_json(const JsonValue& val);
+JsonValue parse_json(std::string_view input, bool preserve_order = false);
+std::string dump_json(const JsonValue& val, bool preserve_order = false);
 std::string escape_json_string(std::string_view s);
 
 } // namespace g4

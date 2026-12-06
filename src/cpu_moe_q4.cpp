@@ -1090,6 +1090,9 @@ struct CpuMoePool::Impl {
     int cur_inter = 704;
     // mode 0: 2-phase row-split (phase 0 = gate_up+gelu, phase 1 = down) for small group counts (< n_threads)
     // mode 1: 1-pass expert-group fused (gate_up + gelu + down with L1-hot per-thread scratch) for >= n_threads groups
+    CpuMoePool::RowFunction row_fn = nullptr;
+    void* row_context = nullptr;
+    size_t row_count = 0;
     int cur_mode = 0;
     int cur_phase = 0;
 
@@ -1185,6 +1188,10 @@ struct CpuMoePool::Impl {
     }
 
     void execute_slice(uint32_t tid) noexcept {
+        if (row_fn) {
+            row_fn(row_context, row_count * tid / n_threads, row_count * (tid + 1u) / n_threads);
+            return;
+        }
         if (cur_mode == 1) {
             const size_t G = groups.size();
             for (size_t gi = tid; gi < G; gi += n_threads) {
@@ -1440,6 +1447,15 @@ CpuMoePool::~CpuMoePool() = default;
 uint32_t CpuMoePool::num_threads() const noexcept { return impl_->n_threads; }
 CpuMoeIsa CpuMoePool::isa() const noexcept { return impl_->isa; }
 CpuMoePrecision CpuMoePool::precision() const noexcept { return impl_->precision; }
+
+void CpuMoePool::run_rows(size_t rows, RowFunction fn, void* context) {
+    if (!rows) return;
+    impl_->row_fn = fn;
+    impl_->row_context = context;
+    impl_->row_count = rows;
+    impl_->dispatch_and_wait();
+    impl_->row_fn = nullptr;
+}
 
 void CpuMoePool::run_experts(std::span<const CpuMoeTask> tasks, int hidden_dim, int intermediate_dim) {
     impl_->run_experts(tasks, hidden_dim, intermediate_dim);

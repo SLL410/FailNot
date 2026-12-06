@@ -1,8 +1,12 @@
 #include "g4/gguf.hpp"
 #include "g4/json.hpp"
 #include "g4/memory.hpp"
+#ifdef G4_INSPECT_QWEN4
+#include "g4/model.hpp"
+#endif
 #include <charconv>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string_view>
@@ -15,8 +19,14 @@ static std::uint64_t integer(std::string_view s) {
 }
 int main(int argc, char** argv) {
     try {
-        if (argc < 2) throw std::invalid_argument("usage: g4_inspect MODEL [--sessions N --context N --kv-bytes 2|4 --page-size N --reserve-bytes N --device-bytes N]");
+        constexpr auto usage = "usage: g4_inspect MODEL [--sessions N --context N --kv-bytes 2|4 --page-size N --reserve-bytes N --device-bytes N]";
+        if (argc == 2 && std::string_view(argv[1]) == "--help") {
+            std::cout << usage << '\n';
+            return 0;
+        }
+        if (argc < 2) throw std::invalid_argument(usage);
         std::uint64_t sessions = 4, context = 200000, bytes = 2, page = 16, reserve = 1ULL << 30, device = 0;
+        [[maybe_unused]] bool page_given = false;
         for (int i = 2; i < argc; i += 2) {
             if (i + 1 == argc) throw std::invalid_argument("missing option value");
             const std::string_view key = argv[i];
@@ -24,13 +34,37 @@ int main(int argc, char** argv) {
             if (key == "--sessions") sessions = val;
             else if (key == "--context") context = val;
             else if (key == "--kv-bytes") bytes = val;
-            else if (key == "--page-size") page = val;
+            else if (key == "--page-size") { page = val; page_given = true; }
             else if (key == "--reserve-bytes") reserve = val;
             else if (key == "--device-bytes") device = val;
             else throw std::invalid_argument("unknown option");
         }
         g4::GgufReader r(argv[1]);
-        auto b = g4::memory_budget(r, sessions, context, bytes, page, reserve, device);
+        g4::MemoryBudget b{};
+        const bool qwen4 = r.get_string("general.architecture") == "qwen4exp";
+        uint64_t workspace_bytes = 0;
+        if (qwen4) {
+#ifdef G4_INSPECT_QWEN4
+            if (sessions < 1 || sessions > 4 || context < 1 || context > std::numeric_limits<uint32_t>::max() ||
+                (bytes != 2 && bytes != 4) || (page_given && page != g4::kKvPageTokens))
+                throw std::invalid_argument("Qwen4 requires sessions=1..4, a positive context, KV bytes=2 or 4, and 64-token pages");
+            g4::ModelOptions options{};
+            options.sessions = static_cast<uint32_t>(sessions);
+            options.context = static_cast<uint32_t>(context);
+            options.kv_format = bytes == 2 ? g4::KvFormat::f16 : g4::KvFormat::f32;
+            options.paged_kv = true;
+            options.reserve_bytes = reserve;
+            options.diagnostic_name = "inspect";
+            const auto plan = g4::inspect_model(r, options);
+            b = {sessions, context, g4::kKvPageTokens, bytes, plan.weight_bytes,
+                 plan.kv_bytes, plan.reserve_bytes, plan.total_bytes(), device, {}};
+            workspace_bytes = plan.workspace_bytes;
+#else
+            throw std::invalid_argument("Qwen4 inspection requires a build with the HIP and Qwen4 engines enabled");
+#endif
+        } else {
+            b = g4::memory_budget(r, sessions, context, bytes, page, reserve, device);
+        }
         auto& o = std::cout;
         o << "{\n\"schema_version\":1,\"model_path\":";
         g4::json_string(o, r.source_path().string());
@@ -48,8 +82,10 @@ int main(int argc, char** argv) {
             for (std::size_t i = 0; i < t.dimensions.size(); ++i) o << (i ? "," : "") << t.dimensions[i];
             o << "]}";
         }
-        o << "],\n\"memory_budget\":{\"status\":\"ESTIMATE_ONLY\",\"kv_format\":\"independent K/V with native windows\","
-          << "\"sessions\":" << b.sessions << ",\"context_tokens_per_session\":" << b.context
+        o << "],\n\"memory_budget\":{\"status\":\"ESTIMATE_ONLY\",\"kv_format\":";
+        g4::json_string(o, qwen4 ? "independent K/V with sparse attention" : "independent K/V with native windows");
+        if (qwen4) o << ",\"workspace_bytes\":" << workspace_bytes;
+        o << ",\"sessions\":" << b.sessions << ",\"context_tokens_per_session\":" << b.context
           << ",\"kv_element_bytes\":" << b.kv_element_bytes << ",\"page_size\":" << b.page_size
           << ",\"weights_bytes\":" << b.weights << ",\"kv_bytes\":" << b.kv
           << ",\"runtime_reserve_bytes\":" << b.runtime_reserve << ",\"planned_total_bytes\":" << b.total

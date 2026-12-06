@@ -98,6 +98,17 @@ struct ProbeArgs {
     bool bench_skip_prefill = false;
     int bench_long_ctx = 0; // if > 0, also benchmark decode after prefilling this many tokens
     std::vector<int> bench_prefill_lens = {2052, 4096};
+    // Expert cache diagnostic benchmark options (--mode expert-cache-bench).
+    uint32_t offload_experts_per_layer = 0;
+    uint64_t vram_budget_mib = 0; // 0 = full GPU / actual free VRAM
+    std::optional<bool> auto_offload; // Defaults to true in expert-cache-bench, false in legacy modes.
+    bool elastic_offload = true;
+    std::string ec_case = "all"; // all-gpu | cold | warmed | domain-shift | all
+    int ec_train_steps = 64;
+    int ec_eval_steps = 64;
+    size_t ec_prompt_len = 256;
+    bool ec_vmm_cross_layer = false;
+    std::string ec_json_path;
 };
 
 g4::KvFormat parse_kv_format_arg(std::string_view s) {
@@ -229,6 +240,22 @@ ProbeArgs parse_args(int argc, char** argv) {
         else if (k == "--bench-skip-prefill") a.bench_skip_prefill = true;
         else if (k == "--bench-long-ctx") a.bench_long_ctx = std::stoi(need());
         else if (k == "--bench-prefill-lens") a.bench_prefill_lens = parse_csv_ints(need());
+        else if (k == "--offload-experts-per-layer") a.offload_experts_per_layer = static_cast<uint32_t>(std::stoul(need()));
+        else if (k == "--vram-budget-mib") a.vram_budget_mib = std::stoull(need());
+        else if (k == "--auto-offload") {
+            const std::string input = need();
+            if (input != "0" && input != "1") throw std::invalid_argument("--auto-offload must be 0 or 1");
+            a.auto_offload = (input == "1");
+        } else if (k == "--elastic-offload") {
+            const std::string input = need();
+            if (input != "0" && input != "1") throw std::invalid_argument("--elastic-offload must be 0 or 1");
+            a.elastic_offload = (input == "1");
+        } else if (k == "--ec-case") a.ec_case = need();
+        else if (k == "--ec-train-steps") a.ec_train_steps = std::stoi(need());
+        else if (k == "--ec-eval-steps") a.ec_eval_steps = std::stoi(need());
+        else if (k == "--ec-prompt-len") a.ec_prompt_len = static_cast<size_t>(std::stoull(need()));
+        else if (k == "--ec-vmm-cross-layer") a.ec_vmm_cross_layer = (std::stoi(need()) != 0);
+        else if (k == "--ec-json") a.ec_json_path = need();
         else if (k == "--help" || k == "-h") {
             std::cout
                 << "usage: precision_qwen4_probe [options]\n"
@@ -246,7 +273,7 @@ ProbeArgs parse_args(int argc, char** argv) {
                 << "  --dflash2-workload <name>   Filter workload: all|code|enko|longctx (default: all)\n"
                 << "  --effort <level>            Official Qwen4 chat template effort: off|low|high|xhigh (default: off)\n"
                 << "  --ref-dir <dir>             Gate 0 reference oracle directory\n"
-                << "  --mode parity|bench|audit|determinism|determinism-digest|teacher-forced|dflash2-parity|dflash2-bench|batch-bench|dflash2-batch-parity|dflash2-batch-bench|all (default: parity)\n"
+                << "  --mode parity|bench|audit|determinism|determinism-digest|teacher-forced|dflash2-parity|dflash2-bench|batch-bench|dflash2-batch-parity|dflash2-batch-bench|expert-cache-bench|all (default: parity)\n"
                 << "       determinism compares 3 fresh processes (Linux), then runs same-instance checks\n"
                 << "       determinism-digest emits a single digest over 256 batched prefill logit rows\n"
                 << "  --prefill-backend wmma|sequential|rocblas (default: wmma)\n"
@@ -276,7 +303,17 @@ ProbeArgs parse_args(int argc, char** argv) {
                 << "  --bench-skip-decode         Skip short-ctx decode benchmark\n"
                 << "  --bench-skip-prefill        Skip prefill benchmarks\n"
                 << "  --bench-long-ctx <N>        Also run decode benchmark at context N (0=off)\n"
-                << "  --bench-prefill-lens <csv>  Prefill lengths (default: 2052,4096)\n";
+                << "  --bench-prefill-lens <csv>  Prefill lengths (default: 2052,4096)\n"
+                << "  --offload-experts-per-layer <N>  Manual offloaded experts per layer 0..256 (default: 0)\n"
+                << "  --vram-budget-mib <N>       Simulated VRAM budget in MiB (default: 0 = full GPU)\n"
+                << "  --auto-offload 0|1          Enable automatic offload when over budget (default: 1 in expert-cache-bench)\n"
+                << "  --elastic-offload 0|1       Use Elastic VMM shared KV/expert slabs (default: 1)\n"
+                << "  --ec-case all-gpu|cold|warmed|domain-shift|all  Expert cache benchmark case (default: all)\n"
+                << "  --ec-train-steps <N>        Training decode steps per trial before eval (default: 64)\n"
+                << "  --ec-eval-steps <N>         Timed evaluation decode steps per trial (default: 64)\n"
+                << "  --ec-prompt-len <N>         Deterministic prompt token count per session (default: 256)\n"
+                << "  --ec-vmm-cross-layer 0|1    Run cross-layer VMM handle rebalance before expert rebalance (default: 0)\n"
+                << "  --ec-json <path>            Optional JSON report output path for expert-cache-bench\n";
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown argument: " + std::string(k));
@@ -286,8 +323,21 @@ ProbeArgs parse_args(int argc, char** argv) {
         a.mode != "determinism" && a.mode != "determinism-digest" && a.mode != "teacher-forced" &&
         a.mode != "dflash2-parity" && a.mode != "dflash2-bench" &&
         a.mode != "batch-bench" && a.mode != "dflash2-batch-parity" && a.mode != "dflash2-batch-bench" &&
-        a.mode != "all") {
+        a.mode != "expert-cache-bench" && a.mode != "all") {
         throw std::invalid_argument("unsupported --mode: " + a.mode);
+    }
+    if (a.offload_experts_per_layer > 256u) {
+        throw std::invalid_argument("--offload-experts-per-layer must be in 0..256");
+    }
+    if (a.ec_case != "all-gpu" && a.ec_case != "cold" && a.ec_case != "warmed" &&
+        a.ec_case != "domain-shift" && a.ec_case != "all") {
+        throw std::invalid_argument("unsupported --ec-case: " + a.ec_case);
+    }
+    if (a.ec_train_steps < 0 || a.ec_eval_steps <= 0) {
+        throw std::invalid_argument("--ec-train-steps must be >= 0 and --ec-eval-steps must be > 0");
+    }
+    if (a.ec_prompt_len < 16u) {
+        throw std::invalid_argument("--ec-prompt-len must be >= 16");
     }
     if (!a.lora_path.empty() && a.mode == "audit") {
         throw std::invalid_argument("--lora is not supported by the audit baseline");
@@ -340,7 +390,12 @@ ProbeArgs parse_args(int argc, char** argv) {
 
 bool configure_probe_dflash2(const ProbeArgs& args) {
     const auto set = [](const char* name, const char* value) {
-        if (::setenv(name, value, 1) != 0) {
+#ifdef _WIN32
+        const int result = ::_putenv_s(name, value);
+#else
+        const int result = ::setenv(name, value, 1);
+#endif
+        if (result != 0) {
             throw std::runtime_error(std::string("cannot set ") + name);
         }
     };
@@ -2050,6 +2105,1028 @@ bool run_dflash2_batch_parity(g4::Model& model, const g4::Tokenizer& tok, const 
     return all_pass;
 }
 
+// =============================================================================
+// Section 0: Diagnostic cold vs warmed expert cache benchmark harness
+// =============================================================================
+
+struct Sha256Hasher {
+    std::array<uint32_t, 8> state = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    std::array<uint8_t, 64> buf{};
+    size_t buf_len = 0;
+    uint64_t total_bits = 0;
+
+    static constexpr uint32_t rotr(uint32_t x, unsigned n) noexcept {
+        return (x >> n) | (x << (32u - n));
+    }
+
+    void process_block(const uint8_t* block) noexcept {
+        static constexpr std::array<uint32_t, 64> k = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+            0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+            0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+            0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+            0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+            0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+            0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+            0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+            0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+        };
+        std::array<uint32_t, 64> w{};
+        for (size_t i = 0; i < 16u; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4u]) << 24u) |
+                   (static_cast<uint32_t>(block[i * 4u + 1u]) << 16u) |
+                   (static_cast<uint32_t>(block[i * 4u + 2u]) << 8u) |
+                   static_cast<uint32_t>(block[i * 4u + 3u]);
+        }
+        for (size_t i = 16u; i < 64u; ++i) {
+            const uint32_t s0 = rotr(w[i - 15u], 7u) ^ rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+            const uint32_t s1 = rotr(w[i - 2u], 17u) ^ rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+            w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (size_t i = 0; i < 64u; ++i) {
+            const uint32_t S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + S1 + ch + k[i] + w[i];
+            const uint32_t S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+
+    void update(const uint8_t* data, size_t len) noexcept {
+        total_bits += static_cast<uint64_t>(len) * 8ull;
+        size_t off = 0;
+        if (buf_len > 0u) {
+            const size_t take = std::min(len, 64u - buf_len);
+            std::memcpy(buf.data() + buf_len, data, take);
+            buf_len += take;
+            off += take;
+            if (buf_len == 64u) {
+                process_block(buf.data());
+                buf_len = 0;
+            }
+        }
+        while (off + 64u <= len) {
+            process_block(data + off);
+            off += 64u;
+        }
+        if (off < len) {
+            buf_len = len - off;
+            std::memcpy(buf.data(), data + off, buf_len);
+        }
+    }
+
+    std::string final_hex() {
+        buf[buf_len++] = 0x80u;
+        if (buf_len > 56u) {
+            std::memset(buf.data() + buf_len, 0, 64u - buf_len);
+            process_block(buf.data());
+            buf_len = 0;
+        }
+        std::memset(buf.data() + buf_len, 0, 56u - buf_len);
+        for (int i = 0; i < 8; ++i) {
+            buf[56u + static_cast<size_t>(i)] = static_cast<uint8_t>((total_bits >> (56 - i * 8)) & 0xffu);
+        }
+        process_block(buf.data());
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string hex;
+        hex.reserve(64u);
+        for (uint32_t word : state) {
+            for (int shift = 28; shift >= 0; shift -= 4) {
+                hex.push_back(kHex[(word >> shift) & 0xfu]);
+            }
+        }
+        return hex;
+    }
+};
+
+std::string sha256_file_hex(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return {};
+    Sha256Hasher h;
+    std::array<uint8_t, 65536> buf{};
+    while (in) {
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = in.gcount();
+        if (got > 0) h.update(buf.data(), static_cast<size_t>(got));
+    }
+    return h.final_hex();
+}
+
+std::string format_hex64(uint64_t v) {
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016" PRIx64, v);
+    return std::string(buf);
+}
+
+uint64_t fnv1a64_tokens(std::span<const uint32_t> tokens) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint32_t t : tokens) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            h ^= static_cast<uint64_t>((t >> shift) & 0xffu);
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+std::string sha256_token_lists(const std::vector<std::vector<uint32_t>>& lists) {
+    Sha256Hasher h;
+    for (const auto& v : lists) {
+        const uint32_t n = static_cast<uint32_t>(v.size());
+        uint8_t le[4] = {
+            static_cast<uint8_t>(n & 0xffu), static_cast<uint8_t>((n >> 8u) & 0xffu),
+            static_cast<uint8_t>((n >> 16u) & 0xffu), static_cast<uint8_t>((n >> 24u) & 0xffu)
+        };
+        h.update(le, 4u);
+        for (uint32_t t : v) {
+            uint8_t tle[4] = {
+                static_cast<uint8_t>(t & 0xffu), static_cast<uint8_t>((t >> 8u) & 0xffu),
+                static_cast<uint8_t>((t >> 16u) & 0xffu), static_cast<uint8_t>((t >> 24u) & 0xffu)
+            };
+            h.update(tle, 4u);
+        }
+    }
+    return h.final_hex();
+}
+
+double finite_or_zero(double x) noexcept {
+    return std::isfinite(x) ? x : 0.0;
+}
+
+std::vector<uint32_t> encode_qwen_chat_exact_len(const g4::Tokenizer& tok,
+                                                 const std::string& header,
+                                                 const std::string& para,
+                                                 size_t target_tokens,
+                                                 const std::string& effort) {
+    auto to_u32 = [](const std::vector<g4::TokenId>& ids) {
+        std::vector<uint32_t> out;
+        out.reserve(ids.size());
+        for (auto id : ids) {
+            if (id < 0) throw std::runtime_error("negative token id from tokenizer");
+            out.push_back(static_cast<uint32_t>(id));
+        }
+        return out;
+    };
+    const auto opts = make_qwen4_chat_opts(effort);
+    const auto empty_toks = to_u32(g4::encode_qwen_chat(tok, {g4::ChatMessage{"user", "", "", {}, "", ""}}, opts));
+    const uint32_t id_im_end = static_cast<uint32_t>(tok.special_token("<|im_end|>"));
+    size_t suffix_pos = empty_toks.size();
+    int im_end_seen = 0;
+    for (size_t i = 0; i < empty_toks.size(); ++i) {
+        if (empty_toks[i] == id_im_end) {
+            ++im_end_seen;
+            if (im_end_seen == 2) {
+                suffix_pos = i;
+                break;
+            }
+        }
+    }
+    if (suffix_pos >= empty_toks.size()) {
+        throw std::runtime_error("encode_qwen_chat_exact_len: failed to locate user turn boundary");
+    }
+    std::vector<uint32_t> prefix_toks(empty_toks.begin(), empty_toks.begin() + static_cast<ptrdiff_t>(suffix_pos));
+    std::vector<uint32_t> suffix_toks(empty_toks.begin() + static_cast<ptrdiff_t>(suffix_pos), empty_toks.end());
+    const size_t overhead = prefix_toks.size() + suffix_toks.size();
+    if (target_tokens <= overhead) {
+        throw std::invalid_argument("--ec-prompt-len (" + std::to_string(target_tokens) +
+                                    ") must exceed chat template overhead (" + std::to_string(overhead) + ")");
+    }
+    const size_t content_target = target_tokens - overhead;
+    std::string full_user = header;
+    auto content_toks = to_u32(tok.encode(full_user, /*add_bos=*/false, /*parse_special=*/false));
+    while (content_toks.size() < content_target) {
+        full_user += para;
+        content_toks = to_u32(tok.encode(full_user, /*add_bos=*/false, /*parse_special=*/false));
+    }
+    content_toks.resize(content_target);
+    prefix_toks.insert(prefix_toks.end(), content_toks.begin(), content_toks.end());
+    prefix_toks.insert(prefix_toks.end(), suffix_toks.begin(), suffix_toks.end());
+    return prefix_toks;
+}
+
+struct EcWorkload {
+    std::string tag; // "code" or "enko"
+    std::vector<std::vector<uint32_t>> prompts; // S exact-length deterministic prompts
+    std::vector<std::string> per_session_fnv1a64;
+    std::string combined_fnv1a64;
+    std::string combined_sha256;
+};
+
+EcWorkload build_ec_workload(const g4::Tokenizer& tok, const std::string& tag,
+                             uint32_t sessions, size_t prompt_len, const std::string& effort) {
+    // Fixed deterministic prompts reused from existing probe domains (never logged as text).
+    const std::array<std::string, 4> code_headers = {
+        "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
+        "self-contained thread-safe LRU cache class LRUCache<K, V> with TTL expiration, O(1) get/put/erase "
+        "operations using std::unordered_map, std::list, and std::mutex, lazy expiration eviction, and a unit test main().\n\n",
+        "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
+        "lock-free single-producer single-consumer ring buffer SpscRingBuffer<T, Capacity> using std::atomic "
+        "acquire/release semantics, cache-line padding, try_push/try_pop/bulk_pop, and a multi-threaded unit test main().\n\n",
+        "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
+        "in-memory B+Tree map BPlusTree<K, V, Order> supporting insert, find, range_scan, leaf node splitting, "
+        "linked leaf traversal, and a verification unit test main().\n\n",
+        "Output ONLY raw C++20 code (no markdown fences, no introductory prose) implementing a complete, "
+        "work-stealing thread pool ThreadPool with std::future task submission, graceful shutdown, per-worker "
+        "deques, exception propagation, and a parallel merge-sort unit test main().\n\n"
+    };
+    const std::array<std::string, 4> code_paras = {
+        "Additional C++20 implementation requirements: enforce strong exception safety on insert and resize, "
+        "avoid undefined behavior with strict aliasing, mark non-throwing move constructors noexcept, use "
+        "std::chrono::steady_clock for monotonic expiry comparisons, track hit/miss/eviction counters atomically, "
+        "and verify boundary conditions including zero capacity, duplicate keys, and expired entry overwrites.\n",
+        "Additional C++20 implementation requirements: align head and tail indices to std::hardware_destructive_interference_size "
+        "or 64 bytes, require power-of-two capacity via static_assert, support move-only payloads with placement new and "
+        "explicit destructor calls, provide batch enqueue/dequeue helpers, and validate FIFO ordering under stress.\n",
+        "Additional C++20 implementation requirements: keep internal keys sorted with binary search, maintain parent-free "
+        "recursive split propagation, support custom comparator templates, implement const_iterator over linked leaves, "
+        "verify invariants after every split, and benchmark sequential and random key insertions.\n",
+        "Additional C++20 implementation requirements: prevent ABA hazards in bounded worker queues, notify idle threads "
+        "with std::condition_variable without missed wakeups, capture return values via std::packaged_task, handle "
+        "recursive task submission safely, and assert deterministic merge-sort results across random arrays.\n"
+    };
+    const std::array<std::string, 4> enko_headers = {
+        "Translate the following technical passage accurately and naturally into Korean. Preserve all technical "
+        "meaning and structure, and output only the Korean translation.\n\n"
+        "Modern GPU inference engines for large sparse Mixture-of-Experts language models face a fundamental "
+        "bandwidth bottleneck during autoregressive decoding. Reading quantized weights from high-bandwidth memory "
+        "dominates single-token latency, whereas batched execution amortizes weight transfers across active sessions.\n",
+        "Translate the following technical passage accurately and naturally into Korean. Preserve all technical "
+        "meaning and structure, and output only the Korean translation.\n\n"
+        "Distributed consensus protocols such as Raft separate leader election, log replication, and safety invariants "
+        "to simplify fault-tolerant state machine design. Under high NVMe compaction loads, network jitter can trigger "
+        "spurious election timeouts unless heartbeat intervals and disk bandwidth quotas are carefully tuned together.\n",
+        "Translate the following technical passage accurately and naturally into Korean. Preserve all technical "
+        "meaning and structure, and output only the Korean translation.\n\n"
+        "Hardware-aware sparse attention combines coarse block-level indexing with exact dense inner products over "
+        "only the highest-scoring context windows. By retaining sliding recurrent memories alongside periodic full "
+        "attention layers, hybrid transformers maintain linear memory scaling while preserving long-range recall.\n",
+        "Translate the following technical passage accurately and naturally into Korean. Preserve all technical "
+        "meaning and structure, and output only the Korean translation.\n\n"
+        "Compiler register allocation directly governs occupancy on wide SIMD graphics processors. When an inner "
+        "dequantization loop exceeds available vector registers, spilling temporary values to scratch memory causes "
+        "severe bandwidth amplification and collapses sustained arithmetic throughput.\n"
+    };
+    const std::array<std::string, 4> enko_paras = {
+        "Furthermore, hybrid architectures combining recurrent state-space layers with periodic sparse attention "
+        "require deterministic memory management so paged key-value allocations never interfere with resident expert "
+        "weights or corrupt recurrent state tensors across multi-thousand-token contexts.\n",
+        "Operational telemetry should separate tail-latency percentiles from mean throughput so storage engineers "
+        "can distinguish write-amplification bursts during compaction from transient network partition recovery.\n",
+        "Evaluating cold-start placement against warmed residency under fixed device memory budgets isolates the "
+        "true benefit of routing-aware caching from unrelated kernel or quantization differences.\n",
+        "Consistent benchmarking protocols construct a fresh model instance per trial, fix deterministic token "
+        "identifiers, and report individual trial distributions alongside median and tail inter-token latencies.\n"
+    };
+
+    EcWorkload w;
+    w.tag = tag;
+    w.prompts.reserve(sessions);
+    w.per_session_fnv1a64.reserve(sessions);
+    std::vector<uint32_t> flat;
+    flat.reserve(static_cast<size_t>(sessions) * prompt_len);
+    for (uint32_t s = 0; s < sessions; ++s) {
+        const auto& hdr = (tag == "code") ? code_headers[s] : enko_headers[s];
+        const auto& para = (tag == "code") ? code_paras[s] : enko_paras[s];
+        auto toks = encode_qwen_chat_exact_len(tok, hdr, para, prompt_len, effort);
+        w.per_session_fnv1a64.push_back(format_hex64(fnv1a64_tokens(toks)));
+        flat.insert(flat.end(), toks.begin(), toks.end());
+        w.prompts.push_back(std::move(toks));
+    }
+    w.combined_fnv1a64 = format_hex64(fnv1a64_tokens(flat));
+    w.combined_sha256 = sha256_token_lists(w.prompts);
+    return w;
+}
+
+struct EcStateSnapshot {
+    uint32_t mapped_kv_pages = 0;
+    uint32_t max_kv_pages = 0;
+    uint32_t total_kv_pages = 0;
+    uint32_t free_kv_pages = 0;
+    uint32_t used_kv_pages = 0;
+    uint32_t total_slabs = 0;
+    uint32_t expert_slabs = 0;
+    uint32_t evicted_slabs = 0;
+    uint32_t active_offloaded_experts = 0;
+    uint64_t evictions = 0;
+    uint64_t promotions = 0;
+    uint64_t cpu_expert_calls = 0;
+    bool elastic_active = false;
+    bool elastic_pre_mirrored = false;
+    g4::Model::ExpertCacheStats ec{};
+};
+
+EcStateSnapshot capture_ec_snapshot(const g4::Model& model) {
+    EcStateSnapshot s;
+    const auto es = model.elastic_stats();
+    const auto kv = model.paged_kv_stats();
+    s.ec = model.expert_cache_stats();
+    s.elastic_active = es.active;
+    s.elastic_pre_mirrored = es.pre_mirrored;
+    s.total_slabs = es.total_slabs;
+    s.expert_slabs = es.expert_slabs;
+    s.evicted_slabs = es.evicted_slabs;
+    s.active_offloaded_experts = es.active_offloaded_experts;
+    s.mapped_kv_pages = es.mapped_kv_pages;
+    s.max_kv_pages = es.max_kv_pages;
+    s.evictions = es.evictions;
+    s.promotions = es.promotions;
+    s.cpu_expert_calls = es.cpu_expert_calls;
+    s.total_kv_pages = kv.total_pages;
+    s.free_kv_pages = kv.free_pages;
+    s.used_kv_pages = (kv.total_pages >= kv.free_pages) ? (kv.total_pages - kv.free_pages) : 0u;
+    if (!es.active) {
+        // In non-elastic (all-GPU or static offload) mode, all KV pages are statically mapped.
+        s.mapped_kv_pages = kv.total_pages;
+        s.max_kv_pages = kv.total_pages;
+        s.active_offloaded_experts = model.inspection().offload_experts_per_layer * model.inspection().block_count;
+    }
+    return s;
+}
+
+g4::JsonValue snapshot_to_json(const EcStateSnapshot& s) {
+    g4::JsonValue::Object o;
+    o["elastic_active"] = s.elastic_active;
+    o["elastic_pre_mirrored"] = s.elastic_pre_mirrored;
+    o["mapped_kv_pages"] = s.mapped_kv_pages;
+    o["max_kv_pages"] = s.max_kv_pages;
+    o["total_kv_pages"] = s.total_kv_pages;
+    o["free_kv_pages"] = s.free_kv_pages;
+    o["used_kv_pages"] = s.used_kv_pages;
+    o["total_slabs"] = s.total_slabs;
+    o["expert_slabs"] = s.expert_slabs;
+    o["evicted_slabs"] = s.evicted_slabs;
+    o["active_offloaded_experts"] = s.active_offloaded_experts;
+    o["evictions"] = s.evictions;
+    o["promotions"] = s.promotions;
+    o["cpu_expert_calls"] = s.cpu_expert_calls;
+    return o;
+}
+
+g4::JsonValue inspection_to_json(const g4::ModelInspection& ins) {
+    g4::JsonValue::Object o;
+    o["weight_bytes"] = ins.weight_bytes;
+    o["kv_bytes"] = ins.kv_bytes;
+    o["workspace_bytes"] = ins.workspace_bytes;
+    o["reserve_bytes"] = ins.reserve_bytes;
+    o["total_bytes"] = ins.total_bytes();
+    o["context"] = ins.context;
+    o["sessions"] = ins.sessions;
+    o["global_kv_pages"] = ins.global_kv_pages;
+    o["offload_experts_per_layer"] = ins.offload_experts_per_layer;
+    o["offload_host_bytes"] = ins.offload_host_bytes;
+    o["offload_dma_workspace_bytes"] = ins.offload_dma_workspace_bytes;
+    o["auto_offload_triggered"] = ins.auto_offload_triggered;
+    o["elastic_active"] = ins.elastic_active;
+    o["elastic_total_slabs"] = ins.elastic_total_slabs;
+    o["elastic_expert_slabs"] = ins.elastic_expert_slabs;
+    o["elastic_initial_evicted_slabs"] = ins.elastic_initial_evicted_slabs;
+    o["elastic_pages_per_slab"] = ins.elastic_pages_per_slab;
+    o["elastic_experts_per_slab"] = ins.elastic_experts_per_slab;
+    o["elastic_initial_kv_pages"] = ins.elastic_initial_kv_pages;
+    o["elastic_host_mirror_mode"] = ins.elastic_host_mirror_mode;
+    o["cpu_isa"] = ins.cpu_isa;
+    o["cpu_threads"] = ins.cpu_threads;
+    o["block_count"] = ins.block_count;
+    o["expert_count"] = ins.expert_count;
+    return o;
+}
+
+struct EcPhaseTiming {
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    std::vector<double> per_session_prefill_ms;
+    std::vector<double> itl_ms;
+    uint32_t decode_tokens = 0;
+    EcStateSnapshot after_prefill;
+    EcStateSnapshot after_decode;
+};
+
+EcPhaseTiming run_ec_phase(g4::Model& model, const EcWorkload& workload, uint32_t sessions, int steps) {
+    EcPhaseTiming out;
+    out.per_session_prefill_ms.reserve(sessions);
+    std::vector<uint32_t> cur(sessions, 0u);
+
+    const auto pf_t0 = std::chrono::steady_clock::now();
+    for (uint32_t s = 0; s < sessions; ++s) {
+        const auto s_t0 = std::chrono::steady_clock::now();
+        cur[s] = model.prefill(s, workload.prompts[s]);
+        const auto s_t1 = std::chrono::steady_clock::now();
+        out.per_session_prefill_ms.push_back(
+            std::chrono::duration<double, std::milli>(s_t1 - s_t0).count());
+    }
+    const auto pf_t1 = std::chrono::steady_clock::now();
+    out.prefill_ms = std::chrono::duration<double, std::milli>(pf_t1 - pf_t0).count();
+    out.after_prefill = capture_ec_snapshot(model);
+
+    if (steps > 0) {
+        out.itl_ms.reserve(static_cast<size_t>(steps));
+        std::vector<g4::DecodeInput> batch(sessions);
+        const auto dec_t0 = std::chrono::steady_clock::now();
+        if (sessions == 1u) {
+            for (int st = 0; st < steps; ++st) {
+                const auto st0 = std::chrono::steady_clock::now();
+                cur[0] = model.step(0u, cur[0]);
+                const auto st1 = std::chrono::steady_clock::now();
+                out.itl_ms.push_back(std::chrono::duration<double, std::milli>(st1 - st0).count());
+            }
+        } else {
+            for (int st = 0; st < steps; ++st) {
+                for (uint32_t s = 0; s < sessions; ++s) {
+                    batch[s] = g4::DecodeInput{s, cur[s]};
+                }
+                const auto st0 = std::chrono::steady_clock::now();
+                const auto next = model.step_batch(batch);
+                const auto st1 = std::chrono::steady_clock::now();
+                if (next.size() != sessions) {
+                    throw std::runtime_error("expert-cache-bench: step_batch returned unexpected batch size");
+                }
+                for (uint32_t s = 0; s < sessions; ++s) cur[s] = next[s];
+                out.itl_ms.push_back(std::chrono::duration<double, std::milli>(st1 - st0).count());
+            }
+        }
+        const auto dec_t1 = std::chrono::steady_clock::now();
+        out.decode_ms = std::chrono::duration<double, std::milli>(dec_t1 - dec_t0).count();
+        out.decode_tokens = sessions * static_cast<uint32_t>(steps);
+    }
+    out.after_decode = capture_ec_snapshot(model);
+    return out;
+}
+
+struct EcTrialRecord {
+    int trial_index = 0;
+    double load_s = 0.0;
+    uint64_t vram_delta_bytes = 0;
+    double train_prefill_ms = 0.0;
+    double train_decode_ms = 0.0;
+    double rebalance_ms = 0.0;
+    uint32_t rebalance_swaps = 0;
+    uint32_t vmm_cross_layer_moves = 0;
+    double ttft_ms = 0.0;
+    double eval_decode_ms = 0.0;
+    double agg_tok_s = 0.0;
+    double per_session_tok_s = 0.0;
+    double amortized_agg_tok_s = 0.0;
+    double itl_p50_ms = 0.0;
+    double itl_p95_ms = 0.0;
+    double itl_p99_ms = 0.0;
+    uint64_t eval_prefill_cpu_expert_calls = 0;
+    uint64_t eval_decode_cpu_expert_calls = 0;
+    uint64_t eval_total_cpu_expert_calls = 0;
+    g4::ModelInspection inspection{};
+    EcStateSnapshot after_load;
+    EcStateSnapshot eval_start;
+    EcStateSnapshot after_eval_prefill;
+    EcStateSnapshot eval_end;
+};
+
+struct EcServingTelemetry {
+    bool available = false;
+    uint64_t gpu_served_routed = 0;
+    uint64_t total_routed = 0;
+    double gpu_hit_rate = 0.0;
+    uint64_t prefill_dma_served = 0;
+    uint64_t cpu_served = 0;
+    double tok_layer_cpu_frac = 0.0;
+    uint64_t h2d_bytes = 0;
+    uint64_t d2h_bytes = 0;
+    double mailbox_wait_ms = 0.0;
+    double online_commit_ms = 0.0;
+    double rebalance_ms = 0.0;
+    uint64_t mirror_verified_swaps = 0;
+    uint64_t d2h_snapshot_swaps = 0;
+    uint64_t online_enqueued = 0;
+    uint64_t online_committed = 0;
+    uint64_t online_cancelled = 0;
+    uint64_t online_staging_bytes = 0;
+    uint64_t pinned_mirror_bytes = 0;
+    uint64_t fixed_expert_bytes = 0;
+    uint64_t mapped_kv_bytes = 0;
+    uint64_t available_handles = 0;
+    uint64_t vmm_cross_layer_swaps = 0;
+    std::vector<uint32_t> layer_hot_counts;
+};
+
+EcServingTelemetry build_serving_telemetry(const EcTrialRecord& tr) {
+    EcServingTelemetry st;
+    const auto& s0 = tr.eval_start.ec;
+    const auto& s1 = tr.eval_end.ec;
+    if (!s1.active) return st;
+    st.available = true;
+    auto delta = [](uint64_t b, uint64_t a) -> uint64_t { return (b >= a) ? (b - a) : 0ull; };
+    st.gpu_served_routed = delta(s1.decode_gpu_assignments, s0.decode_gpu_assignments);
+    st.cpu_served = delta(s1.decode_cpu_assignments, s0.decode_cpu_assignments);
+    st.total_routed = delta(s1.decode_routed_assignments, s0.decode_routed_assignments);
+    if (st.total_routed == 0ull) st.total_routed = st.gpu_served_routed + st.cpu_served;
+    st.gpu_hit_rate = (st.total_routed > 0ull)
+        ? (static_cast<double>(st.gpu_served_routed) / static_cast<double>(st.total_routed))
+        : 1.0;
+    st.prefill_dma_served = delta(s1.prefill_dma_assignments, s0.prefill_dma_assignments);
+    const uint64_t tl_tot = delta(s1.decode_token_layers_total, s0.decode_token_layers_total);
+    const uint64_t tl_cpu = delta(s1.decode_token_layers_with_cpu, s0.decode_token_layers_with_cpu);
+    st.tok_layer_cpu_frac = (tl_tot > 0ull)
+        ? (static_cast<double>(tl_cpu) / static_cast<double>(tl_tot))
+        : 0.0;
+    st.h2d_bytes = s1.h2d_bytes_swap + s1.h2d_bytes_online + s1.vmm_promote_h2d_bytes;
+    st.d2h_bytes = s1.d2h_bytes_swap + s1.vmm_evict_d2h_bytes;
+    st.mailbox_wait_ms = static_cast<double>(delta(s1.mailbox_wait_us, s0.mailbox_wait_us)) / 1000.0;
+    st.online_commit_ms = static_cast<double>(s1.online_commit_us) / 1000.0;
+    st.rebalance_ms = static_cast<double>(s1.rebalance_us) / 1000.0;
+    st.mirror_verified_swaps = s1.mirror_verified_swaps;
+    st.d2h_snapshot_swaps = s1.d2h_snapshot_swaps;
+    st.online_enqueued = s1.online_enqueued;
+    st.online_committed = s1.online_committed;
+    st.online_cancelled = s1.online_cancelled;
+    st.online_staging_bytes = s1.online_staging_bytes;
+    st.pinned_mirror_bytes = s1.pinned_mirror_bytes;
+    st.fixed_expert_bytes = s1.fixed_expert_bytes;
+    st.mapped_kv_bytes = s1.mapped_kv_bytes;
+    st.available_handles = s1.available_handles;
+    st.vmm_cross_layer_swaps = s1.vmm_cross_layer_swaps;
+    st.layer_hot_counts = s1.layer_hot_counts;
+    return st;
+}
+
+g4::JsonValue serving_tier_telemetry_to_json(const EcServingTelemetry& st) {
+    g4::JsonValue::Object o;
+    o["available"] = st.available;
+    if (!st.available) {
+        o["gpu_served_routed"] = nullptr;
+        o["total_routed"] = nullptr;
+        o["gpu_hit_rate"] = nullptr;
+        o["prefill_dma_served"] = nullptr;
+        o["cpu_served"] = nullptr;
+        o["tok_layer_cpu_frac"] = nullptr;
+        o["h2d_bytes"] = nullptr;
+        o["d2h_bytes"] = nullptr;
+        o["mailbox_wait_ms"] = nullptr;
+        o["online_commit_ms"] = nullptr;
+        o["rebalance_ms"] = nullptr;
+        o["mirror_verified_swaps"] = nullptr;
+        o["d2h_snapshot_swaps"] = nullptr;
+        o["online_enqueued"] = nullptr;
+        o["online_committed"] = nullptr;
+        o["online_cancelled"] = nullptr;
+        o["online_staging_bytes"] = nullptr;
+        o["pinned_mirror_bytes"] = nullptr;
+        o["fixed_expert_bytes"] = nullptr;
+        o["mapped_kv_bytes"] = nullptr;
+        o["available_handles"] = nullptr;
+        o["vmm_cross_layer_swaps"] = nullptr;
+        o["layer_hot_counts"] = g4::JsonValue::Array{};
+        return o;
+    }
+    o["gpu_served_routed"] = st.gpu_served_routed;
+    o["total_routed"] = st.total_routed;
+    o["gpu_hit_rate"] = finite_or_zero(st.gpu_hit_rate);
+    o["prefill_dma_served"] = st.prefill_dma_served;
+    o["cpu_served"] = st.cpu_served;
+    o["tok_layer_cpu_frac"] = finite_or_zero(st.tok_layer_cpu_frac);
+    o["h2d_bytes"] = st.h2d_bytes;
+    o["d2h_bytes"] = st.d2h_bytes;
+    o["mailbox_wait_ms"] = finite_or_zero(st.mailbox_wait_ms);
+    o["online_commit_ms"] = finite_or_zero(st.online_commit_ms);
+    o["rebalance_ms"] = finite_or_zero(st.rebalance_ms);
+    o["mirror_verified_swaps"] = st.mirror_verified_swaps;
+    o["d2h_snapshot_swaps"] = st.d2h_snapshot_swaps;
+    o["online_enqueued"] = st.online_enqueued;
+    o["online_committed"] = st.online_committed;
+    o["online_cancelled"] = st.online_cancelled;
+    o["online_staging_bytes"] = st.online_staging_bytes;
+    o["pinned_mirror_bytes"] = st.pinned_mirror_bytes;
+    o["fixed_expert_bytes"] = st.fixed_expert_bytes;
+    o["mapped_kv_bytes"] = st.mapped_kv_bytes;
+    o["available_handles"] = st.available_handles;
+    o["vmm_cross_layer_swaps"] = st.vmm_cross_layer_swaps;
+    g4::JsonValue::Array hot_arr;
+    hot_arr.reserve(st.layer_hot_counts.size());
+    for (uint32_t h : st.layer_hot_counts) hot_arr.push_back(static_cast<uint64_t>(h));
+    o["layer_hot_counts"] = std::move(hot_arr);
+    return o;
+}
+
+g4::JsonValue trial_record_to_json(const EcTrialRecord& tr) {
+    g4::JsonValue::Object o;
+    o["trial"] = tr.trial_index + 1;
+    o["load_s"] = finite_or_zero(tr.load_s);
+    o["vram_delta_bytes"] = tr.vram_delta_bytes;
+    o["train_prefill_ms"] = finite_or_zero(tr.train_prefill_ms);
+    o["train_decode_ms"] = finite_or_zero(tr.train_decode_ms);
+    o["rebalance_ms"] = finite_or_zero(tr.rebalance_ms);
+    o["rebalance_swaps"] = tr.rebalance_swaps;
+    o["vmm_cross_layer_moves"] = tr.vmm_cross_layer_moves;
+    o["ttft_ms"] = finite_or_zero(tr.ttft_ms);
+    o["eval_decode_ms"] = finite_or_zero(tr.eval_decode_ms);
+    o["agg_tok_s"] = finite_or_zero(tr.agg_tok_s);
+    o["per_session_tok_s"] = finite_or_zero(tr.per_session_tok_s);
+    o["amortized_agg_tok_s"] = finite_or_zero(tr.amortized_agg_tok_s);
+    o["itl_p50_ms"] = finite_or_zero(tr.itl_p50_ms);
+    o["itl_p95_ms"] = finite_or_zero(tr.itl_p95_ms);
+    o["itl_p99_ms"] = finite_or_zero(tr.itl_p99_ms);
+    o["eval_prefill_cpu_expert_calls"] = tr.eval_prefill_cpu_expert_calls;
+    o["eval_decode_cpu_expert_calls"] = tr.eval_decode_cpu_expert_calls;
+    o["eval_total_cpu_expert_calls"] = tr.eval_total_cpu_expert_calls;
+    o["inspection"] = inspection_to_json(tr.inspection);
+    o["after_load"] = snapshot_to_json(tr.after_load);
+    o["eval_start"] = snapshot_to_json(tr.eval_start);
+    o["after_eval_prefill"] = snapshot_to_json(tr.after_eval_prefill);
+    o["eval_end"] = snapshot_to_json(tr.eval_end);
+    o["serving_tier_telemetry"] = serving_tier_telemetry_to_json(build_serving_telemetry(tr));
+    return o;
+}
+
+struct EcCaseSpec {
+    std::string name;
+    bool force_all_gpu = false;
+    bool do_rebalance = false;
+    bool reset_before_eval = true;
+    const EcWorkload* train_workload = nullptr;
+    const EcWorkload* eval_workload = nullptr;
+};
+
+g4::JsonValue run_ec_case_trials(const g4::GgufReader& reader, const g4::ModelOptions& base_opt,
+                                 const ProbeArgs& a, const EcCaseSpec& spec) {
+    const uint32_t S = a.sessions;
+    g4::ModelOptions opt = base_opt;
+    if (spec.force_all_gpu) {
+        opt.offload_experts_per_layer = 0;
+        opt.vram_budget_bytes = 0;
+        opt.auto_offload = false;
+        opt.elastic_offload = false;
+    }
+
+    std::vector<EcTrialRecord> trials;
+    trials.reserve(static_cast<size_t>(a.bench_trials));
+
+    for (int t = 0; t < a.bench_trials; ++t) {
+        (void)hipDeviceSynchronize();
+        size_t free_before = 0, total_vram = 0;
+        (void)hipMemGetInfo(&free_before, &total_vram);
+
+        EcTrialRecord rec;
+        rec.trial_index = t;
+        const auto load_t0 = std::chrono::steady_clock::now();
+        {
+            g4::Model model(reader, opt);
+            const auto load_t1 = std::chrono::steady_clock::now();
+            rec.load_s = std::chrono::duration<double>(load_t1 - load_t0).count();
+
+            size_t free_after = 0;
+            (void)hipMemGetInfo(&free_after, &total_vram);
+            rec.vram_delta_bytes = (free_before > free_after) ? (free_before - free_after) : 0ull;
+            rec.inspection = model.inspection();
+            rec.after_load = capture_ec_snapshot(model);
+
+            // Training phase (starts from freshly constructed cold placement).
+            const auto train_res = run_ec_phase(model, *spec.train_workload, S, a.ec_train_steps);
+            rec.train_prefill_ms = train_res.prefill_ms;
+            rec.train_decode_ms = train_res.decode_ms;
+
+            // Optional quiescent rebalance at drained boundary.
+            if (spec.do_rebalance) {
+                const auto rb_t0 = std::chrono::steady_clock::now();
+                if (a.ec_vmm_cross_layer) {
+                    rec.vmm_cross_layer_moves = model.rebalance_vmm_cross_layer();
+                }
+                rec.rebalance_swaps = model.rebalance_expert_cache();
+                const auto rb_t1 = std::chrono::steady_clock::now();
+                rec.rebalance_ms = std::chrono::duration<double, std::milli>(rb_t1 - rb_t0).count();
+            } else if (a.ec_vmm_cross_layer && !spec.force_all_gpu) {
+                const auto rb_t0 = std::chrono::steady_clock::now();
+                rec.vmm_cross_layer_moves = model.rebalance_vmm_cross_layer();
+                const auto rb_t1 = std::chrono::steady_clock::now();
+                rec.rebalance_ms = std::chrono::duration<double, std::milli>(rb_t1 - rb_t0).count();
+            }
+
+            // Reset session KV & recurrent state while retaining expert placement (unless continuous shift).
+            if (spec.reset_before_eval) {
+                for (uint32_t s = 0; s < S; ++s) {
+                    model.reset(s);
+                }
+            }
+
+            rec.eval_start = capture_ec_snapshot(model);
+            const auto eval_res = run_ec_phase(model, *spec.eval_workload, S, a.ec_eval_steps);
+            rec.after_eval_prefill = eval_res.after_prefill;
+            rec.eval_end = eval_res.after_decode;
+
+            rec.ttft_ms = eval_res.prefill_ms;
+            rec.eval_decode_ms = eval_res.decode_ms;
+            const double dec_sec = eval_res.decode_ms / 1000.0;
+            const double amort_sec = (eval_res.decode_ms + rec.rebalance_ms) / 1000.0;
+            rec.agg_tok_s = (dec_sec > 0.0) ? (static_cast<double>(eval_res.decode_tokens) / dec_sec) : 0.0;
+            rec.per_session_tok_s = rec.agg_tok_s / static_cast<double>(S);
+            rec.amortized_agg_tok_s = (amort_sec > 0.0)
+                ? (static_cast<double>(eval_res.decode_tokens) / amort_sec) : 0.0;
+            rec.itl_p50_ms = quantile_linear(eval_res.itl_ms, 0.50);
+            rec.itl_p95_ms = quantile_linear(eval_res.itl_ms, 0.95);
+            rec.itl_p99_ms = quantile_linear(eval_res.itl_ms, 0.99);
+            rec.eval_prefill_cpu_expert_calls =
+                (rec.after_eval_prefill.cpu_expert_calls >= rec.eval_start.cpu_expert_calls)
+                ? (rec.after_eval_prefill.cpu_expert_calls - rec.eval_start.cpu_expert_calls) : 0ull;
+            rec.eval_decode_cpu_expert_calls =
+                (rec.eval_end.cpu_expert_calls >= rec.after_eval_prefill.cpu_expert_calls)
+                ? (rec.eval_end.cpu_expert_calls - rec.after_eval_prefill.cpu_expert_calls) : 0ull;
+            rec.eval_total_cpu_expert_calls =
+                (rec.eval_end.cpu_expert_calls >= rec.eval_start.cpu_expert_calls)
+                ? (rec.eval_end.cpu_expert_calls - rec.eval_start.cpu_expert_calls) : 0ull;
+        }
+        (void)hipDeviceSynchronize();
+
+        std::printf("[EC-%s B=%u train=%s eval=%s] trial=%d/%d ttft=%.2fms dec=%.2fms "
+                    "agg=%.2f tok/s (%.2f/sess) amort=%.2f tok/s rb=%.2fms swaps=%u "
+                    "itl(p50/p95/p99)=%.3f/%.3f/%.3fms cold=%u->%u kv_map=%u->%u/%u used=%u->%u "
+                    "slabs(exp=%u evict=%u->%u) cpu_calls(pf=%llu dec=%llu)\n",
+                    spec.name.c_str(), S, spec.train_workload->tag.c_str(), spec.eval_workload->tag.c_str(),
+                    t + 1, a.bench_trials, rec.ttft_ms, rec.eval_decode_ms,
+                    rec.agg_tok_s, rec.per_session_tok_s, rec.amortized_agg_tok_s,
+                    rec.rebalance_ms, rec.rebalance_swaps,
+                    rec.itl_p50_ms, rec.itl_p95_ms, rec.itl_p99_ms,
+                    rec.eval_start.active_offloaded_experts, rec.eval_end.active_offloaded_experts,
+                    rec.eval_start.mapped_kv_pages, rec.eval_end.mapped_kv_pages, rec.eval_end.max_kv_pages,
+                    rec.eval_start.used_kv_pages, rec.eval_end.used_kv_pages,
+                    rec.eval_end.expert_slabs, rec.eval_start.evicted_slabs, rec.eval_end.evicted_slabs,
+                    static_cast<unsigned long long>(rec.eval_prefill_cpu_expert_calls),
+                    static_cast<unsigned long long>(rec.eval_decode_cpu_expert_calls));
+        std::fflush(stdout);
+        trials.push_back(std::move(rec));
+    }
+
+    auto collect = [&](auto fn) {
+        std::vector<double> v;
+        v.reserve(trials.size());
+        for (const auto& tr : trials) v.push_back(fn(tr));
+        return v;
+    };
+    const auto v_ttft = collect([](const EcTrialRecord& tr) { return tr.ttft_ms; });
+    const auto v_dec = collect([](const EcTrialRecord& tr) { return tr.eval_decode_ms; });
+    const auto v_agg = collect([](const EcTrialRecord& tr) { return tr.agg_tok_s; });
+    const auto v_sess = collect([](const EcTrialRecord& tr) { return tr.per_session_tok_s; });
+    const auto v_amort = collect([](const EcTrialRecord& tr) { return tr.amortized_agg_tok_s; });
+    const auto v_rb_ms = collect([](const EcTrialRecord& tr) { return tr.rebalance_ms; });
+    const auto v_rb_sw = collect([](const EcTrialRecord& tr) { return static_cast<double>(tr.rebalance_swaps); });
+    const auto v_p50 = collect([](const EcTrialRecord& tr) { return tr.itl_p50_ms; });
+    const auto v_p95 = collect([](const EcTrialRecord& tr) { return tr.itl_p95_ms; });
+    const auto v_p99 = collect([](const EcTrialRecord& tr) { return tr.itl_p99_ms; });
+    const auto v_cpu_dec = collect([](const EcTrialRecord& tr) { return static_cast<double>(tr.eval_decode_cpu_expert_calls); });
+    const auto v_cpu_pf = collect([](const EcTrialRecord& tr) { return static_cast<double>(tr.eval_prefill_cpu_expert_calls); });
+
+    const auto [mn_agg, mx_agg] = std::minmax_element(v_agg.begin(), v_agg.end());
+    const double med_ttft = median_of(v_ttft);
+    const double med_dec = median_of(v_dec);
+    const double med_agg = median_of(v_agg);
+    const double med_sess = median_of(v_sess);
+    const double med_amort = median_of(v_amort);
+    const double med_rb_ms = median_of(v_rb_ms);
+    const double med_rb_sw = median_of(v_rb_sw);
+    const double med_p50 = median_of(v_p50);
+    const double med_p95 = median_of(v_p95);
+    const double med_p99 = median_of(v_p99);
+    const double med_cpu_dec = median_of(v_cpu_dec);
+    const double med_cpu_pf = median_of(v_cpu_pf);
+
+    std::printf("[EC-%s-Summary B=%u] trials=%d median_agg=%.2f tok/s (min=%.2f max=%.2f, %.2f/sess) "
+                "median_amort=%.2f tok/s median_ttft=%.2fms median_rb=%.2fms (swaps=%.1f) "
+                "median_itl(p50/p95/p99)=%.3f/%.3f/%.3fms median_cpu_dec=%.0f\n",
+                spec.name.c_str(), S, a.bench_trials, med_agg, *mn_agg, *mx_agg, med_sess,
+                med_amort, med_ttft, med_rb_ms, med_rb_sw, med_p50, med_p95, med_p99, med_cpu_dec);
+    std::fflush(stdout);
+
+    g4::JsonValue::Object out;
+    out["case"] = spec.name;
+    out["force_all_gpu"] = spec.force_all_gpu;
+    out["do_rebalance"] = spec.do_rebalance;
+    out["reset_before_eval"] = spec.reset_before_eval;
+    out["train_workload"] = spec.train_workload->tag;
+    out["eval_workload"] = spec.eval_workload->tag;
+    out["sessions"] = S;
+    out["train_steps"] = a.ec_train_steps;
+    out["eval_steps"] = a.ec_eval_steps;
+    out["prompt_tokens_per_session"] = static_cast<uint64_t>(a.ec_prompt_len);
+    out["trial_count"] = a.bench_trials;
+
+    g4::JsonValue::Object med;
+    med["ttft_ms"] = finite_or_zero(med_ttft);
+    med["eval_decode_ms"] = finite_or_zero(med_dec);
+    med["agg_tok_s"] = finite_or_zero(med_agg);
+    med["agg_tok_s_min"] = finite_or_zero(*mn_agg);
+    med["agg_tok_s_max"] = finite_or_zero(*mx_agg);
+    med["per_session_tok_s"] = finite_or_zero(med_sess);
+    med["amortized_agg_tok_s"] = finite_or_zero(med_amort);
+    med["rebalance_ms"] = finite_or_zero(med_rb_ms);
+    med["rebalance_swaps"] = finite_or_zero(med_rb_sw);
+    med["itl_p50_ms"] = finite_or_zero(med_p50);
+    med["itl_p95_ms"] = finite_or_zero(med_p95);
+    med["itl_p99_ms"] = finite_or_zero(med_p99);
+    med["eval_prefill_cpu_expert_calls"] = finite_or_zero(med_cpu_pf);
+    med["eval_decode_cpu_expert_calls"] = finite_or_zero(med_cpu_dec);
+    {
+        std::vector<EcServingTelemetry> tel_vec;
+        tel_vec.reserve(trials.size());
+        for (const auto& tr : trials) tel_vec.push_back(build_serving_telemetry(tr));
+        EcServingTelemetry med_tel;
+        if (!tel_vec.empty() && tel_vec.front().available) {
+            auto med_u64 = [&](auto fn) -> uint64_t {
+                std::vector<double> tmp;
+                tmp.reserve(tel_vec.size());
+                for (const auto& x : tel_vec) tmp.push_back(static_cast<double>(fn(x)));
+                return static_cast<uint64_t>(std::llround(median_of(tmp)));
+            };
+            auto med_dbl = [&](auto fn) -> double {
+                std::vector<double> tmp;
+                tmp.reserve(tel_vec.size());
+                for (const auto& x : tel_vec) tmp.push_back(fn(x));
+                return median_of(tmp);
+            };
+            med_tel.available = true;
+            med_tel.gpu_served_routed = med_u64([](const EcServingTelemetry& x) { return x.gpu_served_routed; });
+            med_tel.total_routed = med_u64([](const EcServingTelemetry& x) { return x.total_routed; });
+            med_tel.gpu_hit_rate = med_dbl([](const EcServingTelemetry& x) { return x.gpu_hit_rate; });
+            med_tel.prefill_dma_served = med_u64([](const EcServingTelemetry& x) { return x.prefill_dma_served; });
+            med_tel.cpu_served = med_u64([](const EcServingTelemetry& x) { return x.cpu_served; });
+            med_tel.tok_layer_cpu_frac = med_dbl([](const EcServingTelemetry& x) { return x.tok_layer_cpu_frac; });
+            med_tel.h2d_bytes = med_u64([](const EcServingTelemetry& x) { return x.h2d_bytes; });
+            med_tel.d2h_bytes = med_u64([](const EcServingTelemetry& x) { return x.d2h_bytes; });
+            med_tel.mailbox_wait_ms = med_dbl([](const EcServingTelemetry& x) { return x.mailbox_wait_ms; });
+            med_tel.online_commit_ms = med_dbl([](const EcServingTelemetry& x) { return x.online_commit_ms; });
+            med_tel.rebalance_ms = med_dbl([](const EcServingTelemetry& x) { return x.rebalance_ms; });
+            med_tel.mirror_verified_swaps = med_u64([](const EcServingTelemetry& x) { return x.mirror_verified_swaps; });
+            med_tel.d2h_snapshot_swaps = med_u64([](const EcServingTelemetry& x) { return x.d2h_snapshot_swaps; });
+            med_tel.online_enqueued = med_u64([](const EcServingTelemetry& x) { return x.online_enqueued; });
+            med_tel.online_committed = med_u64([](const EcServingTelemetry& x) { return x.online_committed; });
+            med_tel.online_cancelled = med_u64([](const EcServingTelemetry& x) { return x.online_cancelled; });
+            med_tel.online_staging_bytes = tel_vec.back().online_staging_bytes;
+            med_tel.pinned_mirror_bytes = tel_vec.back().pinned_mirror_bytes;
+            med_tel.fixed_expert_bytes = tel_vec.back().fixed_expert_bytes;
+            med_tel.mapped_kv_bytes = tel_vec.back().mapped_kv_bytes;
+            med_tel.available_handles = tel_vec.back().available_handles;
+            med_tel.vmm_cross_layer_swaps = med_u64([](const EcServingTelemetry& x) { return x.vmm_cross_layer_swaps; });
+            med_tel.layer_hot_counts = tel_vec.back().layer_hot_counts;
+        }
+        med["serving_tier_telemetry"] = serving_tier_telemetry_to_json(med_tel);
+    }
+    out["median"] = std::move(med);
+
+    g4::JsonValue::Array trial_arr;
+    trial_arr.reserve(trials.size());
+    for (const auto& tr : trials) {
+        trial_arr.push_back(trial_record_to_json(tr));
+    }
+    out["trials"] = std::move(trial_arr);
+    return out;
+}
+
+void run_expert_cache_bench(const g4::GgufReader& reader, const g4::Tokenizer& tok,
+                            const g4::ModelOptions& base_opt, const ProbeArgs& a,
+                            const hipDeviceProp_t& gpu, const std::string& kv_label,
+                            g4::KvTransform eff_xform) {
+    const uint64_t needed_ctx = 2ull * a.ec_prompt_len +
+        static_cast<uint64_t>(a.ec_train_steps) + static_cast<uint64_t>(a.ec_eval_steps) + 4ull;
+    if (needed_ctx > a.context) {
+        throw std::invalid_argument("--context (" + std::to_string(a.context) +
+                                    ") is too small for expert-cache-bench continuous shift (need >= " +
+                                    std::to_string(needed_ctx) + ")");
+    }
+
+    const EcWorkload w_code = build_ec_workload(tok, "code", a.sessions, a.ec_prompt_len, a.effort);
+    const EcWorkload w_enko = build_ec_workload(tok, "enko", a.sessions, a.ec_prompt_len, a.effort);
+
+    std::printf("[EC-Workloads] sessions=%u prompt_len=%zu code_fnv1a64=%s enko_fnv1a64=%s\n",
+                a.sessions, a.ec_prompt_len,
+                w_code.combined_fnv1a64.c_str(), w_enko.combined_fnv1a64.c_str());
+
+    std::vector<EcCaseSpec> specs;
+    if (a.ec_case == "all-gpu" || a.ec_case == "all") {
+        specs.push_back(EcCaseSpec{"all-gpu", /*force_all_gpu=*/true, /*do_rebalance=*/false,
+                                   /*reset_before_eval=*/true, &w_code, &w_code});
+    }
+    if (a.ec_case == "cold" || a.ec_case == "all") {
+        specs.push_back(EcCaseSpec{"cold", /*force_all_gpu=*/false, /*do_rebalance=*/false,
+                                   /*reset_before_eval=*/true, &w_code, &w_code});
+    }
+    if (a.ec_case == "warmed" || a.ec_case == "all") {
+        specs.push_back(EcCaseSpec{"warmed", /*force_all_gpu=*/false, /*do_rebalance=*/true,
+                                   /*reset_before_eval=*/true, &w_code, &w_code});
+    }
+    if (a.ec_case == "domain-shift" || a.ec_case == "all") {
+        specs.push_back(EcCaseSpec{"domain-shift-reset", /*force_all_gpu=*/false, /*do_rebalance=*/true,
+                                   /*reset_before_eval=*/true, &w_code, &w_enko});
+        specs.push_back(EcCaseSpec{"domain-shift-continuous", /*force_all_gpu=*/false, /*do_rebalance=*/true,
+                                   /*reset_before_eval=*/false, &w_code, &w_enko});
+    }
+
+    g4::JsonValue::Array case_results;
+    case_results.reserve(specs.size());
+    for (const auto& spec : specs) {
+        case_results.push_back(run_ec_case_trials(reader, base_opt, a, spec));
+    }
+
+    if (!a.ec_json_path.empty()) {
+        std::string binary_path;
+        std::string binary_sha256;
+#if defined(__linux__)
+        std::error_code ec;
+        const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec) {
+            binary_path = exe.string();
+            binary_sha256 = sha256_file_hex(exe);
+        }
+#endif
+        const auto env_or = [](const char* k, const char* def) -> std::string {
+            const char* v = std::getenv(k);
+            return (v && *v) ? std::string(v) : std::string(def);
+        };
+        auto workload_meta = [](const EcWorkload& w) {
+            g4::JsonValue::Object o;
+            o["tag"] = w.tag;
+            o["sessions"] = static_cast<uint32_t>(w.prompts.size());
+            o["prompt_tokens"] = w.prompts.empty() ? uint64_t{0} : static_cast<uint64_t>(w.prompts[0].size());
+            o["combined_fnv1a64"] = w.combined_fnv1a64;
+            o["combined_sha256"] = w.combined_sha256;
+            g4::JsonValue::Array per_s;
+            for (const auto& h : w.per_session_fnv1a64) per_s.push_back(h);
+            o["per_session_fnv1a64"] = std::move(per_s);
+            return o;
+        };
+
+        g4::JsonValue::Object prov;
+        prov["checkpoint_path"] = a.model_path;
+        prov["binary_path"] = binary_path;
+        prov["binary_sha256"] = binary_sha256;
+        prov["rocm_device_name"] = std::string(gpu.name);
+        prov["rocm_gcn_arch"] = std::string(gpu.gcnArchName);
+        prov["rocm_total_vram_bytes"] = static_cast<uint64_t>(gpu.totalGlobalMem);
+        prov["act_mode"] = env_or("G4_QWEN4_ACT_MODE", "f16(default)");
+        prov["kv_format"] = kv_label;
+        prov["kv_transform"] = std::string(g4::kv_transform_name(eff_xform));
+        prov["offload_mailbox_env"] = env_or("G4_QWEN4_OFFLOAD_MAILBOX", "default");
+        prov["elastic_lazy_d2h_env"] = env_or("G4_ELASTIC_LAZY_D2H", "default");
+        prov["vmm_min_gran_env"] = env_or("G4_QWEN4_VMM_MIN_GRAN", "default");
+
+        g4::JsonValue::Object flags;
+        flags["mode"] = a.mode;
+        flags["ec_case"] = a.ec_case;
+        flags["sessions"] = a.sessions;
+        flags["context"] = a.context;
+        flags["prefill_backend"] = a.prefill_backend;
+        flags["prefill_chunk"] = a.prefill_chunk;
+        flags["prefill_passes"] = a.prefill_passes;
+        flags["decode_graph"] = a.decode_graph;
+        flags["paged_kv"] = a.paged_kv;
+        flags["ple_cache_mib"] = a.ple_cache_mib;
+        flags["offload_experts_per_layer"] = a.offload_experts_per_layer;
+        flags["vram_budget_mib"] = a.vram_budget_mib;
+        flags["auto_offload"] = base_opt.auto_offload;
+        flags["elastic_offload"] = base_opt.elastic_offload;
+        flags["ec_train_steps"] = a.ec_train_steps;
+        flags["ec_eval_steps"] = a.ec_eval_steps;
+        flags["ec_prompt_len"] = static_cast<uint64_t>(a.ec_prompt_len);
+        flags["bench_trials"] = a.bench_trials;
+        flags["effort"] = a.effort;
+
+        g4::JsonValue::Object workloads;
+        workloads["code"] = workload_meta(w_code);
+        workloads["enko"] = workload_meta(w_enko);
+
+        g4::JsonValue::Object root;
+        root["schema_version"] = 1;
+        root["provenance"] = std::move(prov);
+        root["flags"] = std::move(flags);
+        root["workloads"] = std::move(workloads);
+        root["results"] = std::move(case_results);
+
+        const std::filesystem::path out_path(a.ec_json_path);
+        if (!out_path.parent_path().empty()) {
+            std::filesystem::create_directories(out_path.parent_path());
+        }
+        std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            throw std::runtime_error("cannot write --ec-json file: " + out_path.string());
+        }
+        ofs << g4::dump_json(root) << '\n';
+        if (!ofs) {
+            throw std::runtime_error("failed writing --ec-json file: " + out_path.string());
+        }
+        std::printf("[EC-JSON] wrote %s\n", out_path.string().c_str());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2092,7 +3169,7 @@ int main(int argc, char** argv) {
                     a.mode.c_str(), a.prefill_backend.c_str(), a.prefill_chunk, a.prefill_passes, kv_label.c_str(),
                     g4::kv_transform_name(eff_xform),
                     a.paged_kv ? 1 : 0, static_cast<unsigned long long>(a.ple_cache_mib),
-                    (act_env && *act_env) ? act_env : "q8_1(default)",
+                    (act_env && *act_env) ? act_env : "f16(default)",
                     (graph_env && *graph_env) ? graph_env : (a.decode_graph ? "1(opt)" : "0(opt)"),
                     (unified_env && *unified_env) ? unified_env : "1(default)",
                     (fast_env && *fast_env) ? fast_env : (a.prefill_passes == 1 ? "1(opt)" : "0(opt)"),
@@ -2132,7 +3209,10 @@ int main(int argc, char** argv) {
         opt.prefill_passes = a.prefill_passes;
         opt.decode_graph = a.decode_graph;
         opt.ple_cache_mib = a.ple_cache_mib;
-        opt.auto_offload = false;
+        opt.offload_experts_per_layer = a.offload_experts_per_layer;
+        opt.vram_budget_bytes = a.vram_budget_mib << 20;
+        opt.auto_offload = a.auto_offload.value_or(a.mode == "expert-cache-bench");
+        opt.elastic_offload = a.elastic_offload;
         opt.sampling.greedy = true;
         opt.lora_path = a.lora_path;
         opt.lora_scale = a.lora_scale.value_or(1.0f);
@@ -2140,6 +3220,10 @@ int main(int argc, char** argv) {
             opt.dflash2_model_path = a.dflash2_model_path;
         }
 
+        if (a.mode == "expert-cache-bench") {
+            run_expert_cache_bench(reader, tok, opt, a, gpu, kv_label, eff_xform);
+            return 0;
+        }
         if (a.mode == "teacher-forced") {
             return run_teacher_forced(reader, opt, a, std::move(fixture)) ? 0 : 1;
         }

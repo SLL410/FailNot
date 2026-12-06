@@ -16,7 +16,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -37,15 +41,16 @@ void expect_throw(F&& fn, const char* msg) {
 }
 
 struct TempFileGuard {
-    std::string path;
+    std::filesystem::path path;
     ~TempFileGuard() {
-        if (!path.empty()) std::remove(path.c_str());
+        std::error_code ignored;
+        if (!path.empty()) std::filesystem::remove(path, ignored);
     }
 };
 
 // Writes a minimal synthetic GPT-2 BPE GGUF v3 file with selectable pre-tokenizer ("qwen4" vs "qwen2")
 // to test pre-tokenizer family differences cleanly.
-std::string build_synthetic_qwen_gguf(const std::string& pre_name, const std::string& suffix) {
+std::filesystem::path build_synthetic_qwen_gguf(const std::string& pre_name, const std::string& suffix) {
     auto write_u32 = [](std::vector<uint8_t>& buf, uint32_t v) {
         for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
     };
@@ -128,8 +133,13 @@ std::string build_synthetic_qwen_gguf(const std::string& pre_name, const std::st
 
     while (buf.size() % 32 != 0) buf.push_back(0);
 
-    const std::string path =
-        "/tmp/qwen_synth_" + suffix + "_" + std::to_string(static_cast<unsigned long long>(::getpid())) + ".gguf";
+#ifdef _WIN32
+    const auto pid = ::_getpid();
+#else
+    const auto pid = ::getpid();
+#endif
+    const auto path = std::filesystem::temp_directory_path() /
+        ("qwen_synth_" + suffix + "_" + std::to_string(pid) + ".gguf");
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     out.flush();
@@ -517,6 +527,8 @@ void test_qwen4_chat_and_parser(const g4::Tokenizer& tok) {
 
         // Model starts inside <think> (started_in_thinking = true)
         push_lit("서울 날씨를 확인하자 🚀");
+        stream.push_back(tok.special_token("<tool_call>"));
+        stream.push_back(tok.special_token("</tool_call>"));
         stream.push_back(tok.special_token("</think>"));
         push_lit("Checking weather now. Literal <tool_call> text is ignored.");
         stream.push_back(tok.special_token("<tool_call>"));
@@ -527,6 +539,7 @@ void test_qwen4_chat_and_parser(const g4::Tokenizer& tok) {
                  "<parameter=code>\nint x = 1;\nreturn x;\n</parameter>\n"
                  "</function>\n");
         stream.push_back(tok.special_token("</tool_call>"));
+        push_lit("\n");
         stream.push_back(tok.special_token("<tool_call>"));
         push_lit("\n<function=ping>\n</function>\n");
         stream.push_back(tok.special_token("</tool_call>"));
@@ -553,7 +566,7 @@ void test_qwen4_chat_and_parser(const g4::Tokenizer& tok) {
 
         require(!parser.in_thinking(), "exited thinking after </think>");
         require(parser.thinking_tokens() > 0, "counted thinking tokens");
-        require(agg_reasoning == "서울 날씨를 확인하자 🚀", "streamed reasoning exact match");
+        require(agg_reasoning == "서울 날씨를 확인하자 🚀<tool_call></tool_call>", "streamed reasoning exact match");
         require(parser.full_reasoning() == agg_reasoning, "full_reasoning matches streamed deltas");
         require(agg_content == "Checking weather now. Literal <tool_call> text is ignored.",
                 "streamed content exact match (literal <tool_call> not misparsed)");
@@ -572,11 +585,75 @@ void test_qwen4_chat_and_parser(const g4::Tokenizer& tok) {
 
         const auto& tc1 = agg_tools[1];
         require(tc1.id == "call_q4_1" && tc1.name == "ping" && tc1.arguments_json == "{}", "tc1 empty args");
+
+        for (const auto body : {"\n<function=ping>\n</function>\n",
+                                "\n<function=ping>\n<parameter=x>\ntruncated\n</function>\n"}) {
+            g4::QwenOutputParser partial(tok);
+            partial.push(tok.special_token("<tool_call>"));
+            for (const auto id : tok.encode(body, false, false)) partial.push(id);
+            require(partial.finish().tool_calls.empty(), "unfinished XML tool call suppressed");
+        }
+        g4::QwenOutputParser raw(tok, false, {}, /*parse_chat=*/false);
+        require(raw.push(tok.special_token("<think>")).content == "<think>", "text completions preserve control text");
     }
 
     // 6. strip_qwen_thinking
     require(g4::strip_qwen_thinking("<think>internal thoughts</think>Final answer.") == "Final answer.",
             "strip_qwen_thinking");
+
+    // 7. JSON Schema parameter inference (qwen4_detector.py parity) & explicit null tool_call_id
+    {
+        g4::ToolDefinition td;
+        td.name = "schema_probe";
+        td.parameters = g4::parse_json(R"({
+            "type": "object",
+            "properties": {
+                "opt_str": {"type": ["string", "null"]},
+                "any_int": {"anyOf": [{"type": "null"}, {"type": "integer"}]},
+                "implicit_obj": {"properties": {"k": {"type": "string"}}},
+                "implicit_arr": {"items": {"type": "integer"}},
+                "str_enum": {"enum": ["123", "456", null]},
+                "int_enum": {"enum": [1, 2]}
+            }
+        })");
+        g4::QwenOutputParser p(tok, false, {td});
+        p.push(tok.special_token("<tool_call>"));
+        for (const auto id : tok.encode(
+                 "\n<function=schema_probe>\n"
+                 "<parameter=opt_str>\n123\n</parameter>\n"
+                 "<parameter=any_int>\n3.0\n</parameter>\n"
+                 "<parameter=implicit_obj>\n{\"k\":\"v\"}\n</parameter>\n"
+                 "<parameter=implicit_arr>\n[1,2]\n</parameter>\n"
+                 "<parameter=str_enum>\n123\n</parameter>\n"
+                 "<parameter=int_enum>\n2.0\n</parameter>\n"
+                 "</function>\n", false, false)) {
+            p.push(id);
+        }
+        p.push(tok.special_token("</tool_call>"));
+        (void)p.finish();
+        require(p.tool_calls().size() == 1, "schema_probe parsed");
+        const auto args = g4::parse_json(p.tool_calls()[0].arguments_json);
+        require(args.find("opt_str")->is_string() && args.find("opt_str")->as_string() == "123",
+                "nullable string array keeps string");
+        require(args.find("any_int")->is_int() && args.find("any_int")->as_int() == 3,
+                "anyOf integer coerces integral float 3.0 -> int 3");
+        require(args.find("implicit_obj")->is_object(), "properties infers object");
+        require(args.find("implicit_arr")->is_array(), "items infers array");
+        require(args.find("str_enum")->is_string() && args.find("str_enum")->as_string() == "123",
+                "string enum keeps string");
+        require(args.find("int_enum")->is_int() && args.find("int_enum")->as_int() == 2,
+                "int enum coerces integral float 2.0 -> int 2");
+
+        const auto parsed_msgs = g4::parse_openai_messages(
+            g4::parse_json(R"([
+                {"role":"tool","tool_call_id":null,"id":"fallback_should_not_apply","content":"a"},
+                {"role":"tool","id":"used_when_absent","content":"b"}
+            ])"),
+            false, 280, {}, false, g4::TokenizerFamily::qwen_bpe);
+        require(parsed_msgs.size() == 2, "parsed 2 tool msgs");
+        require(parsed_msgs[0].tool_call_id.empty(), "explicit null tool_call_id must not fall back to id");
+        require(parsed_msgs[1].tool_call_id == "used_when_absent", "absent tool_call_id falls back to id");
+    }
 
     std::cout << "[PASS] Qwen4 chat template (efforts, tools, XML tool_calls, reordering, anti-injection) & streaming parser\n";
 }

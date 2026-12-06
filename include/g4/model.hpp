@@ -231,8 +231,50 @@ public:
         uint32_t max_kv_pages = 0;
         uint64_t evictions = 0;
         uint64_t promotions = 0;
+        uint64_t cpu_expert_calls = 0;
     };
     ElasticStats elastic_stats() const;
+    struct ExpertCacheStats {
+        bool active = false;
+        uint64_t placement_gen = 0;
+        uint64_t total_swaps = 0;
+        uint64_t mirror_verified_swaps = 0;
+        uint64_t d2h_snapshot_swaps = 0;
+        uint64_t online_enqueued = 0;
+        uint64_t online_committed = 0;
+        uint64_t online_cancelled = 0;
+        uint64_t online_skipped_busy = 0;
+        uint64_t online_failed_restored = 0;
+        uint64_t online_failed_corrupt = 0;
+        uint64_t prefill_routed_assignments = 0;
+        uint64_t decode_routed_assignments = 0;
+        uint64_t decode_gpu_assignments = 0;
+        uint64_t decode_cpu_assignments = 0;
+        uint64_t prefill_dma_assignments = 0;
+        uint64_t decode_token_layers_total = 0;
+        uint64_t decode_token_layers_with_cpu = 0;
+        uint64_t h2d_bytes_swap = 0;
+        uint64_t d2h_bytes_swap = 0;
+        uint64_t h2d_bytes_online = 0;
+        uint64_t d2d_bytes_online = 0;
+        uint64_t vmm_evict_d2h_bytes = 0;
+        uint64_t vmm_promote_h2d_bytes = 0;
+        uint64_t online_staging_bytes = 0;
+        uint64_t pinned_mirror_bytes = 0;
+        uint64_t fixed_expert_bytes = 0;
+        uint64_t mapped_kv_bytes = 0;
+        uint64_t available_handles = 0;
+        uint64_t vmm_cross_layer_swaps = 0;
+        uint64_t mailbox_wait_us = 0;
+        uint64_t online_commit_us = 0;
+        uint64_t rebalance_us = 0;
+        bool unhealthy = false;
+        std::vector<uint32_t> layer_hot_counts;
+    };
+    ExpertCacheStats expert_cache_stats() const;
+    // Bounded cross-layer handle-priced VMM rebalance at a drained boundary.
+    // Returns number of cross-layer group moves performed (0 on non-elastic/non-Qwen4 models).
+    uint32_t rebalance_vmm_cross_layer(uint32_t max_moves = 2);
     // Reclaims unused tail KV slabs back into GPU-resident expert slabs when safe.
     // Returns the number of slabs promoted back to GPU.
     uint32_t reclaim_elastic_expert_slabs(bool force = false);

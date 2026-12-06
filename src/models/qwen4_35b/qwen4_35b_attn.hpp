@@ -13,6 +13,7 @@
 
 #include "g4/kv_format.hpp"
 #include "g4/quant/types.hpp"
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -272,6 +273,28 @@ void qsa_qkv_and_idx_decode_q8_0_bf16(
     int batch = 1,
     hipStream_t stream = nullptr);
 
+// Heterogeneous-CTA Fused Q8_0 (v_dot2_f32_f16) QKV + BF16 Indexer Q/K Decode Projection:
+// - Q/K/V CTAs consume pre-cast FP16 activations `x_f16` (if nullptr, casts `x_f32` to FP16
+//   via IEEE RNE on the fly) with Q8_0 (packed or row-local SoA) weights via v_dot2_f32_f16.
+// - BF16 Lightning Indexer Q/K CTAs continue consuming exact `x_f32` directly.
+// - Single-pass TileB=16 for B <= 16 (and tiled gy = ceil(batch/16) for B > 16, gating
+//   non-temporal weight loads on gy == 1) with bit-exact 0.0e+00 B=1 vs B=2..32 parity.
+void qsa_qkv_and_idx_decode_f16_bf16(
+    const g4::quant::TensorRef& w_q,
+    const g4::quant::TensorRef& w_k,
+    const g4::quant::TensorRef& w_v,
+    const g4::quant::TensorRef& w_idx_q,
+    const g4::quant::TensorRef& w_idx_k,
+    const float* x_f32,
+    const __half* x_f16,
+    float* y_q,
+    float* y_k,
+    float* y_v,
+    float* idx_q_out,
+    float* idx_k_out,
+    int batch = 1,
+    hipStream_t stream = nullptr);
+
 // ============================================================================
 // 1. Fused Q/gate Split + QK RMSNorm + Partial IMRoPE(64) + KV Store +
 //    Indexer Q Prep + Compact 4-Token Block Pooling
@@ -423,12 +446,13 @@ void qsa_decode_attn(
     size_t workspace_bytes,
     int max_splits = 16,
     hipStream_t stream = nullptr,
-    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr,
+    __half* out_f16_opt = nullptr);
 
 // End-to-end T=1 decode helper: runs indexer score + top-512 selection (auto-bypassed
 // with zero extra launches when n_vis_blocks <= 512) + qsa_decode_attn using a single
 // workspace buffer sized via qsa_decode_workspace_bytes(max_blocks, max_splits).
-// Optional `out_q8_opt` fuses BlockQ8_1 quantization of the [4096] gated output.
+// Optional `out_q8_opt` / `out_f16_opt` fuse BlockQ8_1 / FP16 cast of the [4096] gated output.
 void qsa_decode_select_and_attn(
     const float* q,
     const float* gate,
@@ -442,12 +466,13 @@ void qsa_decode_select_and_attn(
     size_t workspace_bytes,
     int max_splits = 16,
     hipStream_t stream = nullptr,
-    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr,
+    __half* out_f16_opt = nullptr);
 
 // End-to-end fused QSA T=1 decode (zero-spin, zero cooperative-launch tax, zero static globals):
 // Fuses qsa_qkv_prep_and_store_decode (Q/gate split, Q/K RMSNorm, partial IMRoPE-64,
 // paged/linear KV store across f16/q8_0/q4_0/f32, idx_q norm+IMRoPE, and 4-token k_pooled
-// FP16 update) with sparse top-512 selection, Gated GQA, and bit-exact BlockQ8_1 epilogue.
+// FP16 update) with sparse top-512 selection, Gated GQA, and bit-exact BlockQ8_1 / FP16 epilogue.
 // - Eliminates [8192] Q/gate global round-trips and cooperative launch overhead.
 // - Short-ctx (seq_len <= 256): ZERO atomics, ZERO global partials, ZERO Q/gate global traffic.
 // - Mid/Long-ctx: 100% zero-spin one-way last-CTA atomic reduction (forward-progress guaranteed
@@ -474,7 +499,8 @@ void qsa_prep_select_and_attn_decode(
     size_t workspace_bytes,
     int max_splits = 16,
     hipStream_t stream = nullptr,
-    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr,
+    __half* out_f16_opt = nullptr);
 
 // Prefill Gated GQA attention given pre-selected blocks (or dense when selected_blocks == nullptr).
 // For each token t at pos_t = start_pos + t:
@@ -602,7 +628,8 @@ void qsa_verify_select_and_attn_device(
     void* workspace,
     size_t workspace_bytes,
     hipStream_t stream = nullptr,
-    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr,
+    __half* out_f16_opt = nullptr);
 
 // Multi-session (n_seqs in 1..4) tail snapshot across all QSA layers.
 // d_tail_prev_out: [n_seqs, num_layers, 3, 128].
@@ -678,10 +705,11 @@ void qsa_verify_select_and_attn_device_batch_sessions(
     void* workspace,
     size_t workspace_bytes,
     hipStream_t stream = nullptr,
-    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr,
+    __half* out_f16_opt = nullptr);
 
 // Multi-session (n_seqs in 1..4) HIP-Graph-safe non-drafter QSA decode (fused prep+store+idx_k_pool
-// + batched indexer score/top-512 + 32-split Gated GQA + optional fused BlockQ8_1 epilogue).
+// + batched indexer score/top-512 + 32-split Gated GQA + optional fused BlockQ8_1 / FP16 epilogue).
 // Supports KvTransform::none and KvTransform::hadamard (bit-exact per-session vs B=1).
 // workspace must be sized via qsa_batch_decode_workspace_bytes(n_seqs, max_blocks).
 void qsa_prep_select_and_attn_decode_batch_sessions(
@@ -705,7 +733,8 @@ void qsa_prep_select_and_attn_decode_batch_sessions(
     void* workspace,
     size_t workspace_bytes,
     hipStream_t stream = nullptr,
-    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr,
+    __half* out_f16_opt = nullptr);
 
 // ============================================================================
 // 5. Tree Speculative Verify (n_seqs in 1..4, N in 1..16, none|hadamard)
@@ -825,7 +854,8 @@ void qsa_verify_select_and_attn_tree_device(
     void* workspace,
     size_t workspace_bytes,
     hipStream_t stream = nullptr,
-    g4::quant::BlockQ8_1* out_q8_opt = nullptr);
+    g4::quant::BlockQ8_1* out_q8_opt = nullptr,
+    __half* out_f16_opt = nullptr);
 
 // HIP-Graph capture-safe 1-launch deferred tree commit across num_layers (1..10) QSA layers
 // (designed for aux_stream_ overlap; no prior tail snapshot is required).

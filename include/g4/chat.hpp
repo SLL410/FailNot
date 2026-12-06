@@ -25,6 +25,7 @@ struct ToolDefinition {
     std::string description;
     JsonValue parameters; // JSON Schema object (or null if no parameters).
     JsonValue response;   // Optional response schema object (or null).
+    JsonValue original;   // Complete normalized OpenAI definition for Qwen4 rendering.
 };
 
 struct ChatImagePart {
@@ -137,7 +138,8 @@ std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json,
                                                bool allow_images = false,
                                                uint32_t vision_max_tokens = 280,
                                                const ImageLimits& image_limits = {},
-                                               bool allow_local_paths = false);
+                                               bool allow_local_paths = false,
+                                               TokenizerFamily family = TokenizerFamily::gemma4);
 
 // Parses a single Gemma 4 tool call body (e.g. call:fn{k:<|"|>v<|"|>,n:42}) into ToolCall.
 // Returns std::nullopt if malformed.
@@ -220,7 +222,8 @@ bool chat_starts_in_thinking(const Tokenizer& tokenizer, const ChatTemplateOptio
 // Parses a single Qwen4 XML tool call body:
 //   <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
 // Also accepts JSON fallback {"name":...,"arguments":{...}}. Returns std::nullopt if malformed.
-std::optional<ToolCall> parse_qwen_tool_call(std::string_view raw_body, uint64_t call_index = 0);
+std::optional<ToolCall> parse_qwen_tool_call(std::string_view raw_body, uint64_t call_index = 0,
+                                            std::span<const ToolDefinition> tools = {});
 
 // Strips <think>...</think> blocks from prior Qwen assistant text.
 std::string strip_qwen_thinking(std::string_view text);
@@ -232,7 +235,9 @@ class QwenOutputParser {
 public:
     using Delta = Gemma4OutputParser::Delta;
 
-    explicit QwenOutputParser(const Tokenizer& tokenizer, bool started_in_thinking = false);
+    explicit QwenOutputParser(const Tokenizer& tokenizer, bool started_in_thinking = false,
+                              std::vector<ToolDefinition> tools = {}, bool parse_chat = true,
+                              std::string tool_id_prefix = "call_q4_");
 
     // Feed one generated token and return any newly ready UTF-8 deltas / completed tool calls.
     Delta push(TokenId id);
@@ -257,8 +262,12 @@ private:
     TokenId id_tool_call_open_ = -1;
     TokenId id_tool_call_close_ = -1;
 
+    std::vector<ToolDefinition> tools_;
+    std::string tool_id_prefix_;
+    bool parse_chat_;
     State state_ = State::Content;
     bool saw_thinking_ = false;
+    bool saw_tool_open_ = false;
     uint32_t thinking_tokens_ = 0;
     uint64_t next_call_index_ = 0;
 
@@ -278,7 +287,9 @@ class ChatOutputParser {
 public:
     using Delta = Gemma4OutputParser::Delta;
 
-    explicit ChatOutputParser(const Tokenizer& tokenizer, bool started_in_thinking = false);
+    explicit ChatOutputParser(const Tokenizer& tokenizer, bool started_in_thinking = false,
+                              std::vector<ToolDefinition> tools = {}, bool parse_chat = true,
+                              std::string tool_id_prefix = "call_q4_");
 
     Delta push(TokenId id);
     Delta finish();

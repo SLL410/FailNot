@@ -70,6 +70,10 @@ public:
     CpuMoeIsa isa() const noexcept;
     CpuMoePrecision precision() const noexcept;
 
+    // Execute disjoint row ranges on this pool and join before returning.
+    using RowFunction = void (*)(void*, size_t, size_t) noexcept;
+    void run_rows(size_t rows, RowFunction fn, void* context);
+
     // Execute a batch of cold expert tasks in parallel using up to num_threads() threads.
     // All pointers must remain valid until run_experts returns.
     void run_experts(std::span<const CpuMoeTask> tasks,

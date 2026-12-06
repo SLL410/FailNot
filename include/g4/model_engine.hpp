@@ -16,6 +16,11 @@ public:
 
     virtual Model::PagedKvStats paged_kv_stats() const = 0;
     virtual Model::ElasticStats elastic_stats() const { return {}; }
+    virtual Model::ExpertCacheStats expert_cache_stats() const { return {}; }
+    virtual uint32_t rebalance_vmm_cross_layer(uint32_t max_moves = 2) {
+        (void)max_moves;
+        return 0;
+    }
     virtual uint32_t reclaim_elastic_expert_slabs(bool force = false) {
         (void)force;
         return 0;

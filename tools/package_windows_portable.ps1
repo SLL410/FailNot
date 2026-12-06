@@ -31,7 +31,7 @@ function Resolve-HipRoot {
 }
 
 function Import-VsDevEnvironmentIfNeeded {
-    if (Get-Command rc.exe -ErrorAction SilentlyContinue) { return }
+    if ((Get-Command rc.exe -ErrorAction SilentlyContinue) -and $env:VCToolsInstallDir) { return }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
         throw "Windows SDK resource compiler (rc.exe) was not found and vswhere.exe is unavailable. Run in an x64 Developer PowerShell for Visual Studio."
@@ -77,7 +77,28 @@ if (-not $ClangExe) {
     throw "clang++.exe not found under $HipRoot\lib\llvm\bin, $HipRoot\llvm\bin, or $HipRoot\bin"
 }
 
+function Find-VcRuntimeDirectory {
+    $roots = @()
+    if ($env:VCToolsRedistDir) { $roots += $env:VCToolsRedistDir }
+    if ($env:VCINSTALLDIR) {
+        $vsRedist = Join-Path $env:VCINSTALLDIR "Redist\MSVC"
+        $roots += @(Get-ChildItem -LiteralPath $vsRedist -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' } |
+            Sort-Object { [version]$_.Name } -Descending | ForEach-Object FullName)
+        $roots += (Join-Path $vsRedist "v143")
+    }
+    foreach ($root in $roots) {
+        $crt = Get-ChildItem -LiteralPath (Join-Path $root "x64") -Filter "Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending | Select-Object -First 1
+        if ($crt -and (Test-Path -LiteralPath (Join-Path $crt.FullName "vcruntime140.dll"))) {
+            return $crt.FullName
+        }
+    }
+    throw "Visual C++ x64 redistributable DLLs were not found in the Visual Studio Build Tools installation."
+}
+
 Import-VsDevEnvironmentIfNeeded
+$VcRuntimeDir = Find-VcRuntimeDirectory
 
 $Enable26B = "OFF"
 $Enable31B = "OFF"
@@ -173,7 +194,8 @@ foreach ($sub in @("model\README.md", "mmproj\README.md")) {
 }
 
 # 1. Copy compiled executables
-foreach ($exe in @("g4_infer.exe", "failnot-server.exe", "g4_engine_bench.exe", "g4_inspect.exe", "g4_device_probe.exe")) {
+$PortableExecutables = @("g4_infer.exe", "failnot-server.exe", "g4_engine_bench.exe", "g4_inspect.exe", "g4_device_probe.exe")
+foreach ($exe in $PortableExecutables) {
     $src = Join-Path $BuildPath $exe
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
         throw "Expected executable missing: $src"
@@ -181,7 +203,10 @@ foreach ($exe in @("g4_infer.exe", "failnot-server.exe", "g4_engine_bench.exe", 
     Copy-Item -LiteralPath $src -Destination $StagePath -Force
 }
 
-# 2. Bundle ROCm / HIP / rocBLAS / hipBLASLt runtime DLLs
+# 2. Bundle the app-local Visual C++ and AMD runtimes.
+Get-ChildItem -LiteralPath $VcRuntimeDir -Filter "*.dll" -File | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $StagePath -Force
+}
 $DllPatterns = @(
     "amdhip64*.dll",
     "hiprtc*.dll",
@@ -196,13 +221,20 @@ $DllPatterns = @(
     "roctx*.dll",
     "libomp*.dll"
 )
-$HipBin = Join-Path $HipRoot "bin"
+$HipDllDirs = @((Join-Path $HipRoot "bin"), (Split-Path -Parent $ClangExe))
 $CopiedDlls = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($pat in $DllPatterns) {
-    Get-ChildItem -Path $HipBin -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
-        if ($CopiedDlls.Add($_.Name)) {
-            Copy-Item -LiteralPath $_.FullName -Destination $StagePath -Force
+foreach ($dir in $HipDllDirs) {
+    foreach ($pat in $DllPatterns) {
+        Get-ChildItem -LiteralPath $dir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($CopiedDlls.Add($_.Name)) {
+                Copy-Item -LiteralPath $_.FullName -Destination $StagePath -Force
+            }
         }
+    }
+}
+foreach ($pat in @("amdhip64*.dll", "rocblas*.dll", "*hipblaslt*.dll")) {
+    if (-not ($CopiedDlls | Where-Object { $_ -like $pat })) {
+        throw "Missing required AMD runtime DLL ($pat) in $HipRoot."
     }
 }
 
@@ -245,7 +277,7 @@ $KpackSrc = Join-Path $HipRoot ".kpack"
 if (Test-Path -LiteralPath $KpackSrc -PathType Container) {
     $kpackFiles = @()
     foreach ($arch in $TargetArches) {
-        $kpackFiles += @(Get-ChildItem -LiteralPath $KpackSrc -Filter "*$arch*.kpack" -File -ErrorAction SilentlyContinue)
+        $kpackFiles += @(Get-ChildItem -LiteralPath $KpackSrc -Filter "*$arch*.kpack" -File -Force -ErrorAction SilentlyContinue)
     }
     $kpackFiles = @($kpackFiles | Sort-Object -Property Name -Unique)
     if ($kpackFiles.Count -gt 0) {
@@ -261,6 +293,8 @@ if (Test-Path -LiteralPath $KpackSrc -PathType Container) {
 # 5. Generate self-contained Windows batch launchers (v1.1.0 parity with package_linux_portable.sh)
 $ResolveEnvSnippet = @'
 set "ROOT=%~dp0"
+if not defined G4_MODEL_DIR set "G4_MODEL_DIR=%ROOT%model"
+if not defined G4_MMPROJ_DIR set "G4_MMPROJ_DIR=%ROOT%mmproj"
 set "ROCBLAS_TENSILE_LIBPATH=%ROOT%rocblas\library"
 set "HIPBLASLT_TENSILE_LIBPATH="
 set "_G4_LT_DIR="
@@ -295,7 +329,8 @@ echo   --devices ^<0,1,...^>          Explicit GPU index list
 echo   --list-gpus                  List detected AMD HIP GPUs and exit
 echo.
 echo Model ^& projector discovery:
-echo   Place .gguf checkpoints in .\model and optional vision projectors in .\mmproj.
+echo   Place .gguf checkpoints in .\model. Keep all parts of a split GGUF together.
+echo   Place optional Gemma vision projectors in .\mmproj.
 echo   Omit [model_path_or_name] (or pass auto) to auto-select a unique .gguf in .\model.
 echo   --list-models                List discovered models in model\ and projectors in mmproj\
 echo   --model-dir ^<DIR^>            Override model directory (env: G4_MODEL_DIR)
@@ -314,13 +349,7 @@ echo   --mmproj ^<path^|name^|auto^> --image ^<path^>
 exit /b 0
 
 :dispatch
-if "%~1"=="" (
-    "%ROOT%g4_infer.exe" --model auto --diagnostic run ^
-        --kv-format f16 --backend packed4 --prefill-backend wmma ^
-        --prefill-chunk 1024 --fast-attention --tiled-prefill-attention ^
-        --decode-graph
-    exit /b %ERRORLEVEL%
-)
+if "%~1"=="" goto :auto
 set "_FIRST=%~1"
 if "%_FIRST:~0,1%"=="-" (
     "%ROOT%g4_infer.exe" --diagnostic run ^
@@ -333,6 +362,14 @@ if "%_FIRST:~0,1%"=="-" (
         --prefill-chunk 1024 --fast-attention --tiled-prefill-attention ^
         --decode-graph --model %*
 )
+exit /b %ERRORLEVEL%
+
+:auto
+"%ROOT%g4_infer.exe" --model auto --diagnostic run ^
+    --kv-format f16 --backend packed4 --prefill-backend wmma ^
+    --prefill-chunk 1024 --fast-attention --tiled-prefill-attention ^
+    --decode-graph
+exit /b %ERRORLEVEL%
 "@
 
 $ServeBat = @"
@@ -352,7 +389,8 @@ echo   --devices ^<0,1,...^>          Explicit GPU index list
 echo   --list-gpus                  List detected AMD HIP GPUs and exit
 echo.
 echo Model ^& projector discovery:
-echo   Place .gguf checkpoints in .\model and optional vision projectors in .\mmproj.
+echo   Place .gguf checkpoints in .\model. Keep all parts of a split GGUF together.
+echo   Place optional Gemma vision projectors in .\mmproj.
 echo   Omit [model_path_or_name] (or pass auto) to auto-select a unique .gguf in .\model.
 echo   --list-models                List discovered models in model\ and projectors in mmproj\
 echo.
@@ -368,16 +406,18 @@ echo   --temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0
 exit /b 0
 
 :dispatch
-if "%~1"=="" (
-    "%ROOT%failnot-server.exe"
-    exit /b %ERRORLEVEL%
-)
+if "%~1"=="" goto :auto
 set "_FIRST=%~1"
 if "%_FIRST:~0,1%"=="-" (
     "%ROOT%failnot-server.exe" %*
 ) else (
     "%ROOT%failnot-server.exe" --model %*
 )
+exit /b %ERRORLEVEL%
+
+:auto
+"%ROOT%failnot-server.exe"
+exit /b %ERRORLEVEL%
 "@
 
 $BenchBat = @"
@@ -459,6 +499,27 @@ foreach ($noticeRel in @("share\doc", "share\licenses")) {
 }
 
 Write-Host "Portable bundle staged at: $StagePath"
+Write-Host "Checking executable startup with the bundled runtime..."
+$SavedEnvironment = @{}
+$RuntimeVariables = @("PATH", "HIP_PATH", "ROCM_PATH", "ROCM_HOME", "HIP_DEVICE_LIB_PATH")
+Push-Location -LiteralPath $StagePath
+try {
+    foreach ($name in $RuntimeVariables) {
+        $SavedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+        [Environment]::SetEnvironmentVariable($name, $null, "Process")
+    }
+    $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+    foreach ($exe in $PortableExecutables) {
+        & (Join-Path $StagePath $exe) --help | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "$exe did not start with the bundled DLLs (exit $LASTEXITCODE)." }
+    }
+} finally {
+    foreach ($name in $SavedEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $SavedEnvironment[$name], "Process")
+    }
+    Pop-Location
+}
+
 if (-not $SkipZip) {
     if (-not (Test-Path -LiteralPath $DistRootFull)) {
         New-Item -ItemType Directory -Force -Path $DistRootFull | Out-Null
@@ -466,7 +527,9 @@ if (-not $SkipZip) {
     if (Test-Path -LiteralPath $ZipFullPath) { Remove-Item -Force -LiteralPath $ZipFullPath }
     if (Test-Path -LiteralPath $ShaFullPath) { Remove-Item -Force -LiteralPath $ShaFullPath }
     Write-Host "Compressing portable archive to: $ZipFullPath ..."
-    Compress-Archive -Path "$StagePath\*" -DestinationPath $ZipFullPath -CompressionLevel Optimal
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $StagePath, $ZipFullPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
     $hash = (Get-FileHash -LiteralPath $ZipFullPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -LiteralPath $ShaFullPath -Value ("$hash  $(Split-Path $ZipFullPath -Leaf)") -Encoding ASCII
     $sizeMiB = [math]::Round((Get-Item -LiteralPath $ZipFullPath).Length / 1MB, 2)

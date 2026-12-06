@@ -453,6 +453,7 @@ struct InferenceJob {
     std::vector<g4::CachedImageSpan> cached_image_spans;
     std::vector<PendingImage> pending_images;
     g4::SamplingOptions sampling{};
+    std::vector<g4::ToolDefinition> tools;
     std::vector<std::string> stop_strings;
     // llama.cpp-compatible benchmark controls.
     uint32_t min_tokens = 0;      // suppress EOS-based finish until this many tokens generated.
@@ -521,6 +522,10 @@ struct ServerConfig {
     g4::gpu::LinearBackend linear_backend = g4::gpu::LinearBackend::packed4;
     bool default_thinking = false;
     bool default_thinking_explicit = false;
+    bool temperature_explicit = false;
+    bool top_p_explicit = false;
+    bool top_k_explicit = false;
+    bool presence_penalty_explicit = false;
     uint32_t default_thinking_budget = 0;
     uint32_t default_max_tokens = 32768;
     bool prefix_cache = true;
@@ -565,6 +570,7 @@ public:
     EngineScheduler(g4::Model& model, const g4::Tokenizer& tok, const ServerConfig& cfg,
                     g4::VisionEncoder* vision = nullptr)
         : model_(model), tok_(tok), cfg_(cfg), vision_(vision),
+          append_only_prefix_cache_(model.inspection().architecture == "qwen4exp"),
           id_close_channel_(close_thinking_token(tok)),
           eos_id_(static_cast<uint32_t>(tok.eos_id())) {
         slots_.resize(cfg.model_opts.sessions);
@@ -611,6 +617,7 @@ public:
         uint64_t cached_tokens_total = 0;
         g4::Model::PagedKvStats kv{};
         g4::Model::ElasticStats elastic{};
+        g4::Model::ExpertCacheStats ec{};
         g4::MtpStats mtp{};
     };
 
@@ -631,6 +638,7 @@ public:
         h.cached_tokens_total = cached_tokens_total_;
         h.kv = last_kv_stats_;
         h.elastic = last_elastic_stats_;
+        h.ec = last_ec_stats_;
         h.mtp = last_mtp_stats_;
         return h;
     }
@@ -663,6 +671,7 @@ private:
     const g4::Tokenizer& tok_;
     const ServerConfig& cfg_;
     g4::VisionEncoder* vision_ = nullptr; // Shared single VisionEncoder, serialized on worker_ thread.
+    const bool append_only_prefix_cache_;
     g4::TokenId id_close_channel_ = -1;
     uint32_t eos_id_;
 
@@ -688,6 +697,7 @@ private:
     uint64_t rebalance_count_ = 0;
     g4::Model::PagedKvStats last_kv_stats_{};
     g4::Model::ElasticStats last_elastic_stats_{};
+    g4::Model::ExpertCacheStats last_ec_stats_{};
     g4::MtpStats last_mtp_stats_{};
     std::thread worker_;
 
@@ -730,6 +740,11 @@ private:
         return static_cast<uint32_t>(i);
     }
 
+    bool can_extend_cached_position(uint32_t slot, uint32_t position) const {
+        // Admission requires a nonempty suffix and a prompt shorter than context.
+        return position + 1u < cfg_.model_opts.context && model_.can_truncate(slot, position);
+    }
+
     uint32_t reusable_prefix(uint32_t slot, const InferenceJob& job) const {
         const auto& cache = slot_caches_[slot];
         if (!job.cache_scope || cache.scope != job.cache_scope || cache.prompt_logits.empty() ||
@@ -740,6 +755,10 @@ private:
             const uint32_t common = common_prefix_len(cache.tokens, job.prompt_tokens);
             if (common == prompt_size && cache.prompt_size == prompt_size &&
                 model_.can_truncate(slot, prompt_size)) return prompt_size;
+
+            // Qwen4 recurrent state can continue from the committed position without a rollback.
+            if (append_only_prefix_cache_ && common == cache.tokens.size() && common < prompt_size &&
+                can_extend_cached_position(slot, common)) return common;
 
             // Prefill kernels can change with chunk shape. Only reuse full chunks
             // that were nonfinal in both executions, and keep overlapped pairs intact.
@@ -834,6 +853,7 @@ private:
         uint64_t cached_tok_res = 0;
         auto kv = model_.paged_kv_stats();
         auto el = model_.elastic_stats();
+        auto ec = model_.expert_cache_stats();
         auto mtp = model_.mtp_stats();
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].job) {
@@ -853,6 +873,7 @@ private:
         cached_tokens_resident_ = cached_tok_res;
         last_kv_stats_ = std::move(kv);
         last_elastic_stats_ = el;
+        last_ec_stats_ = std::move(ec);
         last_mtp_stats_ = mtp;
     }
 
@@ -886,19 +907,27 @@ private:
         ev.token_ids.swap(sl.pending_token_ids);
         sl.job->push_event(std::move(ev));
 
-        if (reason == "error" || slot_caches_[idx].prompt_logits.empty() ||
-            slot_caches_[idx].tokens.size() != model_.position(idx)) {
+        auto& cache = slot_caches_[idx];
+        const uint32_t position = model_.position(idx);
+        if (reason == "error" || !cache.scope || cache.prompt_logits.empty() || cache.tokens.size() != position ||
+            (append_only_prefix_cache_ && !model_.can_truncate(idx, cache.prompt_size) &&
+             !can_extend_cached_position(idx, position))) {
             (void)evict_slot(idx);
         } else {
-            slot_caches_[idx].last_used_seq = ++lru_clock_;
+            cache.last_used_seq = ++lru_clock_;
         }
         sl = ActiveSlot{};
         ++completed_since_rebalance_;
         update_stats();
     }
 
+    bool is_eos(uint32_t token) const {
+        return token == eos_id_ || (tok_.family() == g4::TokenizerFamily::qwen_bpe &&
+                                    tok_.is_end_of_generation(static_cast<g4::TokenId>(token)));
+    }
+
     bool should_stop(const ActiveSlot& slot, uint32_t token) const {
-        if (token == eos_id_) {
+        if (is_eos(token)) {
             return !slot.job->ignore_eos && slot.generated >= slot.job->min_tokens;
         }
         return model_.is_stop(token);
@@ -920,7 +949,7 @@ private:
         if (job.return_token_ids) sl.pending_token_ids.push_back(tok_id);
 
         StreamEvent ev;
-        if (tok_id != eos_id_) {
+        if (!is_eos(tok_id)) {
             if (job.is_chat) {
                 auto d = sl.parser->push(g4::TokenId(tok_id));
                 ev.reasoning_delta = std::move(d.reasoning);
@@ -1002,7 +1031,7 @@ private:
             ++sl.generated;
             if (job.return_token_ids) sl.pending_token_ids.push_back(tok_id);
 
-            if (tok_id != eos_id_) {
+            if (!is_eos(tok_id)) {
                 auto d = sl.parser->push(g4::TokenId(tok_id));
                 if (job.is_chat) {
                     ev.reasoning_delta += d.reasoning;
@@ -1365,7 +1394,8 @@ private:
 
                 auto& sl = slots_[sidx];
                 sl.job = job;
-                sl.parser = std::make_unique<g4::ChatOutputParser>(tok_, job->started_in_thinking);
+                sl.parser = std::make_unique<g4::ChatOutputParser>(
+                    tok_, job->started_in_thinking, std::move(job->tools), job->is_chat, "call_" + job->id + "_");
                 sl.stop_buf = std::make_unique<StopBuffer>(std::move(job->stop_strings));
                 sl.generated = 0;
                 sl.cached_tokens = best_hit;
@@ -1695,6 +1725,8 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         o["free_pages"] = static_cast<int64_t>(h.kv.free_pages);
         o["reclaimable_pages"] = static_cast<int64_t>(h.reclaimable_pages);
         o["elastic_vmm"] = h.elastic.active;
+        if (h.elastic.cpu_expert_calls || h.elastic.active)
+            o["cpu_expert_calls"] = static_cast<int64_t>(h.elastic.cpu_expert_calls);
         if (h.elastic.active) {
             o["elastic_total_slabs"] = static_cast<int64_t>(h.elastic.total_slabs);
             o["elastic_expert_slabs"] = static_cast<int64_t>(h.elastic.expert_slabs);
@@ -1703,6 +1735,19 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
             o["elastic_mapped_kv_pages"] = static_cast<int64_t>(h.elastic.mapped_kv_pages);
             o["elastic_evictions"] = static_cast<int64_t>(h.elastic.evictions);
             o["elastic_promotions"] = static_cast<int64_t>(h.elastic.promotions);
+        }
+        if (h.ec.active) {
+            o["ec_placement_gen"] = static_cast<int64_t>(h.ec.placement_gen);
+            o["ec_total_swaps"] = static_cast<int64_t>(h.ec.total_swaps);
+            o["ec_mirror_verified_swaps"] = static_cast<int64_t>(h.ec.mirror_verified_swaps);
+            o["ec_d2h_snapshot_swaps"] = static_cast<int64_t>(h.ec.d2h_snapshot_swaps);
+            o["ec_online_committed"] = static_cast<int64_t>(h.ec.online_committed);
+            o["ec_online_cancelled"] = static_cast<int64_t>(h.ec.online_cancelled);
+            o["ec_vmm_cross_layer_swaps"] = static_cast<int64_t>(h.ec.vmm_cross_layer_swaps);
+            o["ec_online_staging_bytes"] = static_cast<int64_t>(h.ec.online_staging_bytes);
+            o["ec_decode_gpu_assignments"] = static_cast<int64_t>(h.ec.decode_gpu_assignments);
+            o["ec_decode_cpu_assignments"] = static_cast<int64_t>(h.ec.decode_cpu_assignments);
+            o["ec_prefill_dma_assignments"] = static_cast<int64_t>(h.ec.prefill_dma_assignments);
         }
         o["vision"] = !cfg.mmproj_path.empty();
         if (!cfg.mmproj_path.empty()) {
@@ -1770,7 +1815,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
 
     g4::JsonValue body;
     try {
-        body = g4::parse_json(req.body);
+        body = g4::parse_json(req.body, is_chat && tok.family() == g4::TokenizerFamily::qwen_bpe);
         // Release raw HTTP request body immediately so base64 image payloads are not duplicated in RAM.
         std::string().swap(req.body);
         if (!body.is_object()) throw std::invalid_argument("request body must be a JSON object");
@@ -1797,12 +1842,18 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
     }
 
     const bool stream = body.find("stream") ? body.find("stream")->as_bool(false) : false;
+    std::optional<bool> include_usage;
+    const bool qwen_chat = is_chat && tok.family() == g4::TokenizerFamily::qwen_bpe;
 
     try {
         auto number_field = [&body](const char* name) -> const g4::JsonValue* {
             const auto* field = body.find(name);
             return field && !field->is_null() ? field : nullptr;
         };
+        if (const auto* opts = body.find("stream_options"); opts && opts->is_object()) {
+            if (const auto* usage = opts->find("include_usage"); usage && usage->is_bool())
+                include_usage = usage->as_bool();
+        }
         if (const auto* mt = number_field("max_completion_tokens"); mt) {
             job->max_tokens = static_cast<uint32_t>(request_integer(*mt, "max_completion_tokens", 0, UINT32_MAX));
         } else if (const auto* mt2 = number_field("max_tokens"); mt2) {
@@ -1816,15 +1867,23 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
             job->sampling.top_p = request_float(*tp, "top_p");
         }
         if (const auto* tk = number_field("top_k"); tk) {
-            job->sampling.top_k = static_cast<int>(std::clamp<int64_t>(request_integer(*tk, "top_k"), 1, 128));
+            const int64_t top_k = request_integer(*tk, "top_k");
+            if (tok.family() == g4::TokenizerFamily::qwen_bpe && (top_k < 1 || top_k > 128)) {
+                throw std::invalid_argument("Qwen4 top_k must be in 1..128");
+            }
+            job->sampling.top_k = static_cast<int>(std::clamp<int64_t>(top_k, 1, 128));
             if (job->sampling.top_k == 1) job->sampling.greedy = true;
         }
         if (const auto* mp = number_field("min_p"); mp) {
             job->sampling.min_p = request_float(*mp, "min_p");
         }
-        if (const auto* rp = number_field("repeat_penalty"); rp) {
-            job->sampling.repeat_penalty = request_float(*rp, "repeat_penalty");
+        const char* penalty_name = "repeat_penalty";
+        const auto* penalty = number_field(penalty_name);
+        if (!penalty) {
+            penalty_name = "repetition_penalty";
+            penalty = number_field(penalty_name);
         }
+        if (penalty) job->sampling.repeat_penalty = request_float(*penalty, penalty_name);
         if (const auto* pp = number_field("presence_penalty"); pp) {
             job->sampling.presence_penalty = request_float(*pp, "presence_penalty");
         }
@@ -1860,33 +1919,61 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         bool explicit_enable_thinking = false;
         bool budget_disabled_thinking = false;
         std::string reasoning_effort;
-        if (const auto* kwargs = body.find("chat_template_kwargs"); kwargs && kwargs->is_object()) {
-            if (const auto* et = kwargs->find("enable_thinking"); et && et->is_bool()) {
-                job->enable_thinking = et->as_bool();
-                explicit_enable_thinking = true;
+        const auto read_thinking = [&](const g4::JsonValue& fields) {
+            if (const auto* et = fields.find("enable_thinking")) {
+                if (et->is_bool()) {
+                    job->enable_thinking = et->as_bool();
+                    explicit_enable_thinking = true;
+                } else if (et->is_null()) {
+                    // Explicit JSON null matches Python None / omitted in encoding_qwen4.py.
+                } else if (qwen_chat) {
+                    throw std::invalid_argument("enable_thinking must be a boolean");
+                }
             }
-            if (const auto* pt = kwargs->find("preserve_thinking"); pt && pt->is_bool())
-                preserve_thinking = pt->as_bool();
-            if (const auto* re = kwargs->find("reasoning_effort"); re && re->is_string())
-                reasoning_effort = re->as_string();
+            if (qwen_chat || &fields != &body) {
+                if (const auto* pt = fields.find("preserve_thinking")) {
+                    if (pt->is_bool()) preserve_thinking = pt->as_bool();
+                    else if (pt->is_null()) {}
+                    else if (qwen_chat) throw std::invalid_argument("preserve_thinking must be a boolean");
+                }
+            }
+            if (const auto* re = fields.find("reasoning_effort")) {
+                if (re->is_string() && (!qwen_chat || !re->as_string().empty())) {
+                    reasoning_effort = re->as_string();
+                } else if (re->is_null()) {
+                    // Explicit JSON null matches Python None / omitted in encoding_qwen4.py.
+                } else if (qwen_chat) {
+                    throw std::invalid_argument("reasoning_effort must be a non-empty string");
+                }
+            }
+        };
+        if (const auto* kwargs = body.find("chat_template_kwargs")) {
+            if (kwargs->is_object()) read_thinking(*kwargs);
+            else if (qwen_chat) throw std::invalid_argument("chat_template_kwargs must be an object");
         }
-        if (const auto* et = body.find("enable_thinking"); et && et->is_bool()) {
-            job->enable_thinking = et->as_bool();
-            explicit_enable_thinking = true;
-        }
-        if (const auto* re = body.find("reasoning_effort"); re && re->is_string()) {
-            reasoning_effort = re->as_string();
-        }
+        read_thinking(body);
         // OpenAI compatibility: map reasoning_effort="none" -> official Qwen4 "off".
         if (reasoning_effort == "none") reasoning_effort = "off";
-        if (const auto* tb = number_field("thinking_budget"); tb) {
-            const int64_t v = request_integer(*tb, "thinking_budget", std::numeric_limits<int64_t>::min(), UINT32_MAX);
-            if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; budget_disabled_thinking = true; }
-            else { job->enable_thinking = true; job->thinking_budget = static_cast<uint32_t>(v); }
-        } else if (const auto* rb = number_field("reasoning_budget"); rb) {
-            const int64_t v = request_integer(*rb, "reasoning_budget", std::numeric_limits<int64_t>::min(), UINT32_MAX);
-            if (v <= 0) { job->enable_thinking = false; job->thinking_budget = 0; budget_disabled_thinking = true; }
-            else { job->enable_thinking = true; job->thinking_budget = static_cast<uint32_t>(v); }
+        const char* budget_name = "thinking_budget";
+        const auto* budget = number_field(budget_name);
+        if (!budget) {
+            budget_name = "reasoning_budget";
+            budget = number_field(budget_name);
+        }
+        if (budget) {
+            const int64_t v = request_integer(*budget, budget_name, std::numeric_limits<int64_t>::min(), UINT32_MAX);
+            const bool budget_enables_thinking = v > 0;
+            if (qwen_chat) {
+                if (explicit_enable_thinking && job->enable_thinking != budget_enables_thinking) {
+                    throw std::invalid_argument(std::string("conflicting thinking settings: enable_thinking and ") + budget_name);
+                }
+                if (budget_enables_thinking && reasoning_effort == "off") {
+                    throw std::invalid_argument(std::string("conflicting thinking settings: reasoning_effort=off and positive ") + budget_name);
+                }
+            }
+            job->enable_thinking = budget_enables_thinking;
+            job->thinking_budget = budget_enables_thinking ? static_cast<uint32_t>(v) : 0u;
+            budget_disabled_thinking = !budget_enables_thinking;
         }
         if (budget_disabled_thinking) {
             if (!reasoning_effort.empty() && reasoning_effort != "off") {
@@ -1916,6 +2003,12 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                 job->enable_thinking = true;
             }
         }
+        if (qwen_chat && !job->enable_thinking) {
+            if (!cfg.temperature_explicit && !number_field("temperature")) job->sampling.temperature = 0.7f;
+            if (!cfg.top_p_explicit && !number_field("top_p")) job->sampling.top_p = 0.80f;
+            if (!cfg.presence_penalty_explicit && !number_field("presence_penalty"))
+                job->sampling.presence_penalty = 1.5f;
+        }
 
         std::vector<g4::TokenId> encoded;
         if (is_chat) {
@@ -1923,7 +2016,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
             if (!msgs_val) throw std::invalid_argument("missing required field: messages");
             const bool allow_images = !cfg.mmproj_path.empty();
             auto messages = g4::parse_openai_messages(
-                *msgs_val, allow_images, cfg.vision_max_tokens, cfg.image_limits, /*allow_local_paths=*/false);
+                *msgs_val, allow_images, cfg.vision_max_tokens, cfg.image_limits, /*allow_local_paths=*/false, tok.family());
             g4::ChatTemplateOptions copts;
             copts.enable_thinking = job->enable_thinking;
             copts.enable_thinking_explicit = explicit_enable_thinking;
@@ -1957,6 +2050,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
             job->started_in_thinking = g4::chat_starts_in_thinking(tok, copts) ||
                 (tok.family() == g4::TokenizerFamily::gemma4 && job->enable_thinking &&
                  !messages.empty() && messages.back().role == "tool");
+            if (qwen_chat) job->tools = std::move(copts.tools);
         } else {
             const auto* prompt_val = body.find("prompt");
             if (!prompt_val || !prompt_val->is_string()) {
@@ -2030,6 +2124,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     chunk["created"] = created;
                     chunk["model"] = cfg.model_name;
                     chunk["choices"] = std::move(choices);
+                    if (include_usage.value_or(false)) chunk["usage"] = nullptr;
                     if (!send_str(fd, "data: " + g4::dump_json(g4::JsonValue(std::move(chunk))) + "\n\n")) return;
                 }
                 if (ev.done) {
@@ -2053,8 +2148,13 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     chunk["created"] = created;
                     chunk["model"] = cfg.model_name;
                     chunk["choices"] = std::move(choices);
-                    chunk["usage"] = std::move(usage);
-                    (void)send_str(fd, "data: " + g4::dump_json(g4::JsonValue(std::move(chunk))) + "\n\n");
+                    if (include_usage.value_or(false)) {
+                        chunk["usage"] = nullptr;
+                        if (!send_str(fd, "data: " + g4::dump_json(g4::JsonValue(chunk)) + "\n\n")) return;
+                        chunk["choices"] = g4::JsonValue::Array{};
+                    }
+                    if (include_usage.value_or(true)) chunk["usage"] = std::move(usage);
+                    if (!send_str(fd, "data: " + g4::dump_json(g4::JsonValue(std::move(chunk))) + "\n\n")) return;
                     (void)send_str(fd, "data: [DONE]\n\n");
                     return;
                 }
@@ -2248,7 +2348,6 @@ void print_help() {
         << "  --kv-pool-tokens N|auto      Shared global KV pool size (implies --paged-kv)\n"
         << "  --no-keqv-kv                 Disable single-tensor k_eq_v global KV sharing (dual K/V fallback)\n"
         << "  --mtp-model PATH|NAME|auto   Optional Gemma 4 26B/31B MTP assistant GGUF (path, name/stem, or auto)\n"
-        << "  --dflash2-model PATH         Optional Qwen4-35B-A3B DFlash 2 draft GGUF (omitted = OFF, zero overhead)\n"
         << "  --lora PATH                  Optional Qwen4-35B-A3B GGUF LoRA adapter\n"
         << "  --lora-scale F               LoRA scale (default 1)\n"
         << "  --mtp-draft-tokens 1..15     Speculative tokens per MTP round (26B: 1..7 default 4; 31B: 1..15 default 6)\n"
@@ -2348,7 +2447,8 @@ int main(int argc, char** argv) {
             else if (a == "--list-gpus") list_gpus = true;
             else if (a == "--model" || a == "-m") cfg.model_path = value();
             else if (a == "--mtp-model") cfg.mtp_model_path = value();
-            else if (a == "--dflash2-model") cfg.model_opts.dflash2_model_path = value();
+            else if (a == "--dflash2-model")
+                throw std::invalid_argument("DFlash 2 is disabled in failnot-server");
             else if (a == "--lora") {
                 cfg.model_opts.lora_path = value();
                 if (cfg.model_opts.lora_path.empty()) throw std::invalid_argument("--lora requires a non-empty path");
@@ -2467,14 +2567,24 @@ int main(int argc, char** argv) {
             } else if (a == "--greedy") {
                 cfg.model_opts.sampling.greedy = true;
                 cfg.model_opts.sampling.temperature = 0.f;
+                cfg.temperature_explicit = true;
             } else if (a == "--temp" || a == "--temperature") {
                 cfg.model_opts.sampling.temperature = parse_f32(value());
                 cfg.model_opts.sampling.greedy = (cfg.model_opts.sampling.temperature <= 0.f);
-            } else if (a == "--top-k") cfg.model_opts.sampling.top_k = static_cast<int>(parse_u32(value()));
-            else if (a == "--top-p") cfg.model_opts.sampling.top_p = parse_f32(value());
+                cfg.temperature_explicit = true;
+            } else if (a == "--top-k") {
+                cfg.model_opts.sampling.top_k = static_cast<int>(parse_u32(value()));
+                cfg.top_k_explicit = true;
+            } else if (a == "--top-p") {
+                cfg.model_opts.sampling.top_p = parse_f32(value());
+                cfg.top_p_explicit = true;
+            }
             else if (a == "--min-p") cfg.model_opts.sampling.min_p = parse_f32(value());
             else if (a == "--repeat-penalty") cfg.model_opts.sampling.repeat_penalty = parse_f32(value());
-            else if (a == "--presence-penalty") cfg.model_opts.sampling.presence_penalty = parse_f32(value());
+            else if (a == "--presence-penalty") {
+                cfg.model_opts.sampling.presence_penalty = parse_f32(value());
+                cfg.presence_penalty_explicit = true;
+            }
             else if (a == "--frequency-penalty") cfg.model_opts.sampling.frequency_penalty = parse_f32(value());
             else if (a == "--repeat-last-n") cfg.model_opts.sampling.repeat_last_n = parse_u32(value());
             else if (a == "--seed") cfg.model_opts.sampling.seed = parse_u64(value());
@@ -2650,8 +2760,9 @@ int main(int argc, char** argv) {
         g4::Tokenizer tokenizer(*reader);
         // Official Qwen4 chat template defaults to thinking ON (effort="high") when CLI omits --thinking/--no-thinking;
         // Gemma 4 preserves its official default (thinking OFF).
-        if (!cfg.default_thinking_explicit && tokenizer.family() == g4::TokenizerFamily::qwen_bpe) {
-            cfg.default_thinking = true;
+        if (tokenizer.family() == g4::TokenizerFamily::qwen_bpe) {
+            if (!cfg.default_thinking_explicit) cfg.default_thinking = true;
+            if (!cfg.top_k_explicit) cfg.model_opts.sampling.top_k = 20;
         }
         g4::gpu::set_linear_backend(cfg.linear_backend);
         g4::Model model(*reader, cfg.model_opts);

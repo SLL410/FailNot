@@ -1356,7 +1356,7 @@ void gdn_commit_conv_all_layers_tree_kernel(float* __restrict__ conv_state_base,
 // All counters (head_sq, head_done, qk_done) self-reset to 0 for hipGraph replay!
 // Grid: (32 V-heads, n_seqs, 8 col_tiles) = 256 CTAs x 128T (1,024 waves, 1 KiB LDS, 0 spills).
 // ============================================================================
-template <bool StateBf16 = false, bool UseSessIds = false>
+template <bool StateBf16 = false, bool UseSessIds = false, bool EmitF16 = false>
 __global__ __launch_bounds__(128, 2)
 void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
                                           int qkv_row_stride,
@@ -1377,7 +1377,8 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
                                           size_t conv_session_stride_floats = 3u * kGdnConvChannels,
                                           size_t ssm_session_stride_elems =
                                               static_cast<size_t>(kGdnNumVHeads) * kGdnHeadDim * kGdnHeadDim,
-                                          const uint32_t* __restrict__ d_sess_ids = nullptr) {
+                                          const uint32_t* __restrict__ d_sess_ids = nullptr,
+                                          __half* __restrict__ out_f16 = nullptr) {
     constexpr int kColsPerWarp = 4;
     constexpr int kLanesPerCol = 8;
     constexpr int kColsPerCta  = 16;
@@ -1550,7 +1551,14 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
         const float o_val   = o_scratch[v_off + tid];
         const float z_val   = xqkv[kGdnConvChannels + h_v * kGdnHeadDim + tid];
         const float out_val = __fmul_rn((o_val * inv_rms) * ssm_norm[tid], dev_sigmoid(z_val));
-        out[v_off + tid]    = out_val;
+        if (out != nullptr) {
+            out[v_off + tid] = out_val;
+        }
+        if constexpr (EmitF16) {
+            out_f16[v_off + tid] = __float2half_rn(out_val);
+        } else {
+            (void)out_f16;
+        }
         if (out_q8 != nullptr) {
             quant_wave32_to_q8_1(out_val, lane, out_q8 + bg_off * 4u + static_cast<size_t>(warp));
         }
@@ -1578,7 +1586,7 @@ void gdn_step_fused_1launch_decode_kernel(const float* __restrict__ qkvz,
 // Eliminates gdn_gated_rmsnorm launch AND optional quant_q8_1_vec launch for ssm_out!
 // Grid: (32 V-heads, n_seqs, 8 col_tiles) = 256 CTAs x 128T (1,024 waves).
 // ============================================================================
-template <bool StateBf16 = false, bool UseSessIds = false>
+template <bool StateBf16 = false, bool UseSessIds = false, bool EmitF16 = false>
 __global__ __launch_bounds__(128, 2)
 void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
                                              const float* __restrict__ k,
@@ -1597,7 +1605,8 @@ void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
                                              float eps,
                                              size_t ssm_session_stride_elems =
                                                  static_cast<size_t>(kGdnNumVHeads) * kGdnHeadDim * kGdnHeadDim,
-                                             const uint32_t* __restrict__ d_sess_ids = nullptr) {
+                                             const uint32_t* __restrict__ d_sess_ids = nullptr,
+                                             __half* __restrict__ out_f16 = nullptr) {
     constexpr int kColsPerWarp = 4;
     constexpr int kLanesPerCol = 8;
     constexpr int kColsPerCta  = 16;
@@ -1725,7 +1734,14 @@ void gdn_recurrence_fused_norm_decode_kernel(const float* __restrict__ q,
         const float z_val    = z[static_cast<size_t>(seq) * static_cast<size_t>(z_row_stride) +
                                  static_cast<size_t>(h_v) * kGdnHeadDim + static_cast<size_t>(tid)];
         const float out_val  = (o_val * inv_rms) * ssm_norm[tid] * dev_sigmoid(z_val);
-        out[v_off + tid]     = out_val;
+        if (out != nullptr) {
+            out[v_off + tid] = out_val;
+        }
+        if constexpr (EmitF16) {
+            out_f16[v_off + tid] = __float2half_rn(out_val);
+        } else {
+            (void)out_f16;
+        }
 
         if (out_q8 != nullptr) {
             quant_wave32_to_q8_1(out_val, lane, out_q8 + bg_off * 4u + static_cast<size_t>(warp));
@@ -2821,7 +2837,8 @@ void gdn_verify_step_readonly(const float* qkvz,
                               g4::quant::BlockQ8_1* out_q8_opt,
                               int tokens,
                               float eps,
-                              hipStream_t stream) {
+                              hipStream_t stream,
+                              __half* out_f16_opt) {
     if (tokens <= 0) return;
     if (tokens > kGdnVerifyMaxBatch) {
         throw std::invalid_argument("gdn_verify_step_readonly: tokens > kGdnVerifyMaxBatch");
@@ -2857,9 +2874,9 @@ void gdn_verify_step_readonly(const float* qkvz,
     }
     hip_check(hipGetLastError(), "gdn_verify_recurrence_readonly");
 
-    // 3. Fused Gated RMSNorm (+ optional BlockQ8_1 emission!)
+    // 3. Fused Gated RMSNorm (+ optional FP16 / BlockQ8_1 emission!)
     gdn_gated_rmsnorm(o_scratch, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                      out, 1, tokens, eps, stream, nullptr, out_q8_opt);
+                      out, 1, tokens, eps, stream, out_f16_opt, out_q8_opt);
 }
 
 void gdn_commit_all_layers_device(float* ssm_state_base,
@@ -2949,37 +2966,39 @@ void gdn_step_forward(const float* qkvz,
                       int tokens,
                       float eps,
                       hipStream_t stream,
-                      uint16_t* ssm_state_bf16) {
+                      uint16_t* ssm_state_bf16,
+                      __half* out_f16_opt) {
     if (n_seqs <= 0 || tokens <= 0) return;
     uint16_t* state_bf16 = (ssm_state_bf16 != nullptr) ? ssm_state_bf16 : scratch.ssm_state_bf16;
+    __half* eff_out_f16 = (out_f16_opt != nullptr) ? out_f16_opt : scratch.out_f16_opt;
 
     // Phase 4C 1-launch fused decode fast path (T == 1 with head_sq + head_done + qk_done scratch):
     //   Single kernel launch performs conv1d+SiLU+L2norm+beta/gate + single-pass S[32,128,128]
-    //   recurrence + sigmoid(z) gated RMSNorm + optional BlockQ8_1 + WAR-free conv_state shift!
+    //   recurrence + sigmoid(z) gated RMSNorm + optional FP16/BlockQ8_1 + WAR-free conv_state shift!
     if (tokens == 1 && scratch.head_sq != nullptr && scratch.head_done != nullptr &&
         scratch.qk_done != nullptr) {
+        auto launch_1l = [&]<bool BF16, bool EF16>(auto* state_ptr) {
+            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<BF16, false, EF16>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                    static_cast<unsigned>(n_seqs),
+                                    8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               qkvz, kGdnQkvzDim, ba_raw,
+                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
+                               conv_state_inplace, state_ptr,
+                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
+                               out, scratch.out_q8, eps,
+                               size_t(3u) * kGdnConvChannels,
+                               static_cast<size_t>(kGdnNumVHeads) * kGdnHeadDim * kGdnHeadDim,
+                               static_cast<const uint32_t*>(nullptr),
+                               eff_out_f16);
+        };
         if (state_bf16 != nullptr) {
-            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<true>),
-                               dim3(static_cast<unsigned>(kGdnNumVHeads),
-                                    static_cast<unsigned>(n_seqs),
-                                    8u),
-                               dim3(32u, 4u, 1u), 0, stream,
-                               qkvz, kGdnQkvzDim, ba_raw,
-                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
-                               conv_state_inplace, state_bf16,
-                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
-                               out, scratch.out_q8, eps);
+            if (eff_out_f16 != nullptr) launch_1l.template operator()<true, true>(state_bf16);
+            else                        launch_1l.template operator()<true, false>(state_bf16);
         } else {
-            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<false>),
-                               dim3(static_cast<unsigned>(kGdnNumVHeads),
-                                    static_cast<unsigned>(n_seqs),
-                                    8u),
-                               dim3(32u, 4u, 1u), 0, stream,
-                               qkvz, kGdnQkvzDim, ba_raw,
-                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
-                               conv_state_inplace, ssm_state_inplace,
-                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
-                               out, scratch.out_q8, eps);
+            if (eff_out_f16 != nullptr) launch_1l.template operator()<false, true>(ssm_state_inplace);
+            else                        launch_1l.template operator()<false, false>(ssm_state_inplace);
         }
         hip_check(hipGetLastError(), "gdn_step_fused_1launch_decode");
         return;
@@ -2987,7 +3006,7 @@ void gdn_step_forward(const float* qkvz,
 
     // 2-kernel fused decode fast path (T == 1 with head_sq/head_done sync scratch):
     //   Kernel A: zero-LDS float4 conv1d + SiLU + Q/K L2 norm + beta/gate + sync zeroing
-    //   Kernel B: single-pass S[32,128,128] recurrence + fused sigmoid(z) gated RMSNorm + optional BlockQ8_1
+    //   Kernel B: single-pass S[32,128,128] recurrence + fused sigmoid(z) gated RMSNorm + optional FP16/BlockQ8_1
     if (tokens == 1 && scratch.head_sq != nullptr && scratch.head_done != nullptr) {
         hipLaunchKernelGGL((gdn_conv1d_silu_l2norm_prep_decode_kernel<false>),
                            dim3(64u, static_cast<unsigned>(n_seqs)),
@@ -2998,30 +3017,28 @@ void gdn_step_forward(const float* qkvz,
                            scratch.head_sq, scratch.head_done, eps);
         hip_check(hipGetLastError(), "gdn_conv1d_silu_l2norm_prep_decode_fused");
 
+        auto launch_2k = [&]<bool BF16, bool EF16>(auto* state_ptr) {
+            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<BF16, false, EF16>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                    static_cast<unsigned>(n_seqs),
+                                    8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               scratch.q, scratch.k, scratch.v,
+                               scratch.beta, scratch.gate,
+                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                               state_ptr, scratch.o,
+                               scratch.head_sq, scratch.head_done,
+                               out, scratch.out_q8, eps,
+                               static_cast<size_t>(kGdnNumVHeads) * kGdnHeadDim * kGdnHeadDim,
+                               static_cast<const uint32_t*>(nullptr),
+                               eff_out_f16);
+        };
         if (state_bf16 != nullptr) {
-            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<true>),
-                               dim3(static_cast<unsigned>(kGdnNumVHeads),
-                                    static_cast<unsigned>(n_seqs),
-                                    8u),
-                               dim3(32u, 4u, 1u), 0, stream,
-                               scratch.q, scratch.k, scratch.v,
-                               scratch.beta, scratch.gate,
-                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                               state_bf16, scratch.o,
-                               scratch.head_sq, scratch.head_done,
-                               out, scratch.out_q8, eps);
+            if (eff_out_f16 != nullptr) launch_2k.template operator()<true, true>(state_bf16);
+            else                        launch_2k.template operator()<true, false>(state_bf16);
         } else {
-            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<false>),
-                               dim3(static_cast<unsigned>(kGdnNumVHeads),
-                                    static_cast<unsigned>(n_seqs),
-                                    8u),
-                               dim3(32u, 4u, 1u), 0, stream,
-                               scratch.q, scratch.k, scratch.v,
-                               scratch.beta, scratch.gate,
-                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                               ssm_state_inplace, scratch.o,
-                               scratch.head_sq, scratch.head_done,
-                               out, scratch.out_q8, eps);
+            if (eff_out_f16 != nullptr) launch_2k.template operator()<false, true>(ssm_state_inplace);
+            else                        launch_2k.template operator()<false, false>(ssm_state_inplace);
         }
         hip_check(hipGetLastError(), "gdn_recurrence_fused_norm_decode");
         return;
@@ -3040,7 +3057,7 @@ void gdn_step_forward(const float* qkvz,
         gdn_recurrence_chunked_wmma_fast_f16(scratch.q, scratch.k, scratch.v,
                                              scratch.beta, scratch.gate,
                                              ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                                             ssm_state_inplace, out, scratch.out_f16_opt,
+                                             ssm_state_inplace, out, eff_out_f16,
                                              n_seqs, tokens, eps, stream, state_bf16);
         if (scratch.out_q8 != nullptr && out != nullptr) {
             g4::quant::quant_q8_1_vec(out, scratch.out_q8, n_seqs * tokens, kGdnInnerSize, stream);
@@ -3056,7 +3073,7 @@ void gdn_step_forward(const float* qkvz,
 
     // 3. Zero-LDS float4 Gated RMSNorm with sigmoid(z), reading z directly at qkvz + 8192 (stride 12288).
     gdn_gated_rmsnorm(scratch.o, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                      out, n_seqs, tokens, eps, stream, scratch.out_f16_opt);
+                      out, n_seqs, tokens, eps, stream, eff_out_f16);
 
     if (scratch.out_q8 != nullptr && out != nullptr) {
         g4::quant::quant_q8_1_vec(out, scratch.out_q8, n_seqs * tokens, kGdnInnerSize, stream);
@@ -3079,39 +3096,37 @@ void gdn_step_forward_batch_sessions(const float* qkvz,
                                      const GdnStepScratch& scratch,
                                      int n_seqs,
                                      float eps,
-                                     hipStream_t stream) {
+                                     hipStream_t stream,
+                                     __half* out_f16_opt) {
     if (n_seqs <= 0) return;
-    if (!d_sess_ids || !qkvz || !ba_raw || !conv_state_layer_base || !out ||
+    __half* eff_out_f16 = (out_f16_opt != nullptr) ? out_f16_opt : scratch.out_f16_opt;
+    if (!d_sess_ids || !qkvz || !ba_raw || !conv_state_layer_base || (!out && !eff_out_f16) ||
         (!ssm_state_layer_base && !ssm_state_bf16_layer_base)) {
         throw std::invalid_argument("gdn_step_forward_batch_sessions: null pointer");
     }
 
     // 1. Preferred 1-launch fused multi-session decode path (100% bit-exact with B=1 1-launch!).
     if (scratch.head_sq != nullptr && scratch.head_done != nullptr && scratch.qk_done != nullptr) {
+        auto launch_1l = [&]<bool BF16, bool EF16>(auto* state_ptr) {
+            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<BF16, true, EF16>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads),
+                                    static_cast<unsigned>(n_seqs),
+                                    8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               qkvz, kGdnQkvzDim, ba_raw,
+                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
+                               conv_state_layer_base, state_ptr,
+                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
+                               out, scratch.out_q8, eps,
+                               conv_session_stride_floats, ssm_session_stride_elems, d_sess_ids,
+                               eff_out_f16);
+        };
         if (ssm_state_bf16_layer_base != nullptr) {
-            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<true, true>),
-                               dim3(static_cast<unsigned>(kGdnNumVHeads),
-                                    static_cast<unsigned>(n_seqs),
-                                    8u),
-                               dim3(32u, 4u, 1u), 0, stream,
-                               qkvz, kGdnQkvzDim, ba_raw,
-                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
-                               conv_state_layer_base, ssm_state_bf16_layer_base,
-                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
-                               out, scratch.out_q8, eps,
-                               conv_session_stride_floats, ssm_session_stride_elems, d_sess_ids);
+            if (eff_out_f16 != nullptr) launch_1l.template operator()<true, true>(ssm_state_bf16_layer_base);
+            else                        launch_1l.template operator()<true, false>(ssm_state_bf16_layer_base);
         } else {
-            hipLaunchKernelGGL((gdn_step_fused_1launch_decode_kernel<false, true>),
-                               dim3(static_cast<unsigned>(kGdnNumVHeads),
-                                    static_cast<unsigned>(n_seqs),
-                                    8u),
-                               dim3(32u, 4u, 1u), 0, stream,
-                               qkvz, kGdnQkvzDim, ba_raw,
-                               ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm,
-                               conv_state_layer_base, ssm_state_layer_base,
-                               scratch.o, scratch.head_sq, scratch.head_done, scratch.qk_done,
-                               out, scratch.out_q8, eps,
-                               conv_session_stride_floats, ssm_session_stride_elems, d_sess_ids);
+            if (eff_out_f16 != nullptr) launch_1l.template operator()<false, true>(ssm_state_layer_base);
+            else                        launch_1l.template operator()<false, false>(ssm_state_layer_base);
         }
         hip_check(hipGetLastError(), "gdn_step_forward_batch_sessions_1launch");
         return;
@@ -3129,24 +3144,22 @@ void gdn_step_forward_batch_sessions(const float* qkvz,
     hip_check(hipGetLastError(), "gdn_step_forward_batch_sessions_prep");
 
     if (scratch.head_sq != nullptr && scratch.head_done != nullptr) {
+        auto launch_2k = [&]<bool BF16, bool EF16>(auto* state_ptr) {
+            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<BF16, true, EF16>),
+                               dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u),
+                               dim3(32u, 4u, 1u), 0, stream,
+                               scratch.q, scratch.k, scratch.v, scratch.beta, scratch.gate,
+                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
+                               state_ptr, scratch.o,
+                               scratch.head_sq, scratch.head_done, out, scratch.out_q8, eps,
+                               ssm_session_stride_elems, d_sess_ids, eff_out_f16);
+        };
         if (ssm_state_bf16_layer_base != nullptr) {
-            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<true, true>),
-                               dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u),
-                               dim3(32u, 4u, 1u), 0, stream,
-                               scratch.q, scratch.k, scratch.v, scratch.beta, scratch.gate,
-                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                               ssm_state_bf16_layer_base, scratch.o,
-                               scratch.head_sq, scratch.head_done, out, scratch.out_q8, eps,
-                               ssm_session_stride_elems, d_sess_ids);
+            if (eff_out_f16 != nullptr) launch_2k.template operator()<true, true>(ssm_state_bf16_layer_base);
+            else                        launch_2k.template operator()<true, false>(ssm_state_bf16_layer_base);
         } else {
-            hipLaunchKernelGGL((gdn_recurrence_fused_norm_decode_kernel<false, true>),
-                               dim3(static_cast<unsigned>(kGdnNumVHeads), static_cast<unsigned>(n_seqs), 8u),
-                               dim3(32u, 4u, 1u), 0, stream,
-                               scratch.q, scratch.k, scratch.v, scratch.beta, scratch.gate,
-                               ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                               ssm_state_layer_base, scratch.o,
-                               scratch.head_sq, scratch.head_done, out, scratch.out_q8, eps,
-                               ssm_session_stride_elems, d_sess_ids);
+            if (eff_out_f16 != nullptr) launch_2k.template operator()<false, true>(ssm_state_layer_base);
+            else                        launch_2k.template operator()<false, false>(ssm_state_layer_base);
         }
         hip_check(hipGetLastError(), "gdn_step_forward_batch_sessions_fused_rec");
         return;
@@ -3169,7 +3182,7 @@ void gdn_step_forward_batch_sessions(const float* qkvz,
     }
     hip_check(hipGetLastError(), "gdn_step_forward_batch_sessions_rec");
     gdn_gated_rmsnorm(scratch.o, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                      out, n_seqs, 1, eps, stream, scratch.out_f16_opt, scratch.out_q8);
+                      out, n_seqs, 1, eps, stream, eff_out_f16, scratch.out_q8);
 }
 
 void gdn_verify_step_readonly_batch_sessions(const float* qkvz,
@@ -3193,12 +3206,13 @@ void gdn_verify_step_readonly_batch_sessions(const float* qkvz,
                                              int n_seqs,
                                              int tokens_per_seq,
                                              float eps,
-                                             hipStream_t stream) {
+                                             hipStream_t stream,
+                                             __half* out_f16_opt) {
     if (n_seqs <= 0 || tokens_per_seq <= 0) return;
     if (stash_stride_tokens < n_seqs * tokens_per_seq) {
         throw std::invalid_argument("gdn_verify_step_readonly_batch_sessions: stash_stride_tokens < n_seqs * tokens_per_seq");
     }
-    if (!d_sess_ids || !layer_stash_out || !q_scratch || !o_scratch || !out ||
+    if (!d_sess_ids || !layer_stash_out || !q_scratch || !o_scratch || (!out && !out_f16_opt) ||
         !conv_state_layer_base || (!ssm_state_layer_base && !ssm_state_bf16_layer_base)) {
         throw std::invalid_argument("gdn_verify_step_readonly_batch_sessions: null pointer");
     }
@@ -3237,9 +3251,9 @@ void gdn_verify_step_readonly_batch_sessions(const float* qkvz,
     }
     hip_check(hipGetLastError(), "gdn_verify_recurrence_readonly_batch_sessions");
 
-    // 3. Fused Gated RMSNorm (+ optional BlockQ8_1 emission) across all n_seqs * tokens_per_seq rows.
+    // 3. Fused Gated RMSNorm (+ optional FP16 / BlockQ8_1 emission) across all n_seqs * tokens_per_seq rows.
     gdn_gated_rmsnorm(o_scratch, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                      out, n_seqs, tokens_per_seq, eps, stream, nullptr, out_q8_opt);
+                      out, n_seqs, tokens_per_seq, eps, stream, out_f16_opt, out_q8_opt);
 }
 
 void gdn_commit_all_layers_device_batch_sessions(float* ssm_state_base,
@@ -3375,7 +3389,8 @@ void gdn_verify_step_readonly_tree(const float* qkvz,
                                    int n_seqs,
                                    int tokens_per_seq,
                                    float eps,
-                                   hipStream_t stream) {
+                                   hipStream_t stream,
+                                   __half* out_f16_opt) {
     if (n_seqs <= 0 || tokens_per_seq <= 0) return;
     if (tokens_per_seq > kTreeVerifyMaxNodes) {
         throw std::invalid_argument("gdn_verify_step_readonly_tree: tokens_per_seq > kTreeVerifyMaxNodes");
@@ -3394,7 +3409,7 @@ void gdn_verify_step_readonly_tree(const float* qkvz,
     }
     if (!qkvz || !ba_raw || !ssm_conv1d || !ssm_a || !ssm_dt_bias || !ssm_norm ||
         !conv_state_layer_base || (!ssm_state_layer_base && !ssm_state_bf16_layer_base) ||
-        !d_parent || !layer_stash_out || !q_scratch || !o_scratch || !out) {
+        !d_parent || !layer_stash_out || !q_scratch || !o_scratch || (!out && !out_f16_opt)) {
         throw std::invalid_argument("gdn_verify_step_readonly_tree: null pointer");
     }
 
@@ -3467,9 +3482,9 @@ void gdn_verify_step_readonly_tree(const float* qkvz,
     }
     hip_check(hipGetLastError(), "gdn_verify_recurrence_readonly_tree");
 
-    // 3. Fused Gated RMSNorm (+ optional BlockQ8_1 emission) across all n_seqs * tokens_per_seq rows.
+    // 3. Fused Gated RMSNorm (+ optional FP16 / BlockQ8_1 emission) across all n_seqs * tokens_per_seq rows.
     gdn_gated_rmsnorm(o_scratch, ssm_norm, qkvz + kGdnConvChannels, kGdnQkvzDim,
-                      out, n_seqs, tokens_per_seq, eps, stream, nullptr, out_q8_opt);
+                      out, n_seqs, tokens_per_seq, eps, stream, out_f16_opt, out_q8_opt);
 }
 
 void gdn_commit_all_layers_device_tree(float* ssm_state_base,

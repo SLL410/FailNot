@@ -417,6 +417,17 @@ void test_qwen_chat_offline() {
     auto args = g4::parse_json(tc->arguments_json);
     require(args.find("city") && args.find("city")->as_string() == "Seoul", "parse_qwen_tool_call string param");
     require(args.find("days") && args.find("days")->as_int() == 3, "parse_qwen_tool_call numeric JSON param");
+    const auto schema = g4::parse_openai_tools(g4::parse_json(
+        R"([{"type":"function","function":{"name":"write","description":"","strict":true,"parameters":{"properties":{"z":{"type":"string"},"a":{"type":"boolean"}}}}}])",
+        /*preserve_order=*/true));
+    const auto converted = g4::parse_qwen_tool_call(
+        "\r\n<function=write>\r\n<parameter=z>\r\n  {\"k\":1} </function> </parameter> \r\n</parameter>\r\n"
+        "<parameter=a>\r\n75001\r\n</parameter>\r\n</function>\r\n", 0, schema);
+    require(converted.has_value(), "parse Qwen4 parameters with CRLF and embedded markup");
+    require(converted->arguments_json == "{\"z\": \"  {\\\"k\\\":1} </function> </parameter> \", \"a\": \"75001\"}",
+            "Qwen4 schema preserves exact string bytes, checks JSON type, and retains parameter order");
+    require(!g4::parse_qwen_tool_call("<function=write>\n<parameter=z>\npartial\n</function>"),
+            "Qwen4 rejects unclosed parameters");
     std::cout << "[PASS] Qwen4 offline thinking strip + tool call XML parser\n";
 }
 

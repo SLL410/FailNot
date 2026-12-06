@@ -6677,6 +6677,8 @@ Model& Model::operator=(Model&&) noexcept=default;
 const ModelInspection& Model::inspection() const{return impl_->engine->inspection();}
 Model::PagedKvStats Model::paged_kv_stats() const{return impl_->engine->paged_kv_stats();}
 Model::ElasticStats Model::elastic_stats() const{return impl_->engine->elastic_stats();}
+Model::ExpertCacheStats Model::expert_cache_stats() const{return impl_->engine->expert_cache_stats();}
+uint32_t Model::rebalance_vmm_cross_layer(uint32_t max_moves){return impl_->engine->rebalance_vmm_cross_layer(max_moves);}
 uint32_t Model::reclaim_elastic_expert_slabs(bool force){return impl_->engine->reclaim_elastic_expert_slabs(force);}
 std::optional<std::chrono::steady_clock::time_point> Model::elastic_reclaim_deadline() const noexcept{
     return impl_->engine->elastic_reclaim_deadline();

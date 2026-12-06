@@ -151,7 +151,8 @@ int main(int argc, char** argv) {
             else if (a == "--devices") gpu_opts.cli_devices = value();
             else if (a == "--list-gpus") list_gpus = true;
             else if (a == "--mtp-model") mtp_model_path = value();
-            else if (a == "--dflash2-model") options.dflash2_model_path = value();
+            else if (a == "--dflash2-model")
+                throw std::invalid_argument("DFlash 2 is disabled in g4_infer");
             else if (a == "--lora") {
                 options.lora_path = value();
                 if (options.lora_path.empty()) throw std::invalid_argument("--lora requires a non-empty path");
@@ -302,7 +303,7 @@ int main(int argc, char** argv) {
             } else if (a == "--help" || a == "-h") {
                 std::cout << "[--model PATH|NAME|auto] [--model-dir DIR] [--mmproj PATH|NAME|auto] [--mmproj-dir DIR] [--list-models]\n"
                           << "[--gpu auto|N] [--devices 0,1,...] [--list-gpus]\n"
-                          << "[--mtp-model PATH|NAME|auto] [--dflash2-model PATH] [--lora PATH] [--lora-scale F] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--fast | --no-fast] [--no-keqv-kv]\n"
+                          << "[--mtp-model PATH|NAME|auto] [--lora PATH] [--lora-scale F] [--mtp-draft-tokens 1..15] [--mtp-min-prob F] [--no-mtp-graph] [--mtp-tree | --no-mtp-tree] [--fast | --no-fast] [--no-keqv-kv]\n"
                           << "[--image PATH ...] [--vision-max-tokens 70|140|280|560|1120] [--vision-batch-tokens auto|N]\n"
                           << "[--cpu-threads N] [--auto-offload | --no-auto-offload] [--elastic-offload | --no-elastic-offload] [--offload-experts-per-layer 0..512] [--ple-cache-mib N] [--vram-budget-mib N] [--vram-reserve-mib N]\n"
                           << "[--inspect] [--tokens 2,123 | --text TEXT [--chat] [--system TEXT]] [--max-output 16]\n"

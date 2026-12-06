@@ -1,5 +1,7 @@
 #include "g4/json.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +33,7 @@ void append_utf8(std::string& out, uint32_t cp) {
 struct Parser {
     std::string_view s;
     size_t pos = 0;
+    bool preserve_order = false;
 
     void skip_ws() {
         while (pos < s.size()) {
@@ -151,6 +154,7 @@ struct Parser {
         if (c == '{') {
             ++pos;
             JsonValue::Object obj;
+            std::vector<std::string> keys;
             skip_ws();
             if (pos < s.size() && s[pos] == '}') { ++pos; return JsonValue(std::move(obj)); }
             while (true) {
@@ -159,10 +163,16 @@ struct Parser {
                 skip_ws();
                 if (pos >= s.size() || s[pos] != ':') error("expected ':'");
                 ++pos;
+                if (preserve_order && !obj.contains(key)) keys.push_back(key);
                 obj[std::move(key)] = parse_value(depth + 1);
                 skip_ws();
                 if (pos >= s.size()) error("unterminated object");
-                if (s[pos] == '}') { ++pos; return JsonValue(std::move(obj)); }
+                if (s[pos] == '}') {
+                    ++pos;
+                    JsonValue value(std::move(obj));
+                    value.object_key_order = std::move(keys);
+                    return value;
+                }
                 if (s[pos] != ',') error("expected ',' or '}'");
                 ++pos;
             }
@@ -189,7 +199,7 @@ struct Parser {
     }
 };
 
-void dump_into(const JsonValue& val, std::string& out) {
+void dump_into(const JsonValue& val, std::string& out, bool preserve_order) {
     if (val.is_null()) {
         out.append("null");
     } else if (val.is_bool()) {
@@ -200,6 +210,15 @@ void dump_into(const JsonValue& val, std::string& out) {
         const double d = val.as_double();
         if (!std::isfinite(d)) { out.append("null"); return; }
         char buf[64];
+        if (preserve_order) {
+            const auto [end, error] = std::to_chars(buf, buf + sizeof(buf), d, std::chars_format::general);
+            if (error == std::errc{}) {
+                const std::string_view number(buf, end - buf);
+                out.append(number);
+                if (number.find_first_of(".eE") == number.npos) out.append(".0");
+                return;
+            }
+        }
         std::snprintf(buf, sizeof(buf), "%.17g", d);
         out.append(buf);
     } else if (val.is_string()) {
@@ -208,19 +227,34 @@ void dump_into(const JsonValue& val, std::string& out) {
         out.push_back('[');
         const auto& a = val.as_array();
         for (size_t i = 0; i < a.size(); ++i) {
-            if (i) out.push_back(',');
-            dump_into(a[i], out);
+            if (i) out.append(preserve_order ? ", " : ",");
+            dump_into(a[i], out, preserve_order);
         }
         out.push_back(']');
     } else if (val.is_object()) {
         out.push_back('{');
         bool first = true;
-        for (const auto& [k, v] : val.as_object()) {
-            if (!first) out.push_back(',');
+        const auto append_field = [&](const std::string& k, const JsonValue& v) {
+            if (!first) out.append(preserve_order ? ", " : ",");
             first = false;
             out.append(escape_json_string(k));
-            out.push_back(':');
-            dump_into(v, out);
+            out.append(preserve_order ? ": " : ":");
+            dump_into(v, out, preserve_order);
+        };
+        size_t ordered_fields = 0;
+        if (preserve_order) {
+            for (const auto& k : val.object_key_order) {
+                if (const auto* v = val.find(k)) {
+                    append_field(k, *v);
+                    ++ordered_fields;
+                }
+            }
+        }
+        if (ordered_fields != val.as_object().size()) {
+            for (const auto& [k, v] : val.as_object()) {
+                if (!preserve_order || std::find(val.object_key_order.begin(), val.object_key_order.end(), k) ==
+                    val.object_key_order.end()) append_field(k, v);
+            }
         }
         out.push_back('}');
     }
@@ -257,17 +291,17 @@ std::string escape_json_string(std::string_view s) {
     return out;
 }
 
-JsonValue parse_json(std::string_view input) {
-    Parser p{input, 0};
+JsonValue parse_json(std::string_view input, bool preserve_order) {
+    Parser p{input, 0, preserve_order};
     JsonValue val = p.parse_value(0);
     p.skip_ws();
     if (p.pos != input.size()) p.error("trailing characters after JSON value");
     return val;
 }
 
-std::string dump_json(const JsonValue& val) {
+std::string dump_json(const JsonValue& val, bool preserve_order) {
     std::string out;
-    dump_into(val, out);
+    dump_into(val, out, preserve_order);
     return out;
 }
 

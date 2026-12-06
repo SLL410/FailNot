@@ -3,11 +3,16 @@
 #include <hip/hip_runtime.h>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 static void check(hipError_t e) {
     if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
 }
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::cout << "usage: g4_device_probe\n";
+        return 0;
+    }
     try {
         int count = 0, driver = 0, runtime = 0;
         check(hipGetDeviceCount(&count));

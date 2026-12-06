@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace g4::quant {
 namespace {
@@ -3376,7 +3377,8 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
                           const void* __restrict__ lut_global,
                           float* __restrict__ out,
                           int experts, int d_model, int d_ff,
-                          int add_residual) {
+                          int add_residual,
+                          const float* __restrict__ cold_outputs) {
     constexpr int kLutCount = LutSpec<Type>::Count;
     using LutElem = typename LutSpec<Type>::Elem;
 
@@ -3396,6 +3398,9 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
     const int e = expert_ids[b * 8 + k_slot];
     const float wt = (e >= 0 && e < experts) ? expert_weights[b * 8 + k_slot] : 0.0f;
 
+    const float* cold = (e == -1 && cold_outputs != nullptr)
+        ? cold_outputs + (static_cast<size_t>(b) * 8 + k_slot) * d_model
+        : nullptr;
     float acc[RowsPerCta];
 #pragma unroll
     for (int r = 0; r < RowsPerCta; ++r) acc[r] = 0.0f;
@@ -3618,6 +3623,9 @@ void k_moe_down_wsum_par8(const uint8_t* __restrict__ w_down,
 #pragma unroll
     for (int r = 0; r < RowsPerCta; ++r) {
         float v = subwarp_reduce_sum<16>(acc[r]) * wt;
+        if (cold && sub16 == 0 && base_row + r < d_model) {
+            v = cold[base_row + r] * expert_weights[b * 8 + k_slot];
+        }
         // Pair-reduce experts (0+1), (2+3), (4+5), (6+7) inside each wave32 before LDS!
         v += __shfl_xor(v, 16, 32);
         if (lane == 0) s_part[r][wave] = v;
@@ -3765,7 +3773,8 @@ void k_moe_down_wsum_q8(const uint8_t* __restrict__ w_down,
                         const void* __restrict__ lut_global,
                         float* __restrict__ out,
                         int experts, int d_model, int d_ff, int top_k,
-                        int add_residual) {
+                        int add_residual,
+                        const float* __restrict__ cold_outputs) {
     constexpr int kThreads = 128;
     constexpr int kSubwarps = kThreads / SubwarpSize;
     constexpr int kLutCount = LutSpec<Type>::Count;
@@ -3792,7 +3801,13 @@ void k_moe_down_wsum_q8(const uint8_t* __restrict__ w_down,
         if (row < d_model) {
             for (int k = 0; k < top_k; ++k) {
                 const int e = expert_ids[b * top_k + k];
-                if (e < 0 || e >= experts) continue;
+                if (e < 0 || e >= experts) {
+                    if (e == -1 && cold_outputs && sub_lane == 0) {
+                        const size_t slot = static_cast<size_t>(b) * top_k + k;
+                        total_acc = __builtin_fmaf(expert_weights[slot], cold_outputs[slot * d_model + row], total_acc);
+                    }
+                    continue;
+                }
                 const float wt = expert_weights[b * top_k + k];
                 const uint8_t* w_row = w_down + static_cast<size_t>(e) * exp_stride + static_cast<size_t>(row) * row_stride;
                 const BlockQ8_1* x8_base = hidden_q8 + (static_cast<size_t>(b) * top_k + k) * blk32_per_exp;
@@ -3854,7 +3869,13 @@ void k_moe_down_wsum_q8(const uint8_t* __restrict__ w_down,
             if (row < d_model) {
                 for (int k = 0; k < top_k; ++k) {
                     const int e = expert_ids[b * top_k + k];
-                    if (e < 0 || e >= experts) continue;
+                    if (e < 0 || e >= experts) {
+                        if (e == -1 && cold_outputs && sub_lane == 0) {
+                            const size_t slot = static_cast<size_t>(b) * top_k + k;
+                            total_acc = __builtin_fmaf(expert_weights[slot], cold_outputs[slot * d_model + row], total_acc);
+                        }
+                        continue;
+                    }
                     const float wt = expert_weights[b * top_k + k];
                     const uint8_t* w_row = w_down + static_cast<size_t>(e) * exp_stride + static_cast<size_t>(row) * row_stride;
                     const LdsQ8_1* x8_base = h_lds + k * blk32_per_exp;
@@ -3957,7 +3978,12 @@ void k_moe_down_wsum_q8(const uint8_t* __restrict__ w_down,
                     }
                     __syncthreads();
                 }
-                if (w_row) total_acc = __builtin_fmaf(wt, exp_acc, total_acc);
+                if (w_row) {
+                    total_acc = __builtin_fmaf(wt, exp_acc, total_acc);
+                } else if (e == -1 && cold_outputs && sub_lane == 0 && row < d_model) {
+                    const size_t slot = static_cast<size_t>(b) * top_k + k;
+                    total_acc = __builtin_fmaf(wt, cold_outputs[slot * d_model + row], total_acc);
+                }
             }
         }
     }
@@ -3978,7 +4004,8 @@ void k_moe_down_wsum_fp32(const uint8_t* __restrict__ w_down,
                           const void* __restrict__ lut_global,
                           float* __restrict__ out,
                           int experts, int d_model, int d_ff, int top_k,
-                          int add_residual) {
+                          int add_residual,
+                          const float* __restrict__ cold_outputs) {
     constexpr int kLutCount = LutSpec<Type>::Count;
     using LutElem = typename LutSpec<Type>::Elem;
     alignas(16) __shared__ LutElem lut_lds[kLutCount > 0 ? kLutCount : 1];
@@ -3999,7 +4026,13 @@ void k_moe_down_wsum_fp32(const uint8_t* __restrict__ w_down,
     float total_acc = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         const int e = expert_ids[b * top_k + k];
-        if (e < 0 || e >= experts) continue;
+        if (e < 0 || e >= experts) {
+            if (e == -1 && cold_outputs && lane == 0) {
+                const size_t slot = static_cast<size_t>(b) * top_k + k;
+                total_acc = __builtin_fmaf(expert_weights[slot], cold_outputs[slot * d_model + row], total_acc);
+            }
+            continue;
+        }
         const float wt = expert_weights[b * top_k + k];
         const uint8_t* w_row = w_down + static_cast<size_t>(e) * exp_stride + static_cast<size_t>(row) * row_stride;
         const float* hk = hidden + (static_cast<size_t>(b) * top_k + k) * d_ff;
@@ -6511,14 +6544,14 @@ void launch_moe_down_typed(const uint8_t* wd,
                            const float* hidden_f32, const BlockQ8_1* hidden_q8,
                            const int32_t* ids, const float* weights, float* out,
                            int experts, int d_model, int d_ff, int batch, int top_k,
-                           int add_res, GemvActMode mode, hipStream_t stream) {
+                           int add_res, GemvActMode mode, hipStream_t stream, const float* cold_outputs) {
     const void* lut = lut_ptr_for_type(Type);
     if constexpr (!FromPreQuant) {
         if (mode == GemvActMode::fp32_ref ||
             Type == GgmlType::F32 || Type == GgmlType::F16 || Type == GgmlType::BF16) {
             const dim3 grid((d_model + 3) / 4, batch);
             hipLaunchKernelGGL((k_moe_down_wsum_fp32<Type>), grid, dim3(128), 0, stream,
-                               wd, hidden_f32, ids, weights, lut, out, experts, d_model, d_ff, top_k, add_res);
+                               wd, hidden_f32, ids, weights, lut, out, experts, d_model, d_ff, top_k, add_res, cold_outputs);
             return;
         }
     }
@@ -6527,7 +6560,7 @@ void launch_moe_down_typed(const uint8_t* wd,
             // Pre-quantized hidden_q8: register-cached x8 + wave32 pair-reduce, 4 rows/CTA -> 512 CTAs = 2048 waves!
             const dim3 grid((d_model + 3) / 4, batch);
             hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, true, NonTemporal>), grid, dim3(128), 0, stream,
-                               wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+                               wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res, cold_outputs);
             return;
         }
     } else if constexpr (kIsIqSb256Type<Type> || Type == GgmlType::Q4_K || Type == GgmlType::Q5_K) {
@@ -6535,14 +6568,14 @@ void launch_moe_down_typed(const uint8_t* wd,
             // PREQ=0 zero-LDS FP32-scale in-register parallel-8 fast path (512 CTAs = 2048 waves)!
             const dim3 grid((d_model + 3) / 4, batch);
             hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, false, NonTemporal, false, true, true>), grid, dim3(128), 0, stream,
-                               wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+                               wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res, cold_outputs);
             return;
         }
     }
     // General top_k / d_ff: 8 rows/CTA amortizes h_lds quantization with 1 fused barrier.
     const dim3 grid((d_model + 7) / 8, batch);
     hipLaunchKernelGGL((k_moe_down_wsum_q8<Type, 16, 128, FromPreQuant>), grid, dim3(128), 0, stream,
-                       wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, top_k, add_res);
+                       wd, hidden_f32, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, top_k, add_res, cold_outputs);
 }
 
 // Elementwise helper for heterogeneous w_gate.dtype != w_up.dtype fallback.
@@ -11279,14 +11312,14 @@ template <GgmlType Type, bool NonTemporal>
 void launch_moe_down_nt_typed(const uint8_t* wd, const BlockQ8_1* hidden_q8,
                               const int32_t* ids, const float* weights, float* out,
                               int experts, int d_model, int d_ff, int batch, int top_k,
-                              int add_res, hipStream_t stream) {
+                              int add_res, hipStream_t stream, const float* cold_outputs) {
     const void* lut = lut_ptr_for_type(Type);
     if (top_k != 8) {
         throw std::invalid_argument("quant_moe_down_weighted_sum_q8_1_nt: requires top_k == 8");
     }
     const dim3 grid((d_model + 3) / 4, batch);
     hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, true, NonTemporal>), grid, dim3(128), 0, stream,
-                       wd, nullptr, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+                       wd, nullptr, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res, cold_outputs);
 }
 
 template <GgmlType Type, bool NonTemporal, bool RowLocal>
@@ -11322,13 +11355,13 @@ void launch_moe_down_soa_typed(const uint8_t* wd,
     const dim3 grid((d_model + 3) / 4, batch);
     if constexpr (FromPreQuant) {
         hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, true, NonTemporal, true, RowLocal, false>), grid, dim3(128), 0, stream,
-                           wd, nullptr, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+                           wd, nullptr, hidden_q8, ids, weights, lut, out, experts, d_model, d_ff, add_res, nullptr);
     } else {
         if (d_ff != 512) {
             throw std::invalid_argument("quant_moe_down_weighted_sum_soa: FP32 hidden path requires d_ff == 512");
         }
         hipLaunchKernelGGL((k_moe_down_wsum_par8<Type, 4, false, NonTemporal, true, RowLocal, true>), grid, dim3(128), 0, stream,
-                           wd, hidden_f32, nullptr, ids, weights, lut, out, experts, d_model, d_ff, add_res);
+                           wd, hidden_f32, nullptr, ids, weights, lut, out, experts, d_model, d_ff, add_res, nullptr);
     }
 }
 
@@ -12071,8 +12104,8 @@ void quant_moe_gate_up_silu(const TensorRef& w_gate,
         float* tmp_up = nullptr;
         hip_check(hipMalloc(&tmp_up, total * sizeof(float)), "quant_moe_gate_up_silu tmp alloc");
         try {
-            int32_t* h_ids = new int32_t[static_cast<size_t>(batch) * top_k];
-            hip_check(hipMemcpyAsync(h_ids, expert_ids, static_cast<size_t>(batch) * top_k * sizeof(int32_t),
+            std::vector<int32_t> h_ids(static_cast<size_t>(batch) * top_k);
+            hip_check(hipMemcpyAsync(h_ids.data(), expert_ids, static_cast<size_t>(batch) * top_k * sizeof(int32_t),
                                      hipMemcpyDeviceToHost, stream), "quant_moe_gate_up_silu ids");
             hip_check(hipStreamSynchronize(stream), "quant_moe_gate_up_silu sync");
             for (int b = 0; b < batch; ++b) {
@@ -12080,11 +12113,16 @@ void quant_moe_gate_up_silu(const TensorRef& w_gate,
                     const int e = h_ids[b * top_k + k];
                     float* g_dst = out + (static_cast<size_t>(b) * top_k + k) * w_gate.rows;
                     float* u_dst = tmp_up + (static_cast<size_t>(b) * top_k + k) * w_up.rows;
+                    if (e == -1) {
+                        const size_t bytes = size_t(w_gate.rows) * sizeof(float);
+                        hip_check(hipMemsetAsync(g_dst, 0, bytes, stream), "zero masked MoE gate");
+                        hip_check(hipMemsetAsync(u_dst, 0, bytes, stream), "zero masked MoE up");
+                        continue;
+                    }
                     quant_gemv_decode(w_gate, x + static_cast<size_t>(b) * w_gate.cols, g_dst, 1, stream, false, mode, e);
                     quant_gemv_decode(w_up, x + static_cast<size_t>(b) * w_up.cols, u_dst, 1, stream, false, mode, e);
                 }
             }
-            delete[] h_ids;
             hipLaunchKernelGGL(k_silu_mul_inplace, dim3((total + 255) / 256), dim3(256), 0, stream, out, tmp_up, total);
             hip_check(hipStreamSynchronize(stream), "quant_moe_gate_up_silu finish");
             (void)hipFree(tmp_up);
@@ -12194,7 +12232,8 @@ void quant_moe_down_weighted_sum(const TensorRef& w_down,
                                  bool add_residual,
                                  GemvActMode mode,
                                  bool non_temporal,
-                                 const HcCombineEpilogue* hc_epilogue) {
+                                 const HcCombineEpilogue* hc_epilogue,
+                                 const float* cold_outputs) {
     validate_tensor_ref(w_down, "quant_moe_down_weighted_sum");
     if (!hidden || !expert_ids || !expert_weights) {
         throw std::invalid_argument("quant_moe_down_weighted_sum: null pointer");
@@ -12213,7 +12252,7 @@ void quant_moe_down_weighted_sum(const TensorRef& w_down,
     const int E = w_down.experts, d_model = w_down.rows, d_ff = w_down.cols;
     const int add_res = add_residual ? 1 : 0;
 
-    if (hc_epilogue != nullptr && !add_residual &&
+    if (hc_epilogue != nullptr && cold_outputs == nullptr && !add_residual &&
         mode == GemvActMode::q8_1_dp4a && top_k == 8 && d_ff == 512 && d_model == 2048) {
         if (hc_epilogue->partial_rms_sq_out != nullptr &&
             (!hc_epilogue->w_norm || !hc_epilogue->y_q8_qs_out || !hc_epilogue->y_q8_d_out)) {
@@ -12261,37 +12300,37 @@ void quant_moe_down_weighted_sum(const TensorRef& w_down,
 
     if (non_temporal && mode == GemvActMode::q8_1_dp4a && top_k == 8 && d_ff == 512) {
         switch (w_down.dtype) {
-            case GgmlType::IQ3_XXS: launch_moe_down_typed<GgmlType::IQ3_XXS, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
-            case GgmlType::IQ3_S:   launch_moe_down_typed<GgmlType::IQ3_S, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
-            case GgmlType::IQ4_XS:  launch_moe_down_typed<GgmlType::IQ4_XS, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
-            case GgmlType::Q4_K:    launch_moe_down_typed<GgmlType::Q4_K, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
-            case GgmlType::Q5_K:    launch_moe_down_typed<GgmlType::Q5_K, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
+            case GgmlType::IQ3_XXS: launch_moe_down_typed<GgmlType::IQ3_XXS, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
+            case GgmlType::IQ3_S:   launch_moe_down_typed<GgmlType::IQ3_S, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
+            case GgmlType::IQ4_XS:  launch_moe_down_typed<GgmlType::IQ4_XS, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
+            case GgmlType::Q4_K:    launch_moe_down_typed<GgmlType::Q4_K, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
+            case GgmlType::Q5_K:    launch_moe_down_typed<GgmlType::Q5_K, false, true>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); hip_check(hipGetLastError(), "quant_moe_down_weighted_sum(nt)"); return;
             default: break;
         }
     }
 
     switch (w_down.dtype) {
-        case GgmlType::F32:     launch_moe_down_typed<GgmlType::F32, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::F16:     launch_moe_down_typed<GgmlType::F16, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::BF16:    launch_moe_down_typed<GgmlType::BF16, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q4_0:    launch_moe_down_typed<GgmlType::Q4_0, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q4_1:    launch_moe_down_typed<GgmlType::Q4_1, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q5_0:    launch_moe_down_typed<GgmlType::Q5_0, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q5_1:    launch_moe_down_typed<GgmlType::Q5_1, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q8_0:    launch_moe_down_typed<GgmlType::Q8_0, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q2_K:    launch_moe_down_typed<GgmlType::Q2_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q3_K:    launch_moe_down_typed<GgmlType::Q3_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q4_K:    launch_moe_down_typed<GgmlType::Q4_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q5_K:    launch_moe_down_typed<GgmlType::Q5_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::Q6_K:    launch_moe_down_typed<GgmlType::Q6_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::IQ2_XXS: launch_moe_down_typed<GgmlType::IQ2_XXS, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::IQ2_XS:  launch_moe_down_typed<GgmlType::IQ2_XS, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::IQ2_S:   launch_moe_down_typed<GgmlType::IQ2_S, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::IQ3_XXS: launch_moe_down_typed<GgmlType::IQ3_XXS, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::IQ3_S:   launch_moe_down_typed<GgmlType::IQ3_S, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::IQ4_NL:  launch_moe_down_typed<GgmlType::IQ4_NL, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::IQ4_XS:  launch_moe_down_typed<GgmlType::IQ4_XS, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
-        case GgmlType::MXFP4:   launch_moe_down_typed<GgmlType::MXFP4, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream); break;
+        case GgmlType::F32:     launch_moe_down_typed<GgmlType::F32, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::F16:     launch_moe_down_typed<GgmlType::F16, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::BF16:    launch_moe_down_typed<GgmlType::BF16, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q4_0:    launch_moe_down_typed<GgmlType::Q4_0, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q4_1:    launch_moe_down_typed<GgmlType::Q4_1, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q5_0:    launch_moe_down_typed<GgmlType::Q5_0, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q5_1:    launch_moe_down_typed<GgmlType::Q5_1, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q8_0:    launch_moe_down_typed<GgmlType::Q8_0, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q2_K:    launch_moe_down_typed<GgmlType::Q2_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q3_K:    launch_moe_down_typed<GgmlType::Q3_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q4_K:    launch_moe_down_typed<GgmlType::Q4_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q5_K:    launch_moe_down_typed<GgmlType::Q5_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::Q6_K:    launch_moe_down_typed<GgmlType::Q6_K, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::IQ2_XXS: launch_moe_down_typed<GgmlType::IQ2_XXS, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::IQ2_XS:  launch_moe_down_typed<GgmlType::IQ2_XS, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::IQ2_S:   launch_moe_down_typed<GgmlType::IQ2_S, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::IQ3_XXS: launch_moe_down_typed<GgmlType::IQ3_XXS, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::IQ3_S:   launch_moe_down_typed<GgmlType::IQ3_S, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::IQ4_NL:  launch_moe_down_typed<GgmlType::IQ4_NL, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::IQ4_XS:  launch_moe_down_typed<GgmlType::IQ4_XS, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
+        case GgmlType::MXFP4:   launch_moe_down_typed<GgmlType::MXFP4, false>(wd, hidden, nullptr, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, mode, stream, cold_outputs); break;
         default: throw std::invalid_argument("quant_moe_down_weighted_sum: unsupported dtype");
     }
     hip_check(hipGetLastError(), "quant_moe_down_weighted_sum");
@@ -12315,7 +12354,8 @@ void quant_moe_down_weighted_sum_q8_1(const TensorRef& w_down,
                                       int batch,
                                       int top_k,
                                       hipStream_t stream,
-                                      bool add_residual) {
+                                      bool add_residual,
+                                      const float* cold_outputs) {
     validate_tensor_ref(w_down, "quant_moe_down_weighted_sum_q8_1");
     if (!hidden_q8 || !expert_ids || !expert_weights || !out) {
         throw std::invalid_argument("quant_moe_down_weighted_sum_q8_1: null pointer");
@@ -12330,24 +12370,24 @@ void quant_moe_down_weighted_sum_q8_1(const TensorRef& w_down,
     constexpr GemvActMode kMode = GemvActMode::q8_1_dp4a;
 
     switch (w_down.dtype) {
-        case GgmlType::Q4_0:    launch_moe_down_typed<GgmlType::Q4_0, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::Q4_1:    launch_moe_down_typed<GgmlType::Q4_1, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::Q5_0:    launch_moe_down_typed<GgmlType::Q5_0, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::Q5_1:    launch_moe_down_typed<GgmlType::Q5_1, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::Q8_0:    launch_moe_down_typed<GgmlType::Q8_0, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::Q2_K:    launch_moe_down_typed<GgmlType::Q2_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::Q3_K:    launch_moe_down_typed<GgmlType::Q3_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::Q4_K:    launch_moe_down_typed<GgmlType::Q4_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::Q5_K:    launch_moe_down_typed<GgmlType::Q5_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::Q6_K:    launch_moe_down_typed<GgmlType::Q6_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::IQ2_XXS: launch_moe_down_typed<GgmlType::IQ2_XXS, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::IQ2_XS:  launch_moe_down_typed<GgmlType::IQ2_XS, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::IQ2_S:   launch_moe_down_typed<GgmlType::IQ2_S, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::IQ3_XXS: launch_moe_down_typed<GgmlType::IQ3_XXS, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::IQ3_S:   launch_moe_down_typed<GgmlType::IQ3_S, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::IQ4_NL:  launch_moe_down_typed<GgmlType::IQ4_NL, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::IQ4_XS:  launch_moe_down_typed<GgmlType::IQ4_XS, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
-        case GgmlType::MXFP4:   launch_moe_down_typed<GgmlType::MXFP4, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream); break;
+        case GgmlType::Q4_0:    launch_moe_down_typed<GgmlType::Q4_0, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::Q4_1:    launch_moe_down_typed<GgmlType::Q4_1, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::Q5_0:    launch_moe_down_typed<GgmlType::Q5_0, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::Q5_1:    launch_moe_down_typed<GgmlType::Q5_1, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::Q8_0:    launch_moe_down_typed<GgmlType::Q8_0, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::Q2_K:    launch_moe_down_typed<GgmlType::Q2_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::Q3_K:    launch_moe_down_typed<GgmlType::Q3_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::Q4_K:    launch_moe_down_typed<GgmlType::Q4_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::Q5_K:    launch_moe_down_typed<GgmlType::Q5_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::Q6_K:    launch_moe_down_typed<GgmlType::Q6_K, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::IQ2_XXS: launch_moe_down_typed<GgmlType::IQ2_XXS, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::IQ2_XS:  launch_moe_down_typed<GgmlType::IQ2_XS, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::IQ2_S:   launch_moe_down_typed<GgmlType::IQ2_S, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::IQ3_XXS: launch_moe_down_typed<GgmlType::IQ3_XXS, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::IQ3_S:   launch_moe_down_typed<GgmlType::IQ3_S, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::IQ4_NL:  launch_moe_down_typed<GgmlType::IQ4_NL, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::IQ4_XS:  launch_moe_down_typed<GgmlType::IQ4_XS, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
+        case GgmlType::MXFP4:   launch_moe_down_typed<GgmlType::MXFP4, true>(wd, nullptr, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, kMode, stream, cold_outputs); break;
         default: throw std::invalid_argument("quant_moe_down_weighted_sum_q8_1: requires a quantized GGML dtype");
     }
     hip_check(hipGetLastError(), "quant_moe_down_weighted_sum_q8_1");
@@ -13685,9 +13725,10 @@ void quant_moe_down_weighted_sum_q8_1_nt(const TensorRef& w_down,
                                          int top_k,
                                          bool non_temporal,
                                          hipStream_t stream,
-                                         bool add_residual) {
+                                         bool add_residual,
+                                         const float* cold_outputs) {
     if (!non_temporal || top_k != 8) {
-        quant_moe_down_weighted_sum_q8_1(w_down, hidden_q8, expert_ids, expert_weights, out, batch, top_k, stream, add_residual);
+        quant_moe_down_weighted_sum_q8_1(w_down, hidden_q8, expert_ids, expert_weights, out, batch, top_k, stream, add_residual, cold_outputs);
         return;
     }
     validate_tensor_ref(w_down, "quant_moe_down_weighted_sum_q8_1_nt");
@@ -13699,16 +13740,16 @@ void quant_moe_down_weighted_sum_q8_1_nt(const TensorRef& w_down,
     const int E = w_down.experts, d_model = w_down.rows, d_ff = w_down.cols;
     const int add_res = add_residual ? 1 : 0;
     switch (w_down.dtype) {
-        case GgmlType::IQ3_XXS: launch_moe_down_nt_typed<GgmlType::IQ3_XXS, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream); break;
-        case GgmlType::IQ3_S:   launch_moe_down_nt_typed<GgmlType::IQ3_S, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream); break;
-        case GgmlType::IQ4_XS:  launch_moe_down_nt_typed<GgmlType::IQ4_XS, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream); break;
-        case GgmlType::IQ4_NL:  launch_moe_down_nt_typed<GgmlType::IQ4_NL, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream); break;
-        case GgmlType::Q4_K:    launch_moe_down_nt_typed<GgmlType::Q4_K, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream); break;
-        case GgmlType::Q5_K:    launch_moe_down_nt_typed<GgmlType::Q5_K, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream); break;
-        case GgmlType::Q6_K:    launch_moe_down_nt_typed<GgmlType::Q6_K, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream); break;
-        case GgmlType::Q8_0:    launch_moe_down_nt_typed<GgmlType::Q8_0, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream); break;
+        case GgmlType::IQ3_XXS: launch_moe_down_nt_typed<GgmlType::IQ3_XXS, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream, cold_outputs); break;
+        case GgmlType::IQ3_S:   launch_moe_down_nt_typed<GgmlType::IQ3_S, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream, cold_outputs); break;
+        case GgmlType::IQ4_XS:  launch_moe_down_nt_typed<GgmlType::IQ4_XS, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream, cold_outputs); break;
+        case GgmlType::IQ4_NL:  launch_moe_down_nt_typed<GgmlType::IQ4_NL, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream, cold_outputs); break;
+        case GgmlType::Q4_K:    launch_moe_down_nt_typed<GgmlType::Q4_K, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream, cold_outputs); break;
+        case GgmlType::Q5_K:    launch_moe_down_nt_typed<GgmlType::Q5_K, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream, cold_outputs); break;
+        case GgmlType::Q6_K:    launch_moe_down_nt_typed<GgmlType::Q6_K, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream, cold_outputs); break;
+        case GgmlType::Q8_0:    launch_moe_down_nt_typed<GgmlType::Q8_0, true>(wd, hidden_q8, expert_ids, expert_weights, out, E, d_model, d_ff, batch, top_k, add_res, stream, cold_outputs); break;
         default:
-            quant_moe_down_weighted_sum_q8_1(w_down, hidden_q8, expert_ids, expert_weights, out, batch, top_k, stream, add_residual);
+            quant_moe_down_weighted_sum_q8_1(w_down, hidden_q8, expert_ids, expert_weights, out, batch, top_k, stream, add_residual, cold_outputs);
             return;
     }
     hip_check(hipGetLastError(), "quant_moe_down_weighted_sum_q8_1_nt");
