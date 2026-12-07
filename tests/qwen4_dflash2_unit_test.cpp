@@ -39,10 +39,15 @@
 
 namespace {
 
+#ifdef _WIN32
+constexpr const char* kDefaultBf16Path = "";
+constexpr const char* kDefaultQ8Path = "";
+#else
 constexpr const char* kDefaultBf16Path =
     "/home/user/바탕화면/gemma4-optimize/qwen4/dflash2/dflash2-Qwen4-35B-A3B-BF16.gguf";
 constexpr const char* kDefaultQ8Path =
     "/home/user/바탕화면/gemma4-optimize/qwen4/dflash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf";
+#endif
 
 void check(bool cond, const std::string& msg) {
     if (!cond) {
@@ -1745,6 +1750,8 @@ void test_gpu_engine_end_to_end(const std::string& path, const char* label, bool
 
 int main(int argc, char** argv) {
     bool cpu_only = false;
+    bool explicit_bf16 = false;
+    bool explicit_q8 = false;
     std::string bf16_path = kDefaultBf16Path;
     std::string q8_path = kDefaultQ8Path;
 
@@ -1754,8 +1761,10 @@ int main(int argc, char** argv) {
             cpu_only = true;
         } else if (arg == "--bf16" && i + 1 < argc) {
             bf16_path = argv[++i];
+            explicit_bf16 = true;
         } else if (arg == "--q8" && i + 1 < argc) {
             q8_path = argv[++i];
+            explicit_q8 = true;
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
             return 2;
@@ -1763,8 +1772,18 @@ int main(int argc, char** argv) {
     }
 
     try {
-        test_gguf_inspection(bf16_path, g4::quant::GgmlType::BF16);
-        test_gguf_inspection(q8_path, g4::quant::GgmlType::Q8_0);
+        const bool have_bf16 = !bf16_path.empty() && std::filesystem::exists(bf16_path);
+        const bool have_q8 = !q8_path.empty() && std::filesystem::exists(q8_path);
+        if (explicit_bf16 || have_bf16) {
+            test_gguf_inspection(bf16_path, g4::quant::GgmlType::BF16);
+        } else {
+            std::cout << "[SKIP] Real DFlash2 BF16 GGUF not found; skipping GGUF inspection\n";
+        }
+        if (explicit_q8 || have_q8) {
+            test_gguf_inspection(q8_path, g4::quant::GgmlType::Q8_0);
+        } else {
+            std::cout << "[SKIP] Real DFlash2 Q8_0 GGUF not found; skipping GGUF inspection\n";
+        }
         test_cpu_analytical_references();
         test_tree_acceptance();
 
@@ -1776,8 +1795,12 @@ int main(int argc, char** argv) {
         test_gpu_kernels();
         test_gpu_selector_tree();
         test_gpu_tree_tap_gather();
-        test_gpu_engine_end_to_end(bf16_path, "BF16", true);
-        test_gpu_engine_end_to_end(q8_path, "Q8_0", true);
+        if (explicit_bf16 || have_bf16) {
+            test_gpu_engine_end_to_end(bf16_path, "BF16", true);
+        }
+        if (explicit_q8 || have_q8) {
+            test_gpu_engine_end_to_end(q8_path, "Q8_0", true);
+        }
         std::cout << "[PASS] qwen4_dflash2_unit_test (CPU + GPU) ALL PASSED\n";
         return 0;
     } catch (const std::exception& e) {

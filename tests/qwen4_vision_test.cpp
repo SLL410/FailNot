@@ -1073,6 +1073,7 @@ void test_synthetic_qwen4_gguf() {
         g4::VisionOptions opts{};
         opts.max_soft_tokens = 16;
         opts.max_batch_soft_tokens = 32;
+        {
         g4::GgufReader gguf(path);
         g4::VisionEncoder enc(gguf, opts);
         require(enc.config().arch == g4::VisionArch::qwen3vl_merger, "arch detection mismatch");
@@ -1161,6 +1162,7 @@ void test_synthetic_qwen4_gguf() {
                   << " max_abs=" << std::scientific << std::setprecision(3) << err0
                   << " packed_diff=(" << db0 << "," << db1 << ") iso=" << iso_diff
                   << " wmma_launches=" << launches << std::fixed << "\n";
+        }
         std::filesystem::remove(path);
     }
     std::cout << "  PASS\n";

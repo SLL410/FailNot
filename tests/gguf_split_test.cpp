@@ -660,10 +660,18 @@ int main(int argc, char** argv) {
 
         const std::filesystem::path qwen4_path =
             (argc > 1) ? std::filesystem::path(argv[1])
+#ifdef _WIN32
+                       : std::filesystem::path{};
+#else
                        : std::filesystem::path("/home/user/바탕화면/gemma4-optimize/qwen4/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf");
+#endif
         const std::filesystem::path gemma4_path =
             (argc > 2) ? std::filesystem::path(argv[2])
+#ifdef _WIN32
+                       : std::filesystem::path{};
+#else
                        : std::filesystem::path("/home/user/바탕화면/gemma4-optimize/gemma-4-26B-A4B-it-qat-heretic-UD-Q4_K_XL.gguf");
+#endif
 
         test_real_qwen4_split(qwen4_path);
         test_real_gemma4_single(gemma4_path);

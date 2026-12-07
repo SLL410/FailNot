@@ -152,7 +152,9 @@ std::string find_qwen4_gguf(int argc, char** argv) {
     if (const char* env = std::getenv("G4_QWEN4_MODEL"); env && env[0] != '\0') return env;
     const std::vector<std::string> candidates = {
         "qwen4/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+#ifndef _WIN32
         "/home/user/바탕화면/gemma4-optimize/qwen4/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+#endif
     };
     for (const auto& c : candidates) {
         if (std::filesystem::exists(c)) return c;
