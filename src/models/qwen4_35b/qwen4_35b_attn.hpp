@@ -312,6 +312,15 @@ void qsa_qkv_and_idx_decode_f16_bf16(
 // - idx_k_raw  : [tokens, 128]      FP32 (optional; if nullptr, indexer pooling is skipped)
 // - idx_q_norm_w / idx_k_norm_w : [128] FP32
 // - idx_q_out  : [tokens, 4 * 128]  FP32 (RMSNorm + IMRoPE(64) indexer Q)
+// - d_pos_thw_opt : optional device [tokens, 3] U32 contiguous (pos_t, pos_h, pos_w) per token
+//                   for 3D IMRoPE (sections=[11,11,10,0]). When nullptr, uses 1D (kv_pos,kv_pos,kv_pos)
+//                   (bit-exact text-only path). `start_pos` always remains strictly KV cache position.
+// - d_pool_pos_thw_opt : optional device [n_new, 3] U32 contiguous (pos_t, pos_h, pos_w) where
+//                   b_begin = start_pos >> 2, b_end = (start_pos + tokens) >> 2, n_new = b_end - b_begin.
+//                   Entry bid = blk - b_begin gives the (pos_t, pos_h, pos_w) of completed 4-token pool
+//                   `blk`'s FIRST member token (kv_idx = blk * 4), covering cross-chunk pools where
+//                   blk * 4 < start_pos. Required if idx_k_raw != nullptr, d_pos_thw_opt != nullptr,
+//                   n_new > 0, and (start_pos & 3) != 0; otherwise falls back to d_pos_thw_opt[(blk*4-start_pos)*3].
 // In BMS mode, append and attend one logical page at a time via qsa_bms_prefill.
 void qsa_qkv_prep_and_store_prefill(
     const float* q_gate_raw,
@@ -330,12 +339,20 @@ void qsa_qkv_prep_and_store_prefill(
     const QsaIndexerCacheView* idx_cache,
     uint32_t start_pos,
     int tokens,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    const uint32_t* d_pos_thw_opt = nullptr,
+    const uint32_t* d_pool_pos_thw_opt = nullptr);
 
-// HIP-Graph capture-safe single-token decode entry point (reads position from device_pos[0]).
+// HIP-Graph capture-safe single-token decode entry point (reads kv_pos from device_pos[0]).
 // Executes Q/gate split + QK RMSNorm + IMRoPE(64) + paged KV append + idx_q prep +
 // rolling tail / 4-token block pooling in one kernel launch. BMS first seals the
 // previous page at the first append to a new page.
+// - d_rope_positions_opt : optional device [1] U32 scalar 1D rope_pos for rotating decode Q, K, and idx_q
+//                          (when nullptr, defaults to kv_pos = device_pos[0]).
+// - d_pool_pos0_thw_opt  : optional device [3] U32 (pos_t, pos_h, pos_w) of the first member token
+//                          (kv_pos & ~3u) of the currently open 4-token pool, used when (kv_pos & 3u) == 3u
+//                          to rotate k_pooled via 3D IMRoPE. When nullptr, uses (rope_pos - 3) if
+//                          d_rope_positions_opt != nullptr, or (kv_pos & ~3u) if both are nullptr.
 void qsa_qkv_prep_and_store_decode(
     const float* q_gate_raw,
     const float* k_in,
@@ -352,7 +369,9 @@ void qsa_qkv_prep_and_store_decode(
     float* idx_q_out,
     const QsaIndexerCacheView* idx_cache,
     const uint32_t* device_pos,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    const uint32_t* d_rope_positions_opt = nullptr,
+    const uint32_t* d_pool_pos0_thw_opt = nullptr);
 
 // Rebuild rolling tail_k_raw[0 .. (new_seq_len & 3) - 1] from idx_cache.k_raw_optional
 // after a mid-block prefix truncation. No-op when (new_seq_len & 3) == 0.
@@ -480,6 +499,10 @@ void qsa_decode_select_and_attn(
 //   when max_blocks > 512, 100% HIP-Graph capture/replay safe across dynamic pos 0..199,999).
 // - All sync/counter/scratch state lives strictly in caller-owned `workspace` (initialize once
 //   after allocation via qsa_decode_workspace_init or hipMemsetAsync(..., 0, ...); self-resetting).
+// - Optional `d_rope_positions_opt` ([1] U32) & `d_pool_pos0_thw_opt` ([3] U32) separate RoPE /
+//   completing-pool first-member 3D (t, h, w) coordinates from KV position `device_pos[0]`
+//   across both `s_k_cur` (current-step indexer scoring) and persistent `k_pooled` cache writes,
+//   100% HIP-Graph capture-safe without recapture. Both nullptr => bit-exact text-only fast path.
 void qsa_prep_select_and_attn_decode(
     const float* q_gate_raw,
     const float* k_in,
@@ -500,7 +523,9 @@ void qsa_prep_select_and_attn_decode(
     int max_splits = 16,
     hipStream_t stream = nullptr,
     g4::quant::BlockQ8_1* out_q8_opt = nullptr,
-    __half* out_f16_opt = nullptr);
+    __half* out_f16_opt = nullptr,
+    const uint32_t* d_rope_positions_opt = nullptr,
+    const uint32_t* d_pool_pos0_thw_opt = nullptr);
 
 // Prefill Gated GQA attention given pre-selected blocks (or dense when selected_blocks == nullptr).
 // For each token t at pos_t = start_pos + t:
@@ -540,6 +565,8 @@ void qsa_prefill_attn(
 // queries before staging rows for the next page. Requires qsa_bms_stage_bytes()
 // of persistent storage in kv_cache.bms_stage and supports the same bounded
 // sparse workspace as a single-token qsa_prefill_attn call at the chunk end.
+// Optional `d_pos_thw_opt` ([tokens, 3]) and `d_pool_pos_thw_opt` ([n_new, 3])
+// follow the exact same indexing contract as qsa_qkv_prep_and_store_prefill.
 void qsa_bms_prefill(
     const float* q_gate_raw,
     const float* k_in,
@@ -560,7 +587,9 @@ void qsa_bms_prefill(
     float* out,
     void* workspace,
     size_t workspace_bytes,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    const uint32_t* d_pos_thw_opt = nullptr,
+    const uint32_t* d_pool_pos_thw_opt = nullptr);
 
 // ============================================================================
 // 4. Speculative Verify (K<=16, none|hadamard) & Multi-Session Batch (B<=4)
@@ -712,6 +741,10 @@ void qsa_verify_select_and_attn_device_batch_sessions(
 // + batched indexer score/top-512 + 32-split Gated GQA + optional fused BlockQ8_1 / FP16 epilogue).
 // Supports KvTransform::none and KvTransform::hadamard (bit-exact per-session vs B=1).
 // workspace must be sized via qsa_batch_decode_workspace_bytes(n_seqs, max_blocks).
+// - d_rope_positions_opt : optional device [n_seqs] U32 scalar 1D rope_pos per batch row s
+//                          (indexed by batch row s in 0..n_seqs-1, matching d_positions[s]).
+// - d_pool_pos0_thw_opt  : optional device [n_seqs, 3] U32 contiguous (pos_t, pos_h, pos_w)
+//                          of the first member token (d_positions[s] & ~3u) of row s's open 4-token pool.
 void qsa_prep_select_and_attn_decode_batch_sessions(
     const float* q_gate_raw,
     const float* k_in,
@@ -734,7 +767,9 @@ void qsa_prep_select_and_attn_decode_batch_sessions(
     size_t workspace_bytes,
     hipStream_t stream = nullptr,
     g4::quant::BlockQ8_1* out_q8_opt = nullptr,
-    __half* out_f16_opt = nullptr);
+    __half* out_f16_opt = nullptr,
+    const uint32_t* d_rope_positions_opt = nullptr,
+    const uint32_t* d_pool_pos0_thw_opt = nullptr);
 
 // ============================================================================
 // 5. Tree Speculative Verify (n_seqs in 1..4, N in 1..16, none|hadamard)

@@ -625,6 +625,12 @@ void test_gguf_inspection(const std::string& path, g4::quant::GgmlType expected_
     const auto info = g4::inspect_dflash2(r);
     const auto info_by_path = g4::inspect_dflash2(path);
     check(info.total_weight_bytes == info_by_path.total_weight_bytes, "inspect_dflash2(path) mismatch");
+    check(info.weight_arena_bytes >= info.total_weight_bytes, "weight_arena_bytes < total_weight_bytes");
+    check(info.scratch_bytes > uint64_t(g4::kDFlash2DraftTokens) * g4::kDFlash2VocabSize * sizeof(float),
+          "scratch_bytes must include full d_scratch_arena");
+    check((expected_dtype == g4::quant::GgmlType::Q8_0) ? (info.upload_repack_bytes > 0u)
+                                                        : (info.upload_repack_bytes == 0u),
+          "upload_repack_bytes mismatch for dtype");
 
     check(info.kv_count == 45u, "expected 45 KV metadata entries, got " + std::to_string(info.kv_count));
     check(info.tensor_count == 81u, "expected 81 tensors, got " + std::to_string(info.tensor_count));

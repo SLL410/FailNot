@@ -2,6 +2,7 @@
 #include "g4/kernels.hpp"
 #include "g4/model.hpp"
 #include "g4/tokenizer.hpp"
+#include <hip/hip_runtime.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -177,6 +178,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        int dev = 0;
+        int vmm_supported = 0;
+        if (hipGetDevice(&dev) != hipSuccess ||
+            hipDeviceGetAttribute(&vmm_supported, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess ||
+            !vmm_supported) {
+            std::cout << "[SKIP] elastic_vmm_test: ROCm VMM is unsupported on this device/driver\n";
+            return 77;
+        }
         g4::gpu::set_linear_backend(g4::gpu::LinearBackend::packed4);
         g4::GgufReader reader(argv[1]);
         g4::Tokenizer tok(reader);

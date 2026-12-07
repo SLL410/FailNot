@@ -509,8 +509,11 @@ struct ServerConfig {
     bool fast_mode = false;
     std::string mmproj_path;
     std::string mmproj_dir;
+    std::string vision_arch_name;
     std::optional<g4::ModelRegistry> registry;
+    g4::VisionMode vision_mode = g4::VisionMode::resident;
     uint32_t vision_max_tokens = 280;
+    bool vision_max_tokens_set = false;
     uint32_t vision_batch_tokens = 0; // 0 = auto (up to 1120 when VRAM headroom permits)
     bool vision_batch_auto = true;
     uint32_t cpu_threads = 0; // 0 = auto (capped at min(hw_concurrency, 8))
@@ -619,10 +622,14 @@ public:
         g4::Model::ElasticStats elastic{};
         g4::Model::ExpertCacheStats ec{};
         g4::MtpStats mtp{};
+        g4::Model::VisionArenaStats vision_arena{};
+        g4::VisionEncoder::DynamicStats vision_dyn{};
     };
 
     HealthSnapshot health() {
         HealthSnapshot h;
+        h.vision_arena = model_.vision_arena_stats();
+        if (vision_) h.vision_dyn = vision_->dynamic_stats();
         {
             std::lock_guard<std::mutex> lk(q_mu_);
             h.queued = queue_.size();
@@ -770,14 +777,23 @@ private:
             return prefix && model_.can_truncate(slot, prefix) ? prefix : 0;
         }
 
-        // Multimodal prefix matching: enforce 128-bit image content hash equality so two
-        // different same-resolution images never collide, never truncate inside an image span,
-        // and align partial hits strictly to cold Model::prefill_multimodal() chunk boundaries
-        // so warm partial hits produce bit-identical logits/tokens to cold prefill.
+        // Multimodal prefix matching: enforce 128-bit image content hash equality, media kind,
+        // grid dimensions, and atomic span bounds so two different same-resolution images or
+        // mismatched grids never collide, and never truncate inside an image span.
         const uint32_t safe_exact = g4::safe_multimodal_prefix_match(
             cache.tokens, cache.image_spans, job.prompt_tokens, job.cached_image_spans, prompt_size);
         if (safe_exact == prompt_size && cache.prompt_size == prompt_size &&
             model_.can_truncate(slot, prompt_size)) return prompt_size;
+
+        // Qwen4 recurrent state (GDN/PLE) is append-only: reuse ONLY when every cached media
+        // span matches strictly and we continue from the exact committed position without rollback.
+        if (append_only_prefix_cache_) {
+            if (safe_exact == cache.tokens.size() && safe_exact < prompt_size &&
+                can_extend_cached_position(slot, safe_exact)) {
+                return safe_exact;
+            }
+            return 0;
+        }
 
         const auto& opts = cfg_.model_opts;
         const uint32_t chunk = opts.prefill_backend == g4::PrefillBackend::sequential ? 1 : opts.prefill_chunk;
@@ -1278,8 +1294,18 @@ private:
                             start = end;
                         }
 
+                        const bool dyn_vision = vision_->is_dynamic();
                         suffix_image_spans.reserve(uncached_indices.size());
-                        if (batches.size() > 1) encoded_embeddings.reserve(batches.size() - 1);
+                        if (dyn_vision) {
+                            encoded_embeddings.reserve(batches.size());
+                        } else if (batches.size() > 1) {
+                            encoded_embeddings.reserve(batches.size() - 1);
+                        }
+
+                        // Destruction order is critical: v_mount MUST unmount (syncing exec_stream)
+                        // BEFORE v_lease unmaps vision_va_ and restores borrowed MoE experts.
+                        g4::Model::ScopedVisionArena v_lease;
+                        g4::ScopedVisionMount v_mount;
 
                         for (size_t bi = 0; bi < batches.size(); ++bi) {
                             const size_t b_start = batches[bi].first;
@@ -1293,8 +1319,13 @@ private:
                                 batch_encoded.emplace_back(job->pending_images[uncached_indices[u]].encoded_bytes);
                             }
 
-                            g4::preprocess_gemma4_images_parallel(
-                                batch_encoded, popts, cfg_.image_limits, packed_batch_);
+                            if (vision_->config().arch == g4::VisionArch::qwen3vl_merger) {
+                                g4::preprocess_qwen4_images_parallel(
+                                    batch_encoded, popts, cfg_.image_limits, packed_batch_);
+                            } else {
+                                g4::preprocess_gemma4_images_parallel(
+                                    batch_encoded, popts, cfg_.image_limits, packed_batch_);
+                            }
                             for (size_t u = b_start; u < b_end; ++u) {
                                 std::vector<uint8_t>().swap(job->pending_images[uncached_indices[u]].encoded_bytes);
                             }
@@ -1315,13 +1346,19 @@ private:
                                 patch_inputs[k].patch_count = geom.patch_count;
                             }
 
+                            if (dyn_vision && !v_lease.active()) {
+                                v_lease = model_.acquire_vision_arena(vision_->dynamic_arena_bytes(), exec_stream);
+                                v_mount = g4::ScopedVisionMount(*vision_, v_lease.device_ptr(), v_lease.bytes(), exec_stream);
+                            }
+
                             std::vector<uint32_t> soft_offs, soft_cnts;
-                            if (is_last_batch) {
+                            if (is_last_batch && !dyn_vision) {
                                 const float* dev_base = vision_->encode_images_device(
                                     patch_inputs, exec_stream, soft_offs, soft_cnts);
                                 device_encode_pending = true;
                                 for (size_t k = 0; k < b_cnt; ++k) {
                                     const auto& pimg = job->pending_images[uncached_indices[b_start + k]];
+                                    const auto& geom = packed_batch_.geometries[k];
                                     if (soft_cnts[k] != pimg.span.soft_token_count) {
                                         throw std::runtime_error("vision encode soft token count mismatch");
                                     }
@@ -1331,6 +1368,10 @@ private:
                                     espan.embedding_dim = vinsp.projection_dim;
                                     espan.host_embeddings = nullptr;
                                     espan.device_embeddings = dev_base + size_t(soft_offs[k]) * vinsp.projection_dim;
+                                    espan.kind = pimg.span.kind;
+                                    espan.grid_t = 1u;
+                                    espan.grid_h = geom.grid_h / popts.pooling_kernel;
+                                    espan.grid_w = geom.grid_w / popts.pooling_kernel;
                                     suffix_image_spans.push_back(espan);
                                 }
                             } else {
@@ -1339,6 +1380,7 @@ private:
                                 const float* host_base = encoded_embeddings.back().data();
                                 for (size_t k = 0; k < b_cnt; ++k) {
                                     const auto& pimg = job->pending_images[uncached_indices[b_start + k]];
+                                    const auto& geom = packed_batch_.geometries[k];
                                     if (soft_cnts[k] != pimg.span.soft_token_count) {
                                         throw std::runtime_error("vision encode soft token count mismatch");
                                     }
@@ -1347,10 +1389,16 @@ private:
                                     espan.token_count = pimg.span.soft_token_count;
                                     espan.embedding_dim = vinsp.projection_dim;
                                     espan.host_embeddings = host_base + size_t(soft_offs[k]) * vinsp.projection_dim;
+                                    espan.kind = pimg.span.kind;
+                                    espan.grid_t = 1u;
+                                    espan.grid_h = geom.grid_h / popts.pooling_kernel;
+                                    espan.grid_w = geom.grid_w / popts.pooling_kernel;
                                     suffix_image_spans.push_back(espan);
                                 }
                             }
                         }
+                        v_mount.reset();
+                        v_lease.reset();
                     }
                     std::vector<PendingImage>().swap(job->pending_images);
                 }
@@ -1750,8 +1798,26 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
             o["ec_prefill_dma_assignments"] = static_cast<int64_t>(h.ec.prefill_dma_assignments);
         }
         o["vision"] = !cfg.mmproj_path.empty();
+        o["vision_arch"] = cfg.vision_arch_name.empty() ? g4::JsonValue(nullptr) : g4::JsonValue(cfg.vision_arch_name);
+        o["audio"] = false;
         if (!cfg.mmproj_path.empty()) {
             o["vision_max_tokens"] = static_cast<int64_t>(cfg.vision_max_tokens);
+            o["vision_mode"] = (cfg.vision_mode == g4::VisionMode::dynamic) ? "dynamic" : "resident";
+            if (cfg.vision_mode == g4::VisionMode::dynamic) {
+                o["vision_host_mib"] = static_cast<double>(h.vision_dyn.host_weight_bytes) / double(1ull << 20);
+                o["vision_arena_mib"] = static_cast<double>(h.vision_dyn.arena_bytes) / double(1ull << 20);
+                o["vision_host_pinned"] = h.vision_dyn.host_pinned;
+                o["vision_gpu_mounted"] = h.vision_dyn.gpu_mounted;
+                o["vision_dynamic_mounts"] = static_cast<int64_t>(h.vision_dyn.mounts);
+                o["vision_last_upload_ms"] = h.vision_dyn.last_upload_ms;
+                o["vision_vmm_lender"] = h.vision_arena.vmm_lender_ready;
+                o["vision_lender_cap_mib"] = static_cast<double>(h.vision_arena.lender_capacity_bytes) / double(1ull << 20);
+                o["vision_dynamic_leases"] = static_cast<int64_t>(h.vision_arena.total_leases);
+                o["vision_expert_borrows"] = static_cast<int64_t>(h.vision_arena.expert_borrow_leases);
+                o["vision_last_borrowed_mib"] = static_cast<double>(h.vision_arena.last_borrowed_bytes) / double(1ull << 20);
+                o["vision_last_evict_ms"] = h.vision_arena.last_evict_ms;
+                o["vision_last_restore_ms"] = h.vision_arena.last_restore_ms;
+            }
         }
         o["mtp_attached"] = h.mtp.attached;
         o["mtp_draft_tokens"] = static_cast<int64_t>(h.mtp.draft_tokens);
@@ -1759,7 +1825,7 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
         o["mtp_acceptance_rate"] = h.mtp.acceptance_rate;
         o["mtp_avg_tokens_per_round"] = h.mtp.avg_tokens_per_round;
         if (cfg.registry) {
-            auto entries_to_json = [](const std::vector<g4::ModelEntry>& entries) {
+            auto entries_to_json = [](const std::vector<g4::ModelEntry>& entries, bool include_mmproj_caps) {
                 g4::JsonValue::Array arr;
                 arr.reserve(entries.size());
                 for (const auto& entry : entries) {
@@ -1767,12 +1833,22 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                     item["name"] = entry.name;
                     item["stem"] = entry.stem;
                     item["size_bytes"] = static_cast<int64_t>(entry.size_bytes);
+                    if (include_mmproj_caps) {
+                        const auto caps = g4::peek_mmproj_capabilities(entry.path);
+                        item["has_vision"] = caps ? caps->has_vision : false;
+                        item["has_audio"] = caps ? caps->has_audio : false;
+                        item["vision_projection_dim"] = static_cast<int64_t>(caps ? caps->vision_projection_dim : 0u);
+                        item["audio_projection_dim"] = static_cast<int64_t>(caps ? caps->audio_projection_dim : 0u);
+                        item["projector_type"] = (caps && !caps->projector_type.empty())
+                            ? g4::JsonValue(caps->projector_type)
+                            : g4::JsonValue(nullptr);
+                    }
                     arr.push_back(std::move(item));
                 }
                 return g4::JsonValue(std::move(arr));
             };
-            o["available_models"] = entries_to_json(cfg.registry->list_models());
-            o["available_mmproj"] = entries_to_json(cfg.registry->list_mmprojs());
+            o["available_models"] = entries_to_json(cfg.registry->list_models(), false);
+            o["available_mmproj"] = entries_to_json(cfg.registry->list_mmprojs(), true);
         }
         o["prefix_cache"] = cfg.prefix_cache;
         o["prefix_cache_mode"] = pc_mode;
@@ -2026,17 +2102,14 @@ void handle_client(SocketHandle fd, EngineScheduler& sched, const g4::Tokenizer&
                 copts.tools = g4::parse_openai_tools(*tools_val);
             }
             if (allow_images) {
-                if (tok.family() != g4::TokenizerFamily::gemma4) {
-                    throw std::invalid_argument("multimodal image input is only supported for Gemma 4 checkpoints");
-                }
-                auto mm_enc = g4::encode_gemma4_chat_multimodal(tok, messages, copts);
+                auto mm_enc = g4::encode_chat_multimodal(tok, messages, copts);
                 encoded = std::move(mm_enc.tokens);
                 job->cached_image_spans.reserve(mm_enc.image_spans.size());
                 job->pending_images.reserve(mm_enc.image_spans.size());
                 for (const auto& sp : mm_enc.image_spans) {
                     job->cached_image_spans.push_back(g4::CachedImageSpan{
                         sp.atomic_start(), sp.atomic_end(), sp.content_hash,
-                        sp.soft_token_offset, sp.soft_end()});
+                        sp.soft_token_offset, sp.soft_end(), sp.kind, sp.grid_h, sp.grid_w});
                     PendingImage pi;
                     pi.span = sp;
                     pi.encoded_bytes = std::move(messages[sp.message_index].images[sp.image_index].encoded_bytes);
@@ -2367,9 +2440,10 @@ void print_help() {
         << "  --shared-prefix-cache        Allow anonymous prefix sharing (trusted clients only)\n"
         << "  --no-decode-graph            Disable HIP decode graph capture\n"
         << "  --prefill-chunk N            WMMA prefill chunk size (default: 1024)\n"
-        << "  --mmproj PATH|NAME|auto      Opt-in Gemma 4 vision projector GGUF (omitted = text-only, +0 B VRAM)\n"
+        << "  --mmproj PATH|NAME|auto      Opt-in vision projector GGUF (Gemma 4 / Qwen4; omitted = text-only, +0 B VRAM)\n"
         << "  --mmproj-dir DIR             Directory for local projectors (default: ./mmproj or <exe>/mmproj; env: G4_MMPROJ_DIR)\n"
-        << "  --vision-max-tokens N        Vision soft token budget: 70|140|280|560|1120 (default: 280)\n"
+        << "  --vision resident|dynamic    Vision encoder residency (default: resident; dynamic pins weights in host RAM and borrows up to 1.55 GiB VRAM/expert cache on demand)\n"
+        << "  --vision-max-tokens N        Vision soft token budget (Gemma 4: 70|140|280|560|1120 default 280; Qwen4: 16..4096 default 576)\n"
         << "  --vision-batch-tokens auto|N Vision GPU batch scratch token capacity (default: auto)\n"
         << "  --cpu-threads N              CPU thread budget for vision decode & MoE offload (default: auto)\n"
         << "  --auto-offload               Auto-enable CPU-GPU MoE offload if worst-case exceeds VRAM (default: on)\n"
@@ -2479,12 +2553,18 @@ int main(int argc, char** argv) {
             else if (a == "--model-dir") cfg.model_dir = value();
             else if (a == "--mmproj") cfg.mmproj_path = value();
             else if (a == "--mmproj-dir") cfg.mmproj_dir = value();
+            else if (a == "--audio-mmproj") {
+                throw std::invalid_argument("--audio-mmproj is not supported in this build (still images only in PR #1)");
+            }
             else if (a == "--list-models") list_models = true;
-            else if (a == "--vision-max-tokens") {
+            else if (a == "--vision") {
+                const auto m = value();
+                if (m == "resident") cfg.vision_mode = g4::VisionMode::resident;
+                else if (m == "dynamic") cfg.vision_mode = g4::VisionMode::dynamic;
+                else throw std::invalid_argument("--vision must be resident or dynamic (got: " + m + ")");
+            } else if (a == "--vision-max-tokens") {
                 cfg.vision_max_tokens = parse_u32(value());
-                if (!g4::is_valid_vision_max_tokens(cfg.vision_max_tokens)) {
-                    throw std::invalid_argument("--vision-max-tokens must be one of 70, 140, 280, 560, 1120");
-                }
+                cfg.vision_max_tokens_set = true;
             } else if (a == "--vision-batch-tokens") {
                 auto v = value();
                 if (v == "auto") {
@@ -2640,17 +2720,34 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(g4::format_multi_gpu_unsupported_error(gpu_sel));
         }
 
-        cfg.model_path = cfg.registry->resolve_model(cfg.model_path).string();
-        if (auto resolved_mmproj = cfg.registry->resolve_mmproj(cfg.mmproj_path)) {
-            cfg.mmproj_path = resolved_mmproj->string();
+        if (cfg.vision_mode == g4::VisionMode::dynamic && cfg.mmproj_path.empty()) {
+            throw std::invalid_argument("--vision dynamic requires --mmproj PATH|NAME|auto");
         }
+
+        cfg.model_path = cfg.registry->resolve_model(cfg.model_path).string();
         if (cfg.model_name.empty()) cfg.model_name = basename_of(cfg.model_path);
 
         std::cerr << "[startup] opening GGUF " << cfg.model_path << "..." << std::endl;
         auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);
-        if (!cfg.model_opts.lora_path.empty() && !g4::is_qwen4_35b(*reader))
+        const bool is_qwen4 = g4::is_qwen4_35b(*reader);
+        if (!cfg.model_opts.lora_path.empty() && !is_qwen4)
             throw std::invalid_argument("--lora is only supported on Qwen4-35B-A3B");
         const uint32_t target_hidden_dim = read_model_embedding_length(*reader);
+        if (!cfg.vision_max_tokens_set) {
+            cfg.vision_max_tokens = is_qwen4 ? 576u : 280u;
+        }
+        if (cfg.vision_max_tokens_set || !cfg.mmproj_path.empty()) {
+            if (is_qwen4) {
+                if (!g4::is_valid_qwen4_vision_max_tokens(cfg.vision_max_tokens)) {
+                    throw std::invalid_argument("--vision-max-tokens must be in 16..4096 for Qwen4");
+                }
+            } else if (!g4::is_valid_vision_max_tokens(cfg.vision_max_tokens)) {
+                throw std::invalid_argument("--vision-max-tokens must be one of 70, 140, 280, 560, 1120");
+            }
+        }
+        if (auto resolved_mmproj = cfg.registry->resolve_mmproj(cfg.mmproj_path, target_hidden_dim)) {
+            cfg.mmproj_path = resolved_mmproj->string();
+        }
         if (cfg.fast_mode) {
             set_env_if_unset("G4_ULTRA_FAST", "1");
         }
@@ -2678,8 +2775,7 @@ int main(int argc, char** argv) {
             if (!cfg.mtp_draft_tokens_set && mtp_plan.backbone_hidden_dim == 2816u) {
                 cfg.mtp_opts.draft_tokens = 4u;
             }
-            const uint64_t verify_ws_reserve = (mtp_plan.backbone_hidden_dim == 2816u) ? (24ull << 20) : (8ull << 20);
-            mtp_reserve_bytes = mtp_plan.weight_bytes + verify_ws_reserve;
+            mtp_reserve_bytes = g4::estimate_mtp_reserve_bytes(mtp_plan, cfg.model_opts);
         }
 
         if (cfg.model_opts.parallel.device_ids.size() == 1u) {
@@ -2696,24 +2792,22 @@ int main(int argc, char** argv) {
         // weights + static scratch arena (and unmap mmproj immediately).
         std::unique_ptr<g4::VisionEncoder> vision;
         if (!cfg.mmproj_path.empty()) {
-            if (reader->get_string("general.architecture") == "qwen4exp") {
-                throw std::invalid_argument("vision projector (--mmproj) is not supported for Qwen4 text-only models");
-            }
             std::cerr << "[startup] loading vision projector " << cfg.mmproj_path << "..." << std::endl;
             cfg.model_opts.vision_max_tokens = cfg.vision_max_tokens;
             g4::VisionOptions vopts;
             vopts.max_soft_tokens = cfg.vision_max_tokens;
+            vopts.mode = cfg.vision_mode;
             if (!cfg.vision_batch_auto) {
                 if (cfg.vision_batch_tokens < cfg.vision_max_tokens || cfg.vision_batch_tokens > 4096u) {
                     throw std::invalid_argument("--vision-batch-tokens must be >= --vision-max-tokens and <= 4096");
                 }
                 vopts.max_batch_soft_tokens = cfg.vision_batch_tokens;
             } else {
-                // Auto-expand batch arena up to 1120 soft tokens only when free VRAM comfortably
-                // fits the LLM + expanded vision scratch + 512 MiB headroom.
-                uint32_t target_batch = std::max<uint32_t>(cfg.vision_max_tokens, 1120u);
+                // Keep batch arena at vision_max_tokens in dynamic mode to minimize transient borrow size.
+                // In resident mode, auto-expand up to 1120 soft tokens when free VRAM has >= 512 MiB headroom.
+                const uint32_t target_batch = std::max<uint32_t>(cfg.vision_max_tokens, 1120u);
                 vopts.max_batch_soft_tokens = cfg.vision_max_tokens;
-                if (target_batch > cfg.vision_max_tokens) {
+                if (cfg.vision_mode == g4::VisionMode::resident && target_batch > cfg.vision_max_tokens) {
                     g4::VisionOptions cand_vopts = vopts;
                     cand_vopts.max_batch_soft_tokens = target_batch;
                     const auto vplan_cand = g4::inspect_vision(std::filesystem::path(cfg.mmproj_path), cand_vopts);
@@ -2739,7 +2833,11 @@ int main(int argc, char** argv) {
                     ") does not match model embedding_length (" + std::to_string(target_hidden_dim) + ")");
             }
             vision = std::make_unique<g4::VisionEncoder>(std::filesystem::path(cfg.mmproj_path), vopts);
-            if (cfg.model_opts.vram_budget_bytes > 0) {
+            cfg.vision_arch_name = (vision->config().arch == g4::VisionArch::qwen3vl_merger)
+                ? "qwen3vl_merger" : "gemma4v";
+            if (vision->is_dynamic()) {
+                cfg.model_opts.vision_dynamic_borrow_bytes = vision->dynamic_arena_bytes();
+            } else if (cfg.model_opts.vram_budget_bytes > 0) {
                 const uint64_t vb = vision->inspection().total_bytes();
                 cfg.model_opts.vram_budget_bytes = (cfg.model_opts.vram_budget_bytes > vb)
                     ? (cfg.model_opts.vram_budget_bytes - vb) : 1ull;
@@ -2755,6 +2853,14 @@ int main(int argc, char** argv) {
             if (cfg.model_opts.vram_budget_bytes > 0) avail = std::min(avail, cfg.model_opts.vram_budget_bytes);
             avail -= std::min(avail, mtp_reserve_bytes);
             cfg.model_opts.kv_pool_tokens = g4::recommend_paged_kv_pool_tokens(*reader, cfg.model_opts, avail);
+        }
+        if (mtp_reserve_bytes > 0) {
+            size_t free_bytes = 0, total_bytes = 0;
+            const auto err = hipMemGetInfo(&free_bytes, &total_bytes);
+            if (err != hipSuccess) throw std::runtime_error(std::string("hipMemGetInfo failed: ") + hipGetErrorString(err));
+            uint64_t avail = uint64_t(free_bytes);
+            if (cfg.model_opts.vram_budget_bytes > 0) avail = std::min(avail, cfg.model_opts.vram_budget_bytes);
+            cfg.model_opts.vram_budget_bytes = (avail > mtp_reserve_bytes) ? (avail - mtp_reserve_bytes) : 1ull;
         }
 
         g4::Tokenizer tokenizer(*reader);
@@ -2808,10 +2914,21 @@ int main(int argc, char** argv) {
         }
         if (vision) {
             const auto& vplan = vision->inspection();
-            std::cerr << " vision=on vision_max_tokens=" << cfg.vision_max_tokens
-                      << " vision_batch_tokens=" << vplan.max_batch_soft_tokens
-                      << " vision_weight_mib=" << (vplan.weight_bytes >> 20)
-                      << " vision_scratch_mib=" << (vplan.scratch_bytes >> 20);
+            if (vision->is_dynamic()) {
+                const auto vd = vision->dynamic_stats();
+                const auto va = model.vision_arena_stats();
+                std::cerr << " vision=dynamic vision_max_tokens=" << cfg.vision_max_tokens
+                          << " vision_batch_tokens=" << vplan.max_batch_soft_tokens
+                          << " vision_pinned_host_mib=" << (vd.host_weight_bytes >> 20)
+                          << " vision_host_pinned=" << (vd.host_pinned ? "true" : "false")
+                          << " vision_arena_mib=" << (vd.arena_bytes >> 20)
+                          << " vision_lender_cap_mib=" << (va.lender_capacity_bytes >> 20);
+            } else {
+                std::cerr << " vision=on vision_max_tokens=" << cfg.vision_max_tokens
+                          << " vision_batch_tokens=" << vplan.max_batch_soft_tokens
+                          << " vision_weight_mib=" << (vplan.weight_bytes >> 20)
+                          << " vision_scratch_mib=" << (vplan.scratch_bytes >> 20);
+            }
         } else {
             std::cerr << " vision=off";
         }

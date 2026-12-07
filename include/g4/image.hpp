@@ -10,6 +10,13 @@
 
 namespace g4 {
 
+// Modality discriminant shared by ImageEmbeddingSpan/MediaEmbeddingSpan and CachedImageSpan/CachedMediaSpan.
+enum class MediaKind : uint8_t {
+    image = 0,
+    audio = 1,
+    video = 2,
+};
+
 // 128-bit cryptographic content digest (SHA-256 truncated to 128 bits) used to
 // isolate identical-resolution images in the server prefix cache.
 struct ImageHash {
@@ -134,6 +141,29 @@ struct PackedImageBatch {
 // Returns true iff n is one of the supported Gemma 4 vision token budgets: 70, 140, 280, 560, 1120.
 bool is_valid_vision_max_tokens(uint32_t n) noexcept;
 
+// Returns true iff n is within the supported Qwen4 vision soft-token budget range [16, 4096].
+inline constexpr bool is_valid_qwen4_vision_max_tokens(uint32_t n) noexcept {
+    return n >= 16u && n <= 4096u;
+}
+
+// Returns default ImagePreprocessOptions configured for Qwen4-VL (smart_resize factor=32,
+// mean=[0.5,0.5,0.5], std=[0.5,0.5,0.5], bicubic, default max_soft_tokens=576 matching 768x768).
+inline constexpr ImagePreprocessOptions make_qwen4_preprocess_options(
+    uint32_t max_soft_tokens = 576,
+    uint32_t patch_size = 16,
+    uint32_t spatial_merge = 2) noexcept {
+    ImagePreprocessOptions opts{};
+    opts.max_soft_tokens = max_soft_tokens;
+    opts.patch_size = patch_size;
+    opts.pooling_kernel = spatial_merge;
+    opts.rescale_factor = 1.0f / 255.0f;
+    opts.mean = {0.5f, 0.5f, 0.5f};
+    opts.std_dev = {0.5f, 0.5f, 0.5f};
+    opts.bicubic = true;
+    opts.max_threads = 0;
+    return opts;
+}
+
 // Computes a deterministic 128-bit content hash (first 128 bits of SHA-256).
 ImageHash compute_image_hash(std::span<const uint8_t> bytes) noexcept;
 
@@ -187,5 +217,46 @@ void preprocess_gemma4_images_parallel(std::span<const std::span<const uint8_t>>
                                        const ImageLimits& limits,
                                        PackedImageBatch& out,
                                        size_t max_in_flight_decode_bytes = 256ull << 20);
+
+// Computes Qwen4-VL smart_resize geometry divisible by (patch_size * spatial_merge = 32),
+// enforcing extreme aspect-ratio rejection (> 200:1) and post-clamp soft-token cap (nx * ny <= max_soft_tokens).
+ImageGeometry compute_qwen4_image_geometry(uint32_t width, uint32_t height,
+                                           uint32_t max_soft_tokens = 576,
+                                           uint32_t patch_size = 16,
+                                           uint32_t spatial_merge = 2,
+                                           uint32_t min_soft_tokens = 4);
+
+// Full Qwen4 preprocessing pipeline: header validation -> PNG/JPEG/BMP decode -> smart_resize ->
+// immediate raw pixel buffer release -> (px/255 - mean)/std normalization -> 2x2 spatial-merge
+// block order (ty, tx, dy, dx) patchification.
+PreprocessedImage preprocess_qwen4_image(std::span<const uint8_t> encoded_bytes,
+                                         const ImagePreprocessOptions& opts = make_qwen4_preprocess_options(),
+                                         const ImageLimits& limits = {});
+
+// Reusable-buffer overload for Qwen4 image preprocessing.
+void preprocess_qwen4_image(std::span<const uint8_t> encoded_bytes,
+                            const ImagePreprocessOptions& opts,
+                            const ImageLimits& limits,
+                            ImagePreprocessScratch* scratch);
+
+// Convenience helper for synthetic RGB uint8 buffers using Qwen4 smart_resize & 2x2 patch order.
+PreprocessedImage preprocess_qwen4_rgb(std::span<const uint8_t> rgb_pixels,
+                                       uint32_t width, uint32_t height,
+                                       const ImagePreprocessOptions& opts = make_qwen4_preprocess_options(),
+                                       const ImageLimits& limits = {});
+
+// Reusable-buffer overload for synthetic RGB uint8 buffers (Qwen4).
+void preprocess_qwen4_rgb(std::span<const uint8_t> rgb_pixels,
+                          uint32_t width, uint32_t height,
+                          const ImagePreprocessOptions& opts,
+                          const ImageLimits& limits,
+                          ImagePreprocessScratch* scratch);
+
+// Parallel batch Qwen4 preprocessing with bounded in-flight RGB memory (256 MiB default).
+void preprocess_qwen4_images_parallel(std::span<const std::span<const uint8_t>> encoded_images,
+                                      const ImagePreprocessOptions& opts,
+                                      const ImageLimits& limits,
+                                      PackedImageBatch& out,
+                                      size_t max_in_flight_decode_bytes = 256ull << 20);
 
 } // namespace g4

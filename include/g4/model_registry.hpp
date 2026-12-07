@@ -25,6 +25,22 @@ struct ModelRegistryConfig {
     bool allow_env = true;             // Consult G4_MODEL_DIR / G4_MMPROJ_DIR when overrides are empty.
 };
 
+struct MmprojCapabilities {
+    bool is_clip_mmproj = false;          // general.architecture == "clip" (or general.type == "mmproj")
+    bool has_vision = false;              // clip.has_vision_encoder == true
+    bool has_audio = false;               // clip.has_audio_encoder == true
+    uint32_t vision_projection_dim = 0;   // clip.vision.projection_dim
+    uint32_t audio_projection_dim = 0;    // clip.audio.projection_dim
+    uint32_t image_size = 0;              // clip.vision.image_size
+    std::string projector_type;           // clip.projector_type (or clip.vision.projector_type fallback)
+    std::string audio_projector_type;     // clip.audio.projector_type (if present)
+    std::string model_name;               // general.name
+};
+
+// Lightweight header-only GGUF metadata peek for multimodal projectors (no mmap, no tensor payload reads).
+// Returns std::nullopt gracefully on unreadable, non-GGUF, or truncated/corrupt files without throwing.
+std::optional<MmprojCapabilities> peek_mmproj_capabilities(const std::filesystem::path& path);
+
 // Detects the directory containing the running executable (best effort).
 std::filesystem::path detect_executable_dir(const char* argv0 = nullptr);
 
@@ -49,13 +65,28 @@ public:
     // Throws std::invalid_argument with discovered candidates when missing or ambiguous.
     std::filesystem::path resolve_model(std::string_view arg) const;
 
-    // Resolves --mmproj <arg>.
+    // Resolves --mmproj <arg> (vision multimodal projector).
     //   - Empty: returns std::nullopt (keeps execution strictly text-only, +0 B VRAM).
-    //   - "auto": auto-selects when mmproj_dir() contains a unique .gguf file.
-    //   - Otherwise: exact file path, <mmproj-dir>/<arg>, <mmproj-dir>/<arg>.gguf,
-    //     or unique case-insensitive basename/stem match in <mmproj-dir>.
-    // Throws std::invalid_argument with discovered candidates when missing or ambiguous.
-    std::optional<std::filesystem::path> resolve_mmproj(std::string_view arg) const;
+    //   - Exact file path or direct <mmproj-dir>/<arg>[.gguf]: returns as-is (caller validates projection_dim).
+    //   - "auto" or fuzzy case-insensitive stem match:
+    //     * When target_hidden_dim != 0: filters discovered .gguf files via header-only GGUF peek on
+    //       cap.is_clip_mmproj && cap.has_vision && cap.vision_projection_dim == target_hidden_dim.
+    //     * When target_hidden_dim == 0: preserves exact legacy behavior (unique .gguf / name match).
+    // Throws std::invalid_argument with discovered candidates and capability tags when missing or ambiguous.
+    std::optional<std::filesystem::path> resolve_mmproj(
+        std::string_view arg,
+        uint32_t target_hidden_dim = 0) const;
+
+    // Resolves an audio multimodal projector (future audio adapter support).
+    //   - Empty: returns std::nullopt (keeps audio detached, +0 B VRAM).
+    //   - Exact file path or direct <mmproj-dir>/<arg>[.gguf]: returns as-is (caller validates projection_dim).
+    //   - "auto" or fuzzy case-insensitive stem match: filters discovered .gguf files via header-only
+    //     GGUF peek on cap.is_clip_mmproj && cap.has_audio &&
+    //     (target_hidden_dim == 0 || cap.audio_projection_dim == target_hidden_dim).
+    // Throws std::invalid_argument with discovered candidates and capability tags when missing or ambiguous.
+    std::optional<std::filesystem::path> resolve_audio_mmproj(
+        std::string_view arg,
+        uint32_t target_hidden_dim = 0) const;
 
     // Resolves --mtp-model <arg> (model-aware speculative assistant checkpoint).
     //   - Empty: returns std::nullopt (keeps MTP detached, +0 B VRAM).
@@ -83,10 +114,16 @@ private:
         std::string_view kind_label,
         std::string_view flag_name,
         std::string_view dir_flag,
-        std::string_view env_var) const;
+        std::string_view env_var,
+        bool annotate_mmproj = false) const;
+
+    std::optional<std::filesystem::path> resolve_mmproj_impl(
+        std::string_view arg,
+        uint32_t target_hidden_dim,
+        bool audio_mode) const;
 };
 
-// Formats discovered model/ and mmproj/ inventories with human-readable sizes.
+// Formats discovered model/ and mmproj/ inventories with human-readable sizes and mmproj capability tags.
 std::string format_discovered_inventory(const ModelRegistry& registry);
 void print_discovered_inventory(std::ostream& out, const ModelRegistry& registry);
 

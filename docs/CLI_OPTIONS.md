@@ -1,6 +1,6 @@
 # FailNot CLI Options & Environment Variables
 
-[← Back to README](../README.md) · [Benchmarks →](./BENCHMARKS.md)
+[← Back to README](../README.md) · [Gemma 4 Benchmarks](./BENCHMARKS_GEMMA4.md) · [Qwen4 Benchmarks](./BENCHMARKS_QWEN4.md)
 
 Complete reference for command-line flags (`failnot-server`, `g4_infer`), HTTP endpoints, and runtime environment variables (`G4_*`).
 
@@ -17,7 +17,7 @@ failnot-server [--model <PATH|NAME|auto>] [options]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--model`, `-m <PATH\|NAME\|auto>` | `auto` | Gemma 4 `.gguf` checkpoint path, filename/shorthand stem in `model/`, or `auto`. When omitted or `auto`, auto-selects if `<model-dir>` contains a unique `.gguf` file; otherwise exits with a list of discovered candidates. |
+| `--model`, `-m <PATH\|NAME\|auto>` | `auto` | Gemma 4 (`26B-A4B`, `31B`) or Qwen4 (`35B-A3B`, keep all split shards together) `.gguf` checkpoint path, filename/shorthand stem in `model/`, or `auto`. When omitted or `auto`, auto-selects if `<model-dir>` contains a unique `.gguf` file; otherwise exits with a list of discovered candidates. |
 | `--model-dir <DIR>` | `./model` (or `<exe>/model`) | Directory scanned for local `.gguf` models (overrides `G4_MODEL_DIR`; defaults to `./model` relative to CWD, then `<exe>/model`). |
 | `--list-models` | off | Print discovered `.gguf` models in `<model-dir>` and vision projectors in `<mmproj-dir>` (with sizes) and exit `0`. |
 | `--gpu <auto\|N>` | `auto` | Explicit-first GPU selector (takes precedence over `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` and auto-detection; mutually exclusive with `--devices`). When `auto` and neither visibility env var is set, scans Linux KFD sysfs before HIP/HSA init, filters out unsupported APU iGPUs (`gfx1035`/`gfx1036`/`gfx1103`/zero-VRAM), and selects the supported discrete GPU (`gfx1100`/`gfx1200`/`gfx1201`) with the largest VRAM (tie-break: lowest KFD index). When explicit `--gpu N` is passed with env unset, sets `ROCR_VISIBLE_DEVICES=N` & `HIP_VISIBLE_DEVICES=0` before HIP init; when env is already set, preserves env untouched and selects visible device `N`. |
@@ -37,6 +37,7 @@ failnot-server [--model <PATH|NAME|auto>] [options]
 | `--kv-format <FMT>` | `f16` | KV cache storage format for both K and V: `f16`, `q8_0`, `q4_0`, `f32`. |
 | `--kv-k-format <FMT>` | `--kv-format` | Independent Key KV format (`f16`, `q8_0`, `q4_0`, `f32`). |
 | `--kv-v-format <FMT>` | `--kv-format` | Independent Value KV format (`f16`, `q8_0`, `q4_0`, `f32`). |
+| `--kv-transform <MODE>` | `none` | Opt-in Qwen4-35B KV transform: `none`, `hadamard`, `bms`, or `hadamard_bms` (env: `G4_KV_TRANSFORM`). |
 | `--paged-kv` | off | Enable 64-token shared paged global KV pool across sessions. |
 | `--kv-pool-tokens <N\|auto>` | — | Total shared global KV pool tokens (`auto` sizes to fit free VRAM); implies `--paged-kv`. |
 | `--no-keqv-kv` | off (`k_eq_v` on) | Disable single-tensor `k_eq_v` global KV sharing on Gemma 4 31B Dense (falls back to dual K/V buffers for A/B verification; `--keqv-kv` re-enables). |
@@ -54,6 +55,8 @@ failnot-server [--model <PATH|NAME|auto>] [options]
 | `--no-mtp-graph` | off (graph on) | Disable HIP Graph capture for the 1-step / K-step / tree GPU-chained MTP draft pass (`--mtp-graph` re-enables). |
 | `--mtp-tree` / `--no-mtp-tree` | off (`--no-mtp-tree`) | Enable/disable 0-sync GPU-chained speculative tree drafting (`SpineTree8` `B=8` on 26B-A4B; `SpineTree16` `B=16` on 31B Dense; also configurable via `G4_MTP_TREE=0\|1`). On 31B Dense paired with `G4_31B_VERIFY_FAST=1`, `SpineTree16` gives peak throughput; on 26B-A4B MoE, Linear `K=4..5` is faster than `SpineTree8`. |
 | `--fast` / `--no-fast` | off (`G4_FAST=0`) | Unified opt-in fast preset (also configurable via `G4_FAST=1`): enables `ULTRA_FAST` prefill (unless `G4_ULTRA_FAST=0` or explicit `--prefill-passes` is set) and, **only when `--mtp-model` is attached**, enables `fast_fp16` verify (`G4_26B_VERIFY_FAST=1` / `G4_31B_VERIFY_FAST=1` unless explicitly `=0`) plus the fastest MTP schedule for the loaded model (`SpineTree16` on 31B unless `--no-mtp-tree`; Linear `K=4` on 26B). Never force-enables MTP; explicit user flags/env always win. |
+| `--lora <PATH>` | *(omitted)* | Optional Qwen4-35B-A3B GGUF LoRA adapter. |
+| `--lora-scale <F>` | `1.0` | Scaling factor applied to the loaded Qwen4-35B LoRA adapter (must be finite). |
 
 ### VRAM Admission, Elastic VMM & Hybrid CPU-GPU Offload
 
@@ -63,7 +66,8 @@ failnot-server [--model <PATH|NAME|auto>] [options]
 | `--no-auto-offload` | off | Fail strictly at admission instead of enabling offload when VRAM is insufficient. |
 | `--elastic-offload` | on | Use ROCm hardware VMM shared `32 MiB` KV↔Expert slabs when auto-offload triggers (keeps `0/128` offloaded until KV demand grows, then reclaims idle slabs). |
 | `--no-elastic-offload` | off | Fall back to static CPU-GPU MoE expert offload instead of dynamic VMM slabs. |
-| `--offload-experts-per-layer <0..128>` | `0` | Manually pin `128-N` experts on GPU and offload `N/128` experts per layer to pinned host RAM (disables automatic Elastic VMM selection). |
+| `--offload-experts-per-layer <0..512>` | `0` | Manually offload `N` MoE experts per layer to pinned host RAM (model-capped: up to `128` on Gemma 4 26B, `256` on Qwen4-35B; disables automatic Elastic VMM selection). |
+| `--ple-cache-mib <N>` | `0` | Optional host RAM cache in MiB for the Qwen4-35B Layer-1 PLE table (`0` = direct NVMe streaming; env: `G4_PLE_CACHE_MIB`). |
 | `--vram-budget-mib <N>` | `0` (full GPU) | Hard cap on usable VRAM in MiB for admission, `--kv-pool-tokens auto`, and auto-offload (`0` = query actual free VRAM). |
 | `--vram-reserve-mib <N>` | `256` | Extra free VRAM headroom in MiB reserved for desktop compositor, displays, and driver internals (recommended `2048`–`4096` when sharing a display GPU). |
 | `--cpu-threads <N>` | `0` (auto) | CPU thread budget shared by parallel image decoding and CPU MoE execution (`0` = physical core count, clamped to `1..16`). |
@@ -72,10 +76,11 @@ failnot-server [--model <PATH|NAME|auto>] [options]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--mmproj <PATH\|NAME\|auto>` | *(omitted)* | Enable native 27-layer Gemma 4 Vision Encoder (`+0 B` VRAM when omitted). Accepts an explicit path, filename/shorthand stem in `mmproj/`, or `auto` (selects unique `.gguf` in `<mmproj-dir>`). |
+| `--mmproj <PATH\|NAME\|auto>` | *(omitted)* | Enable native still-image vision encoder (`+0 B` VRAM when omitted; supports Gemma 4 `gemma4v` and Qwen4 `qwen3vl_merger`). Accepts an explicit path, filename/shorthand stem in `mmproj/`, or `auto` (selects unique `.gguf` in `<mmproj-dir>`). |
 | `--mmproj-dir <DIR>` | `./mmproj` (or `<exe>/mmproj`) | Directory scanned for local vision projector `.gguf` files (overrides `G4_MMPROJ_DIR`; defaults to `./mmproj` relative to CWD, then `<exe>/mmproj`). |
-| `--vision-max-tokens <N>` | `280` | Per-image soft token budget: `70`, `140`, `280`, `560`, or `1120`. |
-| `--vision-batch-tokens <auto\|N>` | `auto` | Packed multi-image ViT batch scratch capacity (`auto` expands up to `1120` soft tokens when free VRAM comfortably allows, otherwise stays at `--vision-max-tokens`; explicit `N` in `[--vision-max-tokens, 4096]`). |
+| `--vision <resident\|dynamic>` | `resident` | Vision encoder residency (requires `--mmproj`). `dynamic` pins projector weights in host RAM (`0 B` persistent GPU weight/scratch arena) and uploads only while encoding images. Qwen4-35B supports ROCm VMM MoE expert cache borrowing up to `1,588 MiB`; Gemma 4 and non-VMM drivers (e.g. Windows WDDM) allocate transiently from free VRAM via `hipMalloc` (leave headroom via explicit `--kv-pool-tokens` or `--vram-reserve-mib` when using `--kv-pool-tokens auto`). |
+| `--vision-max-tokens <N>` | `280` (Gemma 4) / `576` (Qwen4) | Per-image soft token budget: Gemma 4 supports `70`, `140`, `280`, `560`, or `1120`; Qwen4 supports `16..4096`. |
+| `--vision-batch-tokens <auto\|N>` | `auto` | Packed multi-image ViT batch scratch capacity (`auto` stays at `--vision-max-tokens` in `dynamic` mode to minimize borrow size, or expands up to `1120` in `resident` mode when free VRAM has `>= 512 MiB` headroom; explicit `N` in `[--vision-max-tokens, 4096]`). |
 
 ### Thinking, Generation & Sampling Defaults
 
@@ -146,7 +151,7 @@ Request-level JSON parameters override these server defaults per call.
 | `POST /v1/chat/completions` | OpenAI-compatible chat completions with SSE streaming (`stream: true`), `chat_template_kwargs.enable_thinking`, `tools`/`tool_calls`, and multimodal `image_url` (base64 data URI). |
 | `POST /v1/completions` | OpenAI-compatible text completions (streaming and non-streaming). |
 | `GET /v1/models` | Lists the loaded model ID. |
-| `GET /health` (or `GET /`) | Returns live JSON telemetry (active/queued requests, paged KV usage, Elastic VMM slab/eviction/promotion counters, MTP speculative telemetry `mtp_attached` / `mtp_draft_tokens` / `mtp_rounds` / `mtp_acceptance_rate` / `mtp_avg_tokens_per_round` with no host paths, prefix cache stats, and discovered local `available_models` / `available_mmproj` inventories). Returns **HTTP `200 OK`** (`"status": "ok"`) when healthy, or **HTTP `503 Service Unavailable`** (`"status": "unavailable"`) if a fatal device VMM mapping corruption occurred. |
+| `GET /health` (or `GET /`) | Returns live JSON telemetry (active/queued requests, paged KV usage, Elastic VMM slab/eviction/promotion counters, vision residency telemetry `vision_mode` and dynamic host/arena/mount/borrow counters when `--vision dynamic` is active, MTP speculative telemetry `mtp_attached` / `mtp_draft_tokens` / `mtp_rounds` / `mtp_acceptance_rate` / `mtp_avg_tokens_per_round` with no host paths, prefix cache stats, and discovered local `available_models` / `available_mmproj` inventories). Returns **HTTP `200 OK`** (`"status": "ok"`) when healthy, or **HTTP `503 Service Unavailable`** (`"status": "unavailable"`) if a fatal device VMM mapping corruption occurred. |
 
 ---
 
@@ -180,6 +185,8 @@ Request-level JSON parameters override these server defaults per call.
 | `G4_CPU_ISA` | *(auto)* | Override detected CPU SIMD path for CPU MoE: `avx512_vnni`, `avx512`, `avx2`, or `scalar`. |
 | `G4_OFFLOAD_MAILBOX` | `1` | Use zero-copy ROCm coherent GPU↔CPU mailbox for overlapped offload decode and `--decode-graph` capture (`0` forces DMA fallback). |
 | `G4_OFFLOAD_PCIE_THRESHOLD` | `4` | Minimum cold tokens routed to an offloaded expert during prefill before streaming weights over PCIe DMA instead of computing on CPU (`1..128`). |
+| `G4_KV_TRANSFORM` | `none` | Default `--kv-transform` mode for Qwen4-35B (`none`, `hadamard`, `bms`, `hadamard_bms`). |
+| `G4_PLE_CACHE_MIB` | `0` | Default `--ple-cache-mib` host RAM cache size in MiB for Qwen4-35B Layer-1 PLE (`0` = NVMe streaming). |
 
 ### Vision & Low-Level Kernel Tuning (Advanced)
 

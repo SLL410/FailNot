@@ -30,6 +30,7 @@ constexpr size_t kRecentHistoryCap = 2048;
 constexpr size_t kDeviceAlign = 256;
 constexpr int kMtpLocalAttnSplits = 16;
 constexpr int kMtpGlobalAttnMaxSplits = 72; // 72 * 4 = 288 CTAs = 3.0 full waves on RX 7900 XTX (96 CUs).
+constexpr int kMtp31B_TreeMaxBatch = 2;
 
 inline size_t align_up(size_t n, size_t a = kDeviceAlign) noexcept {
     return (n + a - 1) & ~(a - 1);
@@ -367,6 +368,7 @@ MtpInspection31B inspect_gemma4_31b_mtp(const GgufReader& r) {
     }
 
     uint64_t total_weight_bytes = 0;
+    uint64_t total_aligned_bytes = 0;
     for (const auto& exp : expected) {
         const TensorInfo* info = r.find_tensor(exp.name);
         if (!info) {
@@ -394,7 +396,74 @@ MtpInspection31B inspect_gemma4_31b_mtp(const GgufReader& r) {
             }
         }
         total_weight_bytes += info->byte_size;
+        total_aligned_bytes += align_up(info->byte_size);
     }
+
+    gpu::Attn31BParams local_p{};
+    local_p.batch = kMtp31B_TreeMaxBatch;
+    local_p.query_heads = kMtp31B_QueryHeads;
+    local_p.kv_heads = kMtp31B_LocalKvHeads;
+    local_p.head_dim = kMtp31B_LocalHeadDim;
+    local_p.window = kMtp31B_Window;
+    local_p.ring = true;
+    local_p.exclusive_kv_end = true;
+    local_p.splits = kMtpLocalAttnSplits;
+
+    gpu::Attn31BParams global_b1{};
+    global_b1.batch = 1;
+    global_b1.query_heads = kMtp31B_QueryHeads;
+    global_b1.kv_heads = kMtp31B_GlobalKvHeads;
+    global_b1.head_dim = kMtp31B_GlobalHeadDim;
+    global_b1.window = 0;
+    global_b1.ring = false;
+    global_b1.exclusive_kv_end = true;
+    global_b1.keqv = true;
+    global_b1.splits = kMtpGlobalAttnMaxSplits;
+
+    gpu::Attn31BParams global_b2 = global_b1;
+    global_b2.batch = kMtp31B_TreeMaxBatch;
+    global_b2.splits = std::max(1, kMtpGlobalAttnMaxSplits / kMtp31B_TreeMaxBatch);
+
+    const size_t attn_ws_b = std::max({gpu::decode_attn_31b_workspace_bytes(local_p),
+                                       gpu::decode_attn_31b_workspace_bytes(global_b1),
+                                       gpu::decode_attn_31b_workspace_bytes(global_b2)});
+    const size_t argmax_ws_b = std::max({
+        gpu::argmax_batch_31b_workspace_bytes(
+            static_cast<int>(kMtp31B_Vocab),
+            static_cast<int>(Gemma4_31B_MtpHost::kMaxVerifyBatch)),
+        gpu::m31b::q4_lm_head_argmax_31b_workspace_bytes(static_cast<int>(kMtp31B_Vocab)),
+        gpu::m31b::q4_lm_head_top2_batch_ws_bytes_31b(
+            static_cast<int>(kMtp31B_Vocab), kMtp31B_TreeMaxBatch),
+        gpu::top2_softmax_batch_31b_workspace_bytes(
+            static_cast<int>(kMtp31B_Vocab), kMtp31B_TreeMaxBatch),
+    });
+    size_t scratch_total = 0;
+    auto add_sc = [&](size_t bytes) { scratch_total += align_up(bytes); };
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * sizeof(uint32_t));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * sizeof(uint32_t));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_BackboneHidden * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_BackboneHidden * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_PreProjIn * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_Hidden * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_Hidden * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_Hidden * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_Hidden * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_QueryHeads * kMtp31B_GlobalHeadDim * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_QueryHeads * kMtp31B_GlobalHeadDim * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_Hidden * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_Ffn * sizeof(float));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * kMtp31B_Hidden * sizeof(float));
+    add_sc(size_t(kMtp31B_Vocab) * sizeof(float));
+    add_sc(sizeof(int32_t));
+    add_sc(sizeof(float));
+    add_sc(sizeof(float));
+    add_sc(Gemma4_31B_MtpHost::kMaxVerifyBatch * sizeof(int32_t));
+    add_sc(sizeof(uint32_t));
+    add_sc(size_t(kMtp31B_TreeMaxBatch) * sizeof(gpu::Top2Prob31B));
+    add_sc(sizeof(gpu::SpineTree16State31B));
+    add_sc(Gemma4_31B_MtpHost::kMaxVerifyBatch * sizeof(int32_t));
+    add_sc(attn_ws_b);
+    add_sc(argmax_ws_b);
 
     MtpInspection31B insp{};
     insp.block_count = kMtp31B_Layers;
@@ -405,6 +474,8 @@ MtpInspection31B inspect_gemma4_31b_mtp(const GgufReader& r) {
     insp.vocab_size = kMtp31B_Vocab;
     insp.tensor_count = static_cast<uint32_t>(expected.size());
     insp.weight_bytes = total_weight_bytes;
+    insp.weight_arena_bytes = total_aligned_bytes;
+    insp.scratch_bytes = scratch_total;
     insp.kv_bytes = 0;
     return insp;
 }

@@ -1,6 +1,7 @@
 # Models Directory
 
-Place Gemma 4 `.gguf` model checkpoints (or symlinks to them) in this directory.
+Place Gemma 4 (`26B-A4B`, `31B`) or Qwen4 (`35B-A3B`) `.gguf` model checkpoints (or symlinks to them) in this directory.
+Keep all shards of a split GGUF (e.g. `*-00001-of-00002.gguf`, `*-00002-of-00002.gguf`) in the same folder.
 All `*.gguf` files inside `model/` are ignored by Git so large checkpoints are never committed.
 
 ## Discovery & CLI Usage

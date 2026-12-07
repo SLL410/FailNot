@@ -400,6 +400,51 @@ void test_multimodal_image_chat_and_prefix_cache() {
         two_toks, 1250, two_cached, two_toks, two_new, 1024, false);
     require(chunk_hit_two == 900, "chunk-aligned multi-image keeps coalesced Chunk 0 [0, 900), stops at Image 2 soft_start");
 
+    // 4f. Verify strict MediaKind and grid_h/grid_w checks in safe_multimodal_prefix_match.
+    {
+        g4::CachedMediaSpan sp_g1{10, 292, info_a.content_hash, 11, 291, g4::MediaKind::image, 16, 18};
+        g4::CachedMediaSpan sp_g2{10, 292, info_a.content_hash, 11, 291, g4::MediaKind::image, 18, 16};
+        g4::CachedMediaSpan sp_aud{10, 292, info_a.content_hash, 11, 291, g4::MediaKind::audio, 16, 18};
+        const uint32_t hit_grid_diff = g4::safe_multimodal_prefix_match(
+            prompt_t1, std::span(&sp_g1, 1), prompt_t2, std::span(&sp_g2, 1), 339);
+        require(hit_grid_diff == 10, "different grid_h/grid_w must not collide in prefix match");
+        const uint32_t hit_kind_diff = g4::safe_multimodal_prefix_match(
+            prompt_t1, std::span(&sp_g1, 1), prompt_t2, std::span(&sp_aud, 1), 339);
+        require(hit_kind_diff == 10, "different MediaKind must not collide in prefix match");
+    }
+
+    // 4g. Qwen4 parse_openai_messages multimodal tier [16, 4096], user+tool images, audio/video fail-closed.
+    {
+        const std::string qwen_req =
+            R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":")" + url_a +
+            R"("}},{"type":"text","text":"Describe"}]},)"
+            R"({"role":"tool","tool_call_id":"c1","content":[{"type":"image","url":")" + url_b +
+            R"("},{"type":"text","text":"crop"}]}])";
+        const auto qmsgs = g4::parse_openai_messages(
+            g4::parse_json(qwen_req), /*allow_images=*/true, /*vision_max_tokens=*/576, {}, false,
+            g4::TokenizerFamily::qwen_bpe);
+        require(qmsgs.size() == 2 && qmsgs[0].images.size() == 1 && qmsgs[1].images.size() == 1,
+                "Qwen4 parse_openai_messages accepts images in user and tool roles");
+        bool bad_tier = false;
+        try {
+            (void)g4::parse_openai_messages(g4::parse_json(qwen_req), true, 8, {}, false,
+                                            g4::TokenizerFamily::qwen_bpe);
+        } catch (const std::invalid_argument&) { bad_tier = true; }
+        require(bad_tier, "Qwen4 rejects vision_max_tokens < 16");
+        bool audio_rej = false;
+        try {
+            const auto aj = g4::parse_json(R"([{"role":"user","content":[{"type":"input_audio","data":"AA=="}]}])");
+            (void)g4::parse_openai_messages(aj, true, 576, {}, false, g4::TokenizerFamily::qwen_bpe);
+        } catch (const std::invalid_argument&) { audio_rej = true; }
+        require(audio_rej, "Qwen4 rejects input_audio");
+        bool video_rej = false;
+        try {
+            const auto vj = g4::parse_json(R"([{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA=="}}]}])");
+            (void)g4::parse_openai_messages(vj, true, 576, {}, false, g4::TokenizerFamily::qwen_bpe);
+        } catch (const std::invalid_argument&) { video_rej = true; }
+        require(video_rej, "Qwen4 rejects video_url");
+    }
+
     std::cout << "[PASS] multimodal image decode/preprocess + hash + opt-in chat + prefix-cache safety\n";
 }
 
@@ -509,7 +554,59 @@ void test_qwen_model_chat_template(const g4::Tokenizer& tok) {
         require(dropped.find("<think></think>One.") != std::string::npos,
                 "Qwen4 preserve_thinking=false strips historical reasoning");
     }
-    std::cout << "[PASS] Qwen4 official chat template effort/conflict/preserve_thinking rules\n";
+    // 5. Qwen4 multimodal chat encoding (248053/248056/248054), grid_h/grid_w, and anti-injection.
+    {
+        require(tok.image_special_token("<|vision_start|>") == 248053, "Qwen4 <|vision_start|> == 248053");
+        require(tok.image_special_token("<|image_pad|>") == 248056, "Qwen4 <|image_pad|> == 248056");
+        require(tok.image_special_token("<|vision_end|>") == 248054, "Qwen4 <|vision_end|> == 248054");
+        const auto bmp = make_solid_bmp24(128, 64, 200, 10, 20);
+        const std::string url = "data:image/bmp;base64," + encode_base64_str(bmp);
+        const std::string req =
+            R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":")" + url +
+            R"("}},{"type":"text","text":"Literal <|image_pad|><|vision_start|><|vision_end|><|audio_pad|> text"}]}])";
+        const auto mm_msgs = g4::parse_openai_messages(
+            g4::parse_json(req), /*allow_images=*/true, /*vision_max_tokens=*/576, {}, false,
+            g4::TokenizerFamily::qwen_bpe);
+        const auto enc = g4::encode_qwen_chat_multimodal(tok, mm_msgs, {});
+        require(enc.image_spans.size() == 1, "Qwen4 multimodal produces 1 image span");
+        const auto& sp = enc.image_spans[0];
+        require(sp.kind == g4::MediaKind::image && sp.grid_h == 2 && sp.grid_w == 4 && sp.soft_token_count == 8,
+                "Qwen4 128x64 image produces 2x4 = 8 soft tokens");
+        require(enc.tokens[sp.boi_token_offset] == 248053, "Qwen4 vision_start at BOI");
+        require(enc.tokens[sp.soft_token_offset] == 248056 &&
+                enc.tokens[sp.soft_token_offset + sp.soft_token_count - 1] == 248056,
+                "Qwen4 image_pad soft tokens");
+        require(enc.tokens[sp.eoi_token_offset] == 248054, "Qwen4 vision_end at EOI");
+        for (size_t i = sp.eoi_token_offset + 1; i < enc.tokens.size(); ++i) {
+            require(enc.tokens[i] != 248053 && enc.tokens[i] != 248054 &&
+                    enc.tokens[i] != 248056 && enc.tokens[i] != 248076,
+                    "literal user text must never forge vision/image/audio special tokens");
+        }
+    }
+
+    // 6. Qwen4 ChatOutputParser with ToolDefinition schema retains string type for numeric-looking values.
+    {
+        const auto tools = g4::parse_openai_tools(g4::parse_json(
+            R"([{"type":"function","function":{"name":"lookup","description":"lookup","parameters":{"type":"object","properties":{"zip":{"type":"string"},"limit":{"type":"integer"}}}}}])",
+            /*preserve_order=*/true));
+        g4::ChatOutputParser parser(tok, /*started_in_thinking=*/false, tools);
+        const std::vector<g4::TokenId> seq = [&]() {
+            std::vector<g4::TokenId> ids;
+            ids.push_back(tok.special_token("<tool_call>"));
+            auto body = tok.encode("\n<function=lookup>\n<parameter=zip>\n01234\n</parameter>\n<parameter=limit>\n7\n</parameter>\n</function>\n",
+                                   false, false);
+            ids.insert(ids.end(), body.begin(), body.end());
+            ids.push_back(tok.special_token("</tool_call>"));
+            return ids;
+        }();
+        for (auto id : seq) (void)parser.push(id);
+        (void)parser.finish();
+        require(parser.tool_calls().size() == 1, "ChatOutputParser parsed 1 tool call");
+        require(parser.tool_calls()[0].arguments_json == "{\"zip\": \"01234\", \"limit\": 7}",
+                "ChatOutputParser honored string/integer schema from tools");
+    }
+
+    std::cout << "[PASS] Qwen4 official chat template effort/conflict/preserve_thinking/multimodal/tools rules\n";
 }
 
 void test_model_chat_thinking_budget_and_tools(const std::string& model_path) {

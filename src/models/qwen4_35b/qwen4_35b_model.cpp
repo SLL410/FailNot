@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -56,6 +57,15 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <intrin.h>
 #endif
 
 namespace g4 {
@@ -984,13 +994,60 @@ public:
         if (fd_ < 0) {
             throw std::runtime_error("cannot open PLE Shard 2 for pread: " + shard_path.string());
         }
+#elif defined(_WIN32)
+        file_handle_ = ::CreateFileW(
+            shard_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (file_handle_ == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error(
+                "cannot open PLE Shard 2 via CreateFileW (" + shard_path.string() +
+                "): win32 error " + std::to_string(::GetLastError()));
+        }
 #else
         shard_path_ = shard_path;
 #endif
         const uint32_t n_threads = resolve_ple_io_threads();
+#ifdef _WIN32
+        worker_events_.reserve(n_threads);
+        try {
+            for (uint32_t i = 0; i < n_threads; ++i) {
+                HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (!ev) {
+                    throw std::runtime_error(
+                        "cannot create PLE overlapped event: win32 error " +
+                        std::to_string(::GetLastError()));
+                }
+                worker_events_.push_back(ev);
+            }
+        } catch (...) {
+            close_win_handles();
+            throw;
+        }
+#endif
         workers_.reserve(n_threads);
-        for (uint32_t i = 0; i < n_threads; ++i) {
-            workers_.emplace_back([this]() { worker_loop(); });
+        try {
+            for (uint32_t i = 0; i < n_threads; ++i) {
+                workers_.emplace_back([this, i]() { worker_loop(i); });
+            }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+                ++submitted_gen_;
+            }
+            cv_work_.notify_all();
+            for (auto& t : workers_) {
+                if (t.joinable()) t.join();
+            }
+            workers_.clear();
+#if defined(__linux__) || defined(__unix__)
+            if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+#elif defined(_WIN32)
+            close_win_handles();
+#endif
+            throw;
         }
     }
 
@@ -1006,6 +1063,8 @@ public:
         }
 #if defined(__linux__) || defined(__unix__)
         if (fd_ >= 0) ::close(fd_);
+#elif defined(_WIN32)
+        close_win_handles();
 #endif
     }
 
@@ -1016,29 +1075,10 @@ public:
     size_t read_bytes() const noexcept { return read_bytes_; }
 
     void read_row_sync(int32_t row_id, uint8_t* dst) const {
-        const uint64_t rel = qwen4::ple_row_byte_offset(ple_dtype_, row_id);
-        if (row_id < 0 || rel + read_bytes_ > ple_byte_size_) {
-            throw std::out_of_range("PLE row_id out of bounds: " + std::to_string(row_id));
-        }
-        const uint64_t off = ple_file_offset_ + rel;
-#if defined(__linux__) || defined(__unix__)
-        size_t done = 0;
-        while (done < read_bytes_) {
-            const ssize_t n = ::pread(fd_, dst + done, read_bytes_ - done,
-                                      static_cast<off_t>(off + done));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                throw std::runtime_error("PLE pread failed: " + std::string(std::strerror(errno)));
-            }
-            if (n == 0) throw std::runtime_error("PLE pread unexpected EOF");
-            done += static_cast<size_t>(n);
-        }
+#ifdef _WIN32
+        read_row_impl(row_id, dst, nullptr);
 #else
-        std::ifstream f(shard_path_, std::ios::binary);
-        f.seekg(static_cast<std::streamoff>(off));
-        if (!f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(read_bytes_))) {
-            throw std::runtime_error("PLE read failed");
-        }
+        read_row_impl(row_id, dst);
 #endif
     }
 
@@ -1116,6 +1156,12 @@ public:
         }
     }
 
+    bool is_done(uint64_t gen) {
+        if (gen == 0u) return true;
+        std::lock_guard<std::mutex> lk(mu_);
+        return completed_gen_ >= gen;
+    }
+
     void drain_nothrow(uint64_t gen) noexcept {
         if (gen == 0) return;
         std::unique_lock<std::mutex> lk(mu_);
@@ -1129,7 +1175,112 @@ public:
     }
 
 private:
-    void worker_loop() {
+#ifdef _WIN32
+    void close_win_handles() noexcept {
+        for (HANDLE ev : worker_events_) {
+            if (ev) ::CloseHandle(ev);
+        }
+        worker_events_.clear();
+        if (file_handle_ != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(file_handle_);
+            file_handle_ = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    void read_row_impl(int32_t row_id, uint8_t* dst, HANDLE io_event) const {
+#else
+    void read_row_impl(int32_t row_id, uint8_t* dst) const {
+#endif
+        const uint64_t rel = qwen4::ple_row_byte_offset(ple_dtype_, row_id);
+        if (row_id < 0 || rel + read_bytes_ > ple_byte_size_) {
+            throw std::out_of_range("PLE row_id out of bounds: " + std::to_string(row_id));
+        }
+        const uint64_t off = ple_file_offset_ + rel;
+#if defined(__linux__) || defined(__unix__)
+        size_t done = 0;
+        while (done < read_bytes_) {
+            const ssize_t n = ::pread(fd_, dst + done, read_bytes_ - done,
+                                      static_cast<off_t>(off + done));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("PLE pread failed: " + std::string(std::strerror(errno)));
+            }
+            if (n == 0) throw std::runtime_error("PLE pread unexpected EOF");
+            done += static_cast<size_t>(n);
+        }
+#elif defined(_WIN32)
+        struct ScopedWinEvent {
+            HANDLE h = nullptr;
+            bool owned = false;
+            explicit ScopedWinEvent(HANDLE borrowed) {
+                if (borrowed) {
+                    h = borrowed;
+                } else {
+                    h = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    if (!h) {
+                        throw std::runtime_error(
+                            "PLE CreateEventW failed: win32 error " +
+                            std::to_string(::GetLastError()));
+                    }
+                    owned = true;
+                }
+            }
+            ~ScopedWinEvent() {
+                if (owned && h) ::CloseHandle(h);
+            }
+            ScopedWinEvent(const ScopedWinEvent&) = delete;
+            ScopedWinEvent& operator=(const ScopedWinEvent&) = delete;
+        };
+        ScopedWinEvent ev(io_event);
+        size_t done = 0;
+        while (done < read_bytes_) {
+            if (!::ResetEvent(ev.h)) {
+                throw std::runtime_error(
+                    "PLE ResetEvent failed: win32 error " + std::to_string(::GetLastError()));
+            }
+            const uint64_t cur_off = off + done;
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFull);
+            ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+            ov.hEvent = ev.h;
+            const DWORD want = static_cast<DWORD>(
+                std::min<size_t>(read_bytes_ - done, static_cast<size_t>(1ull << 30)));
+            DWORD got = 0;
+            const BOOL ok = ::ReadFile(file_handle_, dst + done, want, nullptr, &ov);
+            if (!ok) {
+                const DWORD err = ::GetLastError();
+                if (err == ERROR_HANDLE_EOF) {
+                    throw std::runtime_error("PLE ReadFile unexpected EOF");
+                }
+                if (err != ERROR_IO_PENDING) {
+                    throw std::runtime_error(
+                        "PLE ReadFile failed: win32 error " + std::to_string(err));
+                }
+            }
+            if (!::GetOverlappedResult(file_handle_, &ov, &got, TRUE)) {
+                const DWORD werr = ::GetLastError();
+                if (werr == ERROR_HANDLE_EOF) {
+                    throw std::runtime_error("PLE ReadFile unexpected EOF");
+                }
+                throw std::runtime_error(
+                    "PLE GetOverlappedResult failed: win32 error " + std::to_string(werr));
+            }
+            if (got == 0) throw std::runtime_error("PLE ReadFile unexpected EOF");
+            done += static_cast<size_t>(got);
+        }
+#else
+        std::ifstream f(shard_path_, std::ios::binary);
+        f.seekg(static_cast<std::streamoff>(off));
+        if (!f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(read_bytes_))) {
+            throw std::runtime_error("PLE read failed");
+        }
+#endif
+    }
+
+    void worker_loop(uint32_t worker_idx) {
+#ifndef _WIN32
+        (void)worker_idx;
+#endif
         uint64_t seen_gen = 0;
         while (true) {
             JobDesc local{};
@@ -1150,7 +1301,11 @@ private:
                 try {
                     const MissJob job = local.jobs[i];
                     uint8_t* raw = local.raw_out + i * read_bytes_;
-                    read_row_sync(job.row_id, raw);
+#ifdef _WIN32
+                    read_row_impl(job.row_id, raw, worker_events_[worker_idx]);
+#else
+                    read_row_impl(job.row_id, raw);
+#endif
                     if (local.f16_out != nullptr) {
                         qwen4::dequant_ple_row_f16(
                             ple_dtype_, raw, job.row_id,
@@ -1226,6 +1381,9 @@ private:
     size_t read_bytes_ = qwen4::kPleRowBytesIq4Nl;
 #if defined(__linux__) || defined(__unix__)
     int fd_ = -1;
+#elif defined(_WIN32)
+    HANDLE file_handle_ = INVALID_HANDLE_VALUE;
+    std::vector<HANDLE> worker_events_;
 #else
     std::filesystem::path shard_path_;
 #endif
@@ -1360,6 +1518,7 @@ struct Qwen4ProfileStats {
     }
 
     uint64_t decode_steps = 0;
+    uint64_t staged_ple_graph_steps = 0;
     double sum_hc_us = 0.0;
     double sum_gdn_lin_us = 0.0;
     double sum_gdn_rec_us = 0.0;
@@ -2000,7 +2159,7 @@ public:
           use_moe_iq3s_nt_(env_flag_qwen4("G4_QWEN4_MOE_IQ3S_NT", true)),
           use_ple_fp32_(env_flag_qwen4("G4_QWEN4_PLE_FP32", true)),
           use_mailbox_overlap_(env_flag_qwen4("G4_QWEN4_MAILBOX_OVERLAP", true)),
-          online_promo_enabled_(env_flag_qwen4("G4_QWEN4_ONLINE_PROMO", true)),
+          online_promo_enabled_(env_flag_qwen4("G4_QWEN4_ONLINE_PROMO", false)),
           decode_snap_steps_(std::max(1u, env_u32_qwen4("G4_QWEN4_EC_SNAP_STEPS", 16u))),
           allres_sample_mask_(env_u32_qwen4("G4_QWEN4_EC_ALLRES_SAMPLE_MASK", 7u)),
           prefill_warm_cap_(env_u32_qwen4("G4_QWEN4_EC_PREFILL_WARM_CAP", 8u)),
@@ -2044,13 +2203,13 @@ public:
         const uint64_t avail = options_.vram_budget_bytes
             ? std::min<uint64_t>(options_.vram_budget_bytes, static_cast<uint64_t>(free_bytes))
             : static_cast<uint64_t>(free_bytes);
+        const uint64_t mtp_bytes = plus64(inspection_.mtp_weight_bytes, inspection_.mtp_scratch_bytes);
+        const uint64_t avail_for_backbone = (avail > mtp_bytes) ? (avail - mtp_bytes) : 0ull;
+        vision_borrow_target_bytes_ = std::min<uint64_t>(
+            options_.vision_dynamic_borrow_bytes, qwen4::VisionExpertLender::kMaxBorrowBytes);
         const bool manual = options_.offload_experts_per_layer != 0;
-        const bool automatic = !manual && options_.auto_offload && inspection_.total_bytes() > avail;
+        const bool automatic = !manual && options_.auto_offload && inspection_.total_bytes() > avail_for_backbone;
         if (manual || automatic) {
-            if (!options_.dflash2_model_path.empty()) {
-                throw std::runtime_error(
-                    "Qwen4-35B expert offload cannot be combined with DFlash 2 speculative decoding");
-            }
             const bool elastic = automatic && options_.elastic_offload && env_flag_qwen4("G4_ELASTIC_OFFLOAD", true);
             if (elastic && !options_.effective_paged_kv()) {
                 options_.paged_kv = true;
@@ -2064,12 +2223,34 @@ public:
                     strides[layer][expert_plane(tail)] = t.byte_size / kExperts;
             }
             const bool need_prefill_dma = (options_.prefill_backend != PrefillBackend::sequential);
-            offload_ = std::make_unique<qwen4::ExpertOffload>(inspection_, strides, avail,
+            offload_ = std::make_unique<qwen4::ExpertOffload>(inspection_, strides, avail_for_backbone,
                 options_.offload_experts_per_layer, elastic, automatic, need_prefill_dma,
                 qwen4::qsa_kv_page_bytes(options_.effective_kv_k_format()),
-                qwen4::qsa_kv_page_bytes(options_.effective_kv_v_format()));
+                qwen4::qsa_kv_page_bytes(options_.effective_kv_v_format()),
+                vision_borrow_target_bytes_);
         }
-        require_memory(inspection_, avail);
+        require_memory(inspection_, avail_for_backbone);
+        if (vision_borrow_target_bytes_ > 0u) {
+            int cur_dev = 0;
+            hip_check(hipGetDevice(&cur_dev), "hipGetDevice (vision lender)");
+            if (offload_ && offload_->elastic()) {
+                if (vision_lender_.init(cur_dev)) {
+                    const auto fhs = offload_->export_fixed_handles_for_vision();
+                    for (const auto& fh : fhs) {
+                        vision_lender_.register_external_chunk(fh.va, fh.bytes, fh.handle);
+                        if (vision_lender_.capacity_bytes() >= vision_borrow_target_bytes_) break;
+                    }
+                }
+            } else {
+                // Always back tail routed-expert planes with VMM handles when --vision dynamic is enabled
+                // (0% decode overhead, 0 B host backup until borrowed) so acquire_vision_arena() can fall
+                // back to VMM expert borrowing even if free VRAM drops after startup (e.g. graph capture,
+                // post-init attach_mtp, or concurrent GPU consumers).
+                if (vision_lender_.init(cur_dev)) {
+                    vision_lender_want_vmm_planes_ = true;
+                }
+            }
+        }
         if (offload_) {
             const auto hw = std::max(1u, std::thread::hardware_concurrency());
             const unsigned threads = options_.cpu_threads ? options_.cpu_threads :
@@ -2144,6 +2325,9 @@ public:
 
         // Initialize per-session tracking state.
         positions_.assign(options_.sessions, 0u);
+        rope_pos_.assign(options_.sessions, 0u);
+        pending_pool_pos0_.assign(options_.sessions, std::array<uint32_t, 3>{0u, 0u, 0u});
+        dflash2_native_only_.fill(false);
         failed_sessions_.assign(options_.sessions, false);
         session_sampling_.assign(options_.sessions, options_.sampling);
         recent_tokens_.resize(options_.sessions);
@@ -2154,15 +2338,15 @@ public:
         }
         hip_check(hipStreamSynchronize(stream_.s), "init sync");
 
+        if (offload_) {
+            init_offload_runtime();
+        }
         dflash2_profile_enabled_ = env_flag_qwen4("G4_DFLASH2_PROFILE", false);
         if (!options_.dflash2_model_path.empty()) {
             GgufReader df_reader(options_.dflash2_model_path);
             attach_dflash2_impl(df_reader);
         }
         log_dtype_coverage_summary();
-        if (offload_) {
-            init_offload_runtime();
-        }
         healthy_.store(true, std::memory_order_release);
     }
 
@@ -2178,6 +2362,7 @@ public:
         if (aux_stream_.s) (void)hipStreamSynchronize(aux_stream_.s);
         if (dma_stream_.s) (void)hipStreamSynchronize(dma_stream_.s);
         if (ple_h2d_stream_.s) (void)hipStreamSynchronize(ple_h2d_stream_.s);
+        vision_lender_.teardown();
         if (offload_) offload_->cancel_pending_promotion(true);
         stop_offload_mailbox_thread();
         free_offload_mailbox();
@@ -2186,7 +2371,11 @@ public:
     }
 
     const ModelInspection& inspection() const override { return inspection_; }
-    bool healthy() const noexcept override { return healthy_.load(std::memory_order_acquire); }
+    bool healthy() const noexcept override {
+        return healthy_.load(std::memory_order_acquire) &&
+               !(offload_ && offload_->unhealthy()) &&
+               !vision_lender_.unhealthy();
+    }
 
     uint32_t used_kv_pages() const noexcept {
         return (total_kv_pages_ > free_kv_pages_.size())
@@ -2246,6 +2435,7 @@ public:
         return offload_->deadline(used_page_end_, used_kv_pages());
     }
     uint32_t reclaim_elastic_expert_slabs(bool force) override {
+        require_no_vision_lease();
         if (!healthy() || !offload_ || !offload_->elastic()) return 0;
         if (!force && !elastic_reclaim_deadline()) return 0;
         try {
@@ -2264,6 +2454,7 @@ public:
         }
     }
     uint32_t rebalance_expert_cache() override {
+        require_no_vision_lease();
         if (!healthy() || !offload_) return 0;
         try {
             quiesce_offload_streams();
@@ -2285,6 +2476,7 @@ public:
         }
     }
     uint32_t rebalance_vmm_cross_layer(uint32_t max_moves) override {
+        require_no_vision_lease();
         if (!healthy() || !offload_ || !offload_->elastic() || max_moves == 0u) return 0;
         try {
             quiesce_offload_streams();
@@ -2349,6 +2541,9 @@ public:
         release_session_pages(session);
         reset_session_buffers(session);
         positions_[session] = 0u;
+        rope_pos_[session] = 0u;
+        pending_pool_pos0_[session] = {0u, 0u, 0u};
+        dflash2_native_only_[session] = false;
         failed_sessions_[session] = false;
         recent_tokens_[session].clear();
         ple_hist_[session].reset();
@@ -2356,7 +2551,6 @@ public:
             dflash2_->reset_session(static_cast<int>(session));
             pending_draft_[session].clear();
             pending_batch_draft_.clear();
-            dflash2_native_only_[session] = false;
             if (session < dflash2_ema_accept_.size()) dflash2_ema_accept_[session] = 3.0f;
         }
         valid_logits_ = false;
@@ -2409,6 +2603,46 @@ public:
     uint32_t hidden_dim() const noexcept override { return kH; }
     hipStream_t execution_stream() const noexcept override { return stream_.s; }
 
+    Model::VisionArenaLease acquire_vision_arena(size_t bytes, hipStream_t stream) override {
+        require_healthy();
+        if (prefill_in_progress_) {
+            throw std::logic_error("cannot acquire a dynamic vision arena during Qwen4-35B prefill");
+        }
+        flush_dflash2_async();
+        if (stream_.s) hip_check(hipStreamSynchronize(stream_.s), "vision borrow sync stream");
+        if (aux_stream_.s) hip_check(hipStreamSynchronize(aux_stream_.s), "vision borrow sync aux");
+        if (dma_stream_.s) hip_check(hipStreamSynchronize(dma_stream_.s), "vision borrow sync dma");
+        if (offload_) {
+            wait_offload_mailbox_quiescent();
+            offload_->cancel_pending_promotion(true);
+        }
+        const uint64_t cur_gen = offload_ ? offload_->placement_gen() : 0ull;
+        const bool force_borrow = env_flag_qwen4("G4_VISION_DYNAMIC_FORCE_BORROW", false);
+        try {
+            return vision_lender_.acquire(bytes, cur_gen, stream ? stream : stream_.s, force_borrow);
+        } catch (...) {
+            if (vision_lender_.unhealthy()) {
+                healthy_.store(false, std::memory_order_release);
+                if (offload_) offload_->mark_unhealthy();
+            }
+            throw;
+        }
+    }
+
+    void release_vision_arena(Model::VisionArenaLease& lease, hipStream_t stream) noexcept override {
+        if (!lease.active) return;
+        const bool ok = vision_lender_.release(stream ? stream : stream_.s);
+        lease = {};
+        if (!ok) {
+            healthy_.store(false, std::memory_order_release);
+            if (offload_) offload_->mark_unhealthy();
+        }
+    }
+
+    Model::VisionArenaStats vision_arena_stats() const override {
+        return vision_lender_.stats();
+    }
+
     bool can_truncate(uint32_t session, uint32_t new_position) const override {
         if (session >= options_.sessions || failed_sessions_[session]) return false;
         if (new_position > positions_[session]) return false;
@@ -2450,7 +2684,8 @@ public:
     std::vector<uint32_t> step_burst(uint32_t session, uint32_t token, uint32_t max_remaining) override {
         require_healthy();
         if (max_remaining == 0u) return {};
-        if (!dflash2_ || (session < options_.sessions && dflash2_native_only_[session])) {
+        if (!dflash2_ || (session < options_.sessions &&
+                          (dflash2_native_only_[session] || session_needs_custom_rope(session)))) {
             return {step(session, token)};
         }
         return run_dflash2_step_burst(session, token, max_remaining);
@@ -2497,12 +2732,19 @@ public:
         std::array<uint32_t, kMaxSessions> sess_ids{};
         std::array<int32_t, kMaxSessions * kPleNumHeads> row_ids{};
         std::array<qwen4::PleTokenHistory, kMaxSessions> saved_hist{};
+        std::array<std::array<uint32_t, 3>, kMaxSessions> step_pool_pos0{};
+        bool any_custom_rope = false;
         for (int b = 0; b < B; ++b) {
             const uint32_t s = inputs[b].session;
             sess_ids[b] = s;
             h_sess_ids_[b] = s;
             h_tokens_[b] = inputs[b].token;
             h_positions_[b] = positions_[s];
+            const uint32_t rp = rope_pos_[s];
+            step_pool_pos0[b] = ((positions_[s] & 3u) == 0u)
+                ? std::array<uint32_t, 3>{rp, rp, rp}
+                : pending_pool_pos0_[s];
+            if (session_needs_custom_rope(s)) any_custom_rope = true;
             saved_hist[b] = ple_hist_[s];
             const int32_t tok_i32 = static_cast<int32_t>(inputs[b].token);
             qwen4::compute_ple_row_ids(&tok_i32, 1, ple_hist_[s], ple_cfg_,
@@ -2545,6 +2787,22 @@ public:
                                      hipMemcpyHostToDevice, stream_.s), "batch pos H2D");
             hip_check(hipMemcpyAsync(d_sess_ids_, h_sess_ids_, size_t(B) * sizeof(uint32_t),
                                      hipMemcpyHostToDevice, stream_.s), "batch sess_ids H2D");
+            if (any_custom_rope) {
+                ensure_mm_rope_buffers();
+                for (int b = 0; b < B; ++b) {
+                    const uint32_t s = sess_ids[b];
+                    h_dec_rope_pos_[b] = rope_pos_[s];
+                    h_dec_pool_pos0_thw_[size_t(b) * 3u + 0u] = step_pool_pos0[b][0];
+                    h_dec_pool_pos0_thw_[size_t(b) * 3u + 1u] = step_pool_pos0[b][1];
+                    h_dec_pool_pos0_thw_[size_t(b) * 3u + 2u] = step_pool_pos0[b][2];
+                }
+                hip_check(hipMemcpyAsync(d_dec_rope_pos_, h_dec_rope_pos_.data(),
+                                         size_t(B) * sizeof(uint32_t),
+                                         hipMemcpyHostToDevice, stream_.s), "batch rope_pos H2D");
+                hip_check(hipMemcpyAsync(d_dec_pool_pos0_thw_, h_dec_pool_pos0_thw_.data(),
+                                         size_t(B) * 3u * sizeof(uint32_t),
+                                         hipMemcpyHostToDevice, stream_.s), "batch pool_pos0 H2D");
+            }
 
             // Record input tokens for penalties and stage sampling configs before Part B graph launch.
             for (int b = 0; b < B; ++b) {
@@ -2563,7 +2821,7 @@ public:
             hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "wait ple h2d");
 
             // PLE + Layers 1..39 + Output HC + LM Head + Sample/Argmax (HIP-Graph captured!)
-            launch_or_capture_batch_b(sess_ids.data(), B, want_logits, fast_argmax, any_pen, all_greedy);
+            launch_or_capture_batch_b(sess_ids.data(), B, want_logits, fast_argmax, any_pen, all_greedy, any_custom_rope);
 
             hip_check(hipMemcpyAsync(h_next_, d_next_, size_t(B) * sizeof(int32_t),
                                      hipMemcpyDeviceToHost, stream_.s), "batch next D2H");
@@ -2585,7 +2843,9 @@ public:
                     throw std::runtime_error("nonfinite Qwen4-35B batch decode logits");
                 }
                 out[b] = static_cast<uint32_t>(chosen);
+                pending_pool_pos0_[sess_ids[b]] = step_pool_pos0[b];
                 positions_[sess_ids[b]] += 1u;
+                rope_pos_[sess_ids[b]] += 1u;
             }
             if (want_logits) {
                 valid_logits_ = true;
@@ -2666,10 +2926,68 @@ public:
                                 std::span<const uint32_t> tokens,
                                 std::span<const ImageEmbeddingSpan> image_spans,
                                 std::span<float> raw_logits = {}) override {
-        if (!image_spans.empty()) {
-            throw std::invalid_argument("Qwen4-35B-A3B is text-only; image inputs are rejected");
+        if (image_spans.empty()) {
+            return prefill(session, tokens, raw_logits);
         }
-        return prefill(session, tokens, raw_logits);
+        require_healthy();
+        if (session >= options_.sessions) throw std::out_of_range("session ID");
+        if (failed_sessions_[session]) throw std::logic_error("reset failed session before prefill_multimodal");
+        if (!raw_logits.empty() && raw_logits.size() != kVocab) {
+            throw std::invalid_argument("prefill_multimodal raw_logits must match vocabulary size");
+        }
+        if (options_.prefill_backend == PrefillBackend::sequential || pf_cap_ == 0u) {
+            throw std::invalid_argument(
+                "Qwen4-35B-A3B multimodal prefill requires a non-sequential prefill backend (e.g. wmma or rocblas)");
+        }
+        const uint32_t start = positions_[session];
+        validate_request(options_.context - start, tokens, 0, kVocab);
+        const uint32_t max_img_tok = options_.vision_max_tokens > 0u ? options_.vision_max_tokens : 4096u;
+        for (size_t i = 0; i < image_spans.size(); ++i) {
+            const auto& sp = image_spans[i];
+            if (sp.kind == MediaKind::audio) {
+                throw std::invalid_argument("Qwen4-35B-A3B: audio embeddings are not supported in this build");
+            }
+            if (sp.kind == MediaKind::video) {
+                throw std::invalid_argument("Qwen4-35B-A3B: video embeddings are not supported in this build");
+            }
+            if (sp.kind != MediaKind::image) {
+                throw std::invalid_argument("Qwen4-35B-A3B: unsupported media kind in prefill_multimodal");
+            }
+            if (sp.token_count == 0u) {
+                throw std::invalid_argument("Qwen4-35B-A3B: image span token_count must be > 0");
+            }
+            if (sp.token_count > max_img_tok) {
+                throw std::invalid_argument("Qwen4-35B-A3B: image span token_count exceeds vision_max_tokens");
+            }
+            if (sp.embedding_dim != kH) {
+                throw std::invalid_argument("Qwen4-35B-A3B: image span embedding_dim must equal 2048");
+            }
+            if ((sp.host_embeddings != nullptr) == (sp.device_embeddings != nullptr)) {
+                throw std::invalid_argument(
+                    "Qwen4-35B-A3B: image span must set exactly one of host_embeddings or device_embeddings");
+            }
+            if (sp.token_offset > tokens.size() || sp.token_count > tokens.size() - sp.token_offset) {
+                throw std::invalid_argument("Qwen4-35B-A3B: image span out of tokens range");
+            }
+            if (i > 0u) {
+                const auto& prev = image_spans[i - 1u];
+                if (prev.token_offset + prev.token_count > sp.token_offset) {
+                    throw std::invalid_argument("Qwen4-35B-A3B: image spans must be sorted and non-overlapping");
+                }
+            }
+            if (sp.grid_t != 1u || sp.grid_h == 0u || sp.grid_w == 0u ||
+                uint64_t(sp.grid_h) * uint64_t(sp.grid_w) != uint64_t(sp.token_count)) {
+                throw std::invalid_argument(
+                    "Qwen4-35B-A3B: image span requires grid_t==1, grid_h>0, grid_w>0, and grid_h*grid_w==token_count");
+            }
+            for (uint32_t k = 0u; k < sp.token_count; ++k) {
+                if (tokens[size_t(sp.token_offset) + size_t(k)] != kQwen4ImagePadTokenId) {
+                    throw std::invalid_argument(
+                        "Qwen4-35B-A3B: image span tokens must all be <|image_pad|> (248056)");
+                }
+            }
+        }
+        return run_prefill_impl(session, tokens, raw_logits, nullptr, image_spans);
     }
 
     uint32_t sample_prefill_logits(uint32_t session, std::span<const float> raw_logits) override {
@@ -2718,7 +3036,7 @@ public:
             return result;
         }
         while (result.tokens.size() < max_output) {
-            if (dflash2_) {
+            if (dflash2_ && !dflash2_native_only_[session] && !session_needs_custom_rope(session)) {
                 const uint32_t max_rem = max_output - static_cast<uint32_t>(result.tokens.size());
                 const auto burst = step_burst(session, token, max_rem);
                 if (burst.empty()) break;
@@ -2821,7 +3139,14 @@ public:
                 }
             }
             if (step_in.empty()) break;
-            if (dflash2_ != nullptr && !native_only) {
+            bool any_custom_or_native = false;
+            for (const auto& in : step_in) {
+                if (dflash2_native_only_[in.session] || session_needs_custom_rope(in.session)) {
+                    any_custom_or_native = true;
+                    break;
+                }
+            }
+            if (dflash2_ != nullptr && !native_only && !any_custom_or_native) {
                 if (step_in.size() == 1u) {
                     const size_t i = step_idx[0];
                     const auto burst = run_dflash2_step_burst(
@@ -2955,10 +3280,58 @@ public:
     }
 
 private:
+    void require_no_vision_lease() const {
+        if (vision_lender_.lease_active()) {
+            throw std::logic_error(
+                "cannot execute Qwen4-35B engine operation while a dynamic vision arena lease is active; "
+                "release ScopedVisionArena before invoking model APIs");
+        }
+    }
+
     void require_healthy() const {
-        if (!healthy_.load(std::memory_order_acquire)) {
+        if (!healthy()) {
             throw std::logic_error("Qwen4-35B engine is not healthy");
         }
+        require_no_vision_lease();
+    }
+
+    static constexpr uint32_t kQwen4ImagePadTokenId = 248056u;
+
+    bool session_needs_custom_rope(uint32_t session) const noexcept {
+        const uint32_t kv_pos = positions_[session];
+        const uint32_t rp = rope_pos_[session];
+        if (rp != kv_pos) return true;
+        if ((kv_pos & 3u) != 0u) {
+            const uint32_t blk0 = kv_pos & ~3u;
+            const auto& p0 = pending_pool_pos0_[session];
+            if (p0[0] != blk0 || p0[1] != blk0 || p0[2] != blk0) return true;
+        }
+        return false;
+    }
+
+    void sync_1d_rope_to_position(uint32_t session) noexcept {
+        const uint32_t p = positions_[session];
+        rope_pos_[session] = p;
+        const uint32_t blk0 = p & ~3u;
+        pending_pool_pos0_[session] = {blk0, blk0, blk0};
+    }
+
+    void ensure_mm_rope_buffers() {
+        if (d_pf_pos_thw_ != nullptr) return;
+        const uint64_t pf_rows = std::max<uint64_t>(1u, pf_cap_);
+        const uint64_t pf_pos_bytes = aligned256(pf_rows * 3u * sizeof(uint32_t));
+        const uint64_t max_pf_pools = (pf_rows >> 2u) + 2u;
+        const uint64_t pf_pool_bytes = aligned256(max_pf_pools * 3u * sizeof(uint32_t));
+        const uint64_t dec_rope_bytes = aligned256(uint64_t(kMaxSessions) * sizeof(uint32_t));
+        const uint64_t dec_pool_bytes = aligned256(uint64_t(kMaxSessions) * 3u * sizeof(uint32_t));
+        const uint64_t total = pf_pos_bytes + pf_pool_bytes + dec_rope_bytes + dec_pool_bytes;
+        mm_rope_arena_ = DevBuffer(total);
+        auto* base = static_cast<uint8_t*>(mm_rope_arena_.p);
+        uint64_t off = 0u;
+        d_pf_pos_thw_ = reinterpret_cast<uint32_t*>(base + off); off += pf_pos_bytes;
+        d_pf_pool_pos_thw_ = reinterpret_cast<uint32_t*>(base + off); off += pf_pool_bytes;
+        d_dec_rope_pos_ = reinterpret_cast<uint32_t*>(base + off); off += dec_rope_bytes;
+        d_dec_pool_pos0_thw_ = reinterpret_cast<uint32_t*>(base + off); off += dec_pool_bytes;
     }
 
     // ========================================================================
@@ -3103,7 +3476,38 @@ private:
             bool has_arena_slice = false;
             uint32_t layer = 0;
             unsigned plane = 0;
+            uint8_t* vmm_dst = nullptr;
         };
+        std::array<std::array<uint8_t*, 3>, kTrunkLayers> vmm_expert_ptrs{};
+        if (vision_lender_want_vmm_planes_ && !(offload_ && offload_->elastic()) && vision_lender_.vmm_ready()) {
+            struct CandPlane {
+                uint32_t layer = 0;
+                unsigned plane = 0;
+                size_t bytes = 0;
+            };
+            std::vector<CandPlane> cands;
+            cands.reserve(kTrunkLayers * 3u);
+            for (const auto& t : r.tensors()) {
+                uint32_t blk_idx = 0;
+                std::string_view tail;
+                if (!parse_block_tensor(t.name, blk_idx, tail) || blk_idx >= kTrunkLayers ||
+                    !is_routed_expert_tail(tail)) {
+                    continue;
+                }
+                const unsigned plane = expert_plane(tail);
+                const size_t gpu_bytes = offload_
+                    ? offload_->static_gpu_plane_bytes(blk_idx, plane)
+                    : static_cast<size_t>(t.byte_size);
+                if (gpu_bytes > 0u) cands.push_back(CandPlane{blk_idx, plane, gpu_bytes});
+            }
+            std::sort(cands.begin(), cands.end(), [](const CandPlane& a, const CandPlane& b) {
+                return (a.layer != b.layer) ? (a.layer > b.layer) : (a.plane > b.plane);
+            });
+            for (const auto& c : cands) {
+                if (vision_lender_.capacity_bytes() >= vision_borrow_target_bytes_) break;
+                vmm_expert_ptrs[c.layer][c.plane] = vision_lender_.alloc_expert_plane(c.bytes);
+            }
+        }
         std::vector<PendingUpload> uploads;
         uploads.reserve(r.tensors().size());
         uint64_t total_bytes = 0;
@@ -3118,19 +3522,29 @@ private:
             if (offload_ && is_routed_expert_tail(tail)) {
                 const unsigned plane = expert_plane(tail);
                 if (offload_->elastic()) {
-                    uploads.push_back(PendingUpload{&t, 0, true, false, blk_idx, plane});
+                    uploads.push_back(PendingUpload{&t, 0, true, false, blk_idx, plane, nullptr});
                 } else {
                     const size_t gpu_bytes = offload_->static_gpu_plane_bytes(blk_idx, plane);
-                    if (gpu_bytes > 0u) {
-                        uploads.push_back(PendingUpload{&t, total_bytes, true, true, blk_idx, plane});
+                    uint8_t* vptr = vmm_expert_ptrs[blk_idx][plane];
+                    if (vptr) {
+                        uploads.push_back(PendingUpload{&t, 0, true, false, blk_idx, plane, vptr});
+                    } else if (gpu_bytes > 0u) {
+                        uploads.push_back(PendingUpload{&t, total_bytes, true, true, blk_idx, plane, nullptr});
                         total_bytes = plus64(total_bytes, aligned256(gpu_bytes));
                     } else {
-                        uploads.push_back(PendingUpload{&t, 0, true, false, blk_idx, plane});
+                        uploads.push_back(PendingUpload{&t, 0, true, false, blk_idx, plane, nullptr});
                     }
                 }
                 continue;
             }
-            uploads.push_back(PendingUpload{&t, total_bytes, false, true, 0, 0});
+            if (is_routed_expert_tail(tail)) {
+                const unsigned plane = expert_plane(tail);
+                if (uint8_t* vptr = vmm_expert_ptrs[blk_idx][plane]) {
+                    uploads.push_back(PendingUpload{&t, 0, false, false, blk_idx, plane, vptr});
+                    continue;
+                }
+            }
+            uploads.push_back(PendingUpload{&t, total_bytes, false, true, 0, 0, nullptr});
             total_bytes = plus64(total_bytes, aligned256(dev_bytes));
         }
 
@@ -3151,14 +3565,14 @@ private:
                 if (offload_->elastic()) {
                     dst = offload_->weight(up.layer, up.plane);
                 } else {
-                    dst = up.has_arena_slice ? (base + up.arena_offset) : nullptr;
+                    dst = up.vmm_dst ? up.vmm_dst : (up.has_arena_slice ? (base + up.arena_offset) : nullptr);
                     offload_->set_static_gpu_plane(up.layer, up.plane, dst);
                 }
                 offload_->upload_expert_tensor(up.layer, up.plane, r, t, staging.p, kUploadStagingBytes, stream_.s);
                 bind_weight_tensor(t, dst, false);
                 continue;
             }
-            uint8_t* dst = base + up.arena_offset;
+            uint8_t* dst = up.vmm_dst ? up.vmm_dst : (base + up.arena_offset);
             const bool is_2d = (t.dimensions.size() == 2u);
             const bool is_output = (t.name == "output.weight");
             const bool is_embd = (t.name == "token_embd.weight");
@@ -3585,20 +3999,17 @@ private:
         h_next_ = reinterpret_cast<int32_t*>(hbase + h_off_next);
         h_ple_emb_ = reinterpret_cast<float*>(hbase + h_off_ple);
 
-        // Coherent host-mapped pinned mailbox for Phase 5A Single-Stage Unified hipGraph B=1 decode.
+        // A staged graph can still combine both decode parts when host PLE is ready.
+        bool coherent_ple = env_flag_qwen4("G4_QWEN4_PLE_COHERENT", true);
 #ifdef _WIN32
-        if (use_unified_graph_) {
-            int device = 0;
-            int host_atomics = 0;
-            use_unified_graph_ = hipGetDevice(&device) == hipSuccess &&
-                hipDeviceGetAttribute(&host_atomics, hipDeviceAttributeHostNativeAtomicSupported, device) == hipSuccess &&
-                host_atomics != 0;
-        }
+        coherent_ple = coherent_ple && qwen4::query_coherent_mailbox_supported();
 #endif
-        if (use_unified_graph_ && !profile_.op_profile_enabled) {
+        if (use_unified_graph_ && coherent_ple && !profile_.op_profile_enabled) {
             ple_mailbox_buf_ = CoherentMappedBuffer(sizeof(qwen4::PleCoherentMailbox));
             h_ple_mailbox_ = static_cast<qwen4::PleCoherentMailbox*>(ple_mailbox_buf_.host_ptr);
             d_ple_mailbox_ = static_cast<qwen4::PleCoherentMailbox*>(ple_mailbox_buf_.dev_ptr);
+        } else if (use_unified_graph_ && use_graph_) {
+            ev_staged_ple_fork_.create(hipEventDisableTiming);
         }
 
         // Prefill workspace + QuantBlas (when prefill_backend != sequential).
@@ -3998,7 +4409,7 @@ private:
                                        ple_miss_raw_.data(), h_ple_out);
     }
 
-    void finish_ple_fetch_and_h2d_decode(uint64_t ple_gen, int B, const float* h_ple_out, float* d_ple_out) {
+    void finish_ple_fetch_decode(uint64_t ple_gen, int B) {
         ple_pool_->wait_done(ple_gen);
         if (ple_cache_.enabled() && !ple_miss_jobs_.empty()) {
             for (size_t i = 0; i < ple_miss_jobs_.size(); ++i) {
@@ -4011,6 +4422,10 @@ private:
             profile_.record_ple_fetch_us(
                 std::chrono::duration<double, std::micro>(t1 - ple_fetch_t0_).count());
         }
+    }
+
+    void finish_ple_fetch_and_h2d_decode(uint64_t ple_gen, int B, const float* h_ple_out, float* d_ple_out) {
+        finish_ple_fetch_decode(ple_gen, B);
         hip_check(hipMemcpyAsync(d_ple_out, h_ple_out, size_t(B) * kH * sizeof(float),
                                  hipMemcpyHostToDevice, ple_h2d_stream_.s), "PLE decode H2D");
         hip_check(hipEventRecord(ev_ple_h2d_done_.e, ple_h2d_stream_.s), "record ple_h2d_done");
@@ -4613,6 +5028,11 @@ private:
         float* rms_sq_ready = nullptr;
     };
 
+    struct DecodePartBGraph {
+        HipGraphExecGuard graph;
+        FfnHandoff handoff;
+    };
+
     static bool is_moe_epilogue_fast_dtype(quant::GgmlType dt) noexcept {
         return dt == quant::GgmlType::IQ3_XXS ||
                dt == quant::GgmlType::IQ3_S   ||
@@ -4692,10 +5112,18 @@ private:
         return offload_ && (offload_->cold_experts() > 0u || offload_->any_permuted());
     }
 
-    bool decode_graph_available() const noexcept {
+    uint64_t eager_decode_layer_mask() const noexcept {
+        return offload_mailbox_enabled_ ? 0u : offload_graph_cold_mask_;
+    }
+
+    bool decode_graphs_enabled() const noexcept {
         return use_graph_ && !has_mixed_moe_gate_up_ &&
-               !(in_prefill_phase_ && offload_) &&
-               (!offload_decode_path() || offload_mailbox_enabled_);
+               !(in_prefill_phase_ && offload_);
+    }
+
+    uint32_t decode_part_b_graph_end() const noexcept {
+        const uint64_t cold_in_part_b = eager_decode_layer_mask() & ~uint64_t{1};
+        return cold_in_part_b == 0u ? kTrunkLayers : uint32_t(std::countr_zero(cold_in_part_b));
     }
 
     void signal_offload_mailbox_abort(bool abort_val) noexcept {
@@ -4787,8 +5215,9 @@ private:
             const uint64_t added = offload_->fold_decode_gpu_hits(h_decode_hits_snap_);
             if (added > 0u) (void)offload_->maybe_age_decode_hits(added);
         }
-        hip_check(hipMemset(d_decode_hits_banks_, 0,
-                            size_t(qwen4::kRouteCounterTotalElems) * sizeof(uint32_t)),
+        hip_check(hipMemsetAsync(d_decode_hits_banks_, 0,
+                                 size_t(qwen4::kRouteCounterTotalElems) * sizeof(uint32_t),
+                                 stream_.s),
                   "zero offload decode hits banks");
         decode_snap_step_accum_ = 0u;
     }
@@ -4799,8 +5228,9 @@ private:
                             size_t(qwen4::kRouteCounterBankElems) * sizeof(uint32_t),
                             hipMemcpyDeviceToHost),
                   "read prefill hits bank");
-        hip_check(hipMemset(d_prefill_hits_banks_, 0,
-                            size_t(qwen4::kRouteCounterBankElems) * sizeof(uint32_t)),
+        hip_check(hipMemsetAsync(d_prefill_hits_banks_, 0,
+                                 size_t(qwen4::kRouteCounterBankElems) * sizeof(uint32_t),
+                                 stream_.s),
                   "zero prefill hits bank");
         (void)offload_->fold_prefill_gpu_hits(h_prefill_hits_snap_);
         if (offload_->cold_experts() > 0u && online_promo_active()) {
@@ -4860,17 +5290,25 @@ private:
             if (aux_stream_.s) hip_check(hipStreamSynchronize(aux_stream_.s), "online commit aux drain");
             wait_offload_mailbox_quiescent();
 
-            const bool committed = offload_->commit_online_promotion(
-                stream_.s,
-                [this](unsigned layer, const int32_t* perm_row, uint32_t hot) {
-                    (void)hot;
-                    std::memcpy(h_online_perm_row_, perm_row, size_t(kExperts) * sizeof(int32_t));
-                    hip_check(hipMemcpyAsync(d_perm_ + size_t(layer) * kExperts,
-                                             h_online_perm_row_,
-                                             size_t(kExperts) * sizeof(int32_t),
-                                             hipMemcpyHostToDevice, stream_.s),
-                              "online commit perm H2D");
-                });
+            bool committed = false;
+            try {
+                committed = offload_->commit_online_promotion(
+                    stream_.s,
+                    [this](unsigned layer, const int32_t* perm_row, uint32_t hot) {
+                        (void)hot;
+                        std::memcpy(h_online_perm_row_, perm_row, size_t(kExperts) * sizeof(int32_t));
+                        hip_check(hipMemcpyAsync(d_perm_ + size_t(layer) * kExperts,
+                                                 h_online_perm_row_,
+                                                 size_t(kExperts) * sizeof(int32_t),
+                                                 hipMemcpyHostToDevice, stream_.s),
+                                  "online commit perm H2D");
+                    });
+            } catch (...) {
+                if (offload_->unhealthy()) {
+                    healthy_.store(false, std::memory_order_release);
+                }
+                throw;
+            }
             if (offload_->unhealthy()) {
                 healthy_.store(false, std::memory_order_release);
                 throw std::runtime_error("Qwen4-35B expert cache became unhealthy during online promotion");
@@ -4921,7 +5359,7 @@ private:
             hip_check(hipMemcpy(d_step_seq_, &one, sizeof(uint32_t), hipMemcpyHostToDevice), "mb probe seq");
             hip_check(hipMemcpy(d_has_cold_, &one, sizeof(uint32_t), hipMemcpyHostToDevice), "mb probe has_cold");
             hip_check(hipMemcpy(d_timeout_flag_, &zero, sizeof(uint32_t), hipMemcpyHostToDevice), "mb probe timeout");
-            hip_check(hipMemset(d_cold_outputs_, 0, size_t(kH) * sizeof(float)), "mb probe zero out");
+            hip_check(hipMemsetAsync(d_cold_outputs_, 0, size_t(kH) * sizeof(float), stream_.s), "mb probe zero out");
 
             // 1. Probe CPU -> GPU coherent release/acquire + output payload visibility.
             mb->cold_count = 1u;
@@ -4951,7 +5389,7 @@ private:
             probe_ids.fill(int32_t(kExperts - 1u));
             hip_check(hipMemcpy(d_top_ids_, probe_ids.data(), probe_ids.size() * sizeof(int32_t),
                                 hipMemcpyHostToDevice), "mb probe ids");
-            hip_check(hipMemset(d_mixed_, 0, size_t(kH) * sizeof(float)), "mb probe mixed");
+            hip_check(hipMemsetAsync(d_mixed_, 0, size_t(kH) * sizeof(float), stream_.s), "mb probe mixed");
             hip_check(hipMemcpy(d_hot_count_, &zero, sizeof(uint32_t), hipMemcpyHostToDevice), "mb probe hot0");
             qwen4::moe_offload_mailbox_dispatch(
                 d_top_ids_, d_mixed_, nullptr,
@@ -4966,7 +5404,8 @@ private:
             hip_check(hipMemcpy(d_step_seq_, &zero, sizeof(uint32_t), hipMemcpyHostToDevice), "mb probe rst seq");
             hip_check(hipMemcpy(d_has_cold_, &zero, sizeof(uint32_t), hipMemcpyHostToDevice), "mb probe rst cold");
             hip_check(hipMemcpy(d_timeout_flag_, &zero, sizeof(uint32_t), hipMemcpyHostToDevice), "mb probe rst to");
-            hip_check(hipMemset(d_cold_outputs_, 0, size_t(kH) * sizeof(float)), "mb probe rst out");
+            hip_check(hipMemsetAsync(d_cold_outputs_, 0, size_t(kH) * sizeof(float), stream_.s), "mb probe rst out");
+            hip_check(hipStreamSynchronize(stream_.s), "mb probe rst sync");
             sync_offload_device_tables();
             return seen_req == 1u && seen_cnt == kExpertsUsed;
         } catch (...) {
@@ -5070,8 +5509,10 @@ private:
                         idle_spins = 0;
                         continue;
                     }
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
                     __builtin_ia32_pause();
+#elif defined(_MSC_VER) && defined(_M_X64)
+                    _mm_pause();
 #else
                     std::this_thread::yield();
 #endif
@@ -5081,8 +5522,9 @@ private:
     }
 
     void init_offload_runtime() {
-        hip_check(hipMemset(offload_meta_arena_.p, 0, offload_meta_arena_.bytes), "zero offload meta");
-        hip_check(hipMemset(route_counter_arena_.p, 0, route_counter_arena_.bytes), "zero route counters");
+        hip_check(hipMemsetAsync(offload_meta_arena_.p, 0, offload_meta_arena_.bytes, stream_.s), "zero offload meta");
+        hip_check(hipMemsetAsync(route_counter_arena_.p, 0, route_counter_arena_.bytes, stream_.s), "zero route counters");
+        hip_check(hipStreamSynchronize(stream_.s), "zero offload meta sync");
         decode_active_bank_ = 0u;
         decode_hits_snap_recorded_ = false;
         decode_snap_step_accum_ = 0u;
@@ -5474,7 +5916,8 @@ private:
     FfnHandoff emit_decode_layer_single(uint32_t l, uint32_t session,
                                         const FfnHandoff& prev,
                                         bool defer_ffn_combine,
-                                        const float* next_hc_norm_opt) {
+                                        const float* next_hc_norm_opt,
+                                        bool custom_rope = false) {
         const auto& lw = layers_[l];
         const auto hc_sc = decode_hc_scratch();
         const bool use_f16 = (act_mode_ == quant::GemvActMode::f16_fdot2);
@@ -5656,6 +6099,8 @@ private:
                 });
             }
             timed_op(profile_.sum_qsa_attn_us, [&]() {
+                const uint32_t* d_rope_opt = custom_rope ? d_dec_rope_pos_ : nullptr;
+                const uint32_t* d_pool0_opt = custom_rope ? d_dec_pool_pos0_thw_ : nullptr;
                 if (use_qsa_fused_) {
                     qwen4::qsa_prep_select_and_attn_decode(
                         d_qkvz_, d_qsa_k_, d_qsa_v_, lw.attn_q_norm, lw.attn_k_norm,
@@ -5664,13 +6109,15 @@ private:
                         idx_view, d_positions_, max_blocks_, d_qsa_attn_out_,
                         d_qsa_ws_, qsa_decode_ws_bytes_, qsa_decode_splits_, stream_.s,
                         want_attn_q8 ? d_attn_out_q8_ : nullptr,
-                        want_attn_f16 ? d_attn_out_f16_ : nullptr);
+                        want_attn_f16 ? d_attn_out_f16_ : nullptr,
+                        d_rope_opt, d_pool0_opt);
                 } else {
                     qwen4::qsa_qkv_prep_and_store_decode(
                         d_qkvz_, d_qsa_k_, d_qsa_v_, lw.attn_q_norm, lw.attn_k_norm,
                         d_qsa_q_, d_qsa_gate_, kv_view,
                         d_qsa_idx_q_raw_, d_qsa_idx_k_raw_, lw.indexer_q_norm, lw.indexer_k_norm,
-                        d_qsa_idx_q_, &idx_view, d_positions_, stream_.s);
+                        d_qsa_idx_q_, &idx_view, d_positions_, stream_.s,
+                        d_rope_opt, d_pool0_opt);
                     qwen4::qsa_decode_select_and_attn(
                         d_qsa_q_, d_qsa_gate_, d_qsa_idx_q_, kv_view, idx_view,
                         d_positions_, max_blocks_, d_qsa_attn_out_,
@@ -6019,8 +6466,7 @@ private:
                                        /*next_hc_norm_opt=*/nullptr);
     }
 
-    void emit_decode_part_b(uint32_t session, bool want_logits, bool want_sample, bool any_pen, bool greedy) {
-        const bool use_f16 = (act_mode_ == quant::GemvActMode::f16_fdot2);
+    void emit_decode_ple_single(uint32_t session, bool use_f16) {
         // Layer 1 PLE runs right before Layer 1 hc_attn and modifies d_res_hc_.
         timed_op(profile_.sum_ple_gpu_us, [&]() {
             const auto& l1 = layers_[kPleLayer];
@@ -6047,8 +6493,15 @@ private:
                                    stream_.s, nullptr, ple_mode);
             }
         });
-        FfnHandoff handoff{};
-        for (uint32_t l = 1u; l < kTrunkLayers; ++l) {
+    }
+
+    FfnHandoff emit_decode_part_b(uint32_t session, bool want_logits, bool want_sample, bool any_pen,
+                                  bool greedy, bool custom_rope, uint32_t first_layer = 1u,
+                                  uint32_t end_layer = kTrunkLayers,
+                                  FfnHandoff handoff = {false, nullptr, nullptr}) {
+        const bool use_f16 = (act_mode_ == quant::GemvActMode::f16_fdot2);
+        if (first_layer == kPleLayer) emit_decode_ple_single(session, use_f16);
+        for (uint32_t l = first_layer; l < end_layer; ++l) {
             const bool defer_combine = (l + 1u < kTrunkLayers) || want_logits;
             const float* next_hc_norm = nullptr;
             if (l + 1u < kTrunkLayers) {
@@ -6060,8 +6513,9 @@ private:
                     next_hc_norm = w_output_hc_norm_;
                 }
             }
-            handoff = emit_decode_layer_single(l, session, handoff, defer_combine, defer_combine ? next_hc_norm : nullptr);
+            handoff = emit_decode_layer_single(l, session, handoff, defer_combine, defer_combine ? next_hc_norm : nullptr, custom_rope);
         }
+        if (end_layer != kTrunkLayers) return handoff;
         if (want_logits) {
             const bool use_q8 = (act_mode_ == quant::GemvActMode::q8_1_dp4a);
             uint32_t* hc_bar = use_hc_1launch_ ? d_hc_grid_bar_ : nullptr;
@@ -6108,6 +6562,7 @@ private:
                 });
             }
         }
+        return handoff;
     }
 
     void invalidate_graphs() {
@@ -6122,8 +6577,10 @@ private:
     }
 
     static uint32_t make_graph_b_key(uint32_t session, bool offload_path, bool want_logits,
-                                     bool want_sample, bool any_pen, bool greedy) noexcept {
-        return (session << 5u) |
+                                     bool want_sample, bool any_pen, bool greedy,
+                                     bool custom_rope = false) noexcept {
+        return (session << 6u) |
+               (custom_rope ? 32u : 0u) |
                (offload_path ? 16u : 0u) |
                (want_logits ? 8u : 0u) |
                (want_sample ? 4u : 0u) |
@@ -6132,24 +6589,36 @@ private:
     }
 
     void emit_decode_unified(uint32_t session, bool want_logits, bool want_sample,
-                             bool any_pen, bool greedy) {
+                             bool any_pen, bool greedy, bool custom_rope, bool staged_ple) {
+        if (staged_ple) {
+            hip_check(hipEventRecord(ev_staged_ple_fork_.e, stream_.s), "staged PLE fork");
+            hip_check(hipStreamWaitEvent(ple_h2d_stream_.s, ev_staged_ple_fork_.e, 0), "staged PLE wait");
+            hip_check(hipMemcpyAsync(d_ple_emb_, h_ple_emb_, size_t(kH) * sizeof(float),
+                                     hipMemcpyHostToDevice, ple_h2d_stream_.s), "staged PLE H2D");
+            hip_check(hipEventRecord(ev_ple_h2d_done_.e, ple_h2d_stream_.s), "staged PLE ready");
+        }
         emit_decode_part_a(session);
-        qwen4::ple_wait_and_load_f32(d_ple_mailbox_, d_ple_emb_, stream_.s);
-        emit_decode_part_b(session, want_logits, want_sample, any_pen, greedy);
+        if (staged_ple) {
+            hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "staged PLE join");
+        } else {
+            qwen4::ple_wait_and_load_f32(d_ple_mailbox_, d_ple_emb_, stream_.s);
+        }
+        emit_decode_part_b(session, want_logits, want_sample, any_pen, greedy, custom_rope);
     }
 
     void launch_or_capture_unified(uint32_t session, bool want_logits, bool want_sample,
-                                   bool any_pen, bool greedy) {
-        if (!decode_graph_available()) {
-            emit_decode_unified(session, want_logits, want_sample, any_pen, greedy);
+                                   bool any_pen, bool greedy, bool custom_rope, bool staged_ple = false) {
+        if (!decode_graphs_enabled() || eager_decode_layer_mask() != 0u) {
+            emit_decode_unified(session, want_logits, want_sample, any_pen, greedy, custom_rope, staged_ple);
             return;
         }
-        const uint32_t key = make_graph_b_key(session, offload_decode_path(), want_logits, want_sample, any_pen, greedy);
+        const uint32_t key = make_graph_b_key(session, offload_decode_path(), want_logits, want_sample,
+                                              any_pen, greedy, custom_rope);
         auto& g = graph_unified_[key];
         if (!g.exec) {
             hipGraph_t raw = nullptr;
             hip_check(hipStreamBeginCapture(stream_.s, hipStreamCaptureModeThreadLocal), "begin capture unified");
-            emit_decode_unified(session, want_logits, want_sample, any_pen, greedy);
+            emit_decode_unified(session, want_logits, want_sample, any_pen, greedy, custom_rope, staged_ple);
             hip_check(hipStreamEndCapture(stream_.s, &raw), "end capture unified");
             hipGraphExec_t exec = nullptr;
             const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
@@ -6161,7 +6630,7 @@ private:
     }
 
     void launch_or_capture_part_a(uint32_t session) {
-        if (!decode_graph_available()) {
+        if (!decode_graphs_enabled() || (eager_decode_layer_mask() & 1u) != 0u) {
             emit_decode_part_a(session);
             return;
         }
@@ -6182,25 +6651,31 @@ private:
     }
 
     void launch_or_capture_part_b(uint32_t session, bool want_logits, bool want_sample,
-                                  bool any_pen, bool greedy) {
-        if (!decode_graph_available()) {
-            emit_decode_part_b(session, want_logits, want_sample, any_pen, greedy);
+                                  bool any_pen, bool greedy, bool custom_rope = false) {
+        const uint32_t graph_end = decode_part_b_graph_end();
+        if (!decode_graphs_enabled() || graph_end == 1u) {
+            emit_decode_part_b(session, want_logits, want_sample, any_pen, greedy, custom_rope);
             return;
         }
-        const uint32_t key = make_graph_b_key(session, offload_decode_path(), want_logits, want_sample, any_pen, greedy);
+        const uint32_t key = make_graph_b_key(session, offload_decode_path(), want_logits, want_sample, any_pen, greedy, custom_rope);
         auto& g = graph_b_[key];
-        if (!g.exec) {
+        if (!g.graph.exec) {
             hipGraph_t raw = nullptr;
             hip_check(hipStreamBeginCapture(stream_.s, hipStreamCaptureModeThreadLocal), "begin capture B");
-            emit_decode_part_b(session, want_logits, want_sample, any_pen, greedy);
+            g.handoff = emit_decode_part_b(session, want_logits, want_sample, any_pen, greedy,
+                                            custom_rope, 1u, graph_end);
             hip_check(hipStreamEndCapture(stream_.s, &raw), "end capture B");
             hipGraphExec_t exec = nullptr;
             const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
             (void)hipGraphDestroy(raw);
             hip_check(inst_err, "instantiate graph B");
-            g.exec = exec;
+            g.graph.exec = exec;
         }
-        hip_check(hipGraphLaunch(g.exec, stream_.s), "launch graph B");
+        hip_check(hipGraphLaunch(g.graph.exec, stream_.s), "launch graph B");
+        if (graph_end < kTrunkLayers) {
+            emit_decode_part_b(session, want_logits, want_sample, any_pen, greedy, custom_rope,
+                               graph_end, kTrunkLayers, g.handoff);
+        }
     }
 
     uint32_t run_decode_single(uint32_t session, uint32_t token, bool want_sample,
@@ -6223,7 +6698,8 @@ private:
         batch_rows_ = 0u;
         const bool prof = profile_.any_enabled();
         const auto wall_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const bool run_unified = use_unified_graph_ && !profile_.op_profile_enabled && (h_ple_mailbox_ != nullptr);
+        const bool run_unified = use_unified_graph_ && !profile_.op_profile_enabled &&
+                                 h_ple_mailbox_ != nullptr && eager_decode_layer_mask() == 0u;
         PleDrainGuard ple_guard;
         try {
             const bool greedy = session_sampling_[session].is_greedy();
@@ -6240,6 +6716,24 @@ private:
 
             h_tokens_[0] = token;
             h_positions_[0] = positions_[session];
+            const uint32_t cur_rp = rope_pos_[session];
+            const std::array<uint32_t, 3> step_pool_pos0 = ((positions_[session] & 3u) == 0u)
+                ? std::array<uint32_t, 3>{cur_rp, cur_rp, cur_rp}
+                : pending_pool_pos0_[session];
+            const bool custom_rope = session_needs_custom_rope(session);
+            auto upload_single_custom_rope = [&]() {
+                if (!custom_rope) return;
+                ensure_mm_rope_buffers();
+                h_dec_rope_pos_[0] = cur_rp;
+                h_dec_pool_pos0_thw_[0] = step_pool_pos0[0];
+                h_dec_pool_pos0_thw_[1] = step_pool_pos0[1];
+                h_dec_pool_pos0_thw_[2] = step_pool_pos0[2];
+                hip_check(hipMemcpyAsync(d_dec_rope_pos_, h_dec_rope_pos_.data(), sizeof(uint32_t),
+                                         hipMemcpyHostToDevice, stream_.s), "decode rope_pos H2D");
+                hip_check(hipMemcpyAsync(d_dec_pool_pos0_thw_, h_dec_pool_pos0_thw_.data(),
+                                         3u * sizeof(uint32_t),
+                                         hipMemcpyHostToDevice, stream_.s), "decode pool_pos0 H2D");
+            };
             const uint64_t mb_cpu_0 = mb_cpu_assign_.load(std::memory_order_relaxed);
             const uint64_t mb_tl_0 = mb_tok_layers_with_cpu_.load(std::memory_order_relaxed);
             eager_step_cpu_assign_ = 0u;
@@ -6266,10 +6760,11 @@ private:
                                          hipMemcpyHostToDevice, stream_.s), "decode tok H2D");
                 hip_check(hipMemcpyAsync(d_positions_, h_positions_, sizeof(uint32_t),
                                          hipMemcpyHostToDevice, stream_.s), "decode pos H2D");
+                upload_single_custom_rope();
                 if (prof) {
                     hip_check(hipEventRecord(ev_step_start_.e, stream_.s), "ev_step_start");
                 }
-                launch_or_capture_unified(session, want_logits, want_sample, any_pen, greedy);
+                launch_or_capture_unified(session, want_logits, want_sample, any_pen, greedy, custom_rope);
                 if (prof) {
                     hip_check(hipEventRecord(ev_step_end_.e, stream_.s), "ev_step_end");
                 }
@@ -6317,7 +6812,7 @@ private:
                     }
                 }
             } else {
-                // Fallback 2-Stage Graph A/B + ple_h2d_stream_ (G4_QWEN4_UNIFIED_GRAPH=0 or op_profile_enabled).
+                // Preserve layer 0 overlap when PLE rows are still outstanding.
                 const uint64_t ple_gen = start_ple_fetch_decode(row_ids, 1, h_ple_emb_);
                 ple_guard.arm(ple_pool_.get(), ple_gen);
 
@@ -6329,23 +6824,31 @@ private:
                                          hipMemcpyHostToDevice, stream_.s), "decode tok H2D");
                 hip_check(hipMemcpyAsync(d_positions_, h_positions_, sizeof(uint32_t),
                                          hipMemcpyHostToDevice, stream_.s), "decode pos H2D");
+                upload_single_custom_rope();
 
                 if (prof) {
                     hip_check(hipEventRecord(ev_step_start_.e, stream_.s), "ev_step_start");
                 }
-                launch_or_capture_part_a(session);
-                if (prof) {
-                    hip_check(hipEventRecord(ev_l0_done_.e, stream_.s), "ev_l0_done");
+                const bool staged_ple = ev_staged_ple_fork_.e && decode_graphs_enabled() &&
+                                        eager_decode_layer_mask() == 0u && ple_pool_->is_done(ple_gen);
+                if (staged_ple) {
+                    finish_ple_fetch_decode(ple_gen, 1);
+                    ple_guard.disarm();
+                    launch_or_capture_unified(session, want_logits, want_sample, any_pen, greedy,
+                                              custom_rope, /*staged_ple=*/true);
+                } else {
+                    launch_or_capture_part_a(session);
+                    if (prof) {
+                        hip_check(hipEventRecord(ev_l0_done_.e, stream_.s), "ev_l0_done");
+                    }
+                    finish_ple_fetch_and_h2d_decode(ple_gen, 1, h_ple_emb_, d_ple_emb_);
+                    ple_guard.disarm();
+                    hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "wait ple_h2d_done");
+                    if (prof) {
+                        hip_check(hipEventRecord(ev_l1_start_.e, stream_.s), "ev_l1_start");
+                    }
+                    launch_or_capture_part_b(session, want_logits, want_sample, any_pen, greedy, custom_rope);
                 }
-
-                finish_ple_fetch_and_h2d_decode(ple_gen, 1, h_ple_emb_, d_ple_emb_);
-                ple_guard.disarm();
-                hip_check(hipStreamWaitEvent(stream_.s, ev_ple_h2d_done_.e, 0), "wait ple_h2d_done");
-                if (prof) {
-                    hip_check(hipEventRecord(ev_l1_start_.e, stream_.s), "ev_l1_start");
-                }
-
-                launch_or_capture_part_b(session, want_logits, want_sample, any_pen, greedy);
                 if (prof) {
                     hip_check(hipEventRecord(ev_step_end_.e, stream_.s), "ev_step_end");
                 }
@@ -6372,7 +6875,10 @@ private:
                         flush_op_timings();
                     }
                     float stall_ms = 0.0f, step_ms = 0.0f;
-                    if (hipEventElapsedTime(&stall_ms, ev_l0_done_.e, ev_l1_start_.e) == hipSuccess) {
+                    if (staged_ple) {
+                        ++profile_.staged_ple_graph_steps;
+                        profile_.record_ple_stall_us(0.0);
+                    } else if (hipEventElapsedTime(&stall_ms, ev_l0_done_.e, ev_l1_start_.e) == hipSuccess) {
                         profile_.record_ple_stall_us(std::max(0.0, static_cast<double>(stall_ms) * 1000.0));
                     }
                     if (want_logits && hipEventElapsedTime(&step_ms, ev_step_start_.e, ev_step_end_.e) == hipSuccess) {
@@ -6393,7 +6899,9 @@ private:
                 chosen_u32 = static_cast<uint32_t>(chosen);
             }
 
+            pending_pool_pos0_[session] = step_pool_pos0;
             positions_[session] += 1u;
+            rope_pos_[session] += 1u;
             if (want_logits) {
                 valid_logits_ = true;
                 batch_rows_ = 1u;
@@ -6462,16 +6970,18 @@ private:
         (void)run_decode_layer_batch(0u, sess_ids, B, FfnHandoff{}, /*defer_ffn_combine=*/false);
     }
 
-    void emit_batch_part_b(const uint32_t* sess_ids, int B, bool want_logits,
-                           bool fast_argmax, bool any_pen, bool all_greedy) {
-        FfnHandoff handoff{};
-        for (uint32_t l = 1u; l < kTrunkLayers; ++l) {
+    FfnHandoff emit_batch_part_b(const uint32_t* sess_ids, int B, bool want_logits, bool fast_argmax,
+                                 bool any_pen, bool all_greedy, bool custom_rope, uint32_t first_layer = 1u,
+                                 uint32_t end_layer = kTrunkLayers,
+                                 FfnHandoff handoff = {false, nullptr, nullptr}) {
+        for (uint32_t l = first_layer; l < end_layer; ++l) {
             if (l == kPleLayer) {
                 run_ple_decode_batch(sess_ids, B);
             }
             const bool defer_combine = true;
-            handoff = run_decode_layer_batch(l, sess_ids, B, handoff, defer_combine);
+            handoff = run_decode_layer_batch(l, sess_ids, B, handoff, defer_combine, custom_rope);
         }
+        if (end_layer != kTrunkLayers) return handoff;
         const bool use_f16 = (act_mode_ == quant::GemvActMode::f16_fdot2);
         const bool use_q8 = (act_mode_ == quant::GemvActMode::q8_1_dp4a);
         uint32_t* hc_bar = use_hc_1launch_ ? d_hc_grid_bar_ : nullptr;
@@ -6503,10 +7013,11 @@ private:
             launch_sampling(B, any_pen, all_greedy, d_positions_, 0u);
         }
         (void)want_logits;
+        return handoff;
     }
 
     void launch_or_capture_batch_a(const uint32_t* sess_ids, int B) {
-        if (!decode_graph_available()) {
+        if (!decode_graphs_enabled() || (eager_decode_layer_mask() & 1u) != 0u) {
             emit_batch_part_a(sess_ids, B);
             return;
         }
@@ -6528,31 +7039,38 @@ private:
     }
 
     void launch_or_capture_batch_b(const uint32_t* sess_ids, int B, bool want_logits,
-                                   bool fast_argmax, bool any_pen, bool all_greedy) {
-        if (!decode_graph_available()) {
-            emit_batch_part_b(sess_ids, B, want_logits, fast_argmax, any_pen, all_greedy);
+                                   bool fast_argmax, bool any_pen, bool all_greedy, bool custom_rope = false) {
+        const uint32_t graph_end = decode_part_b_graph_end();
+        if (!decode_graphs_enabled() || graph_end == 1u) {
+            emit_batch_part_b(sess_ids, B, want_logits, fast_argmax, any_pen, all_greedy, custom_rope);
             return;
         }
         const uint64_t packed = pack_batch_sessions_key(sess_ids, B);
-        const uint64_t key = (packed << 5u) |
+        const uint64_t key = (packed << 6u) |
+                             (custom_rope ? 32u : 0u) |
                              (offload_decode_path() ? 16u : 0u) |
                              (want_logits ? 8u : 0u) |
                              (fast_argmax ? 4u : 0u) |
                              (any_pen ? 2u : 0u) |
                              (all_greedy ? 1u : 0u);
         auto& g = batch_graph_b_[key];
-        if (!g.exec) {
+        if (!g.graph.exec) {
             hipGraph_t raw = nullptr;
             hip_check(hipStreamBeginCapture(stream_.s, hipStreamCaptureModeThreadLocal), "begin capture batch B");
-            emit_batch_part_b(sess_ids, B, want_logits, fast_argmax, any_pen, all_greedy);
+            g.handoff = emit_batch_part_b(sess_ids, B, want_logits, fast_argmax, any_pen, all_greedy,
+                                           custom_rope, 1u, graph_end);
             hip_check(hipStreamEndCapture(stream_.s, &raw), "end capture batch B");
             hipGraphExec_t exec = nullptr;
             const hipError_t inst_err = hipGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
             (void)hipGraphDestroy(raw);
             hip_check(inst_err, "instantiate batch graph B");
-            g.exec = exec;
+            g.graph.exec = exec;
         }
-        hip_check(hipGraphLaunch(g.exec, stream_.s), "launch batch graph B");
+        hip_check(hipGraphLaunch(g.graph.exec, stream_.s), "launch batch graph B");
+        if (graph_end < kTrunkLayers) {
+            emit_batch_part_b(sess_ids, B, want_logits, fast_argmax, any_pen, all_greedy,
+                              custom_rope, graph_end, kTrunkLayers, g.handoff);
+        }
     }
 
     void run_ple_decode_batch(const uint32_t* sess_ids, int B) {
@@ -6587,7 +7105,8 @@ private:
     }
 
     FfnHandoff run_decode_layer_batch(uint32_t l, const uint32_t* sess_ids, int B,
-                                      const FfnHandoff& prev, bool defer_ffn_combine) {
+                                      const FfnHandoff& prev, bool defer_ffn_combine,
+                                      bool custom_rope = false) {
         const auto& lw = layers_[l];
         const auto hc_sc = decode_hc_scratch();
         const bool use_f16 = (act_mode_ == quant::GemvActMode::f16_fdot2);
@@ -6729,7 +7248,9 @@ private:
                     d_sess_ids_, d_positions_, max_blocks_, B,
                     d_qsa_attn_out_, d_qsa_batch_ws_, qsa_batch_decode_ws_bytes_, stream_.s,
                     want_attn_q8 ? d_attn_out_q8_ : nullptr,
-                    want_attn_f16 ? d_attn_out_f16_ : nullptr);
+                    want_attn_f16 ? d_attn_out_f16_ : nullptr,
+                    custom_rope ? d_dec_rope_pos_ : nullptr,
+                    custom_rope ? d_dec_pool_pos0_thw_ : nullptr);
             } else {
                 for (int b = 0; b < B; ++b) {
                     const uint32_t s = sess_ids[b];
@@ -6737,6 +7258,8 @@ private:
                     const auto idx_view = make_idx_view(s, fa);
                     quant::BlockQ8_1* b_attn_q8 = want_attn_q8 ? (d_attn_out_q8_ + size_t(b) * (kQH * kHeadDim / 32u)) : nullptr;
                     __half* b_attn_f16 = want_attn_f16 ? (d_attn_out_f16_ + size_t(b) * (kQH * kHeadDim)) : nullptr;
+                    const uint32_t* b_rope_opt = custom_rope ? (d_dec_rope_pos_ + b) : nullptr;
+                    const uint32_t* b_pool0_opt = custom_rope ? (d_dec_pool_pos0_thw_ + size_t(b) * 3u) : nullptr;
                     if (use_qsa_fused_) {
                         qwen4::qsa_prep_select_and_attn_decode(
                             d_qkvz_ + size_t(b) * 8192u,
@@ -6750,7 +7273,7 @@ private:
                             idx_view, d_positions_ + b, max_blocks_,
                             d_qsa_attn_out_ + size_t(b) * 4096u,
                             d_qsa_ws_, qsa_decode_ws_bytes_, qsa_decode_splits_, stream_.s,
-                            b_attn_q8, b_attn_f16);
+                            b_attn_q8, b_attn_f16, b_rope_opt, b_pool0_opt);
                     } else {
                         qwen4::qsa_qkv_prep_and_store_decode(
                             d_qkvz_ + size_t(b) * 8192u,
@@ -6764,7 +7287,7 @@ private:
                             d_qsa_idx_k_raw_ + size_t(b) * 128u,
                             lw.indexer_q_norm, lw.indexer_k_norm,
                             d_qsa_idx_q_ + size_t(b) * 512u,
-                            &idx_view, d_positions_ + b, stream_.s);
+                            &idx_view, d_positions_ + b, stream_.s, b_rope_opt, b_pool0_opt);
                         qwen4::qsa_decode_select_and_attn(
                             d_qsa_q_ + size_t(b) * 4096u,
                             d_qsa_gate_ + size_t(b) * 4096u,
@@ -7109,7 +7632,9 @@ private:
 
     void run_prefill_layer(uint32_t l, uint32_t session, uint32_t start_pos, int T,
                            bool attn_norm_ready, const float* next_hc_norm_opt,
-                           int dflash2_capture_offset = -1) {
+                           int dflash2_capture_offset = -1,
+                           const uint32_t* d_pos_thw_opt = nullptr,
+                           const uint32_t* d_pool_pos_thw_opt = nullptr) {
         const auto& lw = layers_[l];
         const auto hc_sc = prefill_hc_scratch();
         const int dflash2_slot = dflash2_capture_offset >= 0 ? dflash2_attention_slot(l) : -1;
@@ -7246,14 +7771,16 @@ private:
                         q_gate_raw, k_in, v_in, lw.attn_q_norm, lw.attn_k_norm,
                         q_out, gate_out, kv_view, idx_q_raw, idx_k_raw,
                         lw.indexer_q_norm, lw.indexer_k_norm, idx_q_out, idx_view,
-                        start_pos, T, attn_out, pf_qsa_ws_, pf_qsa_ws_bytes_, stream_.s);
+                        start_pos, T, attn_out, pf_qsa_ws_, pf_qsa_ws_bytes_, stream_.s,
+                        d_pos_thw_opt, d_pool_pos_thw_opt);
                     return;
                 }
                 qwen4::qsa_qkv_prep_and_store_prefill(
                     q_gate_raw, k_in, v_in, lw.attn_q_norm, lw.attn_k_norm,
                     q_out, gate_out, kv_view,
                     idx_q_raw, idx_k_raw, lw.indexer_q_norm, lw.indexer_k_norm,
-                    idx_q_out, &idx_view, start_pos, T, stream_.s);
+                    idx_q_out, &idx_view, start_pos, T, stream_.s,
+                    d_pos_thw_opt, d_pool_pos_thw_opt);
 
                 const uint32_t end_blocks = (start_pos + static_cast<uint32_t>(T)) / kCompressRatio;
                 if (end_blocks <= qwen4::kQsaTopKBlocks ||
@@ -7645,8 +8172,16 @@ private:
     }
 
     uint32_t run_prefill_impl(uint32_t session, std::span<const uint32_t> tokens,
-                              std::span<float> raw_logits, const PrefillLogitSink* sink) {
+                              std::span<float> raw_logits, const PrefillLogitSink* sink,
+                              std::span<const ImageEmbeddingSpan> image_spans = {}) {
         require_healthy();
+        struct PrefillExecutionGuard {
+            bool& active;
+            bool previous;
+            explicit PrefillExecutionGuard(bool& flag) noexcept
+                : active(flag), previous(std::exchange(flag, true)) {}
+            ~PrefillExecutionGuard() { active = previous; }
+        } prefill_guard(prefill_in_progress_);
         if (session >= options_.sessions) throw std::out_of_range("session ID");
         if (failed_sessions_[session]) throw std::logic_error("reset failed session before prefill");
         if (!raw_logits.empty() && raw_logits.size() != kVocab) {
@@ -7654,7 +8189,8 @@ private:
         }
         flush_dflash2_async();
         if (dflash2_ && session < pending_draft_.size()) pending_draft_[session].clear();
-        const bool capture_for_draft = dflash2_ && !dflash2_native_only_[session];
+        const bool use_custom_rope = !image_spans.empty() || session_needs_custom_rope(session);
+        const bool capture_for_draft = dflash2_ && !dflash2_native_only_[session] && !use_custom_rope;
         const size_t df_tail_start = capture_for_draft && tokens.size() > kDFlash2SlidingWindow
             ? tokens.size() - kDFlash2SlidingWindow : 0u;
         const uint32_t start = positions_[session];
@@ -7668,8 +8204,9 @@ private:
         valid_logits_ = false;
         batch_rows_ = 0u;
 
-        // Sequential prefill path (or single-token prompt).
-        if (options_.prefill_backend == PrefillBackend::sequential || tokens.size() == 1u) {
+        // Sequential prefill path (or single-token text-only prompt).
+        if (options_.prefill_backend == PrefillBackend::sequential ||
+            (tokens.size() == 1u && image_spans.empty())) {
             struct PrefillPhaseGuard {
                 bool& flag;
                 explicit PrefillPhaseGuard(bool& f) noexcept : flag(f) { flag = true; }
@@ -7727,6 +8264,16 @@ private:
         // Chunked prefill path (QuantBlas + QSA prefill + GDN prefill + Bucketed MoE).
         const qwen4::PleTokenHistory saved_hist = ple_hist_[session];
         const uint32_t saved_pos = positions_[session];
+        const uint32_t saved_rope_pos = rope_pos_[session];
+        const std::array<uint32_t, 3> saved_pool_pos0 = pending_pool_pos0_[session];
+        const bool saved_df_native = dflash2_native_only_[session];
+        if (use_custom_rope) {
+            ensure_mm_rope_buffers();
+        }
+        uint32_t cur_rp = rope_pos_[session];
+        std::array<uint32_t, 3> cur_pool_pos0 = pending_pool_pos0_[session];
+        size_t span_idx = 0u;
+        uint32_t active_span_base_rp = 0u;
         std::vector<int32_t> tok_i32_buf;
         std::vector<int32_t> row_ids_buf;
         std::vector<float> sink_row;
@@ -7750,8 +8297,8 @@ private:
                 const bool is_final_chunk = (cursor + static_cast<size_t>(T) == tokens.size());
                 const int slot = static_cast<int>(chunk_idx & 1u);
 
-                // 1. Copy chunk tokens to double-buffered pinned staging and IMMEDIATELY enqueue
-                //    Embed + Layer 0 so GPU starts running while CPU hashes/sorts/fetches PLE!
+                // 1. Copy chunk tokens (and optional 3D IMRoPE + pool_pos0 tables) to double-buffered
+                //    staging and IMMEDIATELY enqueue Embed + Layer 0 so GPU starts while CPU fetches PLE!
                 if (slot_tok_h2d_pending[slot]) {
                     hip_check(hipEventSynchronize(ev_pf_tok_h2d_[slot].e), "wait prev slot tok h2d");
                 }
@@ -7759,14 +8306,98 @@ private:
                 hip_check(hipMemcpyAsync(pf_tokens_, h_pf_tokens_[slot],
                                          static_cast<size_t>(T) * sizeof(uint32_t),
                                          hipMemcpyHostToDevice, stream_.s), "prefill tokens H2D");
+                const uint32_t* chunk_pos_thw_opt = nullptr;
+                const uint32_t* chunk_pool_pos_thw_opt = nullptr;
+                if (use_custom_rope) {
+                    auto& pos_thw = h_pf_pos_thw_[slot];
+                    auto& pool_pos_thw = h_pf_pool_pos_thw_[slot];
+                    pos_thw.resize(static_cast<size_t>(T) * 3u);
+                    const uint32_t b_begin = chunk_pos >> 2u;
+                    const uint32_t b_end = (chunk_pos + static_cast<uint32_t>(T)) >> 2u;
+                    const uint32_t n_new = b_end - b_begin;
+                    pool_pos_thw.clear();
+                    pool_pos_thw.reserve(static_cast<size_t>(n_new) * 3u);
+                    for (int t = 0; t < T; ++t) {
+                        const size_t g = cursor + static_cast<size_t>(t);
+                        const uint32_t kv_idx = chunk_pos + static_cast<uint32_t>(t);
+                        while (span_idx < image_spans.size() &&
+                               g >= size_t(image_spans[span_idx].token_offset) + size_t(image_spans[span_idx].token_count)) {
+                            ++span_idx;
+                        }
+                        uint32_t pt = 0u, ph = 0u, pw = 0u;
+                        if (span_idx < image_spans.size() && g >= size_t(image_spans[span_idx].token_offset)) {
+                            const auto& sp = image_spans[span_idx];
+                            const uint32_t rel = static_cast<uint32_t>(g - size_t(sp.token_offset));
+                            if (rel == 0u) active_span_base_rp = cur_rp;
+                            const uint32_t nx = sp.grid_w;
+                            const uint32_t ny = sp.grid_h;
+                            pt = active_span_base_rp;
+                            ph = active_span_base_rp + (rel / nx);
+                            pw = active_span_base_rp + (rel % nx);
+                            if (rel + 1u == sp.token_count) {
+                                cur_rp = active_span_base_rp + std::max(nx, ny);
+                            }
+                        } else {
+                            pt = cur_rp;
+                            ph = cur_rp;
+                            pw = cur_rp;
+                            cur_rp += 1u;
+                        }
+                        pos_thw[static_cast<size_t>(t) * 3u + 0u] = pt;
+                        pos_thw[static_cast<size_t>(t) * 3u + 1u] = ph;
+                        pos_thw[static_cast<size_t>(t) * 3u + 2u] = pw;
+                        if ((kv_idx & 3u) == 0u) {
+                            cur_pool_pos0 = {pt, ph, pw};
+                        }
+                        if ((kv_idx & 3u) == 3u) {
+                            pool_pos_thw.push_back(cur_pool_pos0[0]);
+                            pool_pos_thw.push_back(cur_pool_pos0[1]);
+                            pool_pos_thw.push_back(cur_pool_pos0[2]);
+                        }
+                    }
+                    hip_check(hipMemcpyAsync(d_pf_pos_thw_, pos_thw.data(),
+                                             pos_thw.size() * sizeof(uint32_t),
+                                             hipMemcpyHostToDevice, stream_.s), "prefill pos_thw H2D");
+                    chunk_pos_thw_opt = d_pf_pos_thw_;
+                    if (n_new > 0u) {
+                        hip_check(hipMemcpyAsync(d_pf_pool_pos_thw_, pool_pos_thw.data(),
+                                                 pool_pos_thw.size() * sizeof(uint32_t),
+                                                 hipMemcpyHostToDevice, stream_.s), "prefill pool_pos_thw H2D");
+                        chunk_pool_pos_thw_opt = d_pf_pool_pos_thw_;
+                    }
+                }
                 hip_check(hipEventRecord(ev_pf_tok_h2d_[slot].e, stream_.s), "record pf tok h2d");
                 slot_tok_h2d_pending[slot] = true;
 
                 timed_op(profile_.pf.embed_us, [&]() {
                     quant::quant_embed_lookup(w_token_embd_, pf_tokens_, pf_embed_, T, 1.0f, stream_.s);
+                    for (const auto& sp : image_spans) {
+                        const size_t sp_begin = sp.token_offset;
+                        const size_t sp_end = size_t(sp.token_offset) + size_t(sp.token_count);
+                        const size_t ch_begin = cursor;
+                        const size_t ch_end = cursor + static_cast<size_t>(T);
+                        if (sp_end <= ch_begin || sp_begin >= ch_end) continue;
+                        const size_t lo = std::max(ch_begin, sp_begin);
+                        const size_t hi = std::min(ch_end, sp_end);
+                        const size_t cnt = hi - lo;
+                        const size_t dst_row = lo - ch_begin;
+                        const size_t src_row = lo - sp_begin;
+                        float* dst_ptr = pf_embed_ + dst_row * kH;
+                        const size_t bytes = cnt * kH * sizeof(float);
+                        if (sp.device_embeddings != nullptr) {
+                            hip_check(hipMemcpyAsync(dst_ptr, sp.device_embeddings + src_row * kH, bytes,
+                                                     hipMemcpyDeviceToDevice, stream_.s),
+                                      "prefill mm embed D2D");
+                        } else {
+                            hip_check(hipMemcpyAsync(dst_ptr, sp.host_embeddings + src_row * kH, bytes,
+                                                     hipMemcpyHostToDevice, stream_.s),
+                                      "prefill mm embed H2D");
+                        }
+                    }
                     qwen4::hc_init_from_embed(pf_embed_, pf_res_hc_, T, kHcCount, kH, stream_.s);
                 });
-                run_prefill_layer(0u, session, chunk_pos, T, /*attn_norm_ready=*/false, /*next_hc_norm_opt=*/nullptr);
+                run_prefill_layer(0u, session, chunk_pos, T, /*attn_norm_ready=*/false, /*next_hc_norm_opt=*/nullptr,
+                                  -1, chunk_pos_thw_opt, chunk_pool_pos_thw_opt);
 
                 // 2. While GPU executes Embed + Layer 0 (and any prior chunk's L1..39), compute PLE
                 //    row IDs, run 8-thread NVMe pread + parallel scatter directly into h_pf_ple_emb_[slot],
@@ -7838,7 +8469,8 @@ private:
                     const bool attn_norm_ready = (l > 1u);
                     const float* next_norm = (l + 1u < kTrunkLayers) ? layers_[l + 1u].hc_attn_norm : nullptr;
                     run_prefill_layer(l, session, chunk_pos, T, attn_norm_ready, next_norm,
-                                      df_capture_chunk ? static_cast<int>(df_cap_off) : -1);
+                                      df_capture_chunk ? static_cast<int>(df_cap_off) : -1,
+                                      chunk_pos_thw_opt, chunk_pool_pos_thw_opt);
                 }
                 if (df_capture_chunk && df_n_cap > 0) {
                     dflash2_->inject_target_hidden(
@@ -7944,6 +8576,15 @@ private:
                 throw std::runtime_error("nonfinite Qwen4-35B prefill logits");
             }
             positions_[session] = new_pos;
+            if (use_custom_rope) {
+                rope_pos_[session] = cur_rp;
+                pending_pool_pos0_[session] = cur_pool_pos0;
+            } else {
+                sync_1d_rope_to_position(session);
+            }
+            if (!image_spans.empty()) {
+                dflash2_native_only_[session] = true;
+            }
             valid_logits_ = true;
             batch_rows_ = 1u;
             finish_prefill_expert_cache();
@@ -7951,6 +8592,9 @@ private:
         } catch (...) {
             discard_op_timings();
             positions_[session] = saved_pos;
+            rope_pos_[session] = saved_rope_pos;
+            pending_pool_pos0_[session] = saved_pool_pos0;
+            dflash2_native_only_[session] = saved_df_native;
             ple_hist_[session] = saved_hist;
             failed_sessions_[session] = true;
             (void)hipStreamSynchronize(stream_.s);
@@ -8050,17 +8694,58 @@ private:
     }
 
     void attach_dflash2_impl(const GgufReader& r) {
-        if (offload_) {
-            throw std::runtime_error(
-                "Qwen4-35B expert offload cannot be combined with DFlash 2 speculative decoding");
-        }
         const auto cfg = read_dflash2_verify_config(options_);
+        const auto df_insp = inspect_dflash2(r);
+        const DFlash2VerifyArenaLayout L = compute_dflash2_verify_arena_layout(options_, cfg, act_mode_);
+        const uint64_t df_kv_bytes = times64(uint64_t(options_.sessions), df_insp.kv_bytes_per_session);
+        const uint64_t max_draft_rows = std::min<uint64_t>(
+            kDFlash2MaxBatchTokens, times64(uint64_t(options_.sessions), uint64_t(kDFlash2DraftTokens)));
+        const uint64_t df_extra_logits = (max_draft_rows > uint64_t(kDFlash2DraftTokens))
+            ? times64(times64(max_draft_rows, uint64_t(df_insp.vocab_size)), sizeof(float))
+            : 0ull;
+        const uint64_t df_blas_bytes = quant_blas_ ? 0ull : uint64_t(quant::QuantBlas::workspace_bytes);
+        const uint64_t df_weight_bytes = std::max(df_insp.total_weight_bytes, df_insp.weight_arena_bytes);
+        const uint64_t df_steady_scratch = plus64(
+            plus64(plus64(df_kv_bytes, df_insp.scratch_bytes), plus64(df_extra_logits, df_blas_bytes)),
+            L.total_bytes);
+        const uint64_t df_peak_scratch = std::max(df_steady_scratch, df_insp.upload_repack_bytes);
+        const uint64_t df_required = plus64(df_weight_bytes, df_peak_scratch);
+        size_t free_bytes = 0, total_bytes = 0;
+        hip_check(hipMemGetInfo(&free_bytes, &total_bytes), "hipMemGetInfo (dflash2)");
+        uint64_t effective_avail = static_cast<uint64_t>(free_bytes);
+        bool budget_limited = false;
+        if (options_.vram_budget_bytes > 0ull) {
+            // Enforce explicit vram_budget_bytes for both ctor-time and post-init attach_mtp().
+            // On re-attachment, the new draft engine and verify arena are allocated before the
+            // previous ones are released, so both live MTP footprints overlap at peak.
+            const uint64_t live_mtp_bytes = dflash2_
+                ? plus64(inspection_.mtp_weight_bytes, inspection_.mtp_scratch_bytes)
+                : 0ull;
+            const uint64_t committed_bytes = plus64(inspection_.total_bytes(), live_mtp_bytes);
+            const uint64_t budget_rem = (options_.vram_budget_bytes > committed_bytes)
+                ? (options_.vram_budget_bytes - committed_bytes) : 0ull;
+            if (budget_rem < effective_avail) {
+                effective_avail = budget_rem;
+                budget_limited = true;
+            }
+        }
+        if (df_required > effective_avail) {
+            throw std::runtime_error(
+                "insufficient device memory for DFlash 2 attachment (need " +
+                std::to_string((df_required + (1ull << 20) - 1ull) >> 20) + " MiB, " +
+                (budget_limited ? "budget_remaining " : "free ") +
+                std::to_string(effective_avail >> 20) + " MiB, gpu_free " +
+                std::to_string(static_cast<uint64_t>(free_bytes) >> 20) + " MiB" +
+                (budget_limited
+                    ? "; set dflash2_model_path at Model construction so auto-offload can reserve room"
+                    : "") +
+                ")");
+        }
         DFlash2Options df_opts{};
         df_opts.max_sessions = static_cast<int>(options_.sessions);
         df_opts.shared_blas = quant_blas_.get();
         auto df = std::make_unique<DFlash2Engine>(r, df_opts);
 
-        const DFlash2VerifyArenaLayout L = compute_dflash2_verify_arena_layout(options_, cfg, act_mode_);
         const bool need_f16 = (act_mode_ == quant::GemvActMode::f16_fdot2);
         const bool need_q8 = !need_f16;
         DevBuffer arena(L.total_bytes);
@@ -8238,10 +8923,8 @@ private:
         dflash2_sum_ple_fetch_ms_ = 0.0;
         dflash2_sum_ple_stall_ms_ = 0.0;
 
-        inspection_.mtp_weight_bytes = dflash2_->inspection().total_weight_bytes;
-        inspection_.mtp_scratch_bytes = plus64(
-            times64(uint64_t(options_.sessions), dflash2_->inspection().kv_bytes_per_session),
-            L.total_bytes);
+        inspection_.mtp_weight_bytes = df_weight_bytes;
+        inspection_.mtp_scratch_bytes = df_steady_scratch;
         invalidate_graphs();
     }
 
@@ -8686,10 +9369,38 @@ private:
             }
         }
 
-        // GPU-bucketed unique-expert MoE (reads each active expert ONCE across all B = S*K tokens!)
+        // GPU-bucketed unique-expert MoE (reads each active expert ONCE across all B = S*K tokens!).
+        // When Elastic VMM / static offload has cold experts on this layer, reuse the chunked CPU+GPU
+        // offload MoE path (+0 B extra VRAM). When all 256 experts are GPU-resident on this layer
+        // (including after full reclaim with retained non-identity permutation), remap dv_top_ids_
+        // in-place on GPU so the fast GPU-bucketed verify path and HIP Graph capture remain active.
         const bool gate_up_nt = moe_use_nt(lw.ffn_gate_exps.dtype, B);
         const bool down_nt = moe_use_nt(lw.ffn_down_exps.dtype, B);
-        if (use_f16) {
+        if (offload_ && offload_->hot_count(l) < kExperts) {
+            const int max_chunk = std::min<int>(
+                qwen4::CpuExpertBatch::max_batch, std::max<int>(1, int(options_.sessions)));
+            for (int t0 = 0; t0 < B; t0 += max_chunk) {
+                const int chunk = std::min<int>(max_chunk, B - t0);
+                run_cpu_gpu_experts_on(
+                    l, lw, chunk,
+                    dv_mixed_ + size_t(t0) * kH,
+                    mixed_q8_opt ? (mixed_q8_opt + size_t(t0) * (kH / 32u)) : nullptr,
+                    dv_top_ids_ + size_t(t0) * kExpertsUsed,
+                    dv_top_weights_ + size_t(t0) * kExpertsUsed,
+                    d_moe_hidden_,
+                    dv_block_out_ + size_t(t0) * kH,
+                    moe_down_prequant_,
+                    mixed_f16_opt ? (mixed_f16_opt + size_t(t0) * kH) : nullptr,
+                    /*is_prefill=*/true);
+            }
+        } else {
+            if (offload_ && offload_->layer_permuted(l)) {
+                qwen4::moe_offload_remap_and_count(
+                    dv_top_ids_, d_perm_ + size_t(l) * kExperts, nullptr,
+                    nullptr, dv_top_ids_,
+                    B * int(kExpertsUsed), int(kExperts), stream_.s);
+            }
+            if (use_f16) {
             const bool can_gate_up_f16 = lw.ffn_gate_exps.dtype == lw.ffn_up_exps.dtype &&
                 quant::is_moe_f16_supported_dtype(lw.ffn_gate_exps.dtype);
             const bool can_down_f16 = quant::is_moe_f16_supported_dtype(lw.ffn_down_exps.dtype);
@@ -8787,6 +9498,7 @@ private:
                 quant::quant_moe_down_weighted_sum(
                     lw.ffn_down_exps, dv_moe_down_out_, dv_top_ids_, dv_top_weights_,
                     dv_block_out_, B, kExpertsUsed, stream_.s, false, act_mode_, down_nt);
+            }
             }
         }
 
@@ -8950,7 +9662,9 @@ private:
     }
 
     void launch_or_capture_verify_batch_a(const uint32_t* sess_ids, int S, int K, bool tree = false) {
-        if (!use_graph_ || K < 2) {
+        // Part A executes only layer 0; permuted all-hot layers remap dv_top_ids_ on GPU inside the graph.
+        const bool offload_eager = offload_ && offload_->cold_count(0u) > 0u;
+        if (!use_graph_ || K < 2 || offload_eager) {
             emit_verify_batch_part_a(sess_ids, S, K, tree);
             return;
         }
@@ -8972,7 +9686,10 @@ private:
 
     void launch_or_capture_verify_batch_b(const uint32_t* sess_ids, int S, int K,
                                           bool want_logits, bool want_argmax, bool tree = false) {
-        if (!use_graph_ || K < 2) {
+        // Part B executes layers 1..kTrunkLayers-1; once all cold experts are reclaimed (even if
+        // non-identity permutations remain), per-layer GPU remap allows HIP Graph capture again.
+        const bool offload_eager = offload_ && (offload_->cold_experts() > offload_->cold_count(0u));
+        if (!use_graph_ || K < 2 || offload_eager) {
             emit_verify_batch_part_b(sess_ids, S, K, want_logits, want_argmax, tree);
             return;
         }
@@ -9278,6 +9995,7 @@ private:
 
             ple_hist_[session] = tmp_hist;
             positions_[session] = pos0 + 1u;
+            sync_1d_rope_to_position(session);
             if (want_logits) {
                 valid_logits_ = true;
                 batch_rows_ = 1u;
@@ -9547,6 +10265,7 @@ private:
                 const uint32_t left = max_rem[s] - static_cast<uint32_t>(path.count);
                 const uint32_t anchor = emitted[s].back();
                 positions_[sid] = pos;
+                sync_1d_rope_to_position(sid);
                 dflash2_ema_accept_[sid] = 0.7f * dflash2_ema_accept_[sid] + 0.3f * static_cast<float>(path.count);
                 dflash2_accepted_ += static_cast<uint32_t>(path.count - 1);
                 dflash2_drafted_ += static_cast<uint32_t>(hv_proposals_[s].count - 1);
@@ -9896,6 +10615,7 @@ private:
             }
             ple_hist_[session] = next_hist;
             positions_[session] = new_pos;
+            sync_1d_rope_to_position(session);
             release_trailing_kv_pages(session, new_pos);
 
             dflash2_rounds_ += 1u;
@@ -10321,6 +11041,7 @@ private:
                 }
                 ple_hist_[sid] = next_hist;
                 positions_[sid] = new_pos;
+                sync_1d_rope_to_position(sid);
                 release_trailing_kv_pages(sid, new_pos);
 
                 round_drafted += std::min<uint32_t>(k_dr, (mrem > 0u) ? (mrem - 1u) : 0u);
@@ -10498,11 +11219,11 @@ private:
 
         if (profile_.summary_enabled) {
             std::fprintf(stderr,
-                         "[Qwen4-Profile] steps=%llu graph=%d unified=%d act=%s moe_preq=%d qsa_fused=%d out_soa=%d mall_nt=%d iq3s_nt=%d hc_epi=%d gdn_bf16=%d ple_cache_mib=%llu (hits=%llu misses=%llu)\n"
+                         "[Qwen4-Profile] steps=%llu graph=%d unified=%d act=%s moe_preq=%d qsa_fused=%d out_soa=%d mall_nt=%d iq3s_nt=%d hc_epi=%d gdn_bf16=%d ple_cache_mib=%llu (hits=%llu misses=%llu) staged_ple_graph_steps=%llu\n"
                          "  step_gpu=%.1f us  step_wall=%.1f us  PLE_stall_p50=%.2f us p99=%.2f us  PLE_fetch_p50=%.2f us p99=%.2f us\n",
                          static_cast<unsigned long long>(profile_.decode_steps),
                          use_graph_ ? 1 : 0,
-                         (use_unified_graph_ && !profile_.op_profile_enabled) ? 1 : 0,
+                         (h_ple_mailbox_ != nullptr && eager_decode_layer_mask() == 0u) ? 1 : 0,
                          act_mode_name_qwen4(act_mode_),
                          moe_down_prequant_ ? 1 : 0,
                          use_qsa_fused_ ? 1 : 0,
@@ -10514,6 +11235,7 @@ private:
                          static_cast<unsigned long long>(options_.ple_cache_mib),
                          static_cast<unsigned long long>(ple_cache_.hits()),
                          static_cast<unsigned long long>(ple_cache_.misses()),
+                         static_cast<unsigned long long>(profile_.staged_ple_graph_steps),
                          step_gpu, step_wall, stall_p50, stall_p99, fetch_p50, fetch_p99);
             if (profile_.op_profile_enabled) {
                 std::fprintf(stderr,
@@ -10529,6 +11251,7 @@ private:
                 out << "{\n"
                     << "  \"decode_steps\": " << profile_.decode_steps << ",\n"
                     << "  \"graph\": " << (use_graph_ ? "true" : "false") << ",\n"
+                    << "  \"staged_ple_graph_steps\": " << profile_.staged_ple_graph_steps << ",\n"
                     << "  \"op_profile\": " << (profile_.op_profile_enabled ? "true" : "false") << ",\n"
                     << "  \"act_mode\": \"" << act_mode_name_qwen4(act_mode_) << "\",\n"
                     << "  \"ple_cache_mib\": " << options_.ple_cache_mib << ",\n"
@@ -10570,6 +11293,9 @@ private:
     ModelOptions options_{};
     ModelInspection inspection_{};
     std::unique_ptr<qwen4::ExpertOffload> offload_;
+    qwen4::VisionExpertLender vision_lender_{};
+    uint64_t vision_borrow_target_bytes_ = 0;
+    bool vision_lender_want_vmm_planes_ = false;
     uint32_t used_page_end_ = 0;
     std::unique_ptr<CpuMoePool> expert_cpu_;
     std::unique_ptr<qwen4::CpuExpertBatch> cpu_batch_;
@@ -10609,6 +11335,7 @@ private:
     uint32_t decode_snap_step_accum_ = 0u;
     uint64_t offload_graph_cold_mask_ = 0u;
     uint64_t offload_graph_perm_mask_ = 0u;
+    bool prefill_in_progress_ = false;
     bool in_prefill_phase_ = false;
     std::atomic<uint64_t> mb_cpu_assign_{0u};
     std::atomic<uint64_t> mb_tok_layers_with_cpu_{0u};
@@ -10659,7 +11386,7 @@ private:
     bool use_moe_iq3s_nt_ = true;
     bool use_ple_fp32_ = true;
     bool use_mailbox_overlap_ = true;
-    bool online_promo_enabled_ = true;
+    bool online_promo_enabled_ = false;
     uint32_t decode_snap_steps_ = 16u;
     uint32_t allres_sample_mask_ = 7u;
     uint32_t prefill_warm_cap_ = 8u;
@@ -10677,6 +11404,7 @@ private:
     HipEventGuard ev_join_;
     HipEventGuard ev_l0_done_;
     HipEventGuard ev_ple_h2d_done_;
+    HipEventGuard ev_staged_ple_fork_;
     std::array<HipEventGuard, 2> ev_pf_ple_h2d_done_{};
     std::array<HipEventGuard, 2> ev_pf_tok_h2d_{};
     HipEventGuard ev_ple_consumed_;
@@ -10914,10 +11642,10 @@ private:
 
     // Captured B=1 & B=2..4 HIP Graphs (Unified single-stage OR Part A + Part B; 2 slots/session for offload_path bit)
     std::array<HipGraphExecGuard, kMaxSessions * 2u> graph_a_{};
-    std::unordered_map<uint32_t, HipGraphExecGuard> graph_b_{};
+    std::unordered_map<uint32_t, DecodePartBGraph> graph_b_{};
     std::unordered_map<uint32_t, HipGraphExecGuard> graph_unified_{};
     std::unordered_map<uint32_t, HipGraphExecGuard> batch_graph_a_{};
-    std::unordered_map<uint64_t, HipGraphExecGuard> batch_graph_b_{};
+    std::unordered_map<uint64_t, DecodePartBGraph> batch_graph_b_{};
 
     // Opt-in DFlash 2 Speculative Engine & Verify / Overlapped Commit State (null / 0 B when OFF)
     std::unique_ptr<DFlash2Engine> dflash2_;
@@ -11061,6 +11789,17 @@ private:
 
     // Session state
     std::vector<uint32_t> positions_;
+    std::vector<uint32_t> rope_pos_;
+    std::vector<std::array<uint32_t, 3>> pending_pool_pos0_;
+    DevBuffer mm_rope_arena_;
+    uint32_t* d_pf_pos_thw_ = nullptr;
+    uint32_t* d_pf_pool_pos_thw_ = nullptr;
+    uint32_t* d_dec_rope_pos_ = nullptr;
+    uint32_t* d_dec_pool_pos0_thw_ = nullptr;
+    std::array<std::vector<uint32_t>, 2> h_pf_pos_thw_{};
+    std::array<std::vector<uint32_t>, 2> h_pf_pool_pos_thw_{};
+    std::array<uint32_t, kMaxSessions> h_dec_rope_pos_{};
+    std::array<uint32_t, kMaxSessions * 3u> h_dec_pool_pos0_thw_{};
     std::vector<bool> failed_sessions_;
     std::vector<SamplingOptions> session_sampling_;
     std::vector<std::vector<uint32_t>> recent_tokens_;
@@ -11079,8 +11818,8 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
     if (!o.context || o.context > kMaxContext || !o.sessions || o.sessions > kMaxSessions) {
         throw std::invalid_argument("context must be 1..1048576 and sessions 1..4");
     }
-    if (o.vision_max_tokens > 0) {
-        throw std::invalid_argument("vision_max_tokens is not supported on Qwen4-35B-A3B (text-only)");
+    if (o.vision_max_tokens > 4096u) {
+        throw std::invalid_argument("vision_max_tokens exceeds Qwen4-35B-A3B maximum (4096)");
     }
     if (o.prefill_backend == PrefillBackend::ggml) {
         throw std::invalid_argument("ggml prefill is not supported on Qwen4-35B-A3B");
@@ -11447,10 +12186,21 @@ ModelInspection inspect_qwen4_35b(const GgufReader& r, const ModelOptions& o) {
     if (!o.dflash2_model_path.empty()) {
         const auto df_insp = inspect_dflash2(o.dflash2_model_path);
         const auto df_arena = compute_dflash2_verify_arena_layout(o, read_dflash2_verify_config(o), act_mode);
-        out.mtp_weight_bytes = df_insp.total_weight_bytes;
-        out.mtp_scratch_bytes = plus64(
-            times64(uint64_t(o.sessions), df_insp.kv_bytes_per_session),
+        const uint64_t df_kv_bytes = times64(uint64_t(o.sessions), df_insp.kv_bytes_per_session);
+        const uint64_t max_draft_rows = std::min<uint64_t>(
+            kDFlash2MaxBatchTokens, times64(uint64_t(o.sessions), uint64_t(kDFlash2DraftTokens)));
+        const uint64_t df_extra_logits = (max_draft_rows > uint64_t(kDFlash2DraftTokens))
+            ? times64(times64(max_draft_rows, uint64_t(df_insp.vocab_size)), sizeof(float))
+            : 0ull;
+        const uint64_t df_blas_bytes = (o.prefill_backend == PrefillBackend::sequential)
+            ? uint64_t(quant::QuantBlas::workspace_bytes)
+            : 0ull;
+        const uint64_t df_weight_bytes = std::max(df_insp.total_weight_bytes, df_insp.weight_arena_bytes);
+        const uint64_t df_steady_scratch = plus64(
+            plus64(plus64(df_kv_bytes, df_insp.scratch_bytes), plus64(df_extra_logits, df_blas_bytes)),
             df_arena.total_bytes);
+        out.mtp_weight_bytes = df_weight_bytes;
+        out.mtp_scratch_bytes = std::max(df_steady_scratch, df_insp.upload_repack_bytes);
     }
     if (!o.lora_path.empty()) {
         const LoraFile adapter(o.lora_path, o.lora_scale, "qwen4exp");

@@ -40,6 +40,8 @@ struct MtpInspection31B {
     uint32_t vocab_size = 0;
     uint32_t tensor_count = 0;
     uint64_t weight_bytes = 0;
+    uint64_t weight_arena_bytes = 0; // Exact 256B-aligned device weight slab bytes.
+    uint64_t scratch_bytes = 0;      // Exact device scratch slab bytes for MtpAssistant31B.
     uint64_t kv_bytes = 0; // Always 0: MTP shares target layer 58 & 59 KV.
 };
 

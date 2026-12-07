@@ -446,6 +446,92 @@ void patchify_resized_u8(const std::vector<uint8_t>& resized,
     patchify_resized_u8_into(resized, geom, opts, out.patches.data(), out.pos_x.data(), out.pos_y.data());
 }
 
+// Qwen4-VL patchification: normalizes via (px * rescale_factor - mean) / std and packs
+// patches in spatial-merge block order (ty, tx, dy, dx) so contiguous 2x2 patch tuples
+// map directly to merged cells with zero device transpose/gather.
+void patchify_qwen4_resized_u8_into(const std::vector<uint8_t>& resized,
+                                    const ImageGeometry& geom,
+                                    const ImagePreprocessOptions& opts,
+                                    float* dst_patches,
+                                    int32_t* dst_pos_x,
+                                    int32_t* dst_pos_y) {
+    const uint32_t P = opts.patch_size;
+    const uint32_t sm = opts.pooling_kernel;
+    if (sm == 0 || (geom.grid_w % sm) != 0 || (geom.grid_h % sm) != 0) {
+        throw std::invalid_argument("image: Qwen4 grid dimensions must be divisible by spatial_merge");
+    }
+    if (!(opts.std_dev[0] > 0.0f) || !(opts.std_dev[1] > 0.0f) || !(opts.std_dev[2] > 0.0f)) {
+        throw std::invalid_argument("image: Qwen4 std_dev must be positive");
+    }
+    const uint32_t nx = geom.grid_w / sm;
+    const uint32_t ny = geom.grid_h / sm;
+    const uint32_t plane_elems = P * P;
+    const uint32_t patch_dim = 3u * plane_elems;
+
+    const float inv_std[3] = {
+        1.0f / opts.std_dev[0],
+        1.0f / opts.std_dev[1],
+        1.0f / opts.std_dev[2]
+    };
+
+    auto run_block_rows = [&](uint32_t ty_beg, uint32_t ty_end) {
+        for (uint32_t ty = ty_beg; ty < ty_end; ++ty) {
+            for (uint32_t tx = 0; tx < nx; ++tx) {
+                for (uint32_t dy = 0; dy < sm; ++dy) {
+                    const uint32_t gy = ty * sm + dy;
+                    for (uint32_t dx = 0; dx < sm; ++dx) {
+                        const uint32_t gx = tx * sm + dx;
+                        const size_t patch_idx =
+                            ((size_t(ty) * nx + tx) * sm + dy) * sm + dx;
+                        dst_pos_x[patch_idx] = static_cast<int32_t>(gx);
+                        dst_pos_y[patch_idx] = static_cast<int32_t>(gy);
+                        float* dst_r = dst_patches + patch_idx * patch_dim;
+                        float* dst_g = dst_r + plane_elems;
+                        float* dst_b = dst_g + plane_elems;
+                        for (uint32_t py = 0; py < P; ++py) {
+                            const uint32_t img_y = gy * P + py;
+                            const uint8_t* src_row =
+                                resized.data() + (size_t(img_y) * geom.resized_width + gx * P) * 3;
+                            const size_t row_off = size_t(py) * P;
+                            for (uint32_t px = 0; px < P; ++px) {
+                                dst_r[row_off + px] =
+                                    (static_cast<float>(src_row[3 * px + 0]) * opts.rescale_factor - opts.mean[0]) * inv_std[0];
+                                dst_g[row_off + px] =
+                                    (static_cast<float>(src_row[3 * px + 1]) * opts.rescale_factor - opts.mean[1]) * inv_std[1];
+                                dst_b[row_off + px] =
+                                    (static_cast<float>(src_row[3 * px + 2]) * opts.rescale_factor - opts.mean[2]) * inv_std[2];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned cap = (opts.max_threads > 0u) ? std::min<unsigned>(opts.max_threads, std::max<unsigned>(hw, 1u))
+                                                 : std::min<unsigned>(std::max<unsigned>(hw, 1u), 8u);
+    const unsigned n_threads = (geom.patch_count >= 1024u && cap > 1u && ny >= 8u)
+                                   ? std::min<unsigned>(cap, ny / 2u)
+                                   : 1u;
+    run_row_workers(ny, n_threads, run_block_rows);
+}
+
+void patchify_qwen4_resized_u8(const std::vector<uint8_t>& resized,
+                               const ImageGeometry& geom,
+                               const ImageHash& hash,
+                               const ImagePreprocessOptions& opts,
+                               ImagePreprocessScratch& out) {
+    const uint32_t P = opts.patch_size;
+    const uint32_t patch_dim = 3u * P * P;
+    out.geometry = geom;
+    out.content_hash = hash;
+    out.patch_size = P;
+    out.patches.resize(size_t(geom.patch_count) * patch_dim);
+    out.pos_x.resize(geom.patch_count);
+    out.pos_y.resize(geom.patch_count);
+    patchify_qwen4_resized_u8_into(resized, geom, opts, out.patches.data(), out.pos_x.data(), out.pos_y.data());
+}
+
 } // namespace
 
 std::string ImageHash::to_hex() const {
@@ -870,6 +956,355 @@ void preprocess_gemma4_images_parallel(std::span<const std::span<const uint8_t>>
                 patchify_resized_u8_into(resized_rgb, geom, inner_opts,
                                          out.patches.data() + size_t(off) * patch_dim,
                                          out.pos_x.data() + off, out.pos_y.data() + off);
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                }
+                mem_cv.notify_all();
+                return;
+            }
+        }
+    };
+
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(workers - 1u);
+        for (unsigned t = 1u; t < workers; ++t) {
+            try {
+                pool.emplace_back(worker_fn);
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+        worker_fn();
+    }
+    out.peak_inflight_rgb_bytes = peak_in_flight_bytes;
+    if (first_err) std::rethrow_exception(first_err);
+}
+
+ImageGeometry compute_qwen4_image_geometry(uint32_t width, uint32_t height,
+                                           uint32_t max_soft_tokens,
+                                           uint32_t patch_size,
+                                           uint32_t spatial_merge,
+                                           uint32_t min_soft_tokens) {
+    if (width == 0 || height == 0) {
+        throw std::invalid_argument("image: width and height must be positive");
+    }
+    if (patch_size == 0 || spatial_merge == 0 || max_soft_tokens == 0) {
+        throw std::invalid_argument("image: invalid Qwen4 patch_size, spatial_merge, or max_soft_tokens");
+    }
+    const uint64_t hi = std::max<uint64_t>(width, height);
+    const uint64_t lo = std::min<uint64_t>(width, height);
+    if (hi > 200ull * lo) {
+        throw std::invalid_argument("image: aspect ratio exceeds 200:1 limit for Qwen4 smart_resize");
+    }
+    const uint64_t factor64 = uint64_t(patch_size) * uint64_t(spatial_merge);
+    if (factor64 == 0 || factor64 > 4096ull) {
+        throw std::invalid_argument("image: invalid Qwen4 resize factor");
+    }
+    const uint32_t factor = static_cast<uint32_t>(factor64);
+    const double factor_d = static_cast<double>(factor);
+    const uint32_t eff_min_soft = std::max<uint32_t>(1u, std::min<uint32_t>(min_soft_tokens, max_soft_tokens));
+    const uint64_t min_pixels = uint64_t(eff_min_soft) * factor64 * factor64;
+    const uint64_t max_pixels = uint64_t(max_soft_tokens) * factor64 * factor64;
+
+    const double h_d = static_cast<double>(height);
+    const double w_d = static_cast<double>(width);
+
+    // IEEE double round-half-to-even via std::nearbyint (under default FE_TONEAREST).
+    double h_bar = std::nearbyint(h_d / factor_d) * factor_d;
+    double w_bar = std::nearbyint(w_d / factor_d) * factor_d;
+
+    if (h_bar * w_bar > static_cast<double>(max_pixels)) {
+        const double beta = std::sqrt((h_d * w_d) / static_cast<double>(max_pixels));
+        h_bar = std::floor(h_d / beta / factor_d) * factor_d;
+        w_bar = std::floor(w_d / beta / factor_d) * factor_d;
+    } else if (h_bar * w_bar < static_cast<double>(min_pixels)) {
+        const double beta = std::sqrt(static_cast<double>(min_pixels) / (h_d * w_d));
+        h_bar = std::ceil(h_d * beta / factor_d) * factor_d;
+        w_bar = std::ceil(w_d * beta / factor_d) * factor_d;
+    }
+
+    uint32_t resized_w = static_cast<uint32_t>(std::max(factor_d, w_bar));
+    uint32_t resized_h = static_cast<uint32_t>(std::max(factor_d, h_bar));
+
+    // Spec Fix #4: Post-clamp soft-token budget enforcement.
+    // Clamping a thin dimension up to `factor` can cause nx * ny > max_soft_tokens
+    // (e.g., 16384x82 @ max_soft_tokens=16 clamps 1792x0 -> 1792x32 = 56 > 16).
+    uint32_t nx = std::max<uint32_t>(1u, resized_w / factor);
+    uint32_t ny = std::max<uint32_t>(1u, resized_h / factor);
+    if (uint64_t(nx) * uint64_t(ny) > uint64_t(max_soft_tokens)) {
+        if (nx >= ny) {
+            nx = std::max<uint32_t>(1u, max_soft_tokens / ny);
+            if (uint64_t(nx) * uint64_t(ny) > uint64_t(max_soft_tokens)) {
+                ny = std::max<uint32_t>(1u, max_soft_tokens / nx);
+            }
+        } else {
+            ny = std::max<uint32_t>(1u, max_soft_tokens / nx);
+            if (uint64_t(nx) * uint64_t(ny) > uint64_t(max_soft_tokens)) {
+                nx = std::max<uint32_t>(1u, max_soft_tokens / ny);
+            }
+        }
+        resized_w = nx * factor;
+        resized_h = ny * factor;
+    }
+
+    ImageGeometry geom;
+    geom.orig_width = width;
+    geom.orig_height = height;
+    geom.resized_width = resized_w;
+    geom.resized_height = resized_h;
+    geom.grid_w = nx * spatial_merge;
+    geom.grid_h = ny * spatial_merge;
+    geom.patch_count = geom.grid_w * geom.grid_h;
+    geom.soft_token_count = nx * ny;
+    return geom;
+}
+
+void preprocess_qwen4_image(std::span<const uint8_t> encoded_bytes,
+                            const ImagePreprocessOptions& opts,
+                            const ImageLimits& limits,
+                            ImagePreprocessScratch* scratch) {
+    if (!scratch) {
+        throw std::invalid_argument("image: scratch must not be null");
+    }
+    const ImageInfo info = probe_image_bytes(encoded_bytes, limits);
+    const ImageGeometry geom = compute_qwen4_image_geometry(
+        info.width, info.height, opts.max_soft_tokens, opts.patch_size, opts.pooling_kernel);
+
+    struct StbiDeleter {
+        void operator()(stbi_uc* p) const noexcept {
+            if (p) stbi_image_free(p);
+        }
+    };
+    int w = 0, h = 0, comp = 0;
+    std::unique_ptr<stbi_uc, StbiDeleter> pixels(
+        stbi_load_from_memory(encoded_bytes.data(), static_cast<int>(encoded_bytes.size()), &w, &h, &comp, 3));
+    if (!pixels || w <= 0 || h <= 0) {
+        const char* reason = stbi_failure_reason();
+        throw std::invalid_argument(std::string("image: failed to decode PNG/JPEG/BMP: ") +
+                                    (reason ? reason : "unknown error"));
+    }
+
+    resize_rgb_u8(
+        pixels.get(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+        geom.resized_width, geom.resized_height, opts.bicubic,
+        scratch->resize_tmp, scratch->resized_rgb, scratch->tap_bounds, scratch->tap_weights,
+        opts.max_threads);
+    pixels.reset();
+
+    patchify_qwen4_resized_u8(scratch->resized_rgb, geom, info.content_hash, opts, *scratch);
+}
+
+PreprocessedImage preprocess_qwen4_image(std::span<const uint8_t> encoded_bytes,
+                                         const ImagePreprocessOptions& opts,
+                                         const ImageLimits& limits) {
+    ImagePreprocessScratch local;
+    preprocess_qwen4_image(encoded_bytes, opts, limits, &local);
+    PreprocessedImage out;
+    out.geometry = local.geometry;
+    out.content_hash = local.content_hash;
+    out.patch_size = local.patch_size;
+    out.patches = std::move(local.patches);
+    out.pos_x = std::move(local.pos_x);
+    out.pos_y = std::move(local.pos_y);
+    return out;
+}
+
+void preprocess_qwen4_rgb(std::span<const uint8_t> rgb_pixels,
+                          uint32_t width, uint32_t height,
+                          const ImagePreprocessOptions& opts,
+                          const ImageLimits& limits,
+                          ImagePreprocessScratch* scratch) {
+    if (!scratch) {
+        throw std::invalid_argument("image: scratch must not be null");
+    }
+    if (width == 0 || height == 0 || width > limits.max_dimension || height > limits.max_dimension ||
+        uint64_t(width) * uint64_t(height) > limits.max_pixels) {
+        throw std::invalid_argument("image: synthetic RGB dimensions out of bounds");
+    }
+    const size_t expected = size_t(width) * height * 3;
+    if (rgb_pixels.size() != expected) {
+        throw std::invalid_argument("image: RGB buffer size mismatch");
+    }
+    const ImageHash hash = compute_image_hash(rgb_pixels);
+    const ImageGeometry geom = compute_qwen4_image_geometry(
+        width, height, opts.max_soft_tokens, opts.patch_size, opts.pooling_kernel);
+    resize_rgb_u8(
+        rgb_pixels.data(), width, height, geom.resized_width, geom.resized_height, opts.bicubic,
+        scratch->resize_tmp, scratch->resized_rgb, scratch->tap_bounds, scratch->tap_weights,
+        opts.max_threads);
+    patchify_qwen4_resized_u8(scratch->resized_rgb, geom, hash, opts, *scratch);
+}
+
+PreprocessedImage preprocess_qwen4_rgb(std::span<const uint8_t> rgb_pixels,
+                                       uint32_t width, uint32_t height,
+                                       const ImagePreprocessOptions& opts,
+                                       const ImageLimits& limits) {
+    ImagePreprocessScratch local;
+    preprocess_qwen4_rgb(rgb_pixels, width, height, opts, limits, &local);
+    PreprocessedImage out;
+    out.geometry = local.geometry;
+    out.content_hash = local.content_hash;
+    out.patch_size = local.patch_size;
+    out.patches = std::move(local.patches);
+    out.pos_x = std::move(local.pos_x);
+    out.pos_y = std::move(local.pos_y);
+    return out;
+}
+
+void preprocess_qwen4_images_parallel(std::span<const std::span<const uint8_t>> encoded_images,
+                                      const ImagePreprocessOptions& opts,
+                                      const ImageLimits& limits,
+                                      PackedImageBatch& out,
+                                      size_t max_in_flight_decode_bytes) {
+    const size_t B = encoded_images.size();
+    out.geometries.resize(B);
+    out.hashes.resize(B);
+    out.patch_offsets.resize(B);
+    out.patch_size = opts.patch_size;
+    if (B == 0) {
+        out.patches.clear();
+        out.pos_x.clear();
+        out.pos_y.clear();
+        out.peak_inflight_rgb_bytes = 0;
+        return;
+    }
+
+    std::vector<size_t> decode_bytes(B, 0);
+    uint64_t total_patches = 0;
+    for (size_t i = 0; i < B; ++i) {
+        const ImageInfo info = probe_image_bytes(encoded_images[i], limits);
+        const ImageGeometry geom = compute_qwen4_image_geometry(
+            info.width, info.height, opts.max_soft_tokens, opts.patch_size, opts.pooling_kernel);
+        out.geometries[i] = geom;
+        out.hashes[i] = info.content_hash;
+        out.patch_offsets[i] = static_cast<uint32_t>(total_patches);
+        total_patches += geom.patch_count;
+        decode_bytes[i] = size_t(info.width) * size_t(info.height) * 3u;
+    }
+
+    const uint32_t patch_dim = 3u * opts.patch_size * opts.patch_size;
+    out.patches.resize(size_t(total_patches) * patch_dim);
+    out.pos_x.resize(size_t(total_patches));
+    out.pos_y.resize(size_t(total_patches));
+
+    struct StbiDeleter {
+        void operator()(stbi_uc* p) const noexcept {
+            if (p) stbi_image_free(p);
+        }
+    };
+
+    const unsigned hw = std::max<unsigned>(1u, std::thread::hardware_concurrency());
+    const unsigned thread_cap = (opts.max_threads > 0u)
+        ? std::min<unsigned>(opts.max_threads, hw)
+        : std::min<unsigned>(hw, 8u);
+    const unsigned workers = static_cast<unsigned>(std::min<size_t>(B, thread_cap));
+
+    if (workers <= 1u) {
+        out.peak_inflight_rgb_bytes = 0;
+        std::vector<uint8_t> resize_tmp, resized_rgb;
+        std::vector<int> tap_bounds;
+        std::vector<int32_t> tap_weights;
+        for (size_t i = 0; i < B; ++i) {
+            out.peak_inflight_rgb_bytes = std::max<uint64_t>(out.peak_inflight_rgb_bytes, decode_bytes[i]);
+            int w = 0, h = 0, comp = 0;
+            std::unique_ptr<stbi_uc, StbiDeleter> pixels(
+                stbi_load_from_memory(encoded_images[i].data(),
+                                      static_cast<int>(encoded_images[i].size()), &w, &h, &comp, 3));
+            if (!pixels || w <= 0 || h <= 0) {
+                const char* reason = stbi_failure_reason();
+                throw std::invalid_argument(std::string("image: failed to decode PNG/JPEG/BMP: ") +
+                                            (reason ? reason : "unknown error"));
+            }
+            const auto& geom = out.geometries[i];
+            resize_rgb_u8(pixels.get(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                          geom.resized_width, geom.resized_height, opts.bicubic,
+                          resize_tmp, resized_rgb, tap_bounds, tap_weights, opts.max_threads);
+            pixels.reset();
+            const uint32_t off = out.patch_offsets[i];
+            patchify_qwen4_resized_u8_into(resized_rgb, geom, opts,
+                                           out.patches.data() + size_t(off) * patch_dim,
+                                           out.pos_x.data() + off, out.pos_y.data() + off);
+        }
+        return;
+    }
+
+    ImagePreprocessOptions inner_opts = opts;
+    inner_opts.max_threads = 1;
+
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+
+    std::mutex mem_mu;
+    std::condition_variable mem_cv;
+    size_t in_flight_bytes = 0;
+    size_t peak_in_flight_bytes = 0;
+    const size_t byte_budget = std::max<size_t>(max_in_flight_decode_bytes, size_t(1));
+
+    auto worker_fn = [&]() {
+        std::vector<uint8_t> resize_tmp, resized_rgb;
+        std::vector<int> tap_bounds;
+        std::vector<int32_t> tap_weights;
+        while (true) {
+            if (failed.load(std::memory_order_relaxed)) return;
+            const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (i >= B) return;
+            try {
+                const size_t need = decode_bytes[i];
+                {
+                    std::unique_lock<std::mutex> lk(mem_mu);
+                    mem_cv.wait(lk, [&]() {
+                        return failed.load(std::memory_order_relaxed) ||
+                               in_flight_bytes == 0 ||
+                               in_flight_bytes + need <= byte_budget;
+                    });
+                    if (failed.load(std::memory_order_relaxed)) return;
+                    in_flight_bytes += need;
+                    if (in_flight_bytes > peak_in_flight_bytes) peak_in_flight_bytes = in_flight_bytes;
+                }
+                struct ByteReleaser {
+                    std::mutex& mu;
+                    std::condition_variable& cv;
+                    size_t& cur;
+                    size_t amount;
+                    bool active = true;
+                    void release() noexcept {
+                        if (!active) return;
+                        active = false;
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            cur -= amount;
+                        }
+                        cv.notify_all();
+                    }
+                    ~ByteReleaser() { release(); }
+                } byte_guard{mem_mu, mem_cv, in_flight_bytes, need};
+
+                int w = 0, h = 0, comp = 0;
+                std::unique_ptr<stbi_uc, StbiDeleter> pixels(
+                    stbi_load_from_memory(encoded_images[i].data(),
+                                          static_cast<int>(encoded_images[i].size()), &w, &h, &comp, 3));
+                if (!pixels || w <= 0 || h <= 0) {
+                    const char* reason = stbi_failure_reason();
+                    throw std::invalid_argument(std::string("image: failed to decode PNG/JPEG/BMP: ") +
+                                                (reason ? reason : "unknown error"));
+                }
+                const auto& geom = out.geometries[i];
+                resize_rgb_u8(pixels.get(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                              geom.resized_width, geom.resized_height, inner_opts.bicubic,
+                              resize_tmp, resized_rgb, tap_bounds, tap_weights, 1u);
+                pixels.reset();
+                byte_guard.release();
+
+                const uint32_t off = out.patch_offsets[i];
+                patchify_qwen4_resized_u8_into(resized_rgb, geom, inner_opts,
+                                               out.patches.data() + size_t(off) * patch_dim,
+                                               out.pos_x.data() + off, out.pos_y.data() + off);
             } catch (...) {
                 failed.store(true, std::memory_order_relaxed);
                 {

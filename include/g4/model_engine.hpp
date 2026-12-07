@@ -80,6 +80,35 @@ public:
     }
     virtual bool has_mtp() const noexcept { return false; }
     virtual MtpStats mtp_stats() const { return {}; }
+
+    virtual Model::VisionArenaLease acquire_vision_arena(size_t bytes, hipStream_t stream) {
+        (void)stream;
+        if (bytes == 0) {
+            throw std::invalid_argument("acquire_vision_arena requires bytes > 0");
+        }
+        size_t free_b = 0, total_b = 0;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && bytes > free_b) {
+            throw std::runtime_error(
+                "insufficient free VRAM for dynamic vision encoder (need " +
+                std::to_string((bytes + (1ull << 20) - 1ull) >> 20) + " MiB, free " +
+                std::to_string(free_b >> 20) + " MiB; VMM expert cache borrowing is supported on Qwen4-35B)");
+        }
+        void* ptr = nullptr;
+        const hipError_t err = hipMalloc(&ptr, bytes);
+        if (err != hipSuccess || !ptr) {
+            throw std::runtime_error(
+                std::string("hipMalloc dynamic vision arena failed: ") + hipGetErrorString(err));
+        }
+        return Model::VisionArenaLease{ptr, bytes, 0u, true};
+    }
+    virtual void release_vision_arena(Model::VisionArenaLease& lease, hipStream_t stream) noexcept {
+        if (!lease.active) return;
+        if (stream) (void)hipStreamSynchronize(stream);
+        else (void)hipDeviceSynchronize();
+        if (lease.device_ptr) (void)hipFree(lease.device_ptr);
+        lease = {};
+    }
+    virtual Model::VisionArenaStats vision_arena_stats() const { return {}; }
 };
 
 } // namespace g4

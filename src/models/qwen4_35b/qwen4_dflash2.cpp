@@ -45,6 +45,91 @@ inline uint64_t align256(uint64_t n) noexcept {
     return (n + 255ull) & ~255ull;
 }
 
+struct DFlash2ScratchLayout {
+    uint64_t o_tokens = 0;
+    uint64_t o_h0 = 0;
+    uint64_t o_h1 = 0;
+    uint64_t o_norm = 0;
+    uint64_t o_conv_in = 0;
+    uint64_t o_dyn = 0;
+    uint64_t o_q_blk = 0;
+    uint64_t o_k_blk = 0;
+    uint64_t o_v_blk = 0;
+    uint64_t o_attn_out = 0;
+    uint64_t o_wo_out = 0;
+    uint64_t o_ffn_inter = 0;
+    uint64_t o_compact_f32 = 0;
+    uint64_t o_x_q8 = 0;
+    uint64_t o_ffn_q8 = 0;
+    uint64_t o_compact_q8 = 0;
+    uint64_t o_attn_split_m = 0;
+    uint64_t o_attn_split_l = 0;
+    uint64_t o_attn_split_o = 0;
+    uint64_t o_draft_params = 0;
+    uint64_t o_inj_params = 0;
+    uint64_t o_bdraft_params = 0;
+    uint64_t o_binj_params = 0;
+    uint64_t o_sel_gate = 0;
+    uint64_t o_cand_ids = 0;
+    uint64_t o_unary = 0;
+    uint64_t o_tk_vals = 0;
+    uint64_t o_tk_ids = 0;
+    uint64_t o_logits = 0;
+    uint64_t o_inj_c = 0;
+    uint64_t o_inj_k = 0;
+    uint64_t o_inj_v = 0;
+    uint64_t total_bytes = 0;
+};
+
+DFlash2ScratchLayout compute_dflash2_scratch_layout() noexcept {
+    DFlash2ScratchLayout s{};
+    uint64_t off = 0;
+    auto reserve = [&](size_t bytes) -> uint64_t {
+        const uint64_t cur = off;
+        off += align256(bytes);
+        return cur;
+    };
+
+    constexpr size_t kMaxB = kDFlash2MaxBatchTokens; // 32
+    s.o_tokens        = reserve(kMaxB * sizeof(uint32_t));
+    s.o_h0            = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
+    s.o_h1            = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
+    s.o_norm          = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
+    s.o_conv_in       = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
+    s.o_dyn           = reserve(kMaxB * kDFlash2ConvProjDim * sizeof(float));
+    s.o_q_blk         = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
+    s.o_k_blk         = reserve(kMaxB * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
+    s.o_v_blk         = reserve(kMaxB * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
+    s.o_attn_out      = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
+    s.o_wo_out        = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
+    s.o_ffn_inter     = reserve(kMaxB * kDFlash2Ffn * sizeof(float));
+    s.o_compact_f32   = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
+    s.o_x_q8          = reserve(kMaxB * (kDFlash2AuxInputDim / 32u) * sizeof(quant::BlockQ8_1));
+    s.o_ffn_q8        = reserve(kMaxB * (kDFlash2Ffn / 32u) * sizeof(quant::BlockQ8_1));
+    s.o_compact_q8    = reserve(kMaxB * (kDFlash2Hidden / 32u) * sizeof(quant::BlockQ8_1));
+    const size_t attn_split_cnt = kMaxB * kDFlash2QueryHeads * dflash2_ops::kDFlash2AttnSplits;
+    s.o_attn_split_m  = reserve(attn_split_cnt * sizeof(float));
+    s.o_attn_split_l  = reserve(attn_split_cnt * sizeof(float));
+    s.o_attn_split_o  = reserve(attn_split_cnt * kDFlash2HeadDim * sizeof(float));
+    s.o_draft_params  = reserve(sizeof(dflash2_ops::DFlash2DraftDeviceParams));
+    s.o_inj_params    = reserve(sizeof(dflash2_ops::DFlash2InjectDeviceParams));
+    s.o_bdraft_params = reserve(sizeof(dflash2_ops::DFlash2BatchDraftDeviceParams));
+    s.o_binj_params   = reserve(sizeof(dflash2_ops::DFlash2BatchInjectDeviceParams));
+    s.o_sel_gate      = reserve(kMaxB * kDFlash2SelectorRank * sizeof(float));
+    s.o_cand_ids      = reserve(kMaxB * kDFlash2SelectorTopK * sizeof(int32_t));
+    s.o_unary         = reserve(kMaxB * kDFlash2SelectorTopK * sizeof(float));
+    s.o_tk_vals       = reserve(kMaxB * dflash2_ops::kTopK16Stage1Chunks * 16u * sizeof(float));
+    s.o_tk_ids        = reserve(kMaxB * dflash2_ops::kTopK16Stage1Chunks * 16u * sizeof(int32_t));
+    s.o_logits        = reserve(kDFlash2DraftTokens * kDFlash2VocabSize * sizeof(float));
+    s.o_inj_c         = reserve(static_cast<size_t>(kInjectChunkTokens) * kDFlash2Hidden * sizeof(float));
+    s.o_inj_k         = reserve(static_cast<size_t>(kInjectChunkTokens) * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
+    s.o_inj_v         = reserve(static_cast<size_t>(kInjectChunkTokens) * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
+    s.total_bytes     = off;
+    return s;
+}
+
+
+
 std::optional<bool> get_bool_meta(const GgufReader& r, std::string_view key) {
     const auto& meta = r.metadata();
     const auto it = meta.find(key);
@@ -298,45 +383,59 @@ DFlash2Inspection inspect_dflash2(const GgufReader& r) {
     }
 
     uint64_t total_bytes = 0;
-    auto check_t = [&](const std::string& name, std::initializer_list<uint64_t> dims, bool f32) -> const TensorInfo& {
+    uint64_t weight_arena_bytes = 0;
+    uint64_t max_repack_bytes = 0;
+    auto check_t = [&](const std::string& name, std::initializer_list<uint64_t> dims, bool f32,
+                       bool allow_soa = false) -> const TensorInfo& {
         const auto& ti = require_tensor(r, name, dims, f32);
         total_bytes += ti.byte_size;
+        weight_arena_bytes += align256(ti.byte_size);
+        if (!f32 && allow_soa) {
+            const quant::GgmlType dt = quant::ggml_type_from_u32(ti.dtype);
+            const int cols = static_cast<int>(ti.dimensions[0]);
+            if (dt == quant::GgmlType::Q8_0 && quant::soa_q8_0_is_row_local(cols)) {
+                max_repack_bytes = std::max<uint64_t>(max_repack_bytes, ti.byte_size);
+            }
+        }
         return ti;
     };
 
-    const auto& fc_t = check_t("fc.weight", {kDFlash2AuxInputDim, kDFlash2Hidden}, false);
+    const auto& fc_t = check_t("fc.weight", {kDFlash2AuxInputDim, kDFlash2Hidden}, false, false);
     info.primary_weight_dtype = quant::ggml_type_from_u32(fc_t.dtype);
     check_t("enc.output_norm.weight", {kDFlash2Hidden}, true);
     check_t("output_norm.weight", {kDFlash2Hidden}, true);
-    check_t("selector_hidden.weight", {kDFlash2Hidden, kDFlash2SelectorRank}, false);
-    const auto& pred_t = check_t("selector_predecessor.weight", {kDFlash2SelectorRank, kDFlash2VocabSize}, false);
-    check_t("selector_successor.weight", {kDFlash2SelectorRank, kDFlash2VocabSize}, false);
+    check_t("selector_hidden.weight", {kDFlash2Hidden, kDFlash2SelectorRank}, false, true);
+    const auto& pred_t = check_t("selector_predecessor.weight", {kDFlash2SelectorRank, kDFlash2VocabSize}, false, false);
+    check_t("selector_successor.weight", {kDFlash2SelectorRank, kDFlash2VocabSize}, false, false);
     info.vocab_size = static_cast<uint32_t>(pred_t.dimensions[1]);
 
     for (uint32_t il = 0; il < kDFlash2Layers; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         check_t(p + "attn_norm.weight", {kDFlash2Hidden}, true);
         check_t(p + "attn_conv_base", {kDFlash2Hidden, kDFlash2ConvKernelSize, 2}, true);
-        check_t(p + "attn_conv_proj.weight", {kDFlash2Hidden, kDFlash2ConvProjDim}, false);
-        check_t(p + "attn_q.weight", {kDFlash2Hidden, kDFlash2QueryHeads * kDFlash2HeadDim}, false);
-        check_t(p + "attn_k.weight", {kDFlash2Hidden, kDFlash2KvHeads * kDFlash2HeadDim}, false);
-        check_t(p + "attn_v.weight", {kDFlash2Hidden, kDFlash2KvHeads * kDFlash2HeadDim}, false);
-        check_t(p + "attn_output.weight", {kDFlash2QueryHeads * kDFlash2HeadDim, kDFlash2Hidden}, false);
+        check_t(p + "attn_conv_proj.weight", {kDFlash2Hidden, kDFlash2ConvProjDim}, false, true);
+        check_t(p + "attn_q.weight", {kDFlash2Hidden, kDFlash2QueryHeads * kDFlash2HeadDim}, false, true);
+        check_t(p + "attn_k.weight", {kDFlash2Hidden, kDFlash2KvHeads * kDFlash2HeadDim}, false, false);
+        check_t(p + "attn_v.weight", {kDFlash2Hidden, kDFlash2KvHeads * kDFlash2HeadDim}, false, false);
+        check_t(p + "attn_output.weight", {kDFlash2QueryHeads * kDFlash2HeadDim, kDFlash2Hidden}, false, true);
         check_t(p + "attn_q_norm.weight", {kDFlash2HeadDim}, true);
         check_t(p + "attn_k_norm.weight", {kDFlash2HeadDim}, true);
 
         check_t(p + "ffn_norm.weight", {kDFlash2Hidden}, true);
         check_t(p + "ffn_conv_base", {kDFlash2Hidden, kDFlash2ConvKernelSize, 2}, true);
-        check_t(p + "ffn_conv_proj.weight", {kDFlash2Hidden, kDFlash2ConvProjDim}, false);
-        check_t(p + "ffn_gate.weight", {kDFlash2Hidden, kDFlash2Ffn}, false);
-        check_t(p + "ffn_up.weight", {kDFlash2Hidden, kDFlash2Ffn}, false);
-        check_t(p + "ffn_down.weight", {kDFlash2Ffn, kDFlash2Hidden}, false);
+        check_t(p + "ffn_conv_proj.weight", {kDFlash2Hidden, kDFlash2ConvProjDim}, false, true);
+        check_t(p + "ffn_gate.weight", {kDFlash2Hidden, kDFlash2Ffn}, false, true);
+        check_t(p + "ffn_up.weight", {kDFlash2Hidden, kDFlash2Ffn}, false, true);
+        check_t(p + "ffn_down.weight", {kDFlash2Ffn, kDFlash2Hidden}, false, true);
     }
 
     info.total_weight_bytes = total_bytes;
+    info.weight_arena_bytes = weight_arena_bytes;
     info.kv_bytes_per_session =
         uint64_t(kDFlash2Layers) * 2ull * uint64_t(kDFlash2SlidingWindow) *
         uint64_t(kDFlash2KvHeads) * uint64_t(kDFlash2HeadDim) * sizeof(uint16_t);
+    info.scratch_bytes = compute_dflash2_scratch_layout().total_bytes;
+    info.upload_repack_bytes = max_repack_bytes;
     return info;
 }
 
@@ -725,84 +824,44 @@ struct DFlash2Engine::Impl {
         const size_t total_kv_bytes = static_cast<size_t>(max_sessions) * info.kv_bytes_per_session;
         hip_check(hipMalloc(&d_kv_arena, total_kv_bytes), "hipMalloc(kv_ring)");
         hip_check(hipMemset(d_kv_arena, 0, total_kv_bytes), "hipMemset(kv_ring)");
+        hip_check(hipStreamSynchronize(nullptr), "hipStreamSynchronize(kv_ring)");
 
-        uint64_t off = 0;
-        auto reserve = [&](size_t bytes) -> uint64_t {
-            const uint64_t cur = off;
-            off += align256(bytes);
-            return cur;
-        };
-
-        constexpr size_t kMaxB = kDFlash2MaxBatchTokens; // 32
-        const uint64_t o_tokens       = reserve(kMaxB * sizeof(uint32_t));
-        const uint64_t o_h0           = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
-        const uint64_t o_h1           = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
-        const uint64_t o_norm         = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
-        const uint64_t o_conv_in      = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
-        const uint64_t o_dyn          = reserve(kMaxB * kDFlash2ConvProjDim * sizeof(float));
-        const uint64_t o_q_blk        = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
-        const uint64_t o_k_blk        = reserve(kMaxB * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
-        const uint64_t o_v_blk        = reserve(kMaxB * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
-        const uint64_t o_attn_out     = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
-        const uint64_t o_wo_out       = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
-        const uint64_t o_ffn_inter    = reserve(kMaxB * kDFlash2Ffn * sizeof(float));
-        const uint64_t o_compact_f32  = reserve(kMaxB * kDFlash2Hidden * sizeof(float));
-        const uint64_t o_x_q8         = reserve(kMaxB * (kDFlash2AuxInputDim / 32u) * sizeof(quant::BlockQ8_1));
-        const uint64_t o_ffn_q8       = reserve(kMaxB * (kDFlash2Ffn / 32u) * sizeof(quant::BlockQ8_1));
-        const uint64_t o_compact_q8   = reserve(kMaxB * (kDFlash2Hidden / 32u) * sizeof(quant::BlockQ8_1));
-        const size_t attn_split_cnt   = kMaxB * kDFlash2QueryHeads * dflash2_ops::kDFlash2AttnSplits;
-        const uint64_t o_attn_split_m = reserve(attn_split_cnt * sizeof(float));
-        const uint64_t o_attn_split_l = reserve(attn_split_cnt * sizeof(float));
-        const uint64_t o_attn_split_o = reserve(attn_split_cnt * kDFlash2HeadDim * sizeof(float));
-        const uint64_t o_draft_params = reserve(sizeof(dflash2_ops::DFlash2DraftDeviceParams));
-        const uint64_t o_inj_params   = reserve(sizeof(dflash2_ops::DFlash2InjectDeviceParams));
-        const uint64_t o_bdraft_params = reserve(sizeof(dflash2_ops::DFlash2BatchDraftDeviceParams));
-        const uint64_t o_binj_params   = reserve(sizeof(dflash2_ops::DFlash2BatchInjectDeviceParams));
-        const uint64_t o_sel_gate     = reserve(kMaxB * kDFlash2SelectorRank * sizeof(float));
-        const uint64_t o_cand_ids     = reserve(kMaxB * kDFlash2SelectorTopK * sizeof(int32_t));
-        const uint64_t o_unary        = reserve(kMaxB * kDFlash2SelectorTopK * sizeof(float));
-        const uint64_t o_tk_vals      = reserve(kMaxB * dflash2_ops::kTopK16Stage1Chunks * 16u * sizeof(float));
-        const uint64_t o_tk_ids       = reserve(kMaxB * dflash2_ops::kTopK16Stage1Chunks * 16u * sizeof(int32_t));
-        const uint64_t o_logits       = reserve(kDFlash2DraftTokens * kDFlash2VocabSize * sizeof(float));
-        const uint64_t o_inj_c        = reserve(static_cast<size_t>(kInjectChunkTokens) * kDFlash2Hidden * sizeof(float));
-        const uint64_t o_inj_k        = reserve(static_cast<size_t>(kInjectChunkTokens) * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
-        const uint64_t o_inj_v        = reserve(static_cast<size_t>(kInjectChunkTokens) * kDFlash2KvHeads * kDFlash2HeadDim * sizeof(float));
-
-        hip_check(hipMalloc(&d_scratch_arena, off), "hipMalloc(scratch)");
+        const DFlash2ScratchLayout s = compute_dflash2_scratch_layout();
+        hip_check(hipMalloc(&d_scratch_arena, s.total_bytes), "hipMalloc(scratch)");
 
         auto ptr_at = [&](uint64_t byte_off) -> void* { return d_scratch_arena + byte_off; };
-        d_tokens              = static_cast<uint32_t*>(ptr_at(o_tokens));
-        d_h0                  = static_cast<float*>(ptr_at(o_h0));
-        d_h1                  = static_cast<float*>(ptr_at(o_h1));
-        d_norm                = static_cast<float*>(ptr_at(o_norm));
-        d_conv_in             = static_cast<float*>(ptr_at(o_conv_in));
-        d_dyn                 = static_cast<float*>(ptr_at(o_dyn));
-        d_q_blk               = static_cast<float*>(ptr_at(o_q_blk));
-        d_k_blk               = static_cast<float*>(ptr_at(o_k_blk));
-        d_v_blk               = static_cast<float*>(ptr_at(o_v_blk));
-        d_attn_out            = static_cast<float*>(ptr_at(o_attn_out));
-        d_wo_out              = static_cast<float*>(ptr_at(o_wo_out));
-        d_ffn_inter           = static_cast<float*>(ptr_at(o_ffn_inter));
-        d_compact_f32         = static_cast<float*>(ptr_at(o_compact_f32));
-        d_x_q8                = static_cast<quant::BlockQ8_1*>(ptr_at(o_x_q8));
-        d_ffn_q8              = static_cast<quant::BlockQ8_1*>(ptr_at(o_ffn_q8));
-        d_compact_q8          = static_cast<quant::BlockQ8_1*>(ptr_at(o_compact_q8));
-        d_attn_split_m        = static_cast<float*>(ptr_at(o_attn_split_m));
-        d_attn_split_l        = static_cast<float*>(ptr_at(o_attn_split_l));
-        d_attn_split_o        = static_cast<float*>(ptr_at(o_attn_split_o));
-        d_draft_params        = static_cast<dflash2_ops::DFlash2DraftDeviceParams*>(ptr_at(o_draft_params));
-        d_inject_params       = static_cast<dflash2_ops::DFlash2InjectDeviceParams*>(ptr_at(o_inj_params));
-        d_batch_draft_params  = static_cast<dflash2_ops::DFlash2BatchDraftDeviceParams*>(ptr_at(o_bdraft_params));
-        d_batch_inject_params = static_cast<dflash2_ops::DFlash2BatchInjectDeviceParams*>(ptr_at(o_binj_params));
-        d_sel_gate            = static_cast<float*>(ptr_at(o_sel_gate));
-        d_cand_ids            = static_cast<int32_t*>(ptr_at(o_cand_ids));
-        d_unary_vals          = static_cast<float*>(ptr_at(o_unary));
-        d_topk_vals           = static_cast<float*>(ptr_at(o_tk_vals));
-        d_topk_ids            = static_cast<int32_t*>(ptr_at(o_tk_ids));
-        d_logits              = static_cast<float*>(ptr_at(o_logits));
-        d_inject_c            = static_cast<float*>(ptr_at(o_inj_c));
-        d_inject_k            = static_cast<float*>(ptr_at(o_inj_k));
-        d_inject_v            = static_cast<float*>(ptr_at(o_inj_v));
+        d_tokens              = static_cast<uint32_t*>(ptr_at(s.o_tokens));
+        d_h0                  = static_cast<float*>(ptr_at(s.o_h0));
+        d_h1                  = static_cast<float*>(ptr_at(s.o_h1));
+        d_norm                = static_cast<float*>(ptr_at(s.o_norm));
+        d_conv_in             = static_cast<float*>(ptr_at(s.o_conv_in));
+        d_dyn                 = static_cast<float*>(ptr_at(s.o_dyn));
+        d_q_blk               = static_cast<float*>(ptr_at(s.o_q_blk));
+        d_k_blk               = static_cast<float*>(ptr_at(s.o_k_blk));
+        d_v_blk               = static_cast<float*>(ptr_at(s.o_v_blk));
+        d_attn_out            = static_cast<float*>(ptr_at(s.o_attn_out));
+        d_wo_out              = static_cast<float*>(ptr_at(s.o_wo_out));
+        d_ffn_inter           = static_cast<float*>(ptr_at(s.o_ffn_inter));
+        d_compact_f32         = static_cast<float*>(ptr_at(s.o_compact_f32));
+        d_x_q8                = static_cast<quant::BlockQ8_1*>(ptr_at(s.o_x_q8));
+        d_ffn_q8              = static_cast<quant::BlockQ8_1*>(ptr_at(s.o_ffn_q8));
+        d_compact_q8          = static_cast<quant::BlockQ8_1*>(ptr_at(s.o_compact_q8));
+        d_attn_split_m        = static_cast<float*>(ptr_at(s.o_attn_split_m));
+        d_attn_split_l        = static_cast<float*>(ptr_at(s.o_attn_split_l));
+        d_attn_split_o        = static_cast<float*>(ptr_at(s.o_attn_split_o));
+        d_draft_params        = static_cast<dflash2_ops::DFlash2DraftDeviceParams*>(ptr_at(s.o_draft_params));
+        d_inject_params       = static_cast<dflash2_ops::DFlash2InjectDeviceParams*>(ptr_at(s.o_inj_params));
+        d_batch_draft_params  = static_cast<dflash2_ops::DFlash2BatchDraftDeviceParams*>(ptr_at(s.o_bdraft_params));
+        d_batch_inject_params = static_cast<dflash2_ops::DFlash2BatchInjectDeviceParams*>(ptr_at(s.o_binj_params));
+        d_sel_gate            = static_cast<float*>(ptr_at(s.o_sel_gate));
+        d_cand_ids            = static_cast<int32_t*>(ptr_at(s.o_cand_ids));
+        d_unary_vals          = static_cast<float*>(ptr_at(s.o_unary));
+        d_topk_vals           = static_cast<float*>(ptr_at(s.o_tk_vals));
+        d_topk_ids            = static_cast<int32_t*>(ptr_at(s.o_tk_ids));
+        d_logits              = static_cast<float*>(ptr_at(s.o_logits));
+        d_inject_c            = static_cast<float*>(ptr_at(s.o_inj_c));
+        d_inject_k            = static_cast<float*>(ptr_at(s.o_inj_k));
+        d_inject_v            = static_cast<float*>(ptr_at(s.o_inj_v));
     }
 
     void check_session(int session) const {

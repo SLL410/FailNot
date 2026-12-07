@@ -396,6 +396,21 @@ bool read_gguf_nonneg_uint32(std::ifstream& in, uint32_t vtype, uint32_t& out) {
     }
 }
 
+bool read_gguf_bool(std::ifstream& in, uint32_t vtype, bool& out) {
+    if (vtype == kGgufTypeBool) {
+        uint8_t raw = 0;
+        if (!read_le_uint(in, raw) || raw > 1u) return false;
+        out = (raw != 0u);
+        return true;
+    }
+    uint32_t v = 0;
+    if (read_gguf_nonneg_uint32(in, vtype, v)) {
+        out = (v != 0u);
+        return true;
+    }
+    return false;
+}
+
 bool skip_gguf_value(std::ifstream& in, uint32_t vtype, uint64_t file_size) {
     if (vtype == kGgufTypeString) {
         return skip_gguf_string(in, file_size);
@@ -439,6 +454,77 @@ bool gguf_tensor_byte_size_if_known(uint32_t dtype, uint64_t dim0, uint64_t elem
     const uint64_t n_blocks = elem_count / layout.block_elements;
     if (n_blocks > std::numeric_limits<uint64_t>::max() / layout.block_bytes) return false;
     byte_size = n_blocks * layout.block_bytes;
+    return true;
+}
+
+bool validate_gguf_tensor_table(
+    std::ifstream& in,
+    uint64_t n_tensors,
+    uint32_t alignment,
+    uint64_t file_size) {
+    if (n_tensors == 0u) return true;
+    uint64_t max_tensor_end_rel = 0u;
+    for (uint64_t t = 0; t < n_tensors; ++t) {
+        uint64_t name_len = 0;
+        if (!read_le_uint(in, name_len) || name_len == 0u || name_len > 4096u) {
+            return false;
+        }
+        if (!skip_bytes(in, name_len, file_size)) {
+            return false;
+        }
+        uint32_t n_dims = 0;
+        if (!read_le_uint(in, n_dims) || n_dims == 0u || n_dims > 4u) {
+            return false;
+        }
+        uint64_t elem_count = 1u;
+        uint64_t dim0 = 0u;
+        for (uint32_t d = 0; d < n_dims; ++d) {
+            uint64_t dim = 0;
+            if (!read_le_uint(in, dim) || dim == 0u ||
+                dim > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return false;
+            }
+            if (d == 0u) dim0 = dim;
+            if (elem_count > std::numeric_limits<uint64_t>::max() / dim) {
+                return false;
+            }
+            elem_count *= dim;
+        }
+        uint32_t dtype = 0;
+        uint64_t offset = 0;
+        if (!read_le_uint(in, dtype) || !read_le_uint(in, offset)) {
+            return false;
+        }
+        if ((offset % alignment) != 0u) {
+            return false;
+        }
+        uint64_t tensor_bytes = 0u;
+        bool known_dtype = false;
+        if (!gguf_tensor_byte_size_if_known(dtype, dim0, elem_count, tensor_bytes, known_dtype)) {
+            return false;
+        }
+        uint64_t end_rel = offset;
+        if (known_dtype) {
+            if (tensor_bytes > std::numeric_limits<uint64_t>::max() - offset) {
+                return false;
+            }
+            end_rel = offset + tensor_bytes;
+        }
+        if (end_rel > max_tensor_end_rel) {
+            max_tensor_end_rel = end_rel;
+        }
+    }
+    const std::streampos hdr_end_pos = in.tellg();
+    if (!in || hdr_end_pos < 0) return false;
+    const uint64_t hdr_end = static_cast<uint64_t>(hdr_end_pos);
+    const uint64_t align_mask = static_cast<uint64_t>(alignment) - 1u;
+    if (hdr_end > std::numeric_limits<uint64_t>::max() - align_mask) {
+        return false;
+    }
+    const uint64_t data_start = (hdr_end + align_mask) & ~align_mask;
+    if (data_start > file_size || max_tensor_end_rel > file_size - data_start) {
+        return false;
+    }
     return true;
 }
 
@@ -517,69 +603,8 @@ GgufMtpHeaderInfo peek_gguf_mtp_header(const std::filesystem::path& path) {
         return info;
     }
 
-    if (n_tensors > 0u) {
-        uint64_t max_tensor_end_rel = 0u;
-        for (uint64_t t = 0; t < n_tensors; ++t) {
-            uint64_t name_len = 0;
-            if (!read_le_uint(in, name_len) || name_len == 0u || name_len > 4096u) {
-                return GgufMtpHeaderInfo{};
-            }
-            if (!skip_bytes(in, name_len, file_size)) {
-                return GgufMtpHeaderInfo{};
-            }
-            uint32_t n_dims = 0;
-            if (!read_le_uint(in, n_dims) || n_dims == 0u || n_dims > 4u) {
-                return GgufMtpHeaderInfo{};
-            }
-            uint64_t elem_count = 1u;
-            uint64_t dim0 = 0u;
-            for (uint32_t d = 0; d < n_dims; ++d) {
-                uint64_t dim = 0;
-                if (!read_le_uint(in, dim) || dim == 0u ||
-                    dim > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-                    return GgufMtpHeaderInfo{};
-                }
-                if (d == 0u) dim0 = dim;
-                if (elem_count > std::numeric_limits<uint64_t>::max() / dim) {
-                    return GgufMtpHeaderInfo{};
-                }
-                elem_count *= dim;
-            }
-            uint32_t dtype = 0;
-            uint64_t offset = 0;
-            if (!read_le_uint(in, dtype) || !read_le_uint(in, offset)) {
-                return GgufMtpHeaderInfo{};
-            }
-            if ((offset % alignment) != 0u) {
-                return GgufMtpHeaderInfo{};
-            }
-            uint64_t tensor_bytes = 0u;
-            bool known_dtype = false;
-            if (!gguf_tensor_byte_size_if_known(dtype, dim0, elem_count, tensor_bytes, known_dtype)) {
-                return GgufMtpHeaderInfo{};
-            }
-            uint64_t end_rel = offset;
-            if (known_dtype) {
-                if (tensor_bytes > std::numeric_limits<uint64_t>::max() - offset) {
-                    return GgufMtpHeaderInfo{};
-                }
-                end_rel = offset + tensor_bytes;
-            }
-            if (end_rel > max_tensor_end_rel) {
-                max_tensor_end_rel = end_rel;
-            }
-        }
-        const std::streampos hdr_end_pos = in.tellg();
-        if (!in || hdr_end_pos < 0) return GgufMtpHeaderInfo{};
-        const uint64_t hdr_end = static_cast<uint64_t>(hdr_end_pos);
-        const uint64_t align_mask = static_cast<uint64_t>(alignment) - 1u;
-        if (hdr_end > std::numeric_limits<uint64_t>::max() - align_mask) {
-            return GgufMtpHeaderInfo{};
-        }
-        const uint64_t data_start = (hdr_end + align_mask) & ~align_mask;
-        if (data_start > file_size || max_tensor_end_rel > file_size - data_start) {
-            return GgufMtpHeaderInfo{};
-        }
+    if (!validate_gguf_tensor_table(in, n_tensors, alignment, file_size)) {
+        return GgufMtpHeaderInfo{};
     }
 
     return info;
@@ -609,7 +634,238 @@ std::string format_mtp_candidate_list(
     return oss.str();
 }
 
+struct MmprojCandidate {
+    ModelEntry entry;
+    std::optional<MmprojCapabilities> caps;
+};
+
+std::string format_mmproj_capability_tag(const std::optional<MmprojCapabilities>& caps) {
+    if (!caps.has_value() || !caps->is_clip_mmproj) {
+        return {};
+    }
+    std::ostringstream oss;
+    if (caps->has_vision && caps->has_audio) {
+        oss << "[vision+audio";
+        if (caps->vision_projection_dim != 0u && caps->audio_projection_dim != 0u) {
+            if (caps->vision_projection_dim == caps->audio_projection_dim) {
+                oss << " dim=" << caps->vision_projection_dim;
+            } else {
+                oss << " vision_dim=" << caps->vision_projection_dim
+                    << " audio_dim=" << caps->audio_projection_dim;
+            }
+        } else if (caps->vision_projection_dim != 0u) {
+            oss << " vision_dim=" << caps->vision_projection_dim;
+        } else if (caps->audio_projection_dim != 0u) {
+            oss << " audio_dim=" << caps->audio_projection_dim;
+        }
+        if (!caps->projector_type.empty()) {
+            oss << ' ' << caps->projector_type;
+        }
+        if (!caps->audio_projector_type.empty() &&
+            caps->audio_projector_type != caps->projector_type) {
+            oss << ' ' << caps->audio_projector_type;
+        }
+        oss << ']';
+    } else if (caps->has_vision) {
+        oss << "[vision";
+        if (caps->vision_projection_dim != 0u) {
+            oss << " dim=" << caps->vision_projection_dim;
+        }
+        if (!caps->projector_type.empty()) {
+            oss << ' ' << caps->projector_type;
+        }
+        oss << ']';
+    } else if (caps->has_audio) {
+        oss << "[audio";
+        if (caps->audio_projection_dim != 0u) {
+            oss << " dim=" << caps->audio_projection_dim;
+        }
+        if (!caps->audio_projector_type.empty()) {
+            oss << ' ' << caps->audio_projector_type;
+        } else if (!caps->projector_type.empty()) {
+            oss << ' ' << caps->projector_type;
+        }
+        oss << ']';
+    } else {
+        oss << "[mmproj";
+        if (!caps->projector_type.empty()) {
+            oss << ' ' << caps->projector_type;
+        }
+        oss << ']';
+    }
+    return oss.str();
+}
+
+std::string format_mmproj_candidate_list(const std::vector<MmprojCandidate>& candidates) {
+    if (candidates.empty()) return "  (none)";
+    std::ostringstream oss;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (i > 0) oss << '\n';
+        oss << "  - " << candidates[i].entry.name
+            << " (" << format_byte_size(candidates[i].entry.size_bytes) << ")";
+        const std::string tag = format_mmproj_capability_tag(candidates[i].caps);
+        if (!tag.empty()) {
+            oss << ' ' << tag;
+        }
+    }
+    return oss.str();
+}
+
+std::vector<MmprojCandidate> inspect_mmproj_entries(const std::vector<ModelEntry>& entries) {
+    std::vector<MmprojCandidate> out;
+    out.reserve(entries.size());
+    for (const auto& entry : entries) {
+        out.push_back(MmprojCandidate{entry, peek_mmproj_capabilities(entry.path)});
+    }
+    return out;
+}
+
+std::string format_mmproj_candidate_list(const std::vector<ModelEntry>& entries) {
+    if (entries.empty()) return "  (none)";
+    return format_mmproj_candidate_list(inspect_mmproj_entries(entries));
+}
+
+bool matches_mmproj_capability(
+    const std::optional<MmprojCapabilities>& caps,
+    uint32_t target_hidden_dim,
+    bool audio_mode) noexcept {
+    if (!caps.has_value() || !caps->is_clip_mmproj) {
+        return false;
+    }
+    if (audio_mode) {
+        if (!caps->has_audio) return false;
+        return target_hidden_dim == 0u || caps->audio_projection_dim == target_hidden_dim;
+    }
+    if (!caps->has_vision) return false;
+    return target_hidden_dim == 0u || caps->vision_projection_dim == target_hidden_dim;
+}
+
 } // namespace
+
+std::optional<MmprojCapabilities> peek_mmproj_capabilities(const std::filesystem::path& path) {
+    try {
+        if (path.empty() || !is_regular_file_noexcept(path)) {
+            return std::nullopt;
+        }
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) return std::nullopt;
+
+        const std::streampos end_pos = in.tellg();
+        if (!in || end_pos < 24) return std::nullopt;
+        const uint64_t file_size = static_cast<uint64_t>(end_pos);
+        in.seekg(0, std::ios::beg);
+        if (!in) return std::nullopt;
+
+        uint32_t magic = 0;
+        uint32_t version = 0;
+        uint64_t n_tensors = 0;
+        uint64_t n_kv = 0;
+        if (!read_le_uint(in, magic) || magic != 0x46554747u) return std::nullopt;
+        if (!read_le_uint(in, version) || (version != 2u && version != 3u)) return std::nullopt;
+        if (!read_le_uint(in, n_tensors) || !read_le_uint(in, n_kv)) return std::nullopt;
+        if (n_kv > 1000000ull || n_tensors > 1000000ull) return std::nullopt;
+        const uint64_t body_bytes = file_size - 24u;
+        if (n_kv > body_bytes / 13u) return std::nullopt;
+        if (n_tensors > (body_bytes - n_kv * 13u) / 32u) return std::nullopt;
+
+        MmprojCapabilities caps{};
+        uint32_t alignment = 32u;
+        bool has_clip_projector_type = false;
+        std::string vision_projector_type;
+        std::string key;
+        std::string str_val;
+
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            if (!read_gguf_string_bounded(in, key, 4096u) || key.empty()) {
+                return std::nullopt;
+            }
+            uint32_t vtype = 0;
+            if (!read_le_uint(in, vtype) || vtype > kGgufTypeFloat64) {
+                return std::nullopt;
+            }
+
+            if (key == "general.architecture") {
+                if (vtype != kGgufTypeString || !read_gguf_string_bounded(in, str_val, 256u)) {
+                    return std::nullopt;
+                }
+                if (str_val == "clip") {
+                    caps.is_clip_mmproj = true;
+                }
+            } else if (key == "general.type") {
+                if (vtype != kGgufTypeString || !read_gguf_string_bounded(in, str_val, 256u)) {
+                    return std::nullopt;
+                }
+                if (str_val == "mmproj") {
+                    caps.is_clip_mmproj = true;
+                }
+            } else if (key == "general.name") {
+                if (vtype != kGgufTypeString || !read_gguf_string_bounded(in, str_val, 4096u)) {
+                    return std::nullopt;
+                }
+                caps.model_name = str_val;
+            } else if (key == "general.alignment") {
+                uint32_t align_val = 0;
+                if (vtype != kGgufTypeUint32 || !read_le_uint(in, align_val) ||
+                    align_val == 0u || (align_val & (align_val - 1u)) != 0u) {
+                    return std::nullopt;
+                }
+                alignment = align_val;
+            } else if (key == "clip.has_vision_encoder") {
+                if (!read_gguf_bool(in, vtype, caps.has_vision)) {
+                    return std::nullopt;
+                }
+            } else if (key == "clip.has_audio_encoder") {
+                if (!read_gguf_bool(in, vtype, caps.has_audio)) {
+                    return std::nullopt;
+                }
+            } else if (key == "clip.vision.projection_dim") {
+                if (!read_gguf_nonneg_uint32(in, vtype, caps.vision_projection_dim)) {
+                    return std::nullopt;
+                }
+            } else if (key == "clip.audio.projection_dim") {
+                if (!read_gguf_nonneg_uint32(in, vtype, caps.audio_projection_dim)) {
+                    return std::nullopt;
+                }
+            } else if (key == "clip.vision.image_size") {
+                if (!read_gguf_nonneg_uint32(in, vtype, caps.image_size)) {
+                    return std::nullopt;
+                }
+            } else if (key == "clip.projector_type") {
+                if (vtype != kGgufTypeString || !read_gguf_string_bounded(in, str_val, 256u)) {
+                    return std::nullopt;
+                }
+                caps.projector_type = str_val;
+                has_clip_projector_type = true;
+            } else if (key == "clip.vision.projector_type") {
+                if (vtype != kGgufTypeString || !read_gguf_string_bounded(in, str_val, 256u)) {
+                    return std::nullopt;
+                }
+                vision_projector_type = str_val;
+            } else if (key == "clip.audio.projector_type") {
+                if (vtype != kGgufTypeString || !read_gguf_string_bounded(in, str_val, 256u)) {
+                    return std::nullopt;
+                }
+                caps.audio_projector_type = str_val;
+            } else {
+                if (!skip_gguf_value(in, vtype, file_size)) {
+                    return std::nullopt;
+                }
+            }
+        }
+
+        if (!has_clip_projector_type && !vision_projector_type.empty()) {
+            caps.projector_type = std::move(vision_projector_type);
+        }
+
+        if (caps.is_clip_mmproj && !validate_gguf_tensor_table(in, n_tensors, alignment, file_size)) {
+            return std::nullopt;
+        }
+
+        return caps;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
 
 std::filesystem::path detect_executable_dir(const char* argv0) {
 #ifdef _WIN32
@@ -698,7 +954,11 @@ std::filesystem::path ModelRegistry::resolve_required_in_dir(
     std::string_view kind_label,
     std::string_view flag_name,
     std::string_view dir_flag,
-    std::string_view env_var) const {
+    std::string_view env_var,
+    bool annotate_mmproj) const {
+    const auto format_entries = [annotate_mmproj](const std::vector<ModelEntry>& list) {
+        return annotate_mmproj ? format_mmproj_candidate_list(list) : format_candidate_list(list);
+    };
     const std::string lower_arg = to_lower_ascii(arg);
 
     // Omitted or "auto": auto-select when <dir> contains exactly one .gguf file.
@@ -716,7 +976,7 @@ std::filesystem::path ModelRegistry::resolve_required_in_dir(
         } else {
             oss << "multiple " << kind_label << " files found in \"" << dir.string()
                 << "\"; select one explicitly with " << flag_name << " <name|path>:\n"
-                << format_candidate_list(entries);
+                << format_entries(entries);
         }
         throw std::invalid_argument(oss.str());
     }
@@ -774,7 +1034,7 @@ std::filesystem::path ModelRegistry::resolve_required_in_dir(
         std::ostringstream oss;
         oss << "ambiguous " << kind_label << " \"" << arg << "\" in \"" << dir.string()
             << "\"; matching candidates:\n"
-            << format_candidate_list(exact_ci_matches);
+            << format_entries(exact_ci_matches);
         throw std::invalid_argument(oss.str());
     }
 
@@ -794,7 +1054,7 @@ std::filesystem::path ModelRegistry::resolve_required_in_dir(
             std::ostringstream oss;
             oss << "ambiguous " << kind_label << " \"" << arg << "\" in \"" << dir.string()
                 << "\"; matching candidates:\n"
-                << format_candidate_list(shorthand_matches);
+                << format_entries(shorthand_matches);
             throw std::invalid_argument(oss.str());
         }
     }
@@ -803,7 +1063,175 @@ std::filesystem::path ModelRegistry::resolve_required_in_dir(
     oss << kind_label << " \"" << arg << "\" not found (checked exact path and \""
         << dir.string() << "\"). Available " << kind_label << " files in \""
         << dir.string() << "\":\n"
-        << format_candidate_list(entries);
+        << format_entries(entries);
+    throw std::invalid_argument(oss.str());
+}
+
+std::optional<std::filesystem::path> ModelRegistry::resolve_mmproj_impl(
+    std::string_view arg,
+    uint32_t target_hidden_dim,
+    bool audio_mode) const {
+    if (arg.empty()) {
+        return std::nullopt;
+    }
+
+    // Preserve exact legacy behavior for vision --mmproj when target_hidden_dim == 0.
+    if (!audio_mode && target_hidden_dim == 0u) {
+        return resolve_required_in_dir(
+            arg, mmproj_dir_, "mmproj", "--mmproj", "--mmproj-dir", "G4_MMPROJ_DIR",
+            /*annotate_mmproj=*/true);
+    }
+
+    const std::string_view kind_label = audio_mode ? "audio mmproj" : "vision mmproj";
+    const std::string_view flag_name = audio_mode ? "--audio-mmproj" : "--mmproj";
+    const std::string_view dim_label = audio_mode ? "audio_projection_dim" : "vision_projection_dim";
+    const std::string lower_arg = to_lower_ascii(arg);
+
+    // "auto": inspect GGUF metadata in mmproj_dir_ and select the unique matching projector.
+    if (lower_arg == "auto") {
+        const auto entries = discover_gguf_entries(mmproj_dir_);
+        const auto inspected = inspect_mmproj_entries(entries);
+        std::vector<MmprojCandidate> matched;
+        for (const auto& item : inspected) {
+            if (matches_mmproj_capability(item.caps, target_hidden_dim, audio_mode)) {
+                matched.push_back(item);
+            }
+        }
+        if (matched.size() == 1) {
+            return matched[0].entry.path;
+        }
+        std::ostringstream oss;
+        if (matched.empty()) {
+            if (entries.empty()) {
+                oss << "no .gguf " << kind_label << " found in \"" << mmproj_dir_.string()
+                    << "\". Place a .gguf file in \"" << mmproj_dir_.string()
+                    << "\", pass " << flag_name << " <path|name>, or configure --mmproj-dir / G4_MMPROJ_DIR.";
+            } else {
+                oss << "no compatible " << kind_label;
+                if (target_hidden_dim != 0u) {
+                    oss << " (" << dim_label << "=" << target_hidden_dim << ")";
+                }
+                oss << " found in \"" << mmproj_dir_.string() << "\". Discovered mmproj files:\n"
+                    << format_mmproj_candidate_list(inspected);
+            }
+        } else {
+            oss << "multiple compatible " << kind_label << " files";
+            if (target_hidden_dim != 0u) {
+                oss << " (" << dim_label << "=" << target_hidden_dim << ")";
+            }
+            oss << " found in \"" << mmproj_dir_.string()
+                << "\"; select one explicitly with " << flag_name << " <name|path>:\n"
+                << format_mmproj_candidate_list(matched);
+        }
+        throw std::invalid_argument(oss.str());
+    }
+
+    // (a) Exact file path (returned as-is; caller validates projection_dim).
+    const std::filesystem::path exact = resolve_exact_path(arg);
+    if (is_regular_file_noexcept(exact)) {
+        return exact;
+    }
+
+    // (b) Direct lookup inside mmproj_dir_: <mmproj-dir>/<arg> and <mmproj-dir>/<arg>.gguf.
+    const auto entries = discover_gguf_entries(mmproj_dir_);
+    if (!mmproj_dir_.empty() && !has_path_separator(arg) &&
+        arg != "." && arg != ".." && lower_arg != ".gguf") {
+#ifndef _WIN32
+        const std::filesystem::path direct = (mmproj_dir_ / std::filesystem::path(arg)).lexically_normal();
+        if (is_regular_file_noexcept(direct)) {
+            return direct;
+        }
+        if (!ends_with_ci(arg, ".gguf")) {
+            const std::filesystem::path with_ext =
+                (mmproj_dir_ / std::filesystem::path(std::string(arg) + ".gguf")).lexically_normal();
+            if (is_regular_file_noexcept(with_ext)) {
+                return with_ext;
+            }
+        }
+#else
+        for (const auto& entry : entries) {
+            if (entry.name == arg || (!ends_with_ci(arg, ".gguf") && entry.stem == arg)) {
+                return entry.path;
+            }
+        }
+#endif
+    }
+
+    // (c) Case-insensitive exact basename / stem match in mmproj_dir_.
+    const std::string query_stem =
+        ends_with_ci(lower_arg, ".gguf") ? lower_arg.substr(0, lower_arg.size() - 5) : lower_arg;
+
+    std::vector<ModelEntry> exact_ci_matches;
+    for (const auto& entry : entries) {
+        const std::string name_l = to_lower_ascii(entry.name);
+        const std::string stem_l = to_lower_ascii(entry.stem);
+        if (name_l == lower_arg || stem_l == lower_arg || stem_l == query_stem) {
+            exact_ci_matches.push_back(entry);
+        }
+    }
+    if (exact_ci_matches.size() == 1) {
+        return exact_ci_matches[0].path;
+    }
+    if (exact_ci_matches.size() > 1) {
+        const auto inspected_ci = inspect_mmproj_entries(exact_ci_matches);
+        std::vector<MmprojCandidate> filtered;
+        for (const auto& item : inspected_ci) {
+            if (matches_mmproj_capability(item.caps, target_hidden_dim, audio_mode)) {
+                filtered.push_back(item);
+            }
+        }
+        if (filtered.size() == 1) {
+            return filtered[0].entry.path;
+        }
+        std::ostringstream oss;
+        oss << "ambiguous " << kind_label << " \"" << arg << "\" in \"" << mmproj_dir_.string()
+            << "\"; matching candidates:\n"
+            << format_mmproj_candidate_list(filtered.size() > 1 ? filtered : inspected_ci);
+        throw std::invalid_argument(oss.str());
+    }
+
+    // (d) Fuzzy case-insensitive stem substring match, filtered by GGUF mmproj capability metadata.
+    if (!has_path_separator(arg) && !ends_with_ci(arg, ".gguf") && !query_stem.empty()) {
+        std::vector<MmprojCandidate> stem_candidates;
+        std::vector<MmprojCandidate> compat_matches;
+        for (const auto& entry : entries) {
+            const std::string stem_l = to_lower_ascii(entry.stem);
+            if (stem_l.find(query_stem) != std::string::npos) {
+                MmprojCandidate item{entry, peek_mmproj_capabilities(entry.path)};
+                const bool ok = matches_mmproj_capability(item.caps, target_hidden_dim, audio_mode);
+                stem_candidates.push_back(item);
+                if (ok) {
+                    compat_matches.push_back(std::move(item));
+                }
+            }
+        }
+        if (compat_matches.size() == 1) {
+            return compat_matches[0].entry.path;
+        }
+        if (compat_matches.size() > 1) {
+            std::ostringstream oss;
+            oss << "ambiguous " << kind_label << " \"" << arg << "\" in \"" << mmproj_dir_.string()
+                << "\"; matching candidates:\n"
+                << format_mmproj_candidate_list(compat_matches);
+            throw std::invalid_argument(oss.str());
+        }
+        if (!stem_candidates.empty()) {
+            std::ostringstream oss;
+            oss << "no compatible " << kind_label << " matching \"" << arg << "\"";
+            if (target_hidden_dim != 0u) {
+                oss << " for " << dim_label << "=" << target_hidden_dim;
+            }
+            oss << " in \"" << mmproj_dir_.string() << "\"; inspected candidates:\n"
+                << format_mmproj_candidate_list(stem_candidates);
+            throw std::invalid_argument(oss.str());
+        }
+    }
+
+    std::ostringstream oss;
+    oss << kind_label << " \"" << arg << "\" not found (checked exact path and \""
+        << mmproj_dir_.string() << "\"). Available mmproj files in \""
+        << mmproj_dir_.string() << "\":\n"
+        << format_mmproj_candidate_list(entries);
     throw std::invalid_argument(oss.str());
 }
 
@@ -812,12 +1240,16 @@ std::filesystem::path ModelRegistry::resolve_model(std::string_view arg) const {
         arg, model_dir_, "model", "--model", "--model-dir", "G4_MODEL_DIR");
 }
 
-std::optional<std::filesystem::path> ModelRegistry::resolve_mmproj(std::string_view arg) const {
-    if (arg.empty()) {
-        return std::nullopt;
-    }
-    return resolve_required_in_dir(
-        arg, mmproj_dir_, "mmproj", "--mmproj", "--mmproj-dir", "G4_MMPROJ_DIR");
+std::optional<std::filesystem::path> ModelRegistry::resolve_mmproj(
+    std::string_view arg,
+    uint32_t target_hidden_dim) const {
+    return resolve_mmproj_impl(arg, target_hidden_dim, /*audio_mode=*/false);
+}
+
+std::optional<std::filesystem::path> ModelRegistry::resolve_audio_mmproj(
+    std::string_view arg,
+    uint32_t target_hidden_dim) const {
+    return resolve_mmproj_impl(arg, target_hidden_dim, /*audio_mode=*/true);
 }
 
 std::optional<std::filesystem::path> ModelRegistry::resolve_mtp(
@@ -997,7 +1429,7 @@ std::string format_discovered_inventory(const ModelRegistry& registry) {
         << format_candidate_list(models) << "\n\n"
         << "MMProj directory: " << registry.mmproj_dir().string()
         << " (" << mmprojs.size() << (mmprojs.size() == 1 ? " file" : " files") << ")\n"
-        << format_candidate_list(mmprojs) << "\n";
+        << format_mmproj_candidate_list(mmprojs) << "\n";
     return oss.str();
 }
 

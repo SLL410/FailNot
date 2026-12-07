@@ -1,6 +1,6 @@
-# FailNot Benchmarks
+# FailNot Benchmarks — Gemma 4 (26B-A4B & 31B)
 
-[← Back to README](../README.md) · [CLI Options & Env Vars →](./CLI_OPTIONS.md)
+[← Back to README](../README.md) · [Qwen4 Benchmarks →](./BENCHMARKS_QWEN4.md) · [CLI Options & Env Vars →](./CLI_OPTIONS.md)
 
 **Contents:** [At a Glance](#at-a-glance-rx-7900-xtx) · [Test Environment](#test-environment) · [1. Precision (KLD / PPL)](#1-precision-kld--ppl--logit-error) · [2. Gemma 4 26B-A4B MoE](#2-gemma-4-26b-a4b-moe-throughput) · [3. Gemma 4 31B Dense](#3-gemma-4-31b-dense-qat-throughput) · [4. Elastic VMM & Hybrid Offload](#4-memory-scaling--offload-26b-a4b) · [5. Native Vision](#5-native-vision--parallel-multi-image---mmproj) · [6. Dual-FP32 Microbenchmarks](#6-lossless-dual-fp32-kernel-microbenchmarks) · [7. `NOT_RUN` Gates](#7-explicit-not_run-gates)
 

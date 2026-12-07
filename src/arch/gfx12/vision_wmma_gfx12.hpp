@@ -33,6 +33,15 @@ __device__ __forceinline__ uint16_t float_to_bf16_rn(float f) {
     return static_cast<uint16_t>((u + rounding_bias) >> 16);
 }
 
+__device__ __forceinline__ float bf16_to_float(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ bool bf16x2_has_high_exp(uint32_t w) {
+    // BF16 |val| > 2^50 (0x5880 = sign 0, exp 177 = 127+50, mant 0).
+    return ((w & 0x7fffu) > 0x5880u) || (((w >> 16) & 0x7fffu) > 0x5880u);
+}
+
 __device__ __forceinline__ void split_bf16x2_rn(float e0, float e1, uint32_t& m_hi, uint32_t& m_lo) {
     const uint32_t u0 = __float_as_uint(e0);
     const uint32_t r0 = u0 + 0x7fffu + ((u0 >> 16) & 1u);
@@ -65,7 +74,7 @@ __device__ __forceinline__ float hw_exp2f(float x) {
 }
 #endif
 
-template <int NW, int BK>
+template <int NW, int BK, bool ApplyScale = false>
 __global__ __launch_bounds__(NW * 32)
 #if defined(__GFX12__)
 __attribute__((amdgpu_waves_per_eu(8, 8)))
@@ -76,7 +85,10 @@ void vit_wmma_attention_bf16_d72_gfx12_kernel(const uint16_t* __restrict__ q,
                                               uint16_t* __restrict__ out_bf16,
                                               float* __restrict__ out_fp32,
                                               uint32_t num_patches,
-                                              uint32_t num_heads) {
+                                              uint32_t num_heads,
+                                              float scale = 1.0f,
+                                              float q_pow2_scale = 1.0f,
+                                              float post_scale_if_prescaled = 1.0f) {
 #if G4_DEVICE_WMMA_GFX12
     if (warpSize != 32) {
         __builtin_trap();
@@ -122,19 +134,55 @@ void vit_wmma_attention_bf16_d72_gfx12_kernel(const uint16_t* __restrict__ q,
     for (int db = 0; db < D_TILES; ++db) {
         q_frag[db] = Bf16x8{};
     }
+    bool q_high_exp = false;
     if (q_valid) {
         const uint16_t* __restrict__ q_row = q + size_t(q_idx) * stride_s + head_off;
         #pragma unroll
         for (int db = 0; db < 4; ++db) {
             uint4 v0;
             __builtin_memcpy(&v0, q_row + db * 16 + half * 8, 16);
+            if constexpr (ApplyScale) {
+                q_high_exp = q_high_exp ||
+                             bf16x2_has_high_exp(v0.x) || bf16x2_has_high_exp(v0.y) ||
+                             bf16x2_has_high_exp(v0.z) || bf16x2_has_high_exp(v0.w);
+            }
             __builtin_memcpy(&q_frag[db], &v0, 16);
         }
         if (half == 0) {
             uint4 v0;
             __builtin_memcpy(&v0, q_row + 64, 16);
+            if constexpr (ApplyScale) {
+                q_high_exp = q_high_exp ||
+                             bf16x2_has_high_exp(v0.x) || bf16x2_has_high_exp(v0.y) ||
+                             bf16x2_has_high_exp(v0.z) || bf16x2_has_high_exp(v0.w);
+            }
             __builtin_memcpy(&q_frag[4], &v0, 16);
         }
+    }
+
+    float eff_scale = 1.0f;
+    if constexpr (ApplyScale) {
+        const uint32_t risk_u = (q_high_exp && (q_pow2_scale < 1.0f)) ? 1u : 0u;
+        const bool prescale_q = ((risk_u | xor16_u32(risk_u)) != 0u);
+        if (prescale_q && q_valid) {
+            #pragma unroll
+            for (int db = 0; db < D_TILES; ++db) {
+                uint16_t tmp[8];
+                __builtin_memcpy(tmp, &q_frag[db], 16);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    tmp[i] = float_to_bf16_rn(bf16_to_float(tmp[i]) * q_pow2_scale);
+                }
+                __builtin_memcpy(&q_frag[db], tmp, 16);
+            }
+        }
+        eff_scale = prescale_q ? post_scale_if_prescaled : scale;
+    } else {
+        (void)q_high_exp;
+        (void)eff_scale;
+        (void)scale;
+        (void)q_pow2_scale;
+        (void)post_scale_if_prescaled;
     }
 
     Float8 o_acc[D_TILES];
@@ -216,6 +264,16 @@ void vit_wmma_attention_bf16_d72_gfx12_kernel(const uint16_t* __restrict__ q,
                 const uint4 a0 = *reinterpret_cast<const uint4*>(sk_row + db * 16 + half * 8);
                 __builtin_memcpy(&k_frag, &a0, 16);
                 s_acc[kb] = g4::gpu::arch_gfx12::wmma_f32_16x16x16_bf16(k_frag, q_frag[db], s_acc[kb]);
+            }
+        }
+
+        if constexpr (ApplyScale) {
+            #pragma unroll
+            for (int kb = 0; kb < BK_TILES; ++kb) {
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    s_acc[kb][g] *= eff_scale;
+                }
             }
         }
 
@@ -309,7 +367,7 @@ void vit_wmma_attention_bf16_d72_gfx12_kernel(const uint16_t* __restrict__ q,
     }
 #else
     (void)q; (void)k; (void)v; (void)out_bf16; (void)out_fp32;
-    (void)num_patches; (void)num_heads;
+    (void)num_patches; (void)num_heads; (void)scale; (void)q_pow2_scale; (void)post_scale_if_prescaled;
     __builtin_trap();
 #endif
 }

@@ -91,7 +91,10 @@ struct DFlash2Inspection {
     uint32_t tensor_count = 0;
     quant::GgmlType primary_weight_dtype = quant::GgmlType::BF16;
     uint64_t total_weight_bytes = 0;
+    uint64_t weight_arena_bytes = 0;   // Exact sum of 256B-aligned tensor slots in d_weight_arena.
     uint64_t kv_bytes_per_session = 0; // 10 MiB/session (5L x 2(K,V) x 2048 x 2 x 128 x 2B)
+    uint64_t scratch_bytes = 0;        // Exact d_scratch_arena size allocated in DFlash2Engine ctor.
+    uint64_t upload_repack_bytes = 0;  // Transient d_repack_tmp size during Q8_0 SoA upload (freed before KV/scratch).
 };
 
 // Fast check: true iff general.architecture == "dflash" and selector_hidden.weight is present.

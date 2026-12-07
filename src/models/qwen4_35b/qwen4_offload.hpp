@@ -17,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <optional>
@@ -296,6 +297,7 @@ inline bool query_coherent_mailbox_supported() noexcept {
 
 class ReservedAddress {
 public:
+    ReservedAddress() noexcept = default;
     ReservedAddress(size_t bytes, size_t granularity) : size_(bytes) {
         if (size_) {
             offload_check(hipMemAddressReserve(&address_, size_, granularity, nullptr, 0), "reserve VA");
@@ -495,8 +497,9 @@ public:
 
     ExpertOffload(ModelInspection& plan, const Strides& stride, uint64_t available,
                   uint32_t manual, bool want_elastic, bool automatic, bool need_prefill_dma,
-                  size_t k_page, size_t v_page)
-        : stride_(stride), pages_(plan.global_kv_pages), k_page_(k_page), v_page_(v_page) {
+                  size_t k_page, size_t v_page, uint64_t vision_borrow_split_bytes = 0)
+        : stride_(stride), pages_(plan.global_kv_pages), k_page_(k_page), v_page_(v_page),
+          vision_borrow_split_bytes_(vision_borrow_split_bytes) {
         if (manual > experts) {
             throw std::invalid_argument("Qwen4 offload_experts_per_layer must be in 0..256");
         }
@@ -599,23 +602,46 @@ public:
         return (layer < layers) ? (stride_[layer][0] + stride_[layer][1] + stride_[layer][2]) : 0u;
     }
 
+    struct ExternalFixedChunk {
+        uint8_t* va = nullptr;
+        size_t bytes = 0;
+        hipMemGenericAllocationHandle_t handle{};
+    };
+    // Exports pinned VMM expert handles in reverse allocation order (tail layers first) for
+    // transient --vision dynamic borrowing. ExpertOffload retains handle ownership; caller
+    // must remap every borrowed handle back to its exact `va` before any LLM execution or teardown.
+    std::vector<ExternalFixedChunk> export_fixed_handles_for_vision() const {
+        std::vector<ExternalFixedChunk> out;
+        if (!elastic_) return out;
+        out.reserve(fixed_handles_.size());
+        for (size_t i = fixed_handles_.size(); i > 0; --i) {
+            const auto& fh = fixed_handles_[i - 1u];
+            if (fh.mapped && fh.va && fh.bytes > 0u) {
+                out.push_back(ExternalFixedChunk{fh.va, fh.bytes, fh.handle});
+            }
+        }
+        return out;
+    }
+
+    size_t vmm_granularity() const noexcept { return geom_.vmm_gran; }
+
     // Placement generation, health, and telemetry accounting.
     uint64_t placement_gen() const noexcept { return placement_gen_; }
-    bool unhealthy() const noexcept { return unhealthy_; }
+    bool unhealthy() const noexcept { return unhealthy_.load(std::memory_order_acquire); }
     void mark_unhealthy() noexcept {
-        unhealthy_ = true;
+        unhealthy_.store(true, std::memory_order_release);
         telemetry_.unhealthy = true;
     }
     const ExpertCacheTelemetry& telemetry() const noexcept { return telemetry_; }
     ExpertCacheTelemetry telemetry_snapshot() const noexcept {
         ExpertCacheTelemetry snap = telemetry_;
         snap.placement_gen = placement_gen_;
-        snap.unhealthy = unhealthy_;
+        snap.unhealthy = unhealthy();
         return snap;
     }
     void reset_telemetry_counters() noexcept {
         const uint64_t gen = placement_gen_;
-        const bool bad = unhealthy_;
+        const bool bad = unhealthy();
         telemetry_ = ExpertCacheTelemetry{};
         telemetry_.placement_gen = gen;
         telemetry_.unhealthy = bad;
@@ -799,7 +825,7 @@ public:
     }
 
     bool enqueue_promotion_candidate(const PromotionCandidate& cand) {
-        if (unhealthy_ || cand.layer >= layers || cand.promote_logical >= experts ||
+        if (unhealthy() || cand.layer >= layers || cand.promote_logical >= experts ||
             cand.victim_logical >= experts || cand.promote_logical == cand.victim_logical) {
             return false;
         }
@@ -842,7 +868,7 @@ public:
     // and deduplication against resident, queued, and in-flight experts.
     std::optional<PromotionCandidate> select_promotion_candidate(
         std::optional<PromotionPolicyConfig> override_policy = std::nullopt) {
-        if (unhealthy_ || cold_experts() == 0u) return std::nullopt;
+        if (unhealthy() || cold_experts() == 0u) return std::nullopt;
         const PromotionPolicyConfig policy = override_policy.value_or(promo_policy_);
         std::optional<PromotionCandidate> best;
 
@@ -922,7 +948,7 @@ public:
     // deduplicating against resident, queued, and in-flight experts.
     uint32_t enqueue_prefill_warm_candidates(uint32_t max_candidates = kDefaultPromoQueueCap,
                                              bool decay_after = true) {
-        if (unhealthy_ || max_candidates == 0u || cold_experts() == 0u ||
+        if (unhealthy() || max_candidates == 0u || cold_experts() == 0u ||
             promo_queue_.size() >= promo_queue_cap_) {
             if (decay_after) decay_prefill_hits();
             return 0u;
@@ -1113,7 +1139,7 @@ public:
     // Reclaims unused tail KV slabs back into hottest evicted expert groups.
     // Returns number of expert groups promoted back to GPU.
     uint32_t reclaim(uint32_t used_page_end, uint32_t used_pages, bool force) {
-        if (!elastic_ || unhealthy_ || evicted_groups_ == 0u || mapped_slabs_ <= floor_mapped_) return 0u;
+        if (!elastic_ || unhealthy() || evicted_groups_ == 0u || mapped_slabs_ <= floor_mapped_) return 0u;
         if (!force && evictions_ > 0u && Clock::now() < last_evict_ + kReclaimCooldown) {
             return 0u;
         }
@@ -1157,7 +1183,7 @@ public:
     template <class CopyOps = DefaultCopyOps>
     hipError_t swap_slot_drained(unsigned l, unsigned e_hot, unsigned e_cold,
                                  CopyOps&& ops = DefaultCopyOps{}) {
-        if (unhealthy_ || l >= layers || e_hot >= experts || e_cold >= experts || e_hot == e_cold) {
+        if (unhealthy() || l >= layers || e_hot >= experts || e_cold >= experts || e_hot == e_cold) {
             return hipErrorInvalidValue;
         }
         const unsigned hot = hot_count_[l];
@@ -1264,7 +1290,7 @@ public:
     // Returns number of (cold <-> hot) expert swaps performed; always applies hits >>= 1 aging.
     template <class CopyOps>
     uint32_t rebalance_with_ops(CopyOps&& ops) {
-        if (unhealthy_) return 0u;
+        if (unhealthy()) return 0u;
         const auto t0 = Clock::now();
         cancel_pending_promotion_with_ops(true, ops);
         uint32_t swaps = 0u;
@@ -1383,10 +1409,12 @@ public:
     }
 
     void release_online_staging() noexcept {
-        cancel_pending_promotion(true);
         if (online_events_owned_) {
+            cancel_pending_promotion(true);
             if (online_h2d_event_) (void)hipEventDestroy(online_h2d_event_);
             if (online_commit_event_) (void)hipEventDestroy(online_commit_event_);
+        } else {
+            pending_promo_ = {};
         }
         online_h2d_event_ = nullptr;
         online_commit_event_ = nullptr;
@@ -1413,7 +1441,7 @@ public:
     template <class CopyOps>
     bool try_begin_online_promotion_with_ops(const PromotionCandidate& cand, hipStream_t dma_stream,
                                              CopyOps&& ops) {
-        if (unhealthy_) return false;
+        if (unhealthy()) return false;
         if (pending_promo_.active) {
             ++telemetry_.online_skipped_busy;
             return false;
@@ -1514,7 +1542,7 @@ public:
     template <class CopyOps>
     OnlinePollStatus poll_online_promotion_with_ops(CopyOps&& ops) {
         if (!pending_promo_.active) return OnlinePollStatus::none;
-        if (unhealthy_ || pending_promo_.expected_gen != placement_gen_) {
+        if (unhealthy() || pending_promo_.expected_gen != placement_gen_) {
             cancel_pending_promotion_with_ops(false, ops);
             return OnlinePollStatus::stale_cancelled;
         }
@@ -1539,7 +1567,7 @@ public:
         hipStream_t compute_stream,
         const std::function<void(unsigned layer, const int32_t* perm, uint32_t hot)>& sync_dev_table_fn,
         CopyOps&& ops) {
-        if (unhealthy_ || !pending_promo_.active) return false;
+        if (unhealthy() || !pending_promo_.active) return false;
         if (pending_promo_.expected_gen != placement_gen_) {
             cancel_pending_promotion_with_ops(false, ops);
             return false;
@@ -1592,7 +1620,9 @@ public:
         const bool verified = has_verified_mirror(l, phys_hot);
         std::array<const uint8_t*, planes> rollback_src{};
 
-        // Stage 1: Prepare rollback bytes (0 D2H when victim mirror is verified).
+        // Stage 1: Prepare rollback bytes and host swap scratch BEFORE mutating GPU weights,
+        // so post-publication host mirror updates and table commits are strictly noexcept.
+        ensure_swap_bounce();
         if (verified) {
             for (unsigned p = 0; p < planes; ++p) rollback_src[p] = hot_mirror[p];
         } else {
@@ -1609,15 +1639,21 @@ public:
         }
 
         // Stage 2: D2D install all 3 planes from disjoint staging into resident slot phys_hot.
-        auto rollback_gpu_planes = [&](unsigned last_p) noexcept {
-            (void)ops.stream_synchronize(compute_stream);
-            bool all_restored = true;
+        auto restore_gpu_planes = [&](unsigned last_p) noexcept -> bool {
+            const bool synced = (ops.stream_synchronize(compute_stream) == hipSuccess);
+            if (synced) {
+                online_commit_in_flight_ = false;
+            }
+            bool all_restored = synced;
             for (unsigned rb = 0; rb <= last_p; ++rb) {
                 if (ops.h2d(dst_gpu[rb], rollback_src[rb], stride_[l][rb]) != hipSuccess) {
                     all_restored = false;
                 }
             }
-            if (all_restored) {
+            return all_restored;
+        };
+        auto rollback_gpu_planes = [&](unsigned last_p) noexcept {
+            if (restore_gpu_planes(last_p)) {
                 ++telemetry_.online_failed_restored;
             } else {
                 mark_unhealthy();
@@ -1656,8 +1692,49 @@ public:
             online_commit_in_flight_ = false;
         }
 
-        // Stage 3: Update host mirrors cleanly (D2D reads from staging, never host mirrors).
-        ensure_swap_bounce();
+        // Stage 3: Publish the candidate device permutation table BEFORE mutating host mirrors,
+        // perm_/inv_perm_, placement_gen_, or commit telemetry. On any failure, roll back all
+        // 3 GPU weight planes and restore the original device permutation table, marking the
+        // cache unhealthy if full restoration cannot be confirmed.
+        std::array<int32_t, experts> next_perm = perm_[l];
+        next_perm[e_hot] = int32_t(phys_hot);
+        next_perm[e_cold] = int32_t(phys_cold);
+        if (sync_dev_table_fn) {
+            try {
+                sync_dev_table_fn(l, next_perm.data(), hot_count_[l]);
+                // Wait for both weight D2D writes and the published device permutation H2D copy
+                // to finish without asynchronous GPU error before committing host state or freeing
+                // next_perm / staging buffers.
+                const hipError_t pub_sync = ops.stream_synchronize(compute_stream);
+                if (pub_sync != hipSuccess) {
+                    throw std::runtime_error(
+                        "Qwen4 online promotion: compute stream sync failed after device mapping publication (hipError=" +
+                        std::to_string(static_cast<int>(pub_sync)) + ")");
+                }
+                online_commit_in_flight_ = false;
+            } catch (...) {
+                const bool weights_restored = restore_gpu_planes(planes - 1u);
+                bool table_restored = false;
+                if (weights_restored) {
+                    try {
+                        sync_dev_table_fn(l, perm_[l].data(), hot_count_[l]);
+                        table_restored = (ops.stream_synchronize(compute_stream) == hipSuccess);
+                    } catch (...) {
+                        table_restored = false;
+                    }
+                }
+                pending_promo_ = {};
+                if (weights_restored && table_restored) {
+                    ++telemetry_.online_failed_restored;
+                } else {
+                    mark_unhealthy();
+                    ++telemetry_.online_failed_corrupt;
+                }
+                throw;
+            }
+        }
+
+        // Stage 4: Update host mirrors cleanly (noexcept; D2D reads from staging, never host mirrors).
         if (verified) {
             for (unsigned p = 0; p < planes; ++p) {
                 const size_t s = stride_[l][p];
@@ -1688,9 +1765,8 @@ public:
         slot_plane_mirror_mask_[l][phys_cold] = 0x7u;
         slot_mirror_valid_[l][phys_cold] = true;
 
-        // Stage 4: Commit permutation tables, bump generation, and notify device table sync.
-        perm_[l][e_hot] = int32_t(phys_hot);
-        perm_[l][e_cold] = int32_t(phys_cold);
+        // Stage 5: Commit host permutation tables, generation, and telemetry (noexcept).
+        perm_[l] = next_perm;
         inv_perm_[l][phys_hot] = int32_t(e_hot);
         inv_perm_[l][phys_cold] = int32_t(e_cold);
         probation_mark_[l][e_hot] = 0u;
@@ -1704,10 +1780,6 @@ public:
         if (verified) ++telemetry_.mirror_verified_swaps;
         else ++telemetry_.d2h_snapshot_swaps;
         telemetry_.d2d_bytes_online += expert_bytes(l);
-
-        if (sync_dev_table_fn) {
-            sync_dev_table_fn(l, perm_[l].data(), hot_count_[l]);
-        }
         telemetry_.online_commit_us += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
         return true;
@@ -1863,7 +1935,7 @@ public:
     // used_page_end <= mapped_pages(), mapped KV floor, and cooldown/hysteresis.
     uint32_t rebalance_vmm_cross_layer(uint32_t used_page_end, uint32_t max_moves = 2u,
                                        bool ignore_cooldown = false) {
-        if (!elastic_ || unhealthy_ || max_moves == 0u || evicted_groups_ == 0u) return 0u;
+        if (!elastic_ || unhealthy() || max_moves == 0u || evicted_groups_ == 0u) return 0u;
         if (used_page_end > mapped_pages()) return 0u;
         if (mapped_slabs_ < floor_mapped_ || kv_mapped_handles_count() < geom_.kv_min_handles) return 0u;
         if (!ignore_cooldown && evictions_ > 0u && Clock::now() < last_evict_ + kReclaimCooldown) {
@@ -2697,7 +2769,23 @@ private:
                 free_handles_.push_back(static_cast<uint32_t>(i));
             }
 
-            // Reserve weight VAs & allocate single contiguous device handle for each fixed prefix.
+            // Reserve weight VAs & allocate device handles for each fixed prefix.
+            // When --vision dynamic requests borrowable capacity, split tail-layer fixed prefixes
+            // into <=16 MiB unit-aligned chunks so only the exact deficit is unmapped & restored.
+            const size_t split_target = static_cast<size_t>(vision_borrow_split_bytes_);
+            const size_t split_chunk = (geom_.unit_bytes > 0u)
+                ? std::max<size_t>(geom_.unit_bytes,
+                                   ((size_t(16) << 20) / geom_.unit_bytes) * geom_.unit_bytes)
+                : (size_t(16) << 20);
+            uint64_t total_fixed_all = 0;
+            if (split_target > 0u) {
+                for (unsigned l = 0; l < layers; ++l)
+                    for (unsigned p = 0; p < planes; ++p)
+                        total_fixed_all += uint64_t(fixed_blocks_[l][p]) * geom_.unit_bytes;
+            }
+            const uint64_t split_start_byte = (split_target > 0u && total_fixed_all > split_target)
+                ? (total_fixed_all - split_target) : 0ull;
+            uint64_t fixed_cursor = 0;
             for (unsigned l = 0; l < layers; ++l) {
                 for (unsigned p = 0; p < planes; ++p) {
                     const size_t va_bytes = full_blk[l][p] * geom_.unit_bytes;
@@ -2705,10 +2793,35 @@ private:
                     weight_va_[l][p] = addresses_.back().data();
                     if (fixed_blocks_[l][p] > 0u) {
                         const size_t fbytes = fixed_blocks_[l][p] * geom_.unit_bytes;
-                        const auto fh = create_device_handle(fbytes);
-                        fixed_handles_.push_back({weight_va_[l][p], fbytes, fh, false});
-                        map_handle(weight_va_[l][p], fbytes, fh);
-                        fixed_handles_.back().mapped = true;
+                        const uint64_t f_end = fixed_cursor + fbytes;
+                        if (split_target > 0u && f_end > split_start_byte) {
+                            size_t off = 0;
+                            if (fixed_cursor < split_start_byte) {
+                                const size_t prefix = static_cast<size_t>(
+                                    ((split_start_byte - fixed_cursor) / geom_.unit_bytes) * geom_.unit_bytes);
+                                if (prefix > 0u) {
+                                    const auto fh = create_device_handle(prefix);
+                                    fixed_handles_.push_back({weight_va_[l][p], prefix, fh, false});
+                                    map_handle(weight_va_[l][p], prefix, fh);
+                                    fixed_handles_.back().mapped = true;
+                                    off = prefix;
+                                }
+                            }
+                            while (off < fbytes) {
+                                const size_t sz = std::min(split_chunk, fbytes - off);
+                                const auto fh = create_device_handle(sz);
+                                fixed_handles_.push_back({weight_va_[l][p] + off, sz, fh, false});
+                                map_handle(weight_va_[l][p] + off, sz, fh);
+                                fixed_handles_.back().mapped = true;
+                                off += sz;
+                            }
+                        } else {
+                            const auto fh = create_device_handle(fbytes);
+                            fixed_handles_.push_back({weight_va_[l][p], fbytes, fh, false});
+                            map_handle(weight_va_[l][p], fbytes, fh);
+                            fixed_handles_.back().mapped = true;
+                        }
+                        fixed_cursor = f_end;
                     }
                 }
             }
@@ -2996,7 +3109,7 @@ private:
     bool any_permuted_ = false;
 
     uint64_t placement_gen_ = 1;
-    bool unhealthy_ = false;
+    std::atomic<bool> unhealthy_{false};
     ExpertCacheTelemetry telemetry_{};
     uint64_t fixed_expert_bytes_ = 0;
     uint64_t decode_age_window_routes_ = kDefaultDecodeAgeRoutes;
@@ -3033,6 +3146,507 @@ private:
     std::vector<uint32_t> free_handles_;
     std::array<std::array<std::vector<uint32_t>, planes>, layers> exp_mapped_handles_;
     std::array<std::array<std::vector<uint32_t>, 2>, attention_layers> kv_mapped_handles_;
+    uint64_t vision_borrow_split_bytes_ = 0;
+};
+
+// Dynamic --vision VRAM lender for Qwen4-35B-A3B.
+// Keeps routed expert tensors 100% GPU-resident at their original virtual addresses during text
+// decode (0% decode overhead, no HIP-Graph invalidation). On an image request whose dynamic vision
+// arena does not fit in free VRAM, temporarily unmaps up to `kMaxBorrowBytes` (~1.55 GiB) of tail
+// VMM-backed routed expert physical handles, remaps them into one contiguous `vision_va_`, and
+// restores both VAs and exact bytes immediately upon release (with lazy-retained pinned host
+// snapshots invalidated automatically whenever offload `placement_gen` advances).
+class VisionExpertLender {
+public:
+    static constexpr uint64_t kMaxBorrowBytes = 1588ull << 20; // ~1.5508 GiB (2 MiB aligned)
+    static constexpr size_t kDefaultChunkBytes = 16ull << 20;  // 16 MiB handles
+
+    VisionExpertLender() = default;
+    ~VisionExpertLender() noexcept { teardown(); }
+    VisionExpertLender(const VisionExpertLender&) = delete;
+    VisionExpertLender& operator=(const VisionExpertLender&) = delete;
+
+    bool init(int device) noexcept {
+        device_ = device;
+        size_t gran = 0;
+        if (!query_vmm_granularity(device_, gran) || gran == 0u) {
+            vmm_ready_ = false;
+            vmm_gran_ = 0u;
+            return false;
+        }
+        vmm_gran_ = gran;
+        chunk_bytes_ = (kDefaultChunkBytes >= gran)
+            ? ((kDefaultChunkBytes / gran) * gran)
+            : gran;
+        vmm_ready_ = true;
+        return true;
+    }
+
+    bool vmm_ready() const noexcept { return vmm_ready_; }
+    bool unhealthy() const noexcept { return unhealthy_.load(std::memory_order_acquire); }
+    size_t vmm_granularity() const noexcept { return vmm_gran_; }
+    uint64_t capacity_bytes() const noexcept { return capacity_bytes_; }
+    bool lease_active() const noexcept { return lease_active_.load(std::memory_order_acquire); }
+
+    // Allocates one routed expert tensor plane via owned <=16 MiB VMM physical handles so its
+    // GPU pointer can be used verbatim by LLM kernels and lent chunk-by-chunk during image encode.
+    // Trims the boundary chunk crossing kMaxBorrowBytes so borrowable capacity never exceeds 1588 MiB.
+    uint8_t* alloc_expert_plane(size_t tensor_bytes) {
+        if (!vmm_ready_ || tensor_bytes == 0u) {
+            throw std::runtime_error("VisionExpertLender::alloc_expert_plane requires initialized VMM");
+        }
+        const size_t va_bytes = align_up_gran(tensor_bytes);
+        ReservedAddress va(va_bytes, vmm_gran_);
+        uint8_t* base = va.data();
+        const size_t first_chunk_idx = chunks_.size();
+        try {
+            for (size_t off = 0; off < va_bytes; ) {
+                size_t sz = std::min(chunk_bytes_, va_bytes - off);
+                if (capacity_bytes_ < kMaxBorrowBytes && capacity_bytes_ + sz > kMaxBorrowBytes) {
+                    const size_t rem = ((static_cast<size_t>(kMaxBorrowBytes - capacity_bytes_)) / vmm_gran_) * vmm_gran_;
+                    if (rem >= vmm_gran_ && rem < sz) {
+                        sz = rem;
+                    }
+                }
+                hipMemGenericAllocationHandle_t h = create_handle(sz);
+                try {
+                    map_rw(base + off, sz, h);
+                } catch (...) {
+                    (void)hipMemRelease(h);
+                    throw;
+                }
+                Chunk c{};
+                c.expert_va = base + off;
+                c.bytes = sz;
+                c.handle = h;
+                c.owned = true;
+                c.borrowable = (capacity_bytes_ + sz <= kMaxBorrowBytes);
+                c.mapped_expert = true;
+                if (c.borrowable) {
+                    capacity_bytes_ += sz;
+                }
+                chunks_.push_back(std::move(c));
+                off += sz;
+            }
+            owned_vas_.push_back(std::move(va));
+        } catch (...) {
+            while (chunks_.size() > first_chunk_idx) {
+                auto& c = chunks_.back();
+                if (c.mapped_expert) (void)hipMemUnmap(c.expert_va, c.bytes);
+                if (c.owned) (void)hipMemRelease(c.handle);
+                if (c.borrowable) capacity_bytes_ -= c.bytes;
+                chunks_.pop_back();
+            }
+            throw;
+        }
+        return base;
+    }
+
+    // Registers an externally owned VMM expert handle (e.g. ExpertOffload::fixed_handles_) for
+    // transient borrowing. Strictly respects the kMaxBorrowBytes (1588 MiB) hard cap.
+    void register_external_chunk(uint8_t* expert_va, size_t bytes, hipMemGenericAllocationHandle_t h) {
+        if (!vmm_ready_ || !expert_va || bytes == 0u || (bytes % vmm_gran_) != 0u) return;
+        if (capacity_bytes_ + bytes > kMaxBorrowBytes) return;
+        Chunk c{};
+        c.expert_va = expert_va;
+        c.bytes = bytes;
+        c.handle = h;
+        c.owned = false;
+        c.borrowable = true;
+        c.mapped_expert = true;
+        chunks_.push_back(std::move(c));
+        capacity_bytes_ += bytes;
+    }
+
+    Model::VisionArenaLease acquire(size_t need_bytes,
+                                    uint64_t current_gen,
+                                    hipStream_t stream,
+                                    bool force_borrow = false) {
+        if (unhealthy()) {
+            throw std::runtime_error("VisionExpertLender is unhealthy after prior restore failure");
+        }
+        if (need_bytes == 0u) {
+            throw std::invalid_argument("VisionExpertLender::acquire requires bytes > 0");
+        }
+        if (lease_active_.load(std::memory_order_acquire)) {
+            throw std::logic_error("VisionExpertLender already holds an active vision arena lease");
+        }
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+
+        size_t free_b = 0, total_b = 0;
+        const bool have_mem = (hipMemGetInfo(&free_b, &total_b) == hipSuccess);
+        constexpr size_t kFreeHeadroom = 32ull << 20;
+        if (!force_borrow && have_mem && free_b >= need_bytes + kFreeHeadroom) {
+            void* raw = nullptr;
+            if (hipMalloc(&raw, need_bytes) == hipSuccess && raw) {
+                lease_active_.store(true, std::memory_order_release);
+                used_hip_malloc_ = true;
+                hip_malloc_ptr_ = raw;
+                last_lease_bytes_ = need_bytes;
+                {
+                    std::lock_guard<std::mutex> lk(stats_mu_);
+                    ++stats_.total_leases;
+                    stats_.last_borrowed_bytes = 0u;
+                    stats_.last_evict_ms = 0.0;
+                }
+                return Model::VisionArenaLease{raw, need_bytes, 0u, true};
+            }
+            (void)hipGetLastError();
+        }
+
+        if (!vmm_ready_ || capacity_bytes_ == 0u) {
+            throw std::runtime_error(
+                "insufficient free VRAM for --vision dynamic (need " +
+                std::to_string((need_bytes + (1ull << 20) - 1ull) >> 20) + " MiB, free " +
+                std::to_string(free_b >> 20) + " MiB; " +
+                (vmm_ready_
+                    ? "no VMM borrowable expert planes available)"
+                    : "HIP virtual memory management is unavailable on this GPU driver/WDDM; "
+                      "free more VRAM or pass --offload-experts-per-layer)"));
+        }
+
+        const size_t aligned_need = align_up_gran(need_bytes);
+        temp_free_handles_.clear();
+        size_t temp_free_bytes = 0;
+
+        // Claim available free VRAM first (zero D2H/H2D restore cost!) unless force_borrow is set.
+        constexpr size_t kVmmFreeReserve = 64ull << 20;
+        if (!force_borrow && have_mem && free_b > kVmmFreeReserve) {
+            size_t want_free = std::min(aligned_need, ((free_b - kVmmFreeReserve) / vmm_gran_) * vmm_gran_);
+            while (want_free >= vmm_gran_ && temp_free_bytes < aligned_need) {
+                const size_t step = std::min({chunk_bytes_, want_free, aligned_need - temp_free_bytes});
+                const size_t sz = (step / vmm_gran_) * vmm_gran_;
+                if (sz == 0u) break;
+                hipMemGenericAllocationHandle_t h{};
+                hipMemAllocationProp prop{};
+                prop.type = hipMemAllocationTypePinned;
+                prop.location.type = hipMemLocationTypeDevice;
+                prop.location.id = device_;
+                if (hipMemCreate(&h, sz, &prop, 0) != hipSuccess) {
+                    (void)hipGetLastError();
+                    break;
+                }
+                temp_free_handles_.push_back({h, sz});
+                temp_free_bytes += sz;
+                want_free -= sz;
+            }
+        }
+
+        const size_t deficit = (aligned_need > temp_free_bytes) ? (aligned_need - temp_free_bytes) : 0u;
+        const size_t borrow_limit = static_cast<size_t>(kMaxBorrowBytes);
+        if (deficit > borrow_limit) {
+            release_temp_free_handles();
+            throw std::runtime_error(
+                "--vision dynamic borrow deficit (" +
+                std::to_string((deficit + (1ull << 20) - 1ull) >> 20) +
+                " MiB) exceeds max MoE expert cache borrow limit (" +
+                std::to_string(borrow_limit >> 20) + " MiB / ~1.55 GiB)");
+        }
+
+        borrowed_indices_.clear();
+        size_t borrowed_bytes = 0;
+        bool skipped_over_limit = false;
+        for (size_t i = 0; i < chunks_.size() && borrowed_bytes < deficit; ++i) {
+            if (!chunks_[i].borrowable) continue;
+            const size_t csz = chunks_[i].bytes;
+            if (borrowed_bytes + csz > borrow_limit) {
+                skipped_over_limit = true;
+                continue;
+            }
+            borrowed_indices_.push_back(i);
+            borrowed_bytes += csz;
+        }
+        if (temp_free_bytes + borrowed_bytes < aligned_need) {
+            borrowed_indices_.clear();
+            release_temp_free_handles();
+            if (skipped_over_limit) {
+                throw std::runtime_error(
+                    "--vision dynamic borrow deficit (" +
+                    std::to_string((deficit + (1ull << 20) - 1ull) >> 20) +
+                    " MiB) cannot be satisfied without exceeding max MoE expert cache borrow limit (" +
+                    std::to_string(borrow_limit >> 20) + " MiB / ~1.55 GiB; packable=" +
+                    std::to_string(borrowed_bytes >> 20) + " MiB)");
+            }
+            throw std::runtime_error(
+                "insufficient borrowable MoE expert cache for --vision dynamic (need " +
+                std::to_string((aligned_need + (1ull << 20) - 1ull) >> 20) + " MiB, free_vmm=" +
+                std::to_string(temp_free_bytes >> 20) + " MiB, expert_cap=" +
+                std::to_string(capacity_bytes_ >> 20) + " MiB)");
+        }
+
+        // Snapshot live GPU bytes for any borrowed chunk whose host backup is absent or stale
+        // (placement_gen advanced due to rebalance or online promotion).
+        bool any_d2h = false;
+        try {
+            for (size_t idx : borrowed_indices_) {
+                auto& c = chunks_[idx];
+                if (!c.backup_valid || c.backup_gen != current_gen || c.backup.bytes != c.bytes) {
+                    if (c.backup.bytes != c.bytes) {
+                        c.backup = PinnedHostBuf(c.bytes);
+                    }
+                    offload_check(
+                        hipMemcpyAsync(c.backup.data(), c.expert_va, c.bytes,
+                                       hipMemcpyDeviceToHost, stream),
+                        "vision borrow D2H backup");
+                    any_d2h = true;
+                }
+            }
+            if (any_d2h) {
+                offload_check(hipStreamSynchronize(stream), "vision borrow D2H sync");
+                for (size_t idx : borrowed_indices_) {
+                    auto& c = chunks_[idx];
+                    c.backup_valid = true;
+                    c.backup_gen = current_gen;
+                }
+            }
+
+            const size_t total_mapped = temp_free_bytes + borrowed_bytes;
+            vision_va_ = ReservedAddress(total_mapped, vmm_gran_);
+            uint8_t* vbase = vision_va_.data();
+            mapped_vision_ranges_.clear();
+            mapped_vision_ranges_.reserve(temp_free_handles_.size() + borrowed_indices_.size());
+            size_t voff = 0;
+
+            for (const auto& tf : temp_free_handles_) {
+                offload_check(hipMemMap(vbase + voff, tf.bytes, 0, tf.handle, 0),
+                              "vision borrow map free handle");
+                mapped_vision_ranges_.emplace_back(vbase + voff, tf.bytes);
+                voff += tf.bytes;
+            }
+            for (size_t idx : borrowed_indices_) {
+                auto& c = chunks_[idx];
+                offload_check(hipMemUnmap(c.expert_va, c.bytes), "vision borrow unmap expert");
+                c.mapped_expert = false;
+                c.borrowed = true;
+                offload_check(hipMemMap(vbase + voff, c.bytes, 0, c.handle, 0),
+                              "vision borrow map expert handle");
+                mapped_vision_ranges_.emplace_back(vbase + voff, c.bytes);
+                voff += c.bytes;
+            }
+            hipMemAccessDesc access{};
+            access.location.type = hipMemLocationTypeDevice;
+            access.location.id = device_;
+            access.flags = hipMemAccessFlagsProtReadWrite;
+            for (const auto& [ptr, sz] : mapped_vision_ranges_) {
+                offload_check(hipMemSetAccess(ptr, sz, &access, 1),
+                              "vision borrow set access");
+            }
+
+            lease_active_.store(true, std::memory_order_release);
+            used_hip_malloc_ = false;
+            last_lease_bytes_ = total_mapped;
+            const double evict_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            {
+                std::lock_guard<std::mutex> lk(stats_mu_);
+                ++stats_.total_leases;
+                if (borrowed_bytes > 0u) ++stats_.expert_borrow_leases;
+                stats_.last_borrowed_bytes = borrowed_bytes;
+                stats_.last_evict_ms = evict_ms;
+            }
+            return Model::VisionArenaLease{vbase, total_mapped, borrowed_bytes, true};
+        } catch (...) {
+            if (!restore_vmm_chunks_noexcept(stream, /*need_h2d_restore=*/false)) {
+                unhealthy_.store(true, std::memory_order_release);
+            }
+            throw;
+        }
+    }
+
+    // Returns true iff every borrowed expert plane was cleanly remapped and restored.
+    bool release(hipStream_t stream) noexcept {
+        if (!lease_active_.load(std::memory_order_acquire)) return true;
+        if (stream) (void)hipStreamSynchronize(stream);
+        else (void)hipDeviceSynchronize();
+        if (used_hip_malloc_) {
+            if (hip_malloc_ptr_) {
+                (void)hipFree(hip_malloc_ptr_);
+                hip_malloc_ptr_ = nullptr;
+            }
+            used_hip_malloc_ = false;
+            lease_active_.store(false, std::memory_order_release);
+            last_lease_bytes_ = 0u;
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            stats_.last_restore_ms = 0.0;
+            return true;
+        }
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        const bool ok = restore_vmm_chunks_noexcept(stream, /*need_h2d_restore=*/true);
+        const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        lease_active_.store(false, std::memory_order_release);
+        last_lease_bytes_ = 0u;
+        {
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            stats_.last_restore_ms = restore_ms;
+        }
+        if (!ok) {
+            unhealthy_.store(true, std::memory_order_release);
+        }
+        return ok;
+    }
+
+    Model::VisionArenaStats stats() const {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        Model::VisionArenaStats out = stats_;
+        out.vmm_lender_ready = vmm_ready_ && capacity_bytes_ > 0u;
+        out.lender_capacity_bytes = capacity_bytes_;
+        return out;
+    }
+
+    void teardown() noexcept {
+        if (lease_active_.load(std::memory_order_acquire)) {
+            (void)release(nullptr);
+        }
+        for (auto& c : chunks_) {
+            if (c.owned) {
+                if (c.mapped_expert && c.expert_va) {
+                    (void)hipMemUnmap(c.expert_va, c.bytes);
+                    c.mapped_expert = false;
+                }
+                (void)hipMemRelease(c.handle);
+            }
+            c.backup.reset();
+        }
+        chunks_.clear();
+        owned_vas_.clear();
+        capacity_bytes_ = 0u;
+        vmm_ready_ = false;
+    }
+
+private:
+    struct Chunk {
+        uint8_t* expert_va = nullptr;
+        size_t bytes = 0;
+        hipMemGenericAllocationHandle_t handle{};
+        bool owned = false;
+        bool borrowable = true;
+        bool mapped_expert = false;
+        bool borrowed = false;
+        PinnedHostBuf backup;
+        bool backup_valid = false;
+        uint64_t backup_gen = 0;
+    };
+    struct TempHandle {
+        hipMemGenericAllocationHandle_t handle{};
+        size_t bytes = 0;
+    };
+
+    size_t align_up_gran(size_t n) const noexcept {
+        return ((n + vmm_gran_ - 1u) / vmm_gran_) * vmm_gran_;
+    }
+
+    hipMemGenericAllocationHandle_t create_handle(size_t bytes) const {
+        hipMemAllocationProp prop{};
+        prop.type = hipMemAllocationTypePinned;
+        prop.location.type = hipMemLocationTypeDevice;
+        prop.location.id = device_;
+        hipMemGenericAllocationHandle_t h{};
+        offload_check(hipMemCreate(&h, bytes, &prop, 0), "vision lender hipMemCreate");
+        return h;
+    }
+
+    void map_rw(uint8_t* va, size_t bytes, hipMemGenericAllocationHandle_t h) const {
+        offload_check(hipMemMap(va, bytes, 0, h, 0), "vision lender hipMemMap");
+        hipMemAccessDesc access{};
+        access.location.type = hipMemLocationTypeDevice;
+        access.location.id = device_;
+        access.flags = hipMemAccessFlagsProtReadWrite;
+        const hipError_t err = hipMemSetAccess(va, bytes, &access, 1);
+        if (err != hipSuccess) {
+            (void)hipMemUnmap(va, bytes);
+            offload_check(err, "vision lender hipMemSetAccess");
+        }
+    }
+
+    void release_temp_free_handles() noexcept {
+        for (auto& tf : temp_free_handles_) {
+            (void)hipMemRelease(tf.handle);
+        }
+        temp_free_handles_.clear();
+    }
+
+    bool restore_vmm_chunks_noexcept(hipStream_t stream, bool need_h2d_restore) noexcept {
+        bool ok = true;
+        for (const auto& [ptr, sz] : mapped_vision_ranges_) {
+            if (ptr && sz > 0u && hipMemUnmap(ptr, sz) != hipSuccess) {
+                ok = false;
+            }
+        }
+        mapped_vision_ranges_.clear();
+        vision_va_ = ReservedAddress{};
+        release_temp_free_handles();
+
+        hipMemAccessDesc access{};
+        access.location.type = hipMemLocationTypeDevice;
+        access.location.id = device_;
+        access.flags = hipMemAccessFlagsProtReadWrite;
+
+        bool queued_h2d = false;
+        for (size_t idx : borrowed_indices_) {
+            auto& c = chunks_[idx];
+            if (!c.borrowed) continue;
+            if (hipMemMap(c.expert_va, c.bytes, 0, c.handle, 0) != hipSuccess) {
+                ok = false;
+                continue;
+            }
+            if (hipMemSetAccess(c.expert_va, c.bytes, &access, 1) != hipSuccess) {
+                (void)hipMemUnmap(c.expert_va, c.bytes);
+                ok = false;
+                continue;
+            }
+            c.mapped_expert = true;
+            c.borrowed = false;
+            if (need_h2d_restore) {
+                if (!c.backup_valid || !c.backup.data() || c.backup.bytes != c.bytes) {
+                    ok = false;
+                } else if (hipMemcpyAsync(c.expert_va, c.backup.data(), c.bytes,
+                                          hipMemcpyHostToDevice, stream) != hipSuccess) {
+                    ok = false;
+                } else {
+                    queued_h2d = true;
+                }
+            }
+        }
+        if (queued_h2d) {
+            const hipError_t serr = stream ? hipStreamSynchronize(stream) : hipDeviceSynchronize();
+            if (serr != hipSuccess) ok = false;
+        }
+        // Under tight host RAM (< 2 GiB free), drop cached backups after successful restore.
+        if (ok && query_available_host_ram_bytes() < (2ull << 30)) {
+            for (size_t idx : borrowed_indices_) {
+                chunks_[idx].backup.reset();
+                chunks_[idx].backup_valid = false;
+            }
+        }
+        borrowed_indices_.clear();
+        if (!ok) {
+            unhealthy_.store(true, std::memory_order_release);
+        }
+        return ok;
+    }
+
+    int device_ = 0;
+    size_t vmm_gran_ = 0;
+    size_t chunk_bytes_ = kDefaultChunkBytes;
+    bool vmm_ready_ = false;
+    uint64_t capacity_bytes_ = 0;
+
+    std::vector<ReservedAddress> owned_vas_;
+    std::vector<Chunk> chunks_;
+
+    std::atomic<bool> lease_active_{false};
+    bool used_hip_malloc_ = false;
+    void* hip_malloc_ptr_ = nullptr;
+    size_t last_lease_bytes_ = 0;
+    ReservedAddress vision_va_;
+    std::vector<std::pair<uint8_t*, size_t>> mapped_vision_ranges_;
+    std::vector<TempHandle> temp_free_handles_;
+    std::vector<size_t> borrowed_indices_;
+    std::atomic<bool> unhealthy_{false};
+
+    mutable std::mutex stats_mu_;
+    Model::VisionArenaStats stats_{};
 };
 
 } // namespace g4::qwen4

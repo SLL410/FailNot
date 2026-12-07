@@ -933,7 +933,10 @@ TokenId Tokenizer::special_token(std::string_view s) const {
 }
 
 TokenId Tokenizer::image_special_token(std::string_view s) const {
-    if(s!="<|image>" && s!="<|image|>" && s!="<image|>")
+    const bool valid = (impl_->family == TokenizerFamily::qwen_bpe)
+        ? (s == "<|vision_start|>" || s == "<|image_pad|>" || s == "<|vision_end|>")
+        : (s == "<|image>" || s == "<|image|>" || s == "<image|>");
+    if (!valid)
         fail("unsupported image special token spelling");
     auto it=impl_->ids.find(std::string(s));
     if(it==impl_->ids.end() || !is_special(it->second)) fail("missing image special token in vocabulary");

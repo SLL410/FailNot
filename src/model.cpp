@@ -660,6 +660,8 @@ MtpInspection inspect_mtp(const GgufReader& r) {
         out.vocab_size=p.vocab_size;
         out.tensor_count=p.tensor_count;
         out.weight_bytes=p.weight_bytes;
+        out.weight_arena_bytes=p.weight_arena_bytes;
+        out.scratch_bytes=p.scratch_bytes;
         out.kv_bytes=p.kv_bytes;
         return out;
 #else
@@ -677,6 +679,8 @@ MtpInspection inspect_mtp(const GgufReader& r) {
         out.vocab_size=p.vocab_size;
         out.tensor_count=p.tensor_count;
         out.weight_bytes=p.weight_bytes;
+        out.weight_arena_bytes=p.weight_arena_bytes;
+        out.scratch_bytes=p.scratch_bytes;
         out.kv_bytes=p.kv_bytes;
         return out;
 #else
@@ -684,6 +688,81 @@ MtpInspection inspect_mtp(const GgufReader& r) {
 #endif
     }
     throw std::invalid_argument("unsupported MTP gemma4-assistant.embedding_length_out: "+std::to_string(*h_out));
+}
+uint64_t estimate_mtp_reserve_bytes(const MtpInspection& mtp,const ModelOptions& options) {
+    const uint64_t w_bytes=std::max(mtp.weight_bytes,mtp.weight_arena_bytes);
+    if(mtp.backbone_hidden_dim==2816u) {
+#ifdef G4_HAS_GEMMA4_26B
+        constexpr uint32_t kMaxB=kMtp26B_MaxVerifyBatch; // 8
+        const size_t route_b=gpu::m26b::moe_verify_route_ws_bytes_26b(int(kMaxB));
+        const size_t lm_b=gpu::m26b::q4_verify_lm_head_ws_bytes_26b(int(V),int(kMaxB));
+        size_t attn_b=0;
+        const uint32_t ctx=std::max<uint32_t>(1u,options.context);
+        uint32_t max_bucket=256u;
+        while(max_bucket<ctx && max_bucket<(1u<<30))max_bucket*=2u;
+        const uint32_t lcap=local_capacity(options);
+        const uint32_t gcap=options.kv_pool_tokens>0?options.kv_pool_tokens:ctx;
+        for(int b=1;b<=int(kMaxB);++b){
+            for(uint32_t ub=256u;;ub*=2u){
+                gpu::m26b::Attn26BParams pl{};
+                pl.batch=b;pl.query_heads=16;pl.kv_heads=8;pl.head_dim=256;
+                pl.capacity=lcap;
+                pl.position_upper_bound=std::min<uint32_t>(ub,kLocalAttentionWindow);
+                pl.window=kLocalAttentionWindow;pl.ring=true;
+                attn_b=std::max(attn_b,gpu::m26b::verify_attn_26b_ws_bytes(pl));
+
+                gpu::m26b::Attn26BParams pg{};
+                pg.batch=b;pg.query_heads=16;pg.kv_heads=2;pg.head_dim=512;
+                pg.capacity=gcap;
+                pg.position_upper_bound=ub;pg.window=0;pg.ring=false;
+                attn_b=std::max(attn_b,gpu::m26b::verify_attn_26b_ws_bytes(pg));
+                if(ub>=max_bucket)break;
+            }
+        }
+        uint64_t slab=0;
+        auto add=[&](size_t bytes){slab=plus(slab,aligned(bytes));};
+        add(size_t(kMaxB)*H*sizeof(float));
+        add(size_t(kMaxB)*H*sizeof(float));
+        add(size_t(kMaxB)*H*sizeof(_Float16));
+        add(size_t(kMaxB)*8192u*sizeof(float));
+        add(size_t(kMaxB)*2048u*sizeof(float));
+        add(size_t(kMaxB)*2048u*sizeof(float));
+        add(size_t(kMaxB)*8192u*sizeof(float));
+        add(size_t(kMaxB)*H*sizeof(float));
+        add(size_t(kMaxB)*H*sizeof(float));
+        add(size_t(kMaxB)*2112u*sizeof(float));
+        add(size_t(kMaxB)*2112u*sizeof(_Float16));
+        add(size_t(kMaxB)*128u*sizeof(float));
+        add(size_t(kMaxB)*8u*sizeof(float));
+        add(size_t(kMaxB)*8u*sizeof(int32_t));
+        add(size_t(kMaxB)*8u*704u*sizeof(float));
+        add(size_t(kMaxB)*8u*H*sizeof(float));
+        add(size_t(kMaxB)*sizeof(int32_t));
+        add(size_t(kMaxB)*sizeof(uint32_t));
+        add(size_t(kMaxB)*sizeof(uint32_t));
+        add(size_t(kMaxB)*sizeof(uint16_t));
+        add(sizeof(uint32_t));
+        add(2u*sizeof(uint32_t));
+        add(size_t(std::max<uint32_t>(1u,options.sessions))*H*sizeof(float));
+        add(route_b);
+        add(attn_b);
+        add(lm_b);
+
+        uint64_t swa_backup=0;
+        const uint32_t need_swa=std::min<uint32_t>(ctx,kLocalAttentionWindow+kMaxB-1u);
+        if(lcap<need_swa){
+            const uint64_t k_tok=kv_token_bytes(options.effective_kv_k_format(),8u,256u);
+            const uint64_t v_tok=kv_token_bytes(options.effective_kv_v_format(),8u,256u);
+            swa_backup=times(25ull*uint64_t(kMaxB),plus(k_tok,v_tok));
+        }
+        // Include lazy non-greedy verify logit buffer (ensure_verify_logit_buf: 8 x 262144 x 4B = 8 MiB).
+        const uint64_t logit_buf=times(uint64_t(kMaxB)*uint64_t(V),sizeof(float));
+        const uint64_t assistant_sc=mtp.scratch_bytes?mtp.scratch_bytes:(8ull<<20);
+        return plus(w_bytes,plus(plus(slab,swa_backup),plus(logit_buf,assistant_sc)));
+#endif
+    }
+    const uint64_t assistant_sc=mtp.scratch_bytes?mtp.scratch_bytes:(8ull<<20);
+    return plus(w_bytes,assistant_sc);
 }
 uint64_t ModelInspection::total_bytes() const {
     return plus(plus(weight_bytes,kv_bytes),plus(workspace_bytes,reserve_bytes));
@@ -6670,7 +6749,7 @@ struct Model::Impl {
 };
 
 Model::Model(const GgufReader& r,ModelOptions o)
-    : impl_(std::make_unique<Impl>(make_model_engine(r,std::move(o)))) {}
+    : impl_(std::make_shared<Impl>(make_model_engine(r,std::move(o)))) {}
 Model::~Model()=default;
 Model::Model(Model&&) noexcept=default;
 Model& Model::operator=(Model&&) noexcept=default;
@@ -6695,6 +6774,21 @@ void Model::attach_mtp(const GgufReader& mtp_gguf,const MtpOptions& opts){impl_-
 bool Model::has_mtp() const noexcept{return impl_->engine->has_mtp();}
 MtpStats Model::mtp_stats() const{return impl_->engine->mtp_stats();}
 hipStream_t Model::execution_stream() const noexcept{return impl_->engine->execution_stream();}
+void Model::ScopedVisionArena::reset() noexcept {
+    if (impl_ && lease_.active) {
+        impl_->engine->release_vision_arena(lease_, stream_);
+    }
+    impl_.reset();
+    lease_ = {};
+    stream_ = nullptr;
+}
+Model::ScopedVisionArena Model::acquire_vision_arena(size_t bytes,hipStream_t stream){
+    return ScopedVisionArena(*this,impl_->engine->acquire_vision_arena(bytes,stream),stream);
+}
+void Model::release_vision_arena(VisionArenaLease& lease,hipStream_t stream) noexcept{
+    impl_->engine->release_vision_arena(lease,stream);
+}
+Model::VisionArenaStats Model::vision_arena_stats() const{return impl_->engine->vision_arena_stats();}
 uint32_t Model::rebalance_expert_cache(){return impl_->engine->rebalance_expert_cache();}
 bool Model::is_valid_image_boundary(uint32_t position,std::span<const std::pair<uint32_t,uint32_t>> image_spans) noexcept{
     for(const auto& [s,e]:image_spans)

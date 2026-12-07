@@ -32,6 +32,7 @@ constexpr size_t kDeviceAlign = 256;
 constexpr size_t kPinnedUploadStagingBytes = 16ull << 20; // 16 MiB temporary DMA staging slab
 constexpr int kMtpLocalAttnMaxSplits = 12;                // 12 * 8 KVH = 96 CTAs on RX 7900 XTX
 constexpr int kMtpGlobalAttnMaxSplits = 48;               // 48 * 2 KVH = 96 CTAs on RX 7900 XTX
+constexpr int kMtp26B_TreeMaxBatch = 2;                   // Depth-parallel tree drafting batch bound
 
 inline size_t align_up(size_t n, size_t a = kDeviceAlign) noexcept {
     return (n + a - 1) & ~(a - 1);
@@ -287,6 +288,88 @@ bool is_gemma4_26b_mtp(const GgufReader& r) {
            h_out && *h_out == kMtp26B_BackboneHidden;
 }
 
+namespace {
+struct Mtp26BScratchLayout {
+    size_t attn_ws_bytes = 0;
+    size_t argmax_ws_bytes = 0;
+    size_t o_tok = 0, o_pos0 = 0, o_h0 = 0, o_h1 = 0, o_xh = 0, o_cur = 0;
+    size_t o_norm = 0, o_res = 0, o_ffn_in = 0, o_q = 0, o_att_out = 0, o_att_proj = 0;
+    size_t o_ffn_act = 0, o_ffn_raw = 0, o_logits = 0, o_argmax_id = 0, o_argmax_val = 0;
+    size_t o_argmax_prob = 0, o_draft_chain = 0, o_top2_out = 0, o_spine_state = 0;
+    size_t o_attn_ws = 0, o_argmax_ws = 0;
+    size_t total_bytes = 0;
+};
+
+Mtp26BScratchLayout compute_mtp_26b_scratch_layout() {
+    Mtp26BScratchLayout s{};
+    gpu::m26b::Attn26BParams local_p{};
+    local_p.batch = kMtp26B_TreeMaxBatch;
+    local_p.query_heads = static_cast<int>(kMtp26B_QueryHeads);
+    local_p.kv_heads = static_cast<int>(kMtp26B_LocalKvHeads);
+    local_p.head_dim = static_cast<int>(kMtp26B_LocalHeadDim);
+    local_p.window = kMtp26B_Window;
+    local_p.ring = true;
+    local_p.exclusive_kv_end = true;
+    local_p.splits = kMtpLocalAttnMaxSplits;
+
+    gpu::m26b::Attn26BParams global_b1{};
+    global_b1.batch = 1;
+    global_b1.query_heads = static_cast<int>(kMtp26B_QueryHeads);
+    global_b1.kv_heads = static_cast<int>(kMtp26B_GlobalKvHeads);
+    global_b1.head_dim = static_cast<int>(kMtp26B_GlobalHeadDim);
+    global_b1.window = 0;
+    global_b1.ring = false;
+    global_b1.exclusive_kv_end = true;
+    global_b1.splits = kMtpGlobalAttnMaxSplits;
+
+    gpu::m26b::Attn26BParams global_b2 = global_b1;
+    global_b2.batch = kMtp26B_TreeMaxBatch;
+    global_b2.splits = kMtpGlobalAttnMaxSplits;
+
+    s.attn_ws_bytes = std::max({
+        gpu::m26b::verify_attn_26b_ws_bytes(local_p),
+        gpu::m26b::verify_attn_26b_ws_bytes(global_b1),
+        gpu::m26b::verify_attn_26b_ws_bytes(global_b2),
+    });
+    s.argmax_ws_bytes = std::max(
+        gpu::m26b::q4_verify_lm_head_ws_bytes_26b(static_cast<int>(kMtp26B_Vocab), 1),
+        gpu::m26b::q4_lm_head_top2_batch_ws_bytes_26b(static_cast<int>(kMtp26B_Vocab), kMtp26B_TreeMaxBatch));
+
+    size_t total = 0;
+    auto reserve = [&](size_t bytes) -> size_t {
+        const size_t o = total;
+        total += align_up(bytes);
+        return o;
+    };
+
+    s.o_tok = reserve(size_t(kMtp26B_TreeMaxBatch) * sizeof(uint32_t));
+    s.o_pos0 = reserve(size_t(kMtp26B_TreeMaxBatch) * sizeof(uint32_t));
+    s.o_h0 = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_BackboneHidden * sizeof(float));
+    s.o_h1 = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_BackboneHidden * sizeof(float));
+    s.o_xh = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_PreProjIn * sizeof(float));
+    s.o_cur = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_Hidden * sizeof(float));
+    s.o_norm = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_Hidden * sizeof(float));
+    s.o_res = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_Hidden * sizeof(float));
+    s.o_ffn_in = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_Hidden * sizeof(float));
+    s.o_q = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_QueryHeads * kMtp26B_GlobalHeadDim * sizeof(float));
+    s.o_att_out = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_QueryHeads * kMtp26B_GlobalHeadDim * sizeof(float));
+    s.o_att_proj = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_Hidden * sizeof(float));
+    s.o_ffn_act = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_Ffn * sizeof(float));
+    s.o_ffn_raw = reserve(size_t(kMtp26B_TreeMaxBatch) * kMtp26B_Hidden * sizeof(float));
+    s.o_logits = reserve(size_t(kMtp26B_Vocab) * sizeof(float));
+    s.o_argmax_id = reserve(sizeof(int32_t));
+    s.o_argmax_val = reserve(sizeof(float));
+    s.o_argmax_prob = reserve(sizeof(float));
+    s.o_draft_chain = reserve(kMtp26B_MaxVerifyBatch * sizeof(int32_t));
+    s.o_top2_out = reserve(size_t(kMtp26B_TreeMaxBatch) * sizeof(gpu::m26b::Top2Prob26B));
+    s.o_spine_state = reserve(sizeof(gpu::m26b::SpineTree8State26B));
+    s.o_attn_ws = reserve(s.attn_ws_bytes);
+    s.o_argmax_ws = reserve(s.argmax_ws_bytes);
+    s.total_bytes = total;
+    return s;
+}
+} // namespace
+
 MtpInspection26B inspect_gemma4_26b_mtp(const GgufReader& r) {
     const auto arch = r.get_string("general.architecture");
     if (!arch || *arch != "gemma4-assistant") {
@@ -398,6 +481,7 @@ MtpInspection26B inspect_gemma4_26b_mtp(const GgufReader& r) {
     }
 
     uint64_t total_weight_bytes = 0;
+    uint64_t total_aligned_bytes = 0;
     for (const auto& exp : expected) {
         const TensorInfo* info = r.find_tensor(exp.name);
         if (!info) {
@@ -425,6 +509,7 @@ MtpInspection26B inspect_gemma4_26b_mtp(const GgufReader& r) {
             }
         }
         total_weight_bytes += info->byte_size;
+        total_aligned_bytes += align_up(info->byte_size);
     }
 
     MtpInspection26B insp{};
@@ -436,6 +521,8 @@ MtpInspection26B inspect_gemma4_26b_mtp(const GgufReader& r) {
     insp.vocab_size = kMtp26B_Vocab;
     insp.tensor_count = static_cast<uint32_t>(expected.size());
     insp.weight_bytes = total_weight_bytes;
+    insp.weight_arena_bytes = total_aligned_bytes;
+    insp.scratch_bytes = compute_mtp_26b_scratch_layout().total_bytes;
     insp.kv_bytes = 0;
     return insp;
 }

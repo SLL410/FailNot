@@ -539,6 +539,15 @@ EncodedChatPrompt encode_gemma4_chat_multimodal(const Tokenizer& tokenizer,
         span.content_hash = img.info.content_hash;
         span.message_index = msg_idx;
         span.image_index = img_idx;
+        span.kind = MediaKind::image;
+        if (img.geometry.patch_count >= n_soft && (img.geometry.patch_count % n_soft) == 0u) {
+            const uint32_t area = img.geometry.patch_count / n_soft;
+            const uint32_t k = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(area))));
+            if (k > 0u && k * k == area && (img.geometry.grid_w % k) == 0u && (img.geometry.grid_h % k) == 0u) {
+                span.grid_w = img.geometry.grid_w / k;
+                span.grid_h = img.geometry.grid_h / k;
+            }
+        }
         image_spans.push_back(span);
     };
 
@@ -739,8 +748,14 @@ uint32_t safe_multimodal_prefix_match(std::span<const uint32_t> cached_tokens,
             hit = std::min(hit, std::min(c.atomic_start, n.atomic_start));
             break;
         }
-        if (c.atomic_end != n.atomic_end || c.content_hash != n.content_hash) {
-            // Different image content (including different same-resolution images): never collide.
+        if (c.atomic_end != n.atomic_end ||
+            c.soft_start != n.soft_start ||
+            c.soft_end != n.soft_end ||
+            c.kind != n.kind ||
+            c.grid_h != n.grid_h ||
+            c.grid_w != n.grid_w ||
+            c.content_hash != n.content_hash) {
+            // Different media content, kind, grid, or span bounds: never collide.
             hit = std::min(hit, c.atomic_start);
             break;
         }
@@ -880,8 +895,15 @@ uint32_t safe_multimodal_chunk_aligned_prefix(std::span<const uint32_t> cached_t
         for (size_t m = 0; m < c_cnt; ++m) {
             const auto& ci = cached_images[cc.img_begin + m];
             const auto& ni = new_images[nc.img_begin + m];
-            if (ci.chunk_start() != ni.chunk_start() ||
+            if (ci.atomic_start != ni.atomic_start ||
+                ci.atomic_end != ni.atomic_end ||
+                ci.soft_start != ni.soft_start ||
+                ci.soft_end != ni.soft_end ||
+                ci.chunk_start() != ni.chunk_start() ||
                 ci.chunk_end() != ni.chunk_end() ||
+                ci.kind != ni.kind ||
+                ci.grid_h != ni.grid_h ||
+                ci.grid_w != ni.grid_w ||
                 ci.content_hash != ni.content_hash) {
                 imgs_match = false;
                 break;
@@ -942,12 +964,36 @@ std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json,
     if (!messages_json.is_array() || messages_json.as_array().empty()) {
         throw std::invalid_argument("messages must be a non-empty JSON array");
     }
-    if (allow_images && !is_valid_vision_max_tokens(vision_max_tokens)) {
-        throw std::invalid_argument("vision_max_tokens must be one of 70, 140, 280, 560, 1120");
+    const bool qwen = family == TokenizerFamily::qwen_bpe;
+    if (allow_images) {
+        if (qwen) {
+            if (!is_valid_qwen4_vision_max_tokens(vision_max_tokens)) {
+                throw std::invalid_argument("Qwen4 vision_max_tokens must be in [16, 4096]");
+            }
+        } else if (!is_valid_vision_max_tokens(vision_max_tokens)) {
+            throw std::invalid_argument("vision_max_tokens must be one of 70, 140, 280, 560, 1120");
+        }
     }
     uint32_t total_images = 0;
-    const bool qwen = family == TokenizerFamily::qwen_bpe;
     std::vector<ChatMessage> out;
+    auto extract_image_url = [](const JsonValue& part, const std::string& ptype) {
+        std::string url;
+        if (ptype == "image_url") {
+            const JsonValue* iu = part.find("image_url");
+            if (iu && iu->is_object()) url = iu->string_or("url");
+            else if (iu && iu->is_string()) url = iu->as_string();
+        } else {
+            url = part.string_or("url");
+            if (url.empty()) url = part.string_or("path");
+            if (url.empty()) url = part.string_or("image");
+            if (url.empty()) {
+                if (const JsonValue* iu = part.find("image_url"); iu && iu->is_object()) {
+                    url = iu->string_or("url");
+                }
+            }
+        }
+        return url;
+    };
     for (const auto& item : messages_json.as_array()) {
         if (!item.is_object()) throw std::invalid_argument("each message must be a JSON object");
         ChatMessage m;
@@ -958,7 +1004,78 @@ std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json,
         }
         if (const auto* c = item.find("content")) {
             if (qwen) {
-                m.content = qwen_text_parts(*c);
+                if (c->is_string()) {
+                    m.content = c->as_string();
+                } else if (c->is_null()) {
+                    m.content.clear();
+                } else if (c->is_array()) {
+                    std::vector<ChatContentPart> raw_parts;
+                    for (const auto& part : c->as_array()) {
+                        if (part.is_string()) {
+                            const std::string& txt = part.as_string();
+                            m.content += txt;
+                            raw_parts.push_back(ChatContentPart{false, txt, 0});
+                            continue;
+                        }
+                        if (!part.is_object()) {
+                            throw std::invalid_argument("unsupported Qwen4 content part; expected string or object");
+                        }
+                        const std::string ptype = part.string_or("type");
+                        if (ptype == "text") {
+                            const auto* tv = part.find("text");
+                            if (!tv || (!tv->is_string() && !tv->is_null())) {
+                                throw std::invalid_argument("Qwen4 text content part missing string text field");
+                            }
+                            const std::string txt = tv->is_string() ? tv->as_string() : std::string{};
+                            m.content += txt;
+                            raw_parts.push_back(ChatContentPart{false, txt, 0});
+                        } else if (ptype == "image" || ptype == "image_url") {
+                            if (!allow_images) {
+                                throw std::invalid_argument("unsupported media input; text only");
+                            }
+                            if (m.role != "user" && m.role != "tool") {
+                                throw std::invalid_argument("Qwen4 image inputs are only supported in user and tool messages");
+                            }
+                            if (total_images >= image_limits.max_images_per_request) {
+                                throw std::invalid_argument("image count exceeds maximum allowed per request");
+                            }
+                            const std::string url = extract_image_url(part, ptype);
+                            if (url.empty()) {
+                                throw std::invalid_argument("image_url content part missing url");
+                            }
+                            std::vector<uint8_t> bytes;
+                            if (url.rfind("data:", 0) == 0 || url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+                                bytes = decode_data_url_image(url, image_limits);
+                            } else if (allow_local_paths) {
+                                bytes = load_image_file_bytes(url, image_limits);
+                            } else {
+                                throw std::invalid_argument("image_url must be a base64 data:image/... URL");
+                            }
+                            ChatImagePart img_part;
+                            img_part.info = probe_image_bytes(bytes, image_limits);
+                            img_part.geometry = compute_qwen4_image_geometry(
+                                img_part.info.width, img_part.info.height, vision_max_tokens);
+                            img_part.encoded_bytes = std::move(bytes);
+                            const size_t img_idx = m.images.size();
+                            m.images.push_back(std::move(img_part));
+                            raw_parts.push_back(ChatContentPart{true, {}, img_idx});
+                            ++total_images;
+                        } else if (ptype == "audio" || ptype == "audio_url" || ptype == "input_audio") {
+                            throw std::invalid_argument(
+                                "unsupported media input; audio content parts are not supported in this build");
+                        } else if (ptype == "video" || ptype == "video_url") {
+                            throw std::invalid_argument(
+                                "unsupported media input; video content parts are not supported in this build");
+                        } else {
+                            throw std::invalid_argument("unsupported Qwen4 content part type: " + ptype);
+                        }
+                    }
+                    if (!m.images.empty()) {
+                        m.parts = std::move(raw_parts);
+                    }
+                } else {
+                    throw std::invalid_argument("Qwen4 message text must be a string, array, or null");
+                }
             } else if (c->is_string()) {
                 m.content = c->as_string();
             } else if (c->is_array()) {
@@ -981,20 +1098,7 @@ std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json,
                         if (total_images >= image_limits.max_images_per_request) {
                             throw std::invalid_argument("image count exceeds maximum allowed per request");
                         }
-                        std::string url;
-                        if (ptype == "image_url") {
-                            const JsonValue* iu = part.find("image_url");
-                            if (iu && iu->is_object()) url = iu->string_or("url");
-                            else if (iu && iu->is_string()) url = iu->as_string();
-                        } else {
-                            url = part.string_or("url");
-                            if (url.empty()) url = part.string_or("path");
-                            if (url.empty()) {
-                                if (const JsonValue* iu = part.find("image_url"); iu && iu->is_object()) {
-                                    url = iu->string_or("url");
-                                }
-                            }
-                        }
+                        const std::string url = extract_image_url(part, ptype);
                         if (url.empty()) {
                             throw std::invalid_argument("image_url content part missing url");
                         }
@@ -1015,10 +1119,13 @@ std::vector<ChatMessage> parse_openai_messages(const JsonValue& messages_json,
                         m.images.push_back(std::move(img_part));
                         raw_parts.push_back(ChatContentPart{true, {}, img_idx});
                         ++total_images;
-                    } else if (ptype == "audio" || ptype == "input_audio" || ptype == "video" ||
-                               ptype == "audio_url" || ptype == "video_url") {
+                    } else if (ptype == "audio" || ptype == "input_audio" || ptype == "audio_url") {
                         throw std::invalid_argument(allow_images
-                            ? "unsupported media input; audio/video are not supported"
+                            ? "unsupported media input; audio content parts are not supported in this build"
+                            : "unsupported media input; text only");
+                    } else if (ptype == "video" || ptype == "video_url") {
+                        throw std::invalid_argument(allow_images
+                            ? "unsupported media input; video content parts are not supported in this build"
                             : "unsupported media input; text only");
                     }
                 }
@@ -1397,12 +1504,28 @@ std::string strip_qwen_thinking(std::string_view text) {
 std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
                                       const std::vector<ChatMessage>& messages,
                                       const ChatTemplateOptions& opts) {
+    for (const auto& msg : messages) {
+        if (!msg.images.empty()) {
+            throw std::invalid_argument("unsupported media input; use encode_qwen_chat_multimodal for image messages");
+        }
+    }
+    return encode_qwen_chat_multimodal(tokenizer, messages, opts).tokens;
+}
+
+EncodedChatPrompt encode_qwen_chat_multimodal(const Tokenizer& tokenizer,
+                                              const std::vector<ChatMessage>& messages,
+                                              const ChatTemplateOptions& opts) {
     if (tokenizer.family() != TokenizerFamily::qwen_bpe) {
         throw std::runtime_error("Chat: encode_qwen_chat requires a Qwen BPE tokenizer");
     }
+
+    bool any_images = false;
     for (const auto& msg : messages) {
         if (!msg.images.empty()) {
-            throw std::invalid_argument("unsupported media input; text only");
+            if (msg.role != "user" && msg.role != "tool") {
+                throw std::invalid_argument("Chat: Qwen4 images are only supported in user and tool messages");
+            }
+            any_images = true;
         }
     }
 
@@ -1415,12 +1538,84 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
     const TokenId id_tool_call_open = tokenizer.special_token("<tool_call>");
     const TokenId id_tool_call_close = tokenizer.special_token("</tool_call>");
 
+    TokenId id_vision_start = -1;
+    TokenId id_image_pad = -1;
+    TokenId id_vision_end = -1;
+    if (any_images) {
+        id_vision_start = tokenizer.image_special_token("<|vision_start|>");
+        id_image_pad = tokenizer.image_special_token("<|image_pad|>");
+        id_vision_end = tokenizer.image_special_token("<|vision_end|>");
+    }
+
     std::vector<TokenId> out;
+    std::vector<ChatImageSpan> image_spans;
     // Anti-injection: every message/tool payload is tokenized with parse_special=false.
     auto literal = [&](std::string_view s) {
         if (s.empty()) return;
         auto v = tokenizer.encode(s, /*add_bos=*/false, /*parse_special=*/false);
         out.insert(out.end(), v.begin(), v.end());
+    };
+
+    auto emit_image = [&](size_t orig_msg_idx, size_t img_idx) {
+        if (img_idx >= messages[orig_msg_idx].images.size()) {
+            throw std::invalid_argument("Chat: image_index out of range");
+        }
+        const auto& img = messages[orig_msg_idx].images[img_idx];
+        const uint32_t n_soft = img.geometry.soft_token_count;
+        if (n_soft == 0u) {
+            throw std::invalid_argument("Chat: image soft_token_count must be > 0");
+        }
+        uint32_t ny = 0u;
+        uint32_t nx = 0u;
+        if (img.geometry.patch_count >= n_soft && (img.geometry.patch_count % n_soft) == 0u) {
+            const uint32_t area = img.geometry.patch_count / n_soft;
+            const uint32_t merge = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(area))));
+            if (merge > 0u && merge * merge == area &&
+                (img.geometry.grid_w % merge) == 0u && (img.geometry.grid_h % merge) == 0u) {
+                nx = img.geometry.grid_w / merge;
+                ny = img.geometry.grid_h / merge;
+            }
+        }
+        if (nx == 0u || ny == 0u || uint64_t(nx) * uint64_t(ny) != uint64_t(n_soft)) {
+            throw std::invalid_argument("Chat: invalid Qwen4 image soft-token grid dimensions");
+        }
+        ChatImageSpan span;
+        span.boi_token_offset = static_cast<uint32_t>(out.size());
+        out.push_back(id_vision_start);
+        span.soft_token_offset = static_cast<uint32_t>(out.size());
+        span.soft_token_count = n_soft;
+        out.insert(out.end(), n_soft, id_image_pad);
+        span.eoi_token_offset = static_cast<uint32_t>(out.size());
+        out.push_back(id_vision_end);
+        span.content_hash = img.info.content_hash;
+        span.message_index = orig_msg_idx;
+        span.image_index = img_idx;
+        span.kind = MediaKind::image;
+        span.grid_h = ny;
+        span.grid_w = nx;
+        image_spans.push_back(span);
+    };
+
+    auto emit_content = [&](size_t orig_msg_idx, const ChatMessage& msg) {
+        if (!msg.images.empty()) {
+            if (!msg.parts.empty()) {
+                for (const auto& part : msg.parts) {
+                    if (part.is_image) {
+                        emit_image(orig_msg_idx, part.image_index);
+                    } else {
+                        literal(part.text);
+                    }
+                }
+            } else {
+                // CLI convenience: images attached without explicit parts precede text.
+                for (size_t img_idx = 0; img_idx < msg.images.size(); ++img_idx) {
+                    emit_image(orig_msg_idx, img_idx);
+                }
+                literal(msg.content);
+            }
+        } else {
+            literal(msg.content);
+        }
     };
 
     // 1. Mandatory opening system turn (effort declaration + optional # Tools XML block).
@@ -1468,11 +1663,17 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
 
     // 2. Reorder contiguous text-only tool-result runs by preceding assistant tool_calls[].id
     //    only when every tool_call_id in the run resolves (matching official Qwen4 template).
-    std::vector<const ChatMessage*> ordered;
+    //    Media-bearing tool runs preserve input order.
+    struct OrderedMsg {
+        size_t orig_idx;
+        const ChatMessage* msg;
+    };
+    std::vector<OrderedMsg> ordered;
     ordered.reserve(messages.size());
     std::vector<std::string> call_ids;
     struct PendingTool {
         size_t position;
+        size_t orig_idx;
         const ChatMessage* msg;
     };
     std::vector<PendingTool> pending;
@@ -1485,12 +1686,13 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
                                  return a.position < b.position;
                              });
         }
-        for (const auto& item : pending) ordered.push_back(item.msg);
+        for (const auto& item : pending) ordered.push_back({item.orig_idx, item.msg});
         pending.clear();
         unresolved = false;
     };
 
-    for (const auto& msg : messages) {
+    for (size_t idx_msg = 0; idx_msg < messages.size(); ++idx_msg) {
+        const auto& msg = messages[idx_msg];
         if (msg.role != "tool") {
             flush_pending();
             if (msg.role == "assistant") {
@@ -1499,8 +1701,9 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
                     if (!tc.id.empty()) call_ids.push_back(tc.id);
                 }
             }
-            ordered.push_back(&msg);
+            ordered.push_back({idx_msg, &msg});
         } else {
+            if (!msg.images.empty()) unresolved = true;
             size_t match_pos = std::string::npos;
             if (!msg.tool_call_id.empty()) {
                 for (size_t idx = 0; idx < call_ids.size(); ++idx) {
@@ -1511,7 +1714,7 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
                 }
             }
             if (match_pos == std::string::npos) unresolved = true;
-            pending.push_back(PendingTool{match_pos, &msg});
+            pending.push_back(PendingTool{match_pos, idx_msg, &msg});
         }
     }
     flush_pending();
@@ -1520,18 +1723,19 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
     int last_user = -1;
     if (!opts.preserve_thinking) {
         for (size_t i = 0; i < ordered.size(); ++i) {
-            if (ordered[i]->role == "user") last_user = static_cast<int>(i);
+            if (ordered[i].msg->role == "user") last_user = static_cast<int>(i);
         }
     }
 
     // 4. Render all conversation messages.
     for (size_t i = 0; i < ordered.size(); ++i) {
-        const auto& msg = *ordered[i];
+        const size_t orig_idx = ordered[i].orig_idx;
+        const auto& msg = *ordered[i].msg;
         const std::string_view role = (msg.role == "developer") ? std::string_view("system") : std::string_view(msg.role);
         if (role == "system" || role == "user") {
             out.push_back(id_im_start);
             literal(role == "system" ? "system\n" : "user\n");
-            literal(msg.content);
+            emit_content(orig_idx, msg);
             out.push_back(id_im_end);
             literal("\n");
         } else if (role == "assistant") {
@@ -1585,7 +1789,7 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
         } else if (role == "tool") {
             out.push_back(id_im_start);
             literal("tool\n");
-            literal(msg.content);
+            emit_content(orig_idx, msg);
             literal("\n");
             out.push_back(id_im_end);
             literal("\n");
@@ -1606,7 +1810,7 @@ std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
         }
     }
 
-    return out;
+    return EncodedChatPrompt{std::move(out), std::move(image_spans)};
 }
 
 std::vector<TokenId> encode_chat(const Tokenizer& tokenizer,
@@ -1616,6 +1820,15 @@ std::vector<TokenId> encode_chat(const Tokenizer& tokenizer,
         return encode_qwen_chat(tokenizer, messages, opts);
     }
     return encode_gemma4_chat(tokenizer, messages, opts);
+}
+
+EncodedChatPrompt encode_chat_multimodal(const Tokenizer& tokenizer,
+                                         const std::vector<ChatMessage>& messages,
+                                         const ChatTemplateOptions& opts) {
+    if (tokenizer.family() == TokenizerFamily::qwen_bpe) {
+        return encode_qwen_chat_multimodal(tokenizer, messages, opts);
+    }
+    return encode_gemma4_chat_multimodal(tokenizer, messages, opts);
 }
 
 bool chat_starts_in_thinking(const Tokenizer& tokenizer, const ChatTemplateOptions& opts) {

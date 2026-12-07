@@ -554,16 +554,22 @@ __device__ __forceinline__ float xor16_f32(float v) {
 __device__ __forceinline__ float hw_exp2f(float x) {
     return __ocml_native_exp2_f32(x);
 }
+
+__device__ __forceinline__ bool bf16x2_has_high_exp(uint32_t w) {
+    // BF16 |val| > 2^50 (0x5880 = sign 0, exp 177 = 127+50, mant 0).
+    return ((w & 0x7fffu) > 0x5880u) || (((w >> 16) & 0x7fffu) > 0x5880u);
+}
 #endif
 
-// RDNA3 BF16 WMMA FlashAttention kernel for Gemma 4 ViT (head_dim=72).
+// RDNA3 BF16 WMMA FlashAttention kernel for ViT (head_dim=72).
 // Pads D=72 -> 80 (5 x 16) in registers/LDS with +0 B VRAM overhead.
 //   - Q * K^T uses BF16 WMMA (exact FP32 accumulation on BF16 Q/K, full dynamic range).
 //   - P * V keeps V in BF16 and splits P into two BF16 terms for accuracy.
 // Computes S^T = K * Q^T and O^T = V^T * P^T so each lane owns 1 query row (shared across
 // half-waves l & l^16): online softmax needs 1 xor-16 shuffle and P assembly needs 4 xor-16 shuffles
 // with zero LDS round-trip for P.
-template <int NW, int BK>
+// ApplyScale=false preserves the bit-exact Gemma 4 fast path (scale == 1.0f).
+template <int NW, int BK, bool ApplyScale = false>
 __global__ __launch_bounds__(NW * 32)
 #if defined(__GFX11__)
 __attribute__((amdgpu_waves_per_eu(8, 8)))
@@ -574,7 +580,10 @@ void vit_wmma_attention_bf16_d72_kernel(const uint16_t* __restrict__ q,
                                         uint16_t* __restrict__ out_bf16,
                                         float* __restrict__ out_fp32,
                                         uint32_t num_patches,
-                                        uint32_t num_heads) {
+                                        uint32_t num_heads,
+                                        float scale = 1.0f,
+                                        float q_pow2_scale = 1.0f,
+                                        float post_scale_if_prescaled = 1.0f) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || (__AMDGCN_WAVEFRONT_SIZE == 32))
     if (warpSize != 32) {
         __builtin_trap();
@@ -625,6 +634,7 @@ void vit_wmma_attention_bf16_d72_kernel(const uint16_t* __restrict__ q,
     for (int db = 0; db < D_TILES; ++db) {
         q_frag[db] = Bf16x16{};
     }
+    bool q_high_exp = false;
     if (q_valid) {
         const uint16_t* __restrict__ q_row = q + size_t(q_idx) * stride_s + head_off;
         #pragma unroll
@@ -632,15 +642,51 @@ void vit_wmma_attention_bf16_d72_kernel(const uint16_t* __restrict__ q,
             uint4 v0, v1;
             __builtin_memcpy(&v0, q_row + db * 16, 16);
             __builtin_memcpy(&v1, q_row + db * 16 + 8, 16);
+            if constexpr (ApplyScale) {
+                q_high_exp = q_high_exp ||
+                             bf16x2_has_high_exp(v0.x) || bf16x2_has_high_exp(v0.y) ||
+                             bf16x2_has_high_exp(v0.z) || bf16x2_has_high_exp(v0.w) ||
+                             bf16x2_has_high_exp(v1.x) || bf16x2_has_high_exp(v1.y) ||
+                             bf16x2_has_high_exp(v1.z) || bf16x2_has_high_exp(v1.w);
+            }
             uint32_t raw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
             __builtin_memcpy(&q_frag[db], raw, 32);
         }
         {
             uint4 v0;
             __builtin_memcpy(&v0, q_row + 64, 16);
+            if constexpr (ApplyScale) {
+                q_high_exp = q_high_exp ||
+                             bf16x2_has_high_exp(v0.x) || bf16x2_has_high_exp(v0.y) ||
+                             bf16x2_has_high_exp(v0.z) || bf16x2_has_high_exp(v0.w);
+            }
             uint32_t raw[8] = {v0.x, v0.y, v0.z, v0.w, 0u, 0u, 0u, 0u};
             __builtin_memcpy(&q_frag[4], raw, 32);
         }
+    }
+
+    float eff_scale = 1.0f;
+    if constexpr (ApplyScale) {
+        const bool prescale_q = q_high_exp && (q_pow2_scale < 1.0f);
+        if (prescale_q && q_valid) {
+            #pragma unroll
+            for (int db = 0; db < D_TILES; ++db) {
+                uint16_t tmp[16];
+                __builtin_memcpy(tmp, &q_frag[db], 32);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    tmp[i] = float_to_bf16_rn(bf16_to_float(tmp[i]) * q_pow2_scale);
+                }
+                __builtin_memcpy(&q_frag[db], tmp, 32);
+            }
+        }
+        eff_scale = prescale_q ? post_scale_if_prescaled : scale;
+    } else {
+        (void)q_high_exp;
+        (void)eff_scale;
+        (void)scale;
+        (void)q_pow2_scale;
+        (void)post_scale_if_prescaled;
     }
 
     Float8 o_acc[D_TILES];
@@ -724,6 +770,16 @@ void vit_wmma_attention_bf16_d72_kernel(const uint16_t* __restrict__ q,
                 uint32_t raw[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
                 __builtin_memcpy(&k_frag, raw, 32);
                 s_acc[kb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(k_frag, q_frag[db], s_acc[kb]);
+            }
+        }
+
+        if constexpr (ApplyScale) {
+            #pragma unroll
+            for (int kb = 0; kb < BK_TILES; ++kb) {
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    s_acc[kb][g] *= eff_scale;
+                }
             }
         }
 
@@ -832,7 +888,7 @@ void vit_wmma_attention_bf16_d72_kernel(const uint16_t* __restrict__ q,
     }
 #else
     (void)q; (void)k; (void)v; (void)out_bf16; (void)out_fp32;
-    (void)num_patches; (void)num_heads;
+    (void)num_patches; (void)num_heads; (void)scale; (void)q_pow2_scale; (void)post_scale_if_prescaled;
     __builtin_trap();
 #endif
 }
@@ -1001,6 +1057,337 @@ __device__ __forceinline__ float gelu_pytorch_tanh_val(float u) {
     return 0.5f * u * (1.0f + tanhf(inner));
 }
 
+__device__ __forceinline__ float gelu_exact_erf_val(float u) {
+    constexpr float kInvSqrt2 = 0.7071067811865475f;
+    return 0.5f * u * (1.0f + erff(u * kInvSqrt2));
+}
+
+template <GeluMode Mode>
+__device__ __forceinline__ float apply_gelu_val(float u) {
+    if constexpr (Mode == GeluMode::tanh_approx) {
+        return gelu_pytorch_tanh_val(u);
+    } else {
+        return gelu_exact_erf_val(u);
+    }
+}
+
+// Qwen4-VL fused patch bias + 2D bilinear (align_corners=true) positional embedding.
+__global__ __launch_bounds__(kThreads)
+void add_bias_and_bilinear_pos_embed_2d_kernel(float* __restrict__ x,
+                                               const float* __restrict__ patch_bias,
+                                               const float* __restrict__ pos_tbl,
+                                               const int32_t* __restrict__ pos_x,
+                                               const int32_t* __restrict__ pos_y,
+                                               uint32_t grid_w,
+                                               uint32_t grid_h,
+                                               uint32_t hidden_size,
+                                               uint32_t tbl_side) {
+    const uint32_t patch = blockIdx.y;
+    const uint32_t d = blockIdx.x * kThreads + threadIdx.x;
+    if (d >= hidden_size) return;
+
+    const int32_t px = pos_x[patch];
+    const int32_t py = pos_y[patch];
+    if (px < 0 || py < 0 || uint32_t(px) >= grid_w || uint32_t(py) >= grid_h) {
+        x[size_t(patch) * hidden_size + d] = NAN;
+        return;
+    }
+
+    const float b_val = patch_bias ? patch_bias[d] : 0.0f;
+    float pe = 0.0f;
+    if (grid_w == tbl_side && grid_h == tbl_side) {
+        const size_t idx = (size_t(uint32_t(py)) * tbl_side + uint32_t(px)) * hidden_size + d;
+        pe = pos_tbl[idx];
+    } else {
+        const float fy = (grid_h <= 1u)
+            ? 0.0f
+            : (static_cast<float>(py) * static_cast<float>(tbl_side - 1u) / static_cast<float>(grid_h - 1u));
+        const float fx = (grid_w <= 1u)
+            ? 0.0f
+            : (static_cast<float>(px) * static_cast<float>(tbl_side - 1u) / static_cast<float>(grid_w - 1u));
+        const uint32_t y0 = min(static_cast<uint32_t>(floorf(fy)), tbl_side - 1u);
+        const uint32_t x0 = min(static_cast<uint32_t>(floorf(fx)), tbl_side - 1u);
+        const uint32_t y1 = min(y0 + 1u, tbl_side - 1u);
+        const uint32_t x1 = min(x0 + 1u, tbl_side - 1u);
+        const float wy = fy - static_cast<float>(y0);
+        const float wx = fx - static_cast<float>(x0);
+        const float t00 = pos_tbl[(size_t(y0) * tbl_side + x0) * hidden_size + d];
+        const float t01 = pos_tbl[(size_t(y0) * tbl_side + x1) * hidden_size + d];
+        const float t10 = pos_tbl[(size_t(y1) * tbl_side + x0) * hidden_size + d];
+        const float t11 = pos_tbl[(size_t(y1) * tbl_side + x1) * hidden_size + d];
+        pe = (1.0f - wy) * ((1.0f - wx) * t00 + wx * t01) +
+             wy * ((1.0f - wx) * t10 + wx * t11);
+    }
+    x[size_t(patch) * hidden_size + d] += b_val + pe;
+}
+
+// Standard two-pass FP32 LayerNorm -> FP32 or RNE BF16.
+template <bool OutBf16>
+__global__ __launch_bounds__(kThreads)
+void layer_norm_kernel(const float* __restrict__ x,
+                       const float* __restrict__ weight,
+                       const float* __restrict__ bias,
+                       void* __restrict__ out,
+                       uint32_t cols,
+                       float eps) {
+    // Separate reduction slots for mean and variance prevent a WAR race on smem[0]
+    // between wave 0 entering pass 2 and other waves still reading pass 1's return value.
+    __shared__ float smem_mean[8];
+    __shared__ float smem_var[8];
+    const size_t row_off = size_t(blockIdx.x) * cols;
+    const float* __restrict__ xr = x + row_off;
+
+    const bool aligned_ptrs =
+        ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+        (!weight || (reinterpret_cast<uintptr_t>(weight) & 15u) == 0u) &&
+        (!bias || (reinterpret_cast<uintptr_t>(bias) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out) & (OutBf16 ? 7u : 15u)) == 0u);
+
+    if ((cols & 3u) == 0u && cols <= 2048u && aligned_ptrs) {
+        const uint32_t cols4 = cols >> 2;
+        const float4* __restrict__ xr4 = reinterpret_cast<const float4*>(xr);
+        const float4* __restrict__ w4 = reinterpret_cast<const float4*>(weight);
+        const float4* __restrict__ b4 = reinterpret_cast<const float4*>(bias);
+        float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 v1 = make_float4(0.f, 0.f, 0.f, 0.f);
+        float s = 0.0f;
+        const uint32_t c0 = threadIdx.x;
+        const uint32_t c1 = threadIdx.x + kThreads;
+        if (c0 < cols4) {
+            v0 = xr4[c0];
+            s += (v0.x + v0.y) + (v0.z + v0.w);
+        }
+        if (c1 < cols4) {
+            v1 = xr4[c1];
+            s += (v1.x + v1.y) + (v1.z + v1.w);
+        }
+        const float inv_cols = 1.0f / static_cast<float>(cols);
+        const float mean = block256_sum(s, smem_mean) * inv_cols;
+
+        float var_sum = 0.0f;
+        if (c0 < cols4) {
+            const float d0 = v0.x - mean;
+            const float d1 = v0.y - mean;
+            const float d2 = v0.z - mean;
+            const float d3 = v0.w - mean;
+            var_sum = fmaf(d0, d0, var_sum);
+            var_sum = fmaf(d1, d1, var_sum);
+            var_sum = fmaf(d2, d2, var_sum);
+            var_sum = fmaf(d3, d3, var_sum);
+        }
+        if (c1 < cols4) {
+            const float d0 = v1.x - mean;
+            const float d1 = v1.y - mean;
+            const float d2 = v1.z - mean;
+            const float d3 = v1.w - mean;
+            var_sum = fmaf(d0, d0, var_sum);
+            var_sum = fmaf(d1, d1, var_sum);
+            var_sum = fmaf(d2, d2, var_sum);
+            var_sum = fmaf(d3, d3, var_sum);
+        }
+        const float inv = rsqrtf(block256_sum(var_sum, smem_var) * inv_cols + eps);
+
+        auto emit4 = [&](uint32_t idx, float4 v) {
+            const float4 w = w4 ? w4[idx] : make_float4(1.f, 1.f, 1.f, 1.f);
+            const float4 b = b4 ? b4[idx] : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float r0 = fmaf((v.x - mean) * inv, w.x, b.x);
+            const float r1 = fmaf((v.y - mean) * inv, w.y, b.y);
+            const float r2 = fmaf((v.z - mean) * inv, w.z, b.z);
+            const float r3 = fmaf((v.w - mean) * inv, w.w, b.w);
+            if constexpr (OutBf16) {
+                uint2* __restrict__ dst2 = reinterpret_cast<uint2*>(static_cast<uint16_t*>(out) + row_off);
+                const uint32_t lo = static_cast<uint32_t>(float_to_bf16_rn(r0)) |
+                                    (static_cast<uint32_t>(float_to_bf16_rn(r1)) << 16);
+                const uint32_t hi = static_cast<uint32_t>(float_to_bf16_rn(r2)) |
+                                    (static_cast<uint32_t>(float_to_bf16_rn(r3)) << 16);
+                dst2[idx] = make_uint2(lo, hi);
+            } else {
+                float4* __restrict__ dst4 = reinterpret_cast<float4*>(static_cast<float*>(out) + row_off);
+                dst4[idx] = make_float4(r0, r1, r2, r3);
+            }
+        };
+        if (c0 < cols4) emit4(c0, v0);
+        if (c1 < cols4) emit4(c1, v1);
+        return;
+    }
+
+    float s = 0.0f;
+    for (uint32_t c = threadIdx.x; c < cols; c += kThreads) {
+        s += xr[c];
+    }
+    const float inv_cols = 1.0f / static_cast<float>(cols);
+    const float mean = block256_sum(s, smem_mean) * inv_cols;
+
+    float var_sum = 0.0f;
+    for (uint32_t c = threadIdx.x; c < cols; c += kThreads) {
+        const float d = xr[c] - mean;
+        var_sum = fmaf(d, d, var_sum);
+    }
+    const float inv = rsqrtf(block256_sum(var_sum, smem_var) * inv_cols + eps);
+
+    if constexpr (OutBf16) {
+        uint16_t* __restrict__ dst = static_cast<uint16_t*>(out) + row_off;
+        for (uint32_t c = threadIdx.x; c < cols; c += kThreads) {
+            const float w = weight ? weight[c] : 1.0f;
+            const float b = bias ? bias[c] : 0.0f;
+            dst[c] = float_to_bf16_rn(fmaf((xr[c] - mean) * inv, w, b));
+        }
+    } else {
+        float* __restrict__ dst = static_cast<float*>(out) + row_off;
+        for (uint32_t c = threadIdx.x; c < cols; c += kThreads) {
+            const float w = weight ? weight[c] : 1.0f;
+            const float b = bias ? bias[c] : 0.0f;
+            dst[c] = fmaf((xr[c] - mean) * inv, w, b);
+        }
+    }
+}
+
+// Fused QKV bias + GGML_ROPE_TYPE_VISION 2D RoPE -> disjoint RNE BF16 Q, K, V.
+// blockIdx.y == 0: Q, blockIdx.y == 1: K, blockIdx.y == 2: V.
+// Q/K: y on [0, D/4) rotated with [D/2, D/2 + D/4); x on [D/4, D/2) rotated with [D/2 + D/4, D).
+// V: bias only, no norm, no RoPE.
+__global__ __launch_bounds__(128)
+void qkv_bias_rope_vision2d_to_bf16_kernel(const float* __restrict__ qkv,
+                                           const float* __restrict__ qkv_bias,
+                                           const int32_t* __restrict__ pos_x,
+                                           const int32_t* __restrict__ pos_y,
+                                           uint16_t* __restrict__ dst_q,
+                                           uint16_t* __restrict__ dst_k,
+                                           uint16_t* __restrict__ dst_v,
+                                           uint32_t num_patches,
+                                           uint32_t num_heads,
+                                           uint32_t head_dim,
+                                           RopeFreqTable freqs) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const uint32_t kind = blockIdx.y; // 0=Q, 1=K, 2=V
+    const uint64_t total_pairs = uint64_t(num_patches) * num_heads;
+    const uint64_t pair_id = uint64_t(blockIdx.x) * 4 + wave;
+    if (pair_id >= total_pairs) return;
+
+    const uint32_t hidden_size = num_heads * head_dim;
+    const uint32_t patch = static_cast<uint32_t>(pair_id / num_heads);
+    const uint32_t head = static_cast<uint32_t>(pair_id - uint64_t(patch) * num_heads);
+    const size_t bias_off = size_t(kind) * hidden_size + size_t(head) * head_dim;
+    const float* __restrict__ row_src = qkv + (size_t(patch) * 3u + kind) * hidden_size + size_t(head) * head_dim;
+    const float* __restrict__ bias_h = qkv_bias ? (qkv_bias + bias_off) : nullptr;
+
+    if (kind == 2u) {
+        uint16_t* __restrict__ row_dst = dst_v + size_t(pair_id) * head_dim;
+        for (uint32_t d = lane; d < head_dim; d += 32) {
+            const float v = row_src[d] + (bias_h ? bias_h[d] : 0.0f);
+            row_dst[d] = float_to_bf16_rn(v);
+        }
+        return;
+    }
+
+    const float px = static_cast<float>(pos_x[patch]);
+    const float py = static_cast<float>(pos_y[patch]);
+    const uint32_t half_d = head_dim >> 1;
+    const uint32_t quarter_d = head_dim >> 2;
+    uint16_t* __restrict__ row_dst = ((kind == 0u) ? dst_q : dst_k) + size_t(pair_id) * head_dim;
+
+    for (uint32_t j = lane; j < quarter_d; j += 32) {
+        const float inv_freq = freqs.inv_freq[j];
+        // Height (pos_y) FIRST on channels (j, j + half_d).
+        float sy = 0.0f, cy = 1.0f;
+        sincosf(py * inv_freq, &sy, &cy);
+        const float ay = row_src[j] + (bias_h ? bias_h[j] : 0.0f);
+        const float by = row_src[j + half_d] + (bias_h ? bias_h[j + half_d] : 0.0f);
+        row_dst[j] = float_to_bf16_rn(ay * cy - by * sy);
+        row_dst[j + half_d] = float_to_bf16_rn(ay * sy + by * cy);
+
+        // Width (pos_x) SECOND on channels (quarter_d + j, half_d + quarter_d + j).
+        float sx = 0.0f, cx = 1.0f;
+        sincosf(px * inv_freq, &sx, &cx);
+        const uint32_t xj0 = quarter_d + j;
+        const uint32_t xj1 = half_d + quarter_d + j;
+        const float ax = row_src[xj0] + (bias_h ? bias_h[xj0] : 0.0f);
+        const float bx = row_src[xj1] + (bias_h ? bias_h[xj1] : 0.0f);
+        row_dst[xj0] = float_to_bf16_rn(ax * cx - bx * sx);
+        row_dst[xj1] = float_to_bf16_rn(ax * sx + bx * cx);
+    }
+}
+
+template <GeluMode Mode, bool OutBf16>
+__global__ __launch_bounds__(kThreads)
+void bias_gelu_vec4_kernel(const float4* __restrict__ x4,
+                           const float4* __restrict__ bias4,
+                           void* __restrict__ out,
+                           uint32_t cols4) {
+    const uint32_t row = blockIdx.y;
+    const uint32_t c4 = blockIdx.x * kThreads + threadIdx.x;
+    if (c4 >= cols4) return;
+    const size_t idx = size_t(row) * cols4 + c4;
+    const float4 v = x4[idx];
+    const float4 b = bias4 ? bias4[c4] : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float r0 = apply_gelu_val<Mode>(v.x + b.x);
+    const float r1 = apply_gelu_val<Mode>(v.y + b.y);
+    const float r2 = apply_gelu_val<Mode>(v.z + b.z);
+    const float r3 = apply_gelu_val<Mode>(v.w + b.w);
+    if constexpr (OutBf16) {
+        uint2* __restrict__ out2 = static_cast<uint2*>(out);
+        const uint32_t lo = static_cast<uint32_t>(float_to_bf16_rn(r0)) |
+                            (static_cast<uint32_t>(float_to_bf16_rn(r1)) << 16);
+        const uint32_t hi = static_cast<uint32_t>(float_to_bf16_rn(r2)) |
+                            (static_cast<uint32_t>(float_to_bf16_rn(r3)) << 16);
+        out2[idx] = make_uint2(lo, hi);
+    } else {
+        float4* __restrict__ out4 = static_cast<float4*>(out);
+        out4[idx] = make_float4(r0, r1, r2, r3);
+    }
+}
+
+template <GeluMode Mode, bool OutBf16>
+__global__ __launch_bounds__(kThreads)
+void bias_gelu_scalar_kernel(const float* __restrict__ x,
+                             const float* __restrict__ bias,
+                             void* __restrict__ out,
+                             uint32_t cols) {
+    const uint32_t row = blockIdx.y;
+    const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+    if (c >= cols) return;
+    const size_t idx = size_t(row) * cols + c;
+    const float v = x[idx] + (bias ? bias[c] : 0.0f);
+    const float r = apply_gelu_val<Mode>(v);
+    if constexpr (OutBf16) {
+        static_cast<uint16_t*>(out)[idx] = float_to_bf16_rn(r);
+    } else {
+        static_cast<float*>(out)[idx] = r;
+    }
+}
+
+__global__ __launch_bounds__(kThreads)
+void bias_residual_add_fp32_vec4_kernel(const float4* __restrict__ x4,
+                                        const float4* __restrict__ bias4,
+                                        float4* __restrict__ res4,
+                                        uint32_t cols4) {
+    const uint32_t row = blockIdx.y;
+    const uint32_t c4 = blockIdx.x * kThreads + threadIdx.x;
+    if (c4 >= cols4) return;
+    const size_t idx = size_t(row) * cols4 + c4;
+    const float4 v = x4[idx];
+    const float4 b = bias4 ? bias4[c4] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 r = res4[idx];
+    r.x += v.x + b.x;
+    r.y += v.y + b.y;
+    r.z += v.z + b.z;
+    r.w += v.w + b.w;
+    res4[idx] = r;
+}
+
+__global__ __launch_bounds__(kThreads)
+void bias_residual_add_fp32_scalar_kernel(const float* __restrict__ x,
+                                          const float* __restrict__ bias,
+                                          float* __restrict__ residual,
+                                          uint32_t cols) {
+    const uint32_t row = blockIdx.y;
+    const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+    if (c >= cols) return;
+    const size_t idx = size_t(row) * cols + c;
+    residual[idx] += x[idx] + (bias ? bias[c] : 0.0f);
+}
+
 __global__ __launch_bounds__(kThreads)
 void geglu_inplace_fp32_kernel(float* __restrict__ gate,
                                const float* __restrict__ up,
@@ -1152,6 +1539,7 @@ void cast_fp32_to_bf16_kernel(const float* __restrict__ src,
 }
 
 std::atomic<bool> g_force_scalar_attention{false};
+std::atomic<uint64_t> g_wmma_attention_launches{0};
 
 } // namespace
 
@@ -1161,6 +1549,14 @@ void set_force_scalar_attention(bool force) noexcept {
 
 bool get_force_scalar_attention() noexcept {
     return g_force_scalar_attention.load(std::memory_order_relaxed);
+}
+
+uint64_t get_wmma_attention_launch_count() noexcept {
+    return g_wmma_attention_launches.load(std::memory_order_relaxed);
+}
+
+void reset_wmma_attention_launch_count() noexcept {
+    g_wmma_attention_launches.store(0, std::memory_order_relaxed);
 }
 
 void add_pos_embed_2d(float* x,
@@ -1311,23 +1707,62 @@ void vit_tiled_attention_bf16(const uint16_t* q,
     require(q && k && v && (out_bf16 || out_fp32), "null pointer in vit_tiled_attention_bf16");
     require(num_patches > 0 && num_heads > 0 && head_dim > 0 && head_dim <= 256,
             "invalid dims in vit_tiled_attention_bf16");
-    // Non-unit scales require scaling Q in FP32 before the dot product to avoid overflow.
     const auto wmma_arch = g4::gpu_arch::current_device_wmma_arch();
-    if (head_dim == 72 && scale == 1.0f && !get_force_scalar_attention() &&
-        wmma_arch == g4::gpu_arch::WmmaArch::rdna4) {
+    const bool use_wmma_eligible =
+        (head_dim == 72) && std::isfinite(scale) && !get_force_scalar_attention();
+    auto compute_scale_split = [](float s, float& q_pow2_scale, float& post_scale_if_prescaled) {
+        q_pow2_scale = 1.0f;
+        post_scale_if_prescaled = s;
+        if (s > 0.0f && s < 1.0f) {
+            int exp_s = 0;
+            (void)std::frexpf(s, &exp_s);
+            const float p2 = std::ldexp(1.0f, exp_s - 1);
+            if (p2 > 0.0f) {
+                q_pow2_scale = p2;
+                post_scale_if_prescaled = s / p2;
+            }
+        }
+    };
+    if (use_wmma_eligible && wmma_arch == g4::gpu_arch::WmmaArch::rdna4) {
         constexpr int NW = 8;
         constexpr int BK = 64;
         constexpr int BQ = NW * 16;
         const dim3 grid((num_patches + BQ - 1) / BQ, num_heads);
-        hipLaunchKernelGGL((arch_gfx12::vit_wmma_attention_bf16_d72_gfx12_kernel<NW, BK>), grid, dim3(NW * 32), 0, stream,
-                           q, k, v, out_bf16, out_fp32, num_patches, num_heads);
-    } else if (head_dim == 72 && scale == 1.0f && !get_force_scalar_attention() && device_is_gfx1100()) {
+        if (scale == 1.0f) {
+            hipLaunchKernelGGL((arch_gfx12::vit_wmma_attention_bf16_d72_gfx12_kernel<NW, BK, false>),
+                               grid, dim3(NW * 32), 0, stream,
+                               q, k, v, out_bf16, out_fp32, num_patches, num_heads,
+                               1.0f, 1.0f, 1.0f);
+        } else {
+            float q_pow2_scale = 1.0f;
+            float post_scale_if_prescaled = scale;
+            compute_scale_split(scale, q_pow2_scale, post_scale_if_prescaled);
+            hipLaunchKernelGGL((arch_gfx12::vit_wmma_attention_bf16_d72_gfx12_kernel<NW, BK, true>),
+                               grid, dim3(NW * 32), 0, stream,
+                               q, k, v, out_bf16, out_fp32, num_patches, num_heads,
+                               scale, q_pow2_scale, post_scale_if_prescaled);
+        }
+        g_wmma_attention_launches.fetch_add(1, std::memory_order_relaxed);
+    } else if (use_wmma_eligible && device_is_gfx1100()) {
         constexpr int NW = 8;
         constexpr int BK = 64;
         constexpr int BQ = NW * 16;
         const dim3 grid((num_patches + BQ - 1) / BQ, num_heads);
-        hipLaunchKernelGGL((vit_wmma_attention_bf16_d72_kernel<NW, BK>), grid, dim3(NW * 32), 0, stream,
-                           q, k, v, out_bf16, out_fp32, num_patches, num_heads);
+        if (scale == 1.0f) {
+            hipLaunchKernelGGL((vit_wmma_attention_bf16_d72_kernel<NW, BK, false>),
+                               grid, dim3(NW * 32), 0, stream,
+                               q, k, v, out_bf16, out_fp32, num_patches, num_heads,
+                               1.0f, 1.0f, 1.0f);
+        } else {
+            float q_pow2_scale = 1.0f;
+            float post_scale_if_prescaled = scale;
+            compute_scale_split(scale, q_pow2_scale, post_scale_if_prescaled);
+            hipLaunchKernelGGL((vit_wmma_attention_bf16_d72_kernel<NW, BK, true>),
+                               grid, dim3(NW * 32), 0, stream,
+                               q, k, v, out_bf16, out_fp32, num_patches, num_heads,
+                               scale, q_pow2_scale, post_scale_if_prescaled);
+        }
+        g_wmma_attention_launches.fetch_add(1, std::memory_order_relaxed);
     } else if (head_dim == 72) {
         const dim3 grid((num_patches + 15) / 16, num_heads);
         hipLaunchKernelGGL(vit_tiled_attention_bf16_d72_scalar_kernel, grid, dim3(128), 0, stream,
@@ -1494,6 +1929,210 @@ void cast_fp32_to_bf16(const float* src, uint16_t* dst, size_t n, hipStream_t st
     const uint32_t blocks = static_cast<uint32_t>((n + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(cast_fp32_to_bf16_kernel, dim3(blocks), dim3(kThreads), 0, stream,
                        src, dst, n);
+    checked();
+}
+
+void add_bias_and_bilinear_pos_embed_2d(float* x,
+                                        const float* patch_bias,
+                                        const float* pos_tbl,
+                                        const int32_t* pos_x,
+                                        const int32_t* pos_y,
+                                        uint32_t num_patches,
+                                        uint32_t grid_w,
+                                        uint32_t grid_h,
+                                        uint32_t hidden_size,
+                                        uint32_t tbl_side,
+                                        hipStream_t stream) {
+    require(x && pos_tbl && pos_x && pos_y, "null pointer in add_bias_and_bilinear_pos_embed_2d");
+    require(num_patches > 0 && grid_w > 0 && grid_h > 0 && hidden_size > 0 && tbl_side > 0,
+            "invalid dims in add_bias_and_bilinear_pos_embed_2d");
+    const dim3 grid((hidden_size + kThreads - 1) / kThreads, num_patches);
+    hipLaunchKernelGGL(add_bias_and_bilinear_pos_embed_2d_kernel, grid, dim3(kThreads), 0, stream,
+                       x, patch_bias, pos_tbl, pos_x, pos_y, grid_w, grid_h, hidden_size, tbl_side);
+    checked();
+}
+
+void layer_norm_fp32(const float* x,
+                     const float* weight,
+                     const float* bias,
+                     float* out,
+                     uint32_t rows,
+                     uint32_t cols,
+                     float eps,
+                     hipStream_t stream) {
+    require(x && out && rows > 0 && cols > 0 && eps > 0.0f, "invalid args in layer_norm_fp32");
+    hipLaunchKernelGGL((layer_norm_kernel<false>), dim3(rows), dim3(kThreads), 0, stream,
+                       x, weight, bias, out, cols, eps);
+    checked();
+}
+
+void layer_norm_fp32_to_bf16(const float* x,
+                             const float* weight,
+                             const float* bias,
+                             uint16_t* out_bf16,
+                             uint32_t rows,
+                             uint32_t cols,
+                             float eps,
+                             hipStream_t stream) {
+    require(x && out_bf16 && rows > 0 && cols > 0 && eps > 0.0f,
+            "invalid args in layer_norm_fp32_to_bf16");
+    hipLaunchKernelGGL((layer_norm_kernel<true>), dim3(rows), dim3(kThreads), 0, stream,
+                       x, weight, bias, out_bf16, cols, eps);
+    checked();
+}
+
+void qkv_bias_rope_vision2d_to_bf16(const float* qkv,
+                                    const float* qkv_bias,
+                                    const int32_t* pos_x,
+                                    const int32_t* pos_y,
+                                    uint16_t* dst_q,
+                                    uint16_t* dst_k,
+                                    uint16_t* dst_v,
+                                    uint32_t num_patches,
+                                    uint32_t num_heads,
+                                    uint32_t head_dim,
+                                    float rope_theta,
+                                    hipStream_t stream) {
+    require(qkv && pos_x && pos_y && dst_q && dst_k && dst_v,
+            "null pointer in qkv_bias_rope_vision2d_to_bf16");
+    require(num_patches > 0 && num_heads > 0 && head_dim > 0 && head_dim <= 256 && (head_dim % 4) == 0,
+            "invalid shape in qkv_bias_rope_vision2d_to_bf16");
+    require(rope_theta > 0.0f, "invalid rope_theta in qkv_bias_rope_vision2d_to_bf16");
+    RopeFreqTable freqs{};
+    const uint32_t half_d = head_dim >> 1;
+    const uint32_t quarter_d = head_dim >> 2;
+    const double theta_d = static_cast<double>(rope_theta);
+    const double inv_half = -2.0 / static_cast<double>(half_d);
+    for (uint32_t j = 0; j < quarter_d; ++j) {
+        freqs.inv_freq[j] = static_cast<float>(std::pow(theta_d, static_cast<double>(j) * inv_half));
+    }
+    const uint64_t total_pairs = uint64_t(num_patches) * num_heads;
+    const uint32_t blocks = static_cast<uint32_t>((total_pairs + 3) / 4);
+    hipLaunchKernelGGL(qkv_bias_rope_vision2d_to_bf16_kernel, dim3(blocks, 3), dim3(128), 0, stream,
+                       qkv, qkv_bias, pos_x, pos_y, dst_q, dst_k, dst_v,
+                       num_patches, num_heads, head_dim, freqs);
+    checked();
+}
+
+void bias_gelu_fp32(const float* x,
+                    const float* bias,
+                    float* out_fp32,
+                    uint32_t rows,
+                    uint32_t cols,
+                    GeluMode mode,
+                    hipStream_t stream) {
+    require(x && out_fp32 && rows > 0 && cols > 0, "invalid args in bias_gelu_fp32");
+    const bool aligned = ((cols & 3u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+                         (!bias || (reinterpret_cast<uintptr_t>(bias) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(out_fp32) & 15u) == 0u);
+    if (aligned) {
+        const uint32_t cols4 = cols >> 2;
+        const dim3 grid((cols4 + kThreads - 1) / kThreads, rows);
+        if (mode == GeluMode::tanh_approx) {
+            hipLaunchKernelGGL((bias_gelu_vec4_kernel<GeluMode::tanh_approx, false>),
+                               grid, dim3(kThreads), 0, stream,
+                               reinterpret_cast<const float4*>(x),
+                               reinterpret_cast<const float4*>(bias), out_fp32, cols4);
+        } else {
+            hipLaunchKernelGGL((bias_gelu_vec4_kernel<GeluMode::exact_erf, false>),
+                               grid, dim3(kThreads), 0, stream,
+                               reinterpret_cast<const float4*>(x),
+                               reinterpret_cast<const float4*>(bias), out_fp32, cols4);
+        }
+    } else {
+        const dim3 grid((cols + kThreads - 1) / kThreads, rows);
+        if (mode == GeluMode::tanh_approx) {
+            hipLaunchKernelGGL((bias_gelu_scalar_kernel<GeluMode::tanh_approx, false>),
+                               grid, dim3(kThreads), 0, stream, x, bias, out_fp32, cols);
+        } else {
+            hipLaunchKernelGGL((bias_gelu_scalar_kernel<GeluMode::exact_erf, false>),
+                               grid, dim3(kThreads), 0, stream, x, bias, out_fp32, cols);
+        }
+    }
+    checked();
+}
+
+void bias_gelu_fp32_to_bf16(const float* x,
+                            const float* bias,
+                            uint16_t* out_bf16,
+                            uint32_t rows,
+                            uint32_t cols,
+                            GeluMode mode,
+                            hipStream_t stream) {
+    require(x && out_bf16 && rows > 0 && cols > 0, "invalid args in bias_gelu_fp32_to_bf16");
+    const bool aligned = ((cols & 3u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+                         (!bias || (reinterpret_cast<uintptr_t>(bias) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(out_bf16) & 7u) == 0u);
+    if (aligned) {
+        const uint32_t cols4 = cols >> 2;
+        const dim3 grid((cols4 + kThreads - 1) / kThreads, rows);
+        if (mode == GeluMode::tanh_approx) {
+            hipLaunchKernelGGL((bias_gelu_vec4_kernel<GeluMode::tanh_approx, true>),
+                               grid, dim3(kThreads), 0, stream,
+                               reinterpret_cast<const float4*>(x),
+                               reinterpret_cast<const float4*>(bias), out_bf16, cols4);
+        } else {
+            hipLaunchKernelGGL((bias_gelu_vec4_kernel<GeluMode::exact_erf, true>),
+                               grid, dim3(kThreads), 0, stream,
+                               reinterpret_cast<const float4*>(x),
+                               reinterpret_cast<const float4*>(bias), out_bf16, cols4);
+        }
+    } else {
+        const dim3 grid((cols + kThreads - 1) / kThreads, rows);
+        if (mode == GeluMode::tanh_approx) {
+            hipLaunchKernelGGL((bias_gelu_scalar_kernel<GeluMode::tanh_approx, true>),
+                               grid, dim3(kThreads), 0, stream, x, bias, out_bf16, cols);
+        } else {
+            hipLaunchKernelGGL((bias_gelu_scalar_kernel<GeluMode::exact_erf, true>),
+                               grid, dim3(kThreads), 0, stream, x, bias, out_bf16, cols);
+        }
+    }
+    checked();
+}
+
+void bias_gelu_tanh_fp32_to_bf16(const float* x,
+                                 const float* bias,
+                                 uint16_t* out_bf16,
+                                 uint32_t rows,
+                                 uint32_t cols,
+                                 hipStream_t stream) {
+    bias_gelu_fp32_to_bf16(x, bias, out_bf16, rows, cols, GeluMode::tanh_approx, stream);
+}
+
+void bias_gelu_erf_fp32_to_bf16(const float* x,
+                                const float* bias,
+                                uint16_t* out_bf16,
+                                uint32_t rows,
+                                uint32_t cols,
+                                hipStream_t stream) {
+    bias_gelu_fp32_to_bf16(x, bias, out_bf16, rows, cols, GeluMode::exact_erf, stream);
+}
+
+void bias_residual_add_fp32(const float* x,
+                            const float* bias,
+                            float* residual,
+                            uint32_t rows,
+                            uint32_t cols,
+                            hipStream_t stream) {
+    require(x && residual && rows > 0 && cols > 0, "invalid args in bias_residual_add_fp32");
+    const bool aligned = ((cols & 3u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+                         (!bias || (reinterpret_cast<uintptr_t>(bias) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(residual) & 15u) == 0u);
+    if (aligned) {
+        const uint32_t cols4 = cols >> 2;
+        const dim3 grid((cols4 + kThreads - 1) / kThreads, rows);
+        hipLaunchKernelGGL(bias_residual_add_fp32_vec4_kernel, grid, dim3(kThreads), 0, stream,
+                           reinterpret_cast<const float4*>(x),
+                           reinterpret_cast<const float4*>(bias),
+                           reinterpret_cast<float4*>(residual), cols4);
+    } else {
+        const dim3 grid((cols + kThreads - 1) / kThreads, rows);
+        hipLaunchKernelGGL(bias_residual_add_fp32_scalar_kernel, grid, dim3(kThreads), 0, stream,
+                           x, bias, residual, cols);
+    }
     checked();
 }
 

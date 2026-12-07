@@ -5022,11 +5022,1556 @@ void test_d5_f16_qkv_and_epilogues() {
     }
 }
 
+// ============================================================================
+// Test 16: 3D Interleaved M-RoPE (IMRoPE, sections=[11,11,10,0]) + Full
+//          kv_pos vs rope_pos / pool_pos0 Separation (Prefill + Decode + Batch)
+// ============================================================================
+
+struct Pos3D {
+    uint32_t t = 0;
+    uint32_t h = 0;
+    uint32_t w = 0;
+};
+
+void cpu_rms_norm_fp64(const float* x, const float* w, double* out, int dim, double eps = double(kQsaRmsEps)) {
+    double ss = 0.0;
+    for (int i = 0; i < dim; ++i) {
+        ss += double(x[i]) * double(x[i]);
+    }
+    const double inv_rms = 1.0 / std::sqrt(ss / double(dim) + eps);
+    for (int i = 0; i < dim; ++i) {
+        out[i] = double(x[i]) * inv_rms * double(w[i]);
+    }
+}
+
+void cpu_imrope64_3d_fp64(double* vec, int head_dim, Pos3D p) {
+    (void)head_dim;
+    const double base = double(kQsaRopeFreqBase);
+    for (int pair = 0; pair < kQsaRopeDims / 2; ++pair) {
+        const uint32_t p_sel = (pair % 3 == 1)              ? p.h
+                             : (pair % 3 == 2 && pair < 30) ? p.w
+                                                            : p.t;
+        const double theta = double(p_sel) * std::pow(base, -2.0 * double(pair) / double(kQsaRopeDims));
+        const double c = std::cos(theta);
+        const double s = std::sin(theta);
+        const double x0 = vec[pair];
+        const double x1 = vec[pair + kQsaRopeDims / 2];
+        vec[pair]                    = x0 * c - x1 * s;
+        vec[pair + kQsaRopeDims / 2] = x0 * s + x1 * c;
+    }
+}
+
+void cpu_fwht256_fp64(double* vec) {
+    for (int len = 1; len < 256; len <<= 1) {
+        for (int i = 0; i < 256; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                const double u = vec[i + j];
+                const double v = vec[i + j + len];
+                vec[i + j]       = u + v;
+                vec[i + j + len] = u - v;
+            }
+        }
+    }
+    const double inv = 1.0 / 16.0;
+    for (int i = 0; i < 256; ++i) vec[i] *= inv;
+}
+
+struct CpuImRope3DRef {
+    int seq_len = 0;
+    std::vector<Pos3D> pos3d;        // [T]
+    std::vector<float> q_norm_w;     // [256]
+    std::vector<float> k_norm_w;     // [256]
+    std::vector<float> idx_q_norm_w; // [128]
+    std::vector<float> idx_k_norm_w; // [128]
+
+    std::vector<float> q_gate_raw;   // [T, 8192]
+    std::vector<float> k_raw_in;     // [T, 512]
+    std::vector<float> v_in;         // [T, 512]
+    std::vector<float> idx_q_raw;    // [T, 512]
+    std::vector<float> idx_k_raw;    // [T, 128]
+
+    std::vector<double> q_prepped;     // [T, 4096]
+    std::vector<double> gate_prepped;  // [T, 4096]
+    std::vector<double> k_prepped;     // [T, 512]
+    std::vector<double> idx_q_prepped; // [T, 512]
+    std::vector<double> k_pooled_f16;  // [T/4, 128] (rounded through IEEE FP16)
+
+    void generate(const std::vector<Pos3D>& positions, uint64_t seed) {
+        pos3d = positions;
+        seq_len = int(pos3d.size());
+        Rng rng(seed);
+        q_norm_w.resize(kQsaHeadDim);
+        k_norm_w.resize(kQsaHeadDim);
+        idx_q_norm_w.resize(kQsaIdxHeadDim);
+        idx_k_norm_w.resize(kQsaIdxHeadDim);
+        for (float& x : q_norm_w)     x = rng.uniform(0.5f, 1.5f);
+        for (float& x : k_norm_w)     x = rng.uniform(0.5f, 1.5f);
+        for (float& x : idx_q_norm_w) x = rng.uniform(0.5f, 1.5f);
+        for (float& x : idx_k_norm_w) x = rng.uniform(0.5f, 1.5f);
+
+        q_gate_raw.resize(size_t(seq_len) * kQsaNumHeads * 2 * kQsaHeadDim);
+        k_raw_in.resize(size_t(seq_len) * kQsaNumKvHeads * kQsaHeadDim);
+        v_in.resize(size_t(seq_len) * kQsaNumKvHeads * kQsaHeadDim);
+        idx_q_raw.resize(size_t(seq_len) * kQsaIdxNumHeads * kQsaIdxHeadDim);
+        idx_k_raw.resize(size_t(seq_len) * kQsaIdxHeadDim);
+
+        for (float& x : q_gate_raw) x = rng.uniform(-1.0f, 1.0f);
+        for (float& x : k_raw_in)   x = rng.uniform(-1.0f, 1.0f);
+        for (float& x : v_in)       x = rng.uniform(-1.0f, 1.0f);
+        for (float& x : idx_q_raw)  x = rng.uniform(-1.0f, 1.0f);
+        for (float& x : idx_k_raw)  x = rng.uniform(-1.0f, 1.0f);
+
+        compute_prepped();
+    }
+
+    void compute_prepped() {
+        const int T = seq_len;
+        q_prepped.resize(size_t(T) * kQsaNumHeads * kQsaHeadDim);
+        gate_prepped.resize(size_t(T) * kQsaNumHeads * kQsaHeadDim);
+        k_prepped.resize(size_t(T) * kQsaNumKvHeads * kQsaHeadDim);
+        idx_q_prepped.resize(size_t(T) * kQsaIdxNumHeads * kQsaIdxHeadDim);
+
+        for (int t = 0; t < T; ++t) {
+            const Pos3D p = pos3d[size_t(t)];
+            for (int h = 0; h < kQsaNumHeads; ++h) {
+                const float* src = q_gate_raw.data() + (size_t(t) * kQsaNumHeads + h) * (2 * kQsaHeadDim);
+                double* qd = q_prepped.data() + (size_t(t) * kQsaNumHeads + h) * kQsaHeadDim;
+                double* gd = gate_prepped.data() + (size_t(t) * kQsaNumHeads + h) * kQsaHeadDim;
+                cpu_rms_norm_fp64(src, q_norm_w.data(), qd, kQsaHeadDim);
+                cpu_imrope64_3d_fp64(qd, kQsaHeadDim, p);
+                for (int d = 0; d < kQsaHeadDim; ++d) gd[d] = double(src[kQsaHeadDim + d]);
+            }
+            for (int kh = 0; kh < kQsaNumKvHeads; ++kh) {
+                const float* src = k_raw_in.data() + (size_t(t) * kQsaNumKvHeads + kh) * kQsaHeadDim;
+                double* kd = k_prepped.data() + (size_t(t) * kQsaNumKvHeads + kh) * kQsaHeadDim;
+                cpu_rms_norm_fp64(src, k_norm_w.data(), kd, kQsaHeadDim);
+                cpu_imrope64_3d_fp64(kd, kQsaHeadDim, p);
+            }
+            for (int ih = 0; ih < kQsaIdxNumHeads; ++ih) {
+                const float* src = idx_q_raw.data() + (size_t(t) * kQsaIdxNumHeads + ih) * kQsaIdxHeadDim;
+                double* iqd = idx_q_prepped.data() + (size_t(t) * kQsaIdxNumHeads + ih) * kQsaIdxHeadDim;
+                cpu_rms_norm_fp64(src, idx_q_norm_w.data(), iqd, kQsaIdxHeadDim);
+                cpu_imrope64_3d_fp64(iqd, kQsaIdxHeadDim, p);
+            }
+        }
+
+        const int n_blocks = T / kQsaCompressRatio;
+        k_pooled_f16.resize(size_t(n_blocks) * kQsaIdxHeadDim);
+        std::vector<float> tmp_mean(kQsaIdxHeadDim);
+        std::vector<double> tmp_norm(kQsaIdxHeadDim);
+        for (int b = 0; b < n_blocks; ++b) {
+            for (int d = 0; d < kQsaIdxHeadDim; ++d) {
+                const double k0 = double(idx_k_raw[size_t(4 * b + 0) * kQsaIdxHeadDim + d]);
+                const double k1 = double(idx_k_raw[size_t(4 * b + 1) * kQsaIdxHeadDim + d]);
+                const double k2 = double(idx_k_raw[size_t(4 * b + 2) * kQsaIdxHeadDim + d]);
+                const double k3 = double(idx_k_raw[size_t(4 * b + 3) * kQsaIdxHeadDim + d]);
+                tmp_mean[d] = float(0.25 * (((k0 + k1) + k2) + k3));
+            }
+            cpu_rms_norm_fp64(tmp_mean.data(), idx_k_norm_w.data(), tmp_norm.data(), kQsaIdxHeadDim);
+            // Pool rotates at the 3D (t, h, w) of its FIRST member token (kv_idx = 4 * b).
+            cpu_imrope64_3d_fp64(tmp_norm.data(), kQsaIdxHeadDim, pos3d[size_t(4 * b)]);
+            double* dst = k_pooled_f16.data() + size_t(b) * kQsaIdxHeadDim;
+            for (int d = 0; d < kQsaIdxHeadDim; ++d) {
+                dst[d] = double(f32_round_f16(float(tmp_norm[d])));
+            }
+        }
+    }
+
+    std::vector<float> cpu_indexer_scores_at(int kv_pos) const {
+        const int n_vis = (kv_pos + 1) / kQsaCompressRatio;
+        std::vector<float> scores(size_t(n_vis), 0.0f);
+        const double* iq = idx_q_prepped.data() + size_t(kv_pos) * kQsaIdxNumHeads * kQsaIdxHeadDim;
+        for (int b = 0; b < n_vis; ++b) {
+            const double* kp = k_pooled_f16.data() + size_t(b) * kQsaIdxHeadDim;
+            double sc = 0.0;
+            for (int h = 0; h < kQsaIdxNumHeads; ++h) {
+                double dot = 0.0;
+                for (int d = 0; d < kQsaIdxHeadDim; ++d) {
+                    dot += iq[h * kQsaIdxHeadDim + d] * kp[d];
+                }
+                if (dot > 0.0) {
+                    sc += dot * double(kQsaInvSqrtIdxDim);
+                }
+            }
+            scores[size_t(b)] = float(sc);
+        }
+        return scores;
+    }
+
+    std::vector<int32_t> cpu_top512_at(int kv_pos) const {
+        const int n_vis = (kv_pos + 1) / kQsaCompressRatio;
+        if (n_vis <= kQsaTopKBlocks) {
+            std::vector<int32_t> all(static_cast<size_t>(n_vis));
+            std::iota(all.begin(), all.end(), 0);
+            return all;
+        }
+        const auto scores = cpu_indexer_scores_at(kv_pos);
+        std::vector<int32_t> idx(static_cast<size_t>(n_vis));
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + kQsaTopKBlocks, idx.end(),
+                          [&](int32_t a, int32_t b) {
+                              if (scores[size_t(a)] != scores[size_t(b)]) {
+                                  return scores[size_t(a)] > scores[size_t(b)];
+                              }
+                              return a < b;
+                          });
+        idx.resize(kQsaTopKBlocks);
+        return idx;
+    }
+
+    std::vector<float> cpu_qsa_attn_at(int kv_pos, KvFormat k_fmt, KvFormat v_fmt, bool hadamard = false) const {
+        const int seq = kv_pos + 1;
+        const int n_vis = seq / kQsaCompressRatio;
+        const int n_tail = seq % kQsaCompressRatio;
+
+        std::vector<int> attended;
+        if (n_vis <= kQsaTopKBlocks) {
+            attended.resize(size_t(seq));
+            std::iota(attended.begin(), attended.end(), 0);
+        } else {
+            const auto sel = cpu_top512_at(kv_pos);
+            attended.reserve(sel.size() * 4 + size_t(n_tail));
+            for (int32_t b : sel) {
+                for (int r = 0; r < 4; ++r) attended.push_back(4 * b + r);
+            }
+            for (int r = 0; r < n_tail; ++r) attended.push_back(4 * n_vis + r);
+        }
+
+        std::vector<float> out(kQsaNumHeads * kQsaHeadDim, 0.0f);
+        const double* q_row = q_prepped.data() + size_t(kv_pos) * kQsaNumHeads * kQsaHeadDim;
+        const double* g_row = gate_prepped.data() + size_t(kv_pos) * kQsaNumHeads * kQsaHeadDim;
+
+        for (int kh = 0; kh < kQsaNumKvHeads; ++kh) {
+            std::vector<float> k_att(attended.size() * kQsaHeadDim);
+            std::vector<float> v_att(attended.size() * kQsaHeadDim);
+            for (size_t i = 0; i < attended.size(); ++i) {
+                const int p = attended[i];
+                double kt[kQsaHeadDim], vt[kQsaHeadDim];
+                const double* ksrc = k_prepped.data() + (size_t(p) * kQsaNumKvHeads + kh) * kQsaHeadDim;
+                const float*  vsrc = v_in.data()      + (size_t(p) * kQsaNumKvHeads + kh) * kQsaHeadDim;
+                for (int d = 0; d < kQsaHeadDim; ++d) {
+                    kt[d] = ksrc[d];
+                    vt[d] = double(vsrc[d]);
+                }
+                if (hadamard) {
+                    cpu_fwht256_fp64(kt);
+                    cpu_fwht256_fp64(vt);
+                }
+                float kf[kQsaHeadDim], vf[kQsaHeadDim];
+                for (int d = 0; d < kQsaHeadDim; ++d) {
+                    kf[d] = float(kt[d]);
+                    vf[d] = float(vt[d]);
+                }
+                cpu_quant_roundtrip_d256(kf, k_att.data() + i * kQsaHeadDim, k_fmt);
+                cpu_quant_roundtrip_d256(vf, v_att.data() + i * kQsaHeadDim, v_fmt);
+            }
+
+            for (int g = 0; g < kQsaGqaRatio; ++g) {
+                const int qh = kh * kQsaGqaRatio + g;
+                double qt[kQsaHeadDim];
+                const double* qh_ptr = q_row + size_t(qh) * kQsaHeadDim;
+                const double* gh_ptr = g_row + size_t(qh) * kQsaHeadDim;
+                for (int d = 0; d < kQsaHeadDim; ++d) qt[d] = qh_ptr[d];
+                if (hadamard) cpu_fwht256_fp64(qt);
+
+                std::vector<double> logits(attended.size());
+                double m = -1e300;
+                for (size_t i = 0; i < attended.size(); ++i) {
+                    double dot = 0.0;
+                    const float* kp = k_att.data() + i * kQsaHeadDim;
+                    for (int d = 0; d < kQsaHeadDim; ++d) dot += qt[d] * double(kp[d]);
+                    logits[i] = dot * double(kQsaAttnScale);
+                    if (logits[i] > m) m = logits[i];
+                }
+                double l = 0.0;
+                double acc[kQsaHeadDim] = {};
+                for (size_t i = 0; i < attended.size(); ++i) {
+                    const double p = std::exp(logits[i] - m);
+                    l += p;
+                    const float* vp = v_att.data() + i * kQsaHeadDim;
+                    for (int d = 0; d < kQsaHeadDim; ++d) acc[d] += p * double(vp[d]);
+                }
+                for (int d = 0; d < kQsaHeadDim; ++d) acc[d] /= l;
+                if (hadamard) cpu_fwht256_fp64(acc);
+
+                float* oh = out.data() + size_t(qh) * kQsaHeadDim;
+                for (int d = 0; d < kQsaHeadDim; ++d) {
+                    const double sig = 1.0 / (1.0 + std::exp(-gh_ptr[d]));
+                    oh[d] = float(acc[d] * sig);
+                }
+            }
+        }
+        return out;
+    }
+};
+
+void test_imrope_3d_and_kv_rope_separation() {
+    std::printf("[Test 16] 3D IMRoPE ([11,11,10,0]) + Full kv_pos vs rope_pos / pool_pos0 Separation...\n");
+
+    hipStream_t stream = nullptr;
+    CHECK_HIP(hipStreamCreate(&stream));
+
+    auto pack_thw = [](const std::vector<Pos3D>& pts, uint32_t begin, uint32_t count) {
+        std::vector<uint32_t> out(size_t(count) * 3u);
+        for (uint32_t i = 0; i < count; ++i) {
+            const Pos3D& p = pts[size_t(begin + i)];
+            out[size_t(i) * 3u + 0u] = p.t;
+            out[size_t(i) * 3u + 1u] = p.h;
+            out[size_t(i) * 3u + 2u] = p.w;
+        }
+        return out;
+    };
+    auto pack_pool_thw = [](const std::vector<Pos3D>& pts, uint32_t start_pos, uint32_t tokens) {
+        const uint32_t b_begin = start_pos >> 2;
+        const uint32_t b_end   = (start_pos + tokens) >> 2;
+        const uint32_t n_new   = (b_end > b_begin) ? (b_end - b_begin) : 0u;
+        std::vector<uint32_t> out(size_t(n_new) * 3u);
+        for (uint32_t bid = 0; bid < n_new; ++bid) {
+            const uint32_t p0 = (b_begin + bid) << 2;
+            const Pos3D& p = pts[size_t(p0)];
+            out[size_t(bid) * 3u + 0u] = p.t;
+            out[size_t(bid) * 3u + 1u] = p.h;
+            out[size_t(bid) * 3u + 2u] = p.w;
+        }
+        return out;
+    };
+    auto read_f16_vec = [](const uint16_t* d_ptr, size_t n) {
+        std::vector<uint16_t> h_u16(n);
+        CHECK_HIP(hipMemcpy(h_u16.data(), d_ptr, n * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        std::vector<float> h_f32(n);
+        for (size_t i = 0; i < n; ++i) h_f32[i] = f16_bits_to_f32(h_u16[i]);
+        return h_f32;
+    };
+
+    // ------------------------------------------------------------------------
+    // 16A. 1D t == h == w Bit-Exact (0.00e+00) Parity vs Legacy Text-Only
+    //      Prefill (cross-chunk), Single Decode (short/mid/sparse), Batch Decode (B=2)
+    // ------------------------------------------------------------------------
+    {
+        struct Mode { const char* name; KvFormat kf; KvFormat vf; KvTransform xf; };
+        const Mode modes[] = {
+            {"f16 none",      KvFormat::f16,  KvFormat::f16,  KvTransform::none},
+            {"K8V4 hadamard", KvFormat::q8_0, KvFormat::q4_0, KvTransform::hadamard},
+        };
+
+        // Prefill bit-exact check (T=17 split as [0..6] + [7..16])
+        constexpr uint32_t T = 17u;
+        std::vector<Pos3D> pos1d(T);
+        for (uint32_t i = 0; i < T; ++i) pos1d[i] = {i, i, i};
+        CpuImRope3DRef ref;
+        ref.generate(pos1d, 16001ULL);
+
+        float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr, *d_iq = nullptr, *d_ik = nullptr;
+        float *d_qw = nullptr, *d_kw = nullptr, *d_iqw = nullptr, *d_ikw = nullptr;
+        float *d_qo_a = nullptr, *d_go_a = nullptr, *d_iqo_a = nullptr;
+        float *d_qo_b = nullptr, *d_go_b = nullptr, *d_iqo_b = nullptr;
+        uint32_t *d_pos_thw = nullptr, *d_pool_thw = nullptr;
+        CHECK_HIP(hipMalloc(&d_qg, ref.q_gate_raw.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_k,  ref.k_raw_in.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_v,  ref.v_in.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iq, ref.idx_q_raw.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ik, ref.idx_k_raw.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_qw,  kQsaHeadDim * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_kw,  kQsaHeadDim * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqw, kQsaIdxHeadDim * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ikw, kQsaIdxHeadDim * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_qo_a,  size_t(T) * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_go_a,  size_t(T) * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqo_a, size_t(T) * 512  * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_qo_b,  size_t(T) * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_go_b,  size_t(T) * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqo_b, size_t(T) * 512  * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_pos_thw,  size_t(T) * 3u * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_pool_thw, size_t(T) * 3u * sizeof(uint32_t)));
+
+        CHECK_HIP(hipMemcpy(d_qg,  ref.q_gate_raw.data(),   ref.q_gate_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_k,   ref.k_raw_in.data(),     ref.k_raw_in.size() * sizeof(float),   hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_v,   ref.v_in.data(),         ref.v_in.size() * sizeof(float),       hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_iq,  ref.idx_q_raw.data(),    ref.idx_q_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ik,  ref.idx_k_raw.data(),    ref.idx_k_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_qw,  ref.q_norm_w.data(),     kQsaHeadDim * sizeof(float),           hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_kw,  ref.k_norm_w.data(),     kQsaHeadDim * sizeof(float),           hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_iqw, ref.idx_q_norm_w.data(), kQsaIdxHeadDim * sizeof(float),        hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ikw, ref.idx_k_norm_w.data(), kQsaIdxHeadDim * sizeof(float),        hipMemcpyHostToDevice));
+
+        for (const auto& m : modes) {
+            const size_t ck_bytes = size_t(T) * kv_token_bytes(m.kf, kQsaNumKvHeads, kQsaHeadDim);
+            const size_t cv_bytes = size_t(T) * kv_token_bytes(m.vf, kQsaNumKvHeads, kQsaHeadDim);
+            const size_t kp_bytes = size_t(T / 4) * kQsaIdxHeadDim * sizeof(uint16_t);
+            void *d_ck_a = nullptr, *d_cv_a = nullptr, *d_ck_b = nullptr, *d_cv_b = nullptr;
+            uint16_t *d_kp_a = nullptr, *d_kp_b = nullptr;
+            float *d_tl_a = nullptr, *d_tl_b = nullptr;
+            CHECK_HIP(hipMalloc(&d_ck_a, ck_bytes)); CHECK_HIP(hipMalloc(&d_cv_a, cv_bytes));
+            CHECK_HIP(hipMalloc(&d_ck_b, ck_bytes)); CHECK_HIP(hipMalloc(&d_cv_b, cv_bytes));
+            CHECK_HIP(hipMalloc(&d_kp_a, kp_bytes)); CHECK_HIP(hipMalloc(&d_kp_b, kp_bytes));
+            CHECK_HIP(hipMalloc(&d_tl_a, qsa_idx_tail_bytes()));
+            CHECK_HIP(hipMalloc(&d_tl_b, qsa_idx_tail_bytes()));
+            CHECK_HIP(hipMemset(d_tl_a, 0, qsa_idx_tail_bytes()));
+            CHECK_HIP(hipMemset(d_tl_b, 0, qsa_idx_tail_bytes()));
+
+            QsaKvCacheView kv_a{d_ck_a, d_cv_a, m.kf, m.vf, nullptr, 0, 0, T, m.xf};
+            QsaKvCacheView kv_b{d_ck_b, d_cv_b, m.kf, m.vf, nullptr, 0, 0, T, m.xf};
+            QsaIndexerCacheView ic_a{d_kp_a, d_tl_a, nullptr, nullptr, 0, 0, T / 4};
+            QsaIndexerCacheView ic_b{d_kp_b, d_tl_b, nullptr, nullptr, 0, 0, T / 4};
+
+            const uint32_t chunks[2][2] = {{0u, 7u}, {7u, 10u}};
+            for (const auto& ch : chunks) {
+                const uint32_t sp = ch[0], nt = ch[1];
+                // Legacy nullptr path
+                qsa_qkv_prep_and_store_prefill(
+                    d_qg + size_t(sp) * 8192, d_k + size_t(sp) * 512, d_v + size_t(sp) * 512,
+                    d_qw, d_kw, d_qo_a + size_t(sp) * 4096, d_go_a + size_t(sp) * 4096, kv_a,
+                    d_iq + size_t(sp) * 512, d_ik + size_t(sp) * 128, d_iqw, d_ikw,
+                    d_iqo_a + size_t(sp) * 512, &ic_a, sp, int(nt), stream);
+
+                // Explicit 1D (p, p, p) path
+                const auto h_pt = pack_thw(pos1d, sp, nt);
+                const auto h_pl = pack_pool_thw(pos1d, sp, nt);
+                CHECK_HIP(hipMemcpyAsync(d_pos_thw, h_pt.data(), h_pt.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                if (!h_pl.empty()) {
+                    CHECK_HIP(hipMemcpyAsync(d_pool_thw, h_pl.data(), h_pl.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                }
+                qsa_qkv_prep_and_store_prefill(
+                    d_qg + size_t(sp) * 8192, d_k + size_t(sp) * 512, d_v + size_t(sp) * 512,
+                    d_qw, d_kw, d_qo_b + size_t(sp) * 4096, d_go_b + size_t(sp) * 4096, kv_b,
+                    d_iq + size_t(sp) * 512, d_ik + size_t(sp) * 128, d_iqw, d_ikw,
+                    d_iqo_b + size_t(sp) * 512, &ic_b, sp, int(nt), stream,
+                    d_pos_thw, h_pl.empty() ? nullptr : d_pool_thw);
+            }
+            CHECK_HIP(hipStreamSynchronize(stream));
+
+            auto check_bit_exact = [](const void* da, const void* db, size_t nbytes, const char* what) {
+                std::vector<uint8_t> ha(nbytes), hb(nbytes);
+                CHECK_HIP(hipMemcpy(ha.data(), da, nbytes, hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(hb.data(), db, nbytes, hipMemcpyDeviceToHost));
+                CHECK_TRUE(std::memcmp(ha.data(), hb.data(), nbytes) == 0,
+                           "Test 16A 1D bit-exact mismatch in %s", what);
+            };
+            check_bit_exact(d_qo_a,  d_qo_b,  size_t(T) * 4096 * sizeof(float), "prefill q_out");
+            check_bit_exact(d_go_a,  d_go_b,  size_t(T) * 4096 * sizeof(float), "prefill gate_out");
+            check_bit_exact(d_iqo_a, d_iqo_b, size_t(T) * 512  * sizeof(float), "prefill idx_q_out");
+            check_bit_exact(d_ck_a,  d_ck_b,  ck_bytes,                         "prefill cache_k");
+            check_bit_exact(d_cv_a,  d_cv_b,  cv_bytes,                         "prefill cache_v");
+            check_bit_exact(d_kp_a,  d_kp_b,  kp_bytes,                         "prefill k_pooled");
+            check_bit_exact(d_tl_a,  d_tl_b,  qsa_idx_tail_bytes(),             "prefill tail_k_raw");
+
+            CHECK_HIP(hipFree(d_ck_a)); CHECK_HIP(hipFree(d_cv_a));
+            CHECK_HIP(hipFree(d_ck_b)); CHECK_HIP(hipFree(d_cv_b));
+            CHECK_HIP(hipFree(d_kp_a)); CHECK_HIP(hipFree(d_kp_b));
+            CHECK_HIP(hipFree(d_tl_a)); CHECK_HIP(hipFree(d_tl_b));
+        }
+
+        CHECK_HIP(hipFree(d_qg)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
+        CHECK_HIP(hipFree(d_iq)); CHECK_HIP(hipFree(d_ik));
+        CHECK_HIP(hipFree(d_qw)); CHECK_HIP(hipFree(d_kw));
+        CHECK_HIP(hipFree(d_iqw)); CHECK_HIP(hipFree(d_ikw));
+        CHECK_HIP(hipFree(d_qo_a)); CHECK_HIP(hipFree(d_go_a)); CHECK_HIP(hipFree(d_iqo_a));
+        CHECK_HIP(hipFree(d_qo_b)); CHECK_HIP(hipFree(d_go_b)); CHECK_HIP(hipFree(d_iqo_b));
+        CHECK_HIP(hipFree(d_pos_thw)); CHECK_HIP(hipFree(d_pool_thw));
+        std::printf("  PASS [16A prefill 1D t==h==w vs nullptr (f16 none + K8V4 hadamard, cross-chunk)]: 0.00e+00 bit-exact!\n");
+    }
+
+    // 16A (cont.): Single decode (short/mid/sparse) + Batch decode (B=2) 1D bit-exact parity
+    {
+        constexpr uint32_t kPagesPerSess = 33u; // 2112 tokens
+        constexpr uint32_t kNumSess = 2u;
+        constexpr uint32_t kTotalPages = kPagesPerSess * kNumSess;
+        constexpr uint32_t kMaxBlocks = (kPagesPerSess * kKvPageTokens) >> 2; // 528 > 512!
+
+        std::vector<int32_t> h_pt(kTotalPages);
+        for (uint32_t i = 0; i < kTotalPages; ++i) h_pt[i] = int32_t((i * 17u + 5u) % kTotalPages);
+        int32_t* d_pt = nullptr;
+        CHECK_HIP(hipMalloc(&d_pt, h_pt.size() * sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+
+        Rng rng(16002ULL);
+        std::vector<float> h_qw(256), h_kw(256), h_iqw(128), h_ikw(128);
+        std::vector<float> h_qg(2 * 8192), h_k(2 * 512), h_v(2 * 512), h_iq(2 * 512), h_ik(2 * 128);
+        std::vector<float> h_tl(2 * 3 * 128);
+        for (float& x : h_qw)  x = rng.uniform(0.5f, 1.5f);
+        for (float& x : h_kw)  x = rng.uniform(0.5f, 1.5f);
+        for (float& x : h_iqw) x = rng.uniform(0.5f, 1.5f);
+        for (float& x : h_ikw) x = rng.uniform(0.5f, 1.5f);
+        for (float& x : h_qg)  x = rng.uniform(-1.0f, 1.0f);
+        for (float& x : h_k)   x = rng.uniform(-1.0f, 1.0f);
+        for (float& x : h_v)   x = rng.uniform(-1.0f, 1.0f);
+        for (float& x : h_iq)  x = rng.uniform(-1.0f, 1.0f);
+        for (float& x : h_ik)  x = rng.uniform(-1.0f, 1.0f);
+        for (float& x : h_tl)  x = rng.uniform(-1.0f, 1.0f);
+
+        std::vector<uint16_t> h_kp(size_t(kTotalPages) * kQsaBlocksPerKvPage * kQsaIdxHeadDim);
+        for (uint16_t& x : h_kp) x = f32_to_f16_bits(rng.uniform(-0.5f, 0.5f));
+
+        float *d_qw = nullptr, *d_kw = nullptr, *d_iqw = nullptr, *d_ikw = nullptr;
+        float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr, *d_iq = nullptr, *d_ik = nullptr;
+        float *d_out_a = nullptr, *d_out_b = nullptr;
+        uint32_t *d_pos = nullptr, *d_rope = nullptr, *d_pool = nullptr, *d_sids = nullptr;
+        CHECK_HIP(hipMalloc(&d_qw, 256 * sizeof(float))); CHECK_HIP(hipMalloc(&d_kw, 256 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqw, 128 * sizeof(float))); CHECK_HIP(hipMalloc(&d_ikw, 128 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_qg, h_qg.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_k,  h_k.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_v,  h_v.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iq, h_iq.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ik, h_ik.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out_a, 2 * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out_b, 2 * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_pos,  2 * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_rope, 2 * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_pool, 6 * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_sids, 2 * sizeof(uint32_t)));
+        CHECK_HIP(hipMemcpy(d_qw,  h_qw.data(),  h_qw.size() * sizeof(float),  hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_kw,  h_kw.data(),  h_kw.size() * sizeof(float),  hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_iqw, h_iqw.data(), h_iqw.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ikw, h_ikw.data(), h_ikw.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_qg,  h_qg.data(),  h_qg.size() * sizeof(float),  hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_k,   h_k.data(),   h_k.size() * sizeof(float),   hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_v,   h_v.data(),   h_v.size() * sizeof(float),   hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_iq,  h_iq.data(),  h_iq.size() * sizeof(float),  hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ik,  h_ik.data(),  h_ik.size() * sizeof(float),  hipMemcpyHostToDevice));
+
+        const size_t dec_ws_bytes = qsa_decode_workspace_bytes(kMaxBlocks, 16);
+        const size_t bdec_ws_bytes = qsa_batch_decode_workspace_bytes(2, kMaxBlocks);
+        void *d_ws_a = nullptr, *d_ws_b = nullptr, *d_bws_a = nullptr, *d_bws_b = nullptr;
+        CHECK_HIP(hipMalloc(&d_ws_a, dec_ws_bytes)); CHECK_HIP(hipMalloc(&d_ws_b, dec_ws_bytes));
+        CHECK_HIP(hipMalloc(&d_bws_a, bdec_ws_bytes)); CHECK_HIP(hipMalloc(&d_bws_b, bdec_ws_bytes));
+
+        struct Mode { const char* name; KvFormat kf; KvFormat vf; KvTransform xf; };
+        const Mode modes[] = {
+            {"f16 none",      KvFormat::f16,  KvFormat::f16,  KvTransform::none},
+            {"K8V4 hadamard", KvFormat::q8_0, KvFormat::q4_0, KvTransform::hadamard},
+        };
+        for (const auto& m : modes) {
+            const size_t ck_bytes = size_t(kTotalPages) * qsa_kv_page_bytes(m.kf);
+            const size_t cv_bytes = size_t(kTotalPages) * qsa_kv_page_bytes(m.vf);
+            const size_t kp_bytes = h_kp.size() * sizeof(uint16_t);
+            const size_t tl_bytes = h_tl.size() * sizeof(float);
+            void *d_ck_a = nullptr, *d_cv_a = nullptr, *d_ck_b = nullptr, *d_cv_b = nullptr;
+            uint16_t *d_kp_a = nullptr, *d_kp_b = nullptr;
+            float *d_tl_a = nullptr, *d_tl_b = nullptr;
+            CHECK_HIP(hipMalloc(&d_ck_a, ck_bytes)); CHECK_HIP(hipMalloc(&d_cv_a, cv_bytes));
+            CHECK_HIP(hipMalloc(&d_ck_b, ck_bytes)); CHECK_HIP(hipMalloc(&d_cv_b, cv_bytes));
+            CHECK_HIP(hipMalloc(&d_kp_a, kp_bytes)); CHECK_HIP(hipMalloc(&d_kp_b, kp_bytes));
+            CHECK_HIP(hipMalloc(&d_tl_a, tl_bytes)); CHECK_HIP(hipMalloc(&d_tl_b, tl_bytes));
+            CHECK_HIP(hipMemset(d_ck_a, 0x2A, ck_bytes)); CHECK_HIP(hipMemset(d_cv_a, 0x2B, cv_bytes));
+            CHECK_HIP(hipMemset(d_ck_b, 0x2A, ck_bytes)); CHECK_HIP(hipMemset(d_cv_b, 0x2B, cv_bytes));
+            CHECK_HIP(hipMemcpy(d_kp_a, h_kp.data(), kp_bytes, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_kp_b, h_kp.data(), kp_bytes, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_tl_a, h_tl.data(), tl_bytes, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_tl_b, h_tl.data(), tl_bytes, hipMemcpyHostToDevice));
+            qsa_decode_workspace_init(d_ws_a, dec_ws_bytes, kMaxBlocks, 16, stream);
+            qsa_decode_workspace_init(d_ws_b, dec_ws_bytes, kMaxBlocks, 16, stream);
+
+            QsaKvCacheView kv_a{d_ck_a, d_cv_a, m.kf, m.vf, d_pt, kPagesPerSess, 0u, 0u, m.xf};
+            QsaKvCacheView kv_b{d_ck_b, d_cv_b, m.kf, m.vf, d_pt, kPagesPerSess, 0u, 0u, m.xf};
+            QsaIndexerCacheView ic_a{d_kp_a, d_tl_a, nullptr, d_pt, kPagesPerSess, 0u, 0u};
+            QsaIndexerCacheView ic_b{d_kp_b, d_tl_b, nullptr, d_pt, kPagesPerSess, 0u, 0u};
+
+            // Single decode across short (3, 255), mid dense (259), sparse (2051)
+            for (uint32_t pos : {3u, 255u, 259u, 2051u}) {
+                const uint32_t p0 = pos & ~3u;
+                const uint32_t pool_thw[3] = {p0, p0, p0};
+                CHECK_HIP(hipMemcpyAsync(d_pos,  &pos,     sizeof(uint32_t),     hipMemcpyHostToDevice, stream));
+                CHECK_HIP(hipMemcpyAsync(d_rope, &pos,     sizeof(uint32_t),     hipMemcpyHostToDevice, stream));
+                CHECK_HIP(hipMemcpyAsync(d_pool, pool_thw, 3 * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                qsa_prep_select_and_attn_decode(
+                    d_qg, d_k, d_v, d_qw, d_kw, kv_a, d_iq, d_ik, d_iqw, d_ikw, ic_a,
+                    d_pos, kMaxBlocks, d_out_a, d_ws_a, dec_ws_bytes, 16, stream);
+                qsa_prep_select_and_attn_decode(
+                    d_qg, d_k, d_v, d_qw, d_kw, kv_b, d_iq, d_ik, d_iqw, d_ikw, ic_b,
+                    d_pos, kMaxBlocks, d_out_b, d_ws_b, dec_ws_bytes, 16, stream,
+                    nullptr, nullptr, d_rope, d_pool);
+                CHECK_HIP(hipStreamSynchronize(stream));
+                std::vector<float> ha(4096), hb(4096);
+                CHECK_HIP(hipMemcpy(ha.data(), d_out_a, 4096 * sizeof(float), hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(hb.data(), d_out_b, 4096 * sizeof(float), hipMemcpyDeviceToHost));
+                const float diff = compare_vecs(ha.data(), hb.data(), 4096).max_abs;
+                CHECK_TRUE(std::memcmp(ha.data(), hb.data(), 4096 * sizeof(float)) == 0,
+                           "Test 16A single decode %s pos=%u not bit-exact (diff=%.3e)", m.name, pos, double(diff));
+            }
+            // Verify k_pooled bit-exact after all 4 decode steps
+            {
+                std::vector<uint16_t> ha(h_kp.size()), hb(h_kp.size());
+                CHECK_HIP(hipMemcpy(ha.data(), d_kp_a, kp_bytes, hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(hb.data(), d_kp_b, kp_bytes, hipMemcpyDeviceToHost));
+                CHECK_TRUE(ha == hb, "Test 16A single decode %s k_pooled mismatch", m.name);
+            }
+
+            // Batch decode (B=2): sid={1, 0}, pos={27, 2051}
+            const uint32_t sids[2] = {1u, 0u};
+            const uint32_t bpos[2] = {27u, 2051u};
+            const uint32_t bpool[6] = {24u, 24u, 24u, 2048u, 2048u, 2048u};
+            CHECK_HIP(hipMemcpyAsync(d_sids, sids,  2 * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+            CHECK_HIP(hipMemcpyAsync(d_pos,  bpos,  2 * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+            CHECK_HIP(hipMemcpyAsync(d_rope, bpos,  2 * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+            CHECK_HIP(hipMemcpyAsync(d_pool, bpool, 6 * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+            qsa_prep_select_and_attn_decode_batch_sessions(
+                d_qg, d_k, d_v, d_qw, d_kw, kv_a, d_iq, d_ik, d_iqw, d_ikw, ic_a,
+                size_t(kQsaTailMaxTokens) * kQsaIdxHeadDim, d_sids, d_pos, kMaxBlocks, 2,
+                d_out_a, d_bws_a, bdec_ws_bytes, stream);
+            qsa_prep_select_and_attn_decode_batch_sessions(
+                d_qg, d_k, d_v, d_qw, d_kw, kv_b, d_iq, d_ik, d_iqw, d_ikw, ic_b,
+                size_t(kQsaTailMaxTokens) * kQsaIdxHeadDim, d_sids, d_pos, kMaxBlocks, 2,
+                d_out_b, d_bws_b, bdec_ws_bytes, stream, nullptr, nullptr, d_rope, d_pool);
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<float> ha(2 * 4096), hb(2 * 4096);
+            CHECK_HIP(hipMemcpy(ha.data(), d_out_a, 2 * 4096 * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hb.data(), d_out_b, 2 * 4096 * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(ha.data(), hb.data(), 2 * 4096 * sizeof(float)) == 0,
+                       "Test 16A batch decode %s not bit-exact", m.name);
+
+            CHECK_HIP(hipFree(d_ck_a)); CHECK_HIP(hipFree(d_cv_a));
+            CHECK_HIP(hipFree(d_ck_b)); CHECK_HIP(hipFree(d_cv_b));
+            CHECK_HIP(hipFree(d_kp_a)); CHECK_HIP(hipFree(d_kp_b));
+            CHECK_HIP(hipFree(d_tl_a)); CHECK_HIP(hipFree(d_tl_b));
+        }
+        CHECK_HIP(hipFree(d_pt));
+        CHECK_HIP(hipFree(d_qw)); CHECK_HIP(hipFree(d_kw)); CHECK_HIP(hipFree(d_iqw)); CHECK_HIP(hipFree(d_ikw));
+        CHECK_HIP(hipFree(d_qg)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
+        CHECK_HIP(hipFree(d_iq)); CHECK_HIP(hipFree(d_ik));
+        CHECK_HIP(hipFree(d_out_a)); CHECK_HIP(hipFree(d_out_b));
+        CHECK_HIP(hipFree(d_pos)); CHECK_HIP(hipFree(d_rope)); CHECK_HIP(hipFree(d_pool)); CHECK_HIP(hipFree(d_sids));
+        CHECK_HIP(hipFree(d_ws_a)); CHECK_HIP(hipFree(d_ws_b));
+        CHECK_HIP(hipFree(d_bws_a)); CHECK_HIP(hipFree(d_bws_b));
+        std::printf("  PASS [16A decode single (3,255,259,2051) + batch B=2 1D vs nullptr]: 0.00e+00 bit-exact!\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // 16B & 16C-1: 2D Image Prefill (nx=6, ny=4 = 24 tokens starting at kv_pos=3,
+    //              rope_pos=3, split across misaligned chunks + 4-tok pool boundaries!)
+    //              + Post-Image Decode at kv_pos=27 (completes_blk=true, pool0=(3,6,3),
+    //              rope_pos=10) across single (direct + fused + HIP-Graph + BMS) & B=2 mixed!
+    // ------------------------------------------------------------------------
+    {
+        // Build 28-token sequence:
+        //   kv 0..2  : 3 prefix text tokens (0,0,0), (1,1,1), (2,2,2)
+        //   kv 3..26 : 24 image tokens (nx=6, ny=4) at rope_pos=3 -> t=3, h=3+y (y in 0..3), w=3+x (x in 0..5)
+        //              Explicitly set kv_pos=24 (first member of blk=6) to (t=3, h=6, w=3) per spec!
+        //   kv 27    : post-image decode text token at rope_pos = 3 + max(6,4) + 1 = 10 -> (10,10,10)
+        constexpr uint32_t kPrefixToks = 27u;
+        constexpr uint32_t kTotalToks  = 28u;
+        std::vector<Pos3D> img_pos(kTotalToks);
+        img_pos[0] = {0u, 0u, 0u};
+        img_pos[1] = {1u, 1u, 1u};
+        img_pos[2] = {2u, 2u, 2u};
+        for (uint32_t y = 0; y < 4u; ++y) {
+            for (uint32_t x = 0; x < 6u; ++x) {
+                const uint32_t kv = 3u + y * 6u + x;
+                img_pos[kv] = {3u, 3u + y, 3u + x};
+            }
+        }
+        // Make kv_pos=24 explicitly (t=3, h=6, w=3) so blk=6 first member has distinct t!=h!=w and matches spec!
+        img_pos[24] = {3u, 6u, 3u};
+        img_pos[27] = {10u, 10u, 10u};
+
+        CpuImRope3DRef ref_img;
+        ref_img.generate(img_pos, 16003ULL);
+
+        // Also build a pure 1D text session of the same length 28 for B=2 mixed-batch testing!
+        std::vector<Pos3D> txt_pos(kTotalToks);
+        for (uint32_t i = 0; i < kTotalToks; ++i) txt_pos[i] = {i, i, i};
+        CpuImRope3DRef ref_txt;
+        ref_txt.generate(txt_pos, 16004ULL);
+        // Share norm weights with ref_img (same model layer!)
+        ref_txt.q_norm_w     = ref_img.q_norm_w;
+        ref_txt.k_norm_w     = ref_img.k_norm_w;
+        ref_txt.idx_q_norm_w = ref_img.idx_q_norm_w;
+        ref_txt.idx_k_norm_w = ref_img.idx_k_norm_w;
+        ref_txt.compute_prepped();
+
+        // 16B-1: Exact FP32 KV + Q + K + idx_q + k_pooled + attention across 3 misaligned chunks:
+        //   Chunk 0: [0, 3)   (text prefix, 0 blocks completed, tail=[0,1,2])
+        //   Chunk 1: [3, 14)  (11 image tokens; completes blk 0 cross-chunk [0..3], blk 1 [4..7], blk 2 [8..11], tail=[12,13])
+        //   Chunk 2: [14, 27) (13 image tokens; completes blk 3 cross-chunk [12..15], blk 4 [16..19], blk 5 [20..23], tail=[24,25,26])
+        {
+            float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr, *d_iq = nullptr, *d_ik = nullptr;
+            float *d_qw = nullptr, *d_kw = nullptr, *d_iqw = nullptr, *d_ikw = nullptr;
+            float *d_qo = nullptr, *d_go = nullptr, *d_iqo = nullptr, *d_out = nullptr;
+            float *d_ck = nullptr, *d_cv = nullptr, *d_tl = nullptr;
+            uint16_t* d_kp = nullptr;
+            uint32_t *d_pos_thw = nullptr, *d_pool_thw = nullptr;
+
+            CHECK_HIP(hipMalloc(&d_qg,  ref_img.q_gate_raw.size() * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_k,   ref_img.k_raw_in.size() * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_v,   ref_img.v_in.size() * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_iq,  ref_img.idx_q_raw.size() * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_ik,  ref_img.idx_k_raw.size() * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_qw,  256 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_kw,  256 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_iqw, 128 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_ikw, 128 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_qo,  size_t(kTotalToks) * 4096 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_go,  size_t(kTotalToks) * 4096 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_iqo, size_t(kTotalToks) * 512  * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_out, size_t(kTotalToks) * 4096 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_ck,  size_t(kTotalToks) * 512  * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_cv,  size_t(kTotalToks) * 512  * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_kp,  size_t(kTotalToks / 4) * 128 * sizeof(uint16_t)));
+            CHECK_HIP(hipMalloc(&d_tl,  qsa_idx_tail_bytes()));
+            CHECK_HIP(hipMalloc(&d_pos_thw,  size_t(kTotalToks) * 3u * sizeof(uint32_t)));
+            CHECK_HIP(hipMalloc(&d_pool_thw, size_t(kTotalToks) * 3u * sizeof(uint32_t)));
+            CHECK_HIP(hipMemset(d_tl, 0, qsa_idx_tail_bytes()));
+
+            CHECK_HIP(hipMemcpy(d_qg,  ref_img.q_gate_raw.data(),   ref_img.q_gate_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_k,   ref_img.k_raw_in.data(),     ref_img.k_raw_in.size() * sizeof(float),   hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_v,   ref_img.v_in.data(),         ref_img.v_in.size() * sizeof(float),       hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_iq,  ref_img.idx_q_raw.data(),    ref_img.idx_q_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_ik,  ref_img.idx_k_raw.data(),    ref_img.idx_k_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_qw,  ref_img.q_norm_w.data(),     256 * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_kw,  ref_img.k_norm_w.data(),     256 * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_iqw, ref_img.idx_q_norm_w.data(), 128 * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_ikw, ref_img.idx_k_norm_w.data(), 128 * sizeof(float), hipMemcpyHostToDevice));
+
+            QsaKvCacheView kv{d_ck, d_cv, KvFormat::f32, KvFormat::f32, nullptr, 0, 0, kTotalToks};
+            QsaIndexerCacheView ic{d_kp, d_tl, nullptr, nullptr, 0, 0, kTotalToks / 4};
+
+            const uint32_t chunks[3][2] = {{0u, 3u}, {3u, 11u}, {14u, 13u}};
+            for (const auto& ch : chunks) {
+                const uint32_t sp = ch[0], nt = ch[1];
+                const auto h_pt = pack_thw(img_pos, sp, nt);
+                const auto h_pl = pack_pool_thw(img_pos, sp, nt);
+                CHECK_HIP(hipMemcpyAsync(d_pos_thw, h_pt.data(), h_pt.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                if (!h_pl.empty()) {
+                    CHECK_HIP(hipMemcpyAsync(d_pool_thw, h_pl.data(), h_pl.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                }
+                qsa_qkv_prep_and_store_prefill(
+                    d_qg + size_t(sp) * 8192, d_k + size_t(sp) * 512, d_v + size_t(sp) * 512,
+                    d_qw, d_kw, d_qo + size_t(sp) * 4096, d_go + size_t(sp) * 4096, kv,
+                    d_iq + size_t(sp) * 512, d_ik + size_t(sp) * 128, d_iqw, d_ikw,
+                    d_iqo + size_t(sp) * 512, &ic, sp, int(nt), stream,
+                    d_pos_thw, h_pl.empty() ? nullptr : d_pool_thw);
+                qsa_prefill_attn(
+                    d_qo + size_t(sp) * 4096, d_go + size_t(sp) * 4096, d_iqo + size_t(sp) * 512,
+                    kv, ic, sp, int(nt), d_out + size_t(sp) * 4096, nullptr, 0, stream);
+            }
+            CHECK_HIP(hipStreamSynchronize(stream));
+
+            auto cmp_d = [](const float* gpu, const double* cpu, size_t n) {
+                double m = 0.0;
+                for (size_t i = 0; i < n; ++i) m = std::max(m, std::fabs(double(gpu[i]) - cpu[i]));
+                return float(m);
+            };
+            std::vector<float> h_qo(size_t(kPrefixToks) * 4096), h_ck(size_t(kPrefixToks) * 512);
+            std::vector<float> h_iqo(size_t(kPrefixToks) * 512), h_out(size_t(kPrefixToks) * 4096);
+            CHECK_HIP(hipMemcpy(h_qo.data(),  d_qo,  h_qo.size() * sizeof(float),  hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(h_ck.data(),  d_ck,  h_ck.size() * sizeof(float),  hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(h_iqo.data(), d_iqo, h_iqo.size() * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), hipMemcpyDeviceToHost));
+            const auto h_kp = read_f16_vec(d_kp, 6u * 128u);
+
+            const float eq  = cmp_d(h_qo.data(),  ref_img.q_prepped.data(),     h_qo.size());
+            const float ek  = cmp_d(h_ck.data(),  ref_img.k_prepped.data(),     h_ck.size());
+            const float eiq = cmp_d(h_iqo.data(), ref_img.idx_q_prepped.data(), h_iqo.size());
+            const float ekp = cmp_d(h_kp.data(),  ref_img.k_pooled_f16.data(),  h_kp.size());
+            float eattn = 0.0f;
+            for (uint32_t t = 0; t < kPrefixToks; ++t) {
+                const auto cpu_o = ref_img.cpu_qsa_attn_at(int(t), KvFormat::f32, KvFormat::f32);
+                eattn = std::max(eattn, compare_vecs(h_out.data() + size_t(t) * 4096, cpu_o.data(), 4096).max_abs);
+            }
+            CHECK_TRUE(eq < 2e-5f && ek < 2e-5f && eiq < 2e-5f && ekp < 2e-3f && eattn < 2e-5f,
+                       "Test 16B 2D prefill err: Q=%.3e K=%.3e idx_q=%.3e k_pooled=%.3e attn=%.3e",
+                       double(eq), double(ek), double(eiq), double(ekp), double(eattn));
+            std::printf("  PASS [16B 2D image prefill nx=6,ny=4 misaligned 3-chunk]: Q=%.2e K=%.2e idx_q=%.2e k_pooled=%.2e attn=%.2e\n",
+                        double(eq), double(ek), double(eiq), double(ekp), double(eattn));
+
+            // 16C-1a: Direct qsa_qkv_prep_and_store_decode + qsa_decode_select_and_attn at kv_pos=27, rope_pos=10, pool0=(3,6,3)
+            {
+                const uint32_t kv_p = 27u, rp_p = 10u;
+                const uint32_t pool0[3] = {3u, 6u, 3u};
+                uint32_t *d_dp = nullptr, *d_rp = nullptr, *d_p0 = nullptr;
+                CHECK_HIP(hipMalloc(&d_dp, sizeof(uint32_t)));
+                CHECK_HIP(hipMalloc(&d_rp, sizeof(uint32_t)));
+                CHECK_HIP(hipMalloc(&d_p0, 3 * sizeof(uint32_t)));
+                CHECK_HIP(hipMemcpy(d_dp, &kv_p, sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_rp, &rp_p, sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_p0, pool0, 3 * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+                const size_t ws_b = qsa_decode_workspace_bytes(16u, 16);
+                void* d_ws = nullptr;
+                CHECK_HIP(hipMalloc(&d_ws, ws_b));
+
+                qsa_qkv_prep_and_store_decode(
+                    d_qg + 27u * 8192, d_k + 27u * 512, d_v + 27u * 512,
+                    d_qw, d_kw, d_qo + 27u * 4096, d_go + 27u * 4096, kv,
+                    d_iq + 27u * 512, d_ik + 27u * 128, d_iqw, d_ikw,
+                    d_iqo + 27u * 512, &ic, d_dp, stream, d_rp, d_p0);
+                qsa_decode_select_and_attn(
+                    d_qo + 27u * 4096, d_go + 27u * 4096, d_iqo + 27u * 512,
+                    kv, ic, d_dp, 16u, d_out + 27u * 4096, d_ws, ws_b, 16, stream);
+                CHECK_HIP(hipStreamSynchronize(stream));
+
+                std::vector<float> hq27(4096), hk27(512), hiq27(512), ho27(4096);
+                CHECK_HIP(hipMemcpy(hq27.data(),  d_qo  + 27u * 4096, 4096 * sizeof(float), hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(hk27.data(),  d_ck  + 27u * 512,  512  * sizeof(float), hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(hiq27.data(), d_iqo + 27u * 512,  512  * sizeof(float), hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(ho27.data(),  d_out + 27u * 4096, 4096 * sizeof(float), hipMemcpyDeviceToHost));
+                const auto hkp6 = read_f16_vec(d_kp + 6u * 128u, 128u);
+
+                const float dq  = cmp_d(hq27.data(),  ref_img.q_prepped.data()     + 27u * 4096, 4096);
+                const float dk  = cmp_d(hk27.data(),  ref_img.k_prepped.data()     + 27u * 512,  512);
+                const float diq = cmp_d(hiq27.data(), ref_img.idx_q_prepped.data() + 27u * 512,  512);
+                const float dkp = cmp_d(hkp6.data(),  ref_img.k_pooled_f16.data()  + 6u * 128u,  128);
+                const auto cpu_o27 = ref_img.cpu_qsa_attn_at(27, KvFormat::f32, KvFormat::f32);
+                const float do27 = compare_vecs(ho27.data(), cpu_o27.data(), 4096).max_abs;
+                CHECK_TRUE(dq < 2e-5f && dk < 2e-5f && diq < 2e-5f && dkp < 2e-3f && do27 < 2e-5f,
+                           "Test 16C-1a direct decode kv=27 rope=10 pool0=(3,6,3) err: Q=%.3e K=%.3e idx_q=%.3e k_pooled[6]=%.3e out=%.3e",
+                           double(dq), double(dk), double(diq), double(dkp), double(do27));
+                std::printf("  PASS [16C-1a direct decode kv=27 rope=10 pool0=(3,6,3)]: Q=%.2e K=%.2e idx_q=%.2e k_pooled[6]=%.2e out=%.2e\n",
+                            double(dq), double(dk), double(diq), double(dkp), double(do27));
+
+                CHECK_HIP(hipFree(d_dp)); CHECK_HIP(hipFree(d_rp)); CHECK_HIP(hipFree(d_p0)); CHECK_HIP(hipFree(d_ws));
+            }
+
+            CHECK_HIP(hipFree(d_qg)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
+            CHECK_HIP(hipFree(d_iq)); CHECK_HIP(hipFree(d_ik));
+            CHECK_HIP(hipFree(d_qw)); CHECK_HIP(hipFree(d_kw)); CHECK_HIP(hipFree(d_iqw)); CHECK_HIP(hipFree(d_ikw));
+            CHECK_HIP(hipFree(d_qo)); CHECK_HIP(hipFree(d_go)); CHECK_HIP(hipFree(d_iqo)); CHECK_HIP(hipFree(d_out));
+            CHECK_HIP(hipFree(d_ck)); CHECK_HIP(hipFree(d_cv)); CHECK_HIP(hipFree(d_kp)); CHECK_HIP(hipFree(d_tl));
+            CHECK_HIP(hipFree(d_pos_thw)); CHECK_HIP(hipFree(d_pool_thw));
+        }
+
+        // 16C-1b: Fused single decode (HIP-Graph!) AND B=2 mixed batch (text-only + image, HIP-Graph!)
+        //         across f16 none AND K8V4 hadamard at kv_pos=27, rope_pos=10, pool0=(3,6,3)!
+        {
+            struct Mode { const char* name; KvFormat kf; KvFormat vf; KvTransform xf; float tol; };
+            const Mode modes[] = {
+                {"f16 none",      KvFormat::f16,  KvFormat::f16,  KvTransform::none,     3e-5f},
+                {"K8V4 hadamard", KvFormat::q8_0, KvFormat::q4_0, KvTransform::hadamard, 5e-3f},
+            };
+            constexpr uint32_t kPagesPerSess = 2u; // 128 tokens per session
+            constexpr uint32_t kTotalPages   = 4u; // 2 sessions
+            const int32_t h_pt[4] = {2, 0, 3, 1};  // scrambled pages
+            int32_t* d_pt = nullptr;
+            CHECK_HIP(hipMalloc(&d_pt, sizeof(h_pt)));
+            CHECK_HIP(hipMemcpy(d_pt, h_pt, sizeof(h_pt), hipMemcpyHostToDevice));
+
+            float *d_qw = nullptr, *d_kw = nullptr, *d_iqw = nullptr, *d_ikw = nullptr;
+            CHECK_HIP(hipMalloc(&d_qw, 256 * sizeof(float))); CHECK_HIP(hipMalloc(&d_kw, 256 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_iqw, 128 * sizeof(float))); CHECK_HIP(hipMalloc(&d_ikw, 128 * sizeof(float)));
+            CHECK_HIP(hipMemcpy(d_qw,  ref_img.q_norm_w.data(),     256 * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_kw,  ref_img.k_norm_w.data(),     256 * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_iqw, ref_img.idx_q_norm_w.data(), 128 * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_ikw, ref_img.idx_k_norm_w.data(), 128 * sizeof(float), hipMemcpyHostToDevice));
+
+            const size_t dec_ws_bytes  = qsa_decode_workspace_bytes(16u, 16);
+            const size_t bdec_ws_bytes = qsa_batch_decode_workspace_bytes(2, 16u);
+            void *d_ws = nullptr, *d_bws = nullptr;
+            CHECK_HIP(hipMalloc(&d_ws, dec_ws_bytes));
+            CHECK_HIP(hipMalloc(&d_bws, bdec_ws_bytes));
+
+            float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr, *d_iq = nullptr, *d_ik = nullptr;
+            float *d_qo = nullptr, *d_go = nullptr, *d_iqo = nullptr, *d_out_s = nullptr, *d_out_b = nullptr;
+            uint32_t *d_pos_thw = nullptr, *d_pool_thw = nullptr;
+            uint32_t *d_sids = nullptr, *d_dpos = nullptr, *d_drope = nullptr, *d_dpool = nullptr;
+            CHECK_HIP(hipMalloc(&d_qg,  size_t(kTotalToks) * 8192 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_k,   size_t(kTotalToks) * 512  * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_v,   size_t(kTotalToks) * 512  * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_iq,  size_t(kTotalToks) * 512  * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_ik,  size_t(kTotalToks) * 128  * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_qo,  size_t(kTotalToks) * 4096 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_go,  size_t(kTotalToks) * 4096 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_iqo, size_t(kTotalToks) * 512  * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_out_s, 4096 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_out_b, 2 * 4096 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_pos_thw,  size_t(kTotalToks) * 3u * sizeof(uint32_t)));
+            CHECK_HIP(hipMalloc(&d_pool_thw, size_t(kTotalToks) * 3u * sizeof(uint32_t)));
+            CHECK_HIP(hipMalloc(&d_sids,  2 * sizeof(uint32_t)));
+            CHECK_HIP(hipMalloc(&d_dpos,  2 * sizeof(uint32_t)));
+            CHECK_HIP(hipMalloc(&d_drope, 2 * sizeof(uint32_t)));
+            CHECK_HIP(hipMalloc(&d_dpool, 6 * sizeof(uint32_t)));
+
+            const size_t tail_stride = size_t(kQsaTailMaxTokens) * kQsaIdxHeadDim;
+            for (const auto& m : modes) {
+                const bool is_had = (m.xf == KvTransform::hadamard);
+                const size_t ck_bytes = size_t(kTotalPages) * qsa_kv_page_bytes(m.kf);
+                const size_t cv_bytes = size_t(kTotalPages) * qsa_kv_page_bytes(m.vf);
+                const size_t kp_bytes = size_t(kTotalPages) * qsa_idx_pooled_page_bytes();
+                const size_t tl_bytes = 2u * tail_stride * sizeof(float);
+
+                void *d_ck = nullptr, *d_cv = nullptr;
+                uint16_t* d_kp = nullptr;
+                float* d_tl = nullptr;
+                CHECK_HIP(hipMalloc(&d_ck, ck_bytes)); CHECK_HIP(hipMalloc(&d_cv, cv_bytes));
+                CHECK_HIP(hipMalloc(&d_kp, kp_bytes)); CHECK_HIP(hipMalloc(&d_tl, tl_bytes));
+                CHECK_HIP(hipMemset(d_tl, 0, tl_bytes));
+
+                // Prefill session 0 (text-only 0..26) and session 1 (image 0..26)
+                auto prefill_sess = [&](uint32_t sid, const CpuImRope3DRef& R, bool use_3d) {
+                    CHECK_HIP(hipMemcpy(d_qg, R.q_gate_raw.data(), R.q_gate_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_k,  R.k_raw_in.data(),   R.k_raw_in.size() * sizeof(float),   hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_v,  R.v_in.data(),       R.v_in.size() * sizeof(float),       hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_iq, R.idx_q_raw.data(),  R.idx_q_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_ik, R.idx_k_raw.data(),  R.idx_k_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+                    QsaKvCacheView kv_s{d_ck, d_cv, m.kf, m.vf, d_pt, kPagesPerSess, sid, 0u, m.xf};
+                    QsaIndexerCacheView ic_s{d_kp, d_tl + size_t(sid) * tail_stride, nullptr, d_pt, kPagesPerSess, sid, 0u};
+                    const uint32_t chunks[2][2] = {{0u, 11u}, {11u, 16u}};
+                    for (const auto& ch : chunks) {
+                        const uint32_t sp = ch[0], nt = ch[1];
+                        const uint32_t* pt_ptr = nullptr;
+                        const uint32_t* pl_ptr = nullptr;
+                        if (use_3d) {
+                            const auto h_pt = pack_thw(R.pos3d, sp, nt);
+                            const auto h_pl = pack_pool_thw(R.pos3d, sp, nt);
+                            CHECK_HIP(hipMemcpyAsync(d_pos_thw,  h_pt.data(), h_pt.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                            if (!h_pl.empty()) CHECK_HIP(hipMemcpyAsync(d_pool_thw, h_pl.data(), h_pl.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                            pt_ptr = d_pos_thw;
+                            pl_ptr = h_pl.empty() ? nullptr : d_pool_thw;
+                        }
+                        qsa_qkv_prep_and_store_prefill(
+                            d_qg + size_t(sp) * 8192, d_k + size_t(sp) * 512, d_v + size_t(sp) * 512,
+                            d_qw, d_kw, d_qo + size_t(sp) * 4096, d_go + size_t(sp) * 4096, kv_s,
+                            d_iq + size_t(sp) * 512, d_ik + size_t(sp) * 128, d_iqw, d_ikw,
+                            d_iqo + size_t(sp) * 512, &ic_s, sp, int(nt), stream, pt_ptr, pl_ptr);
+                    }
+                    CHECK_HIP(hipStreamSynchronize(stream));
+                };
+                prefill_sess(0u, ref_txt, false);
+                prefill_sess(1u, ref_img, true);
+
+                // Snapshot caches before decode so single-decode and batch-decode run on identical state
+                std::vector<uint8_t> ck_snap(ck_bytes), cv_snap(cv_bytes), kp_snap(kp_bytes), tl_snap(tl_bytes);
+                CHECK_HIP(hipMemcpy(ck_snap.data(), d_ck, ck_bytes, hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(cv_snap.data(), d_cv, cv_bytes, hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(kp_snap.data(), d_kp, kp_bytes, hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(tl_snap.data(), d_tl, tl_bytes, hipMemcpyDeviceToHost));
+
+                // 1) Fused B=1 HIP-Graph decode on image session (sid=1, kv=27, rope=10, pool0=(3,6,3))
+                qsa_decode_workspace_init(d_ws, dec_ws_bytes, 16u, 16, stream);
+                CHECK_HIP(hipMemcpy(d_qg, ref_img.q_gate_raw.data() + 27u * 8192, 8192 * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_k,  ref_img.k_raw_in.data()   + 27u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v,  ref_img.v_in.data()       + 27u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_iq, ref_img.idx_q_raw.data()  + 27u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_ik, ref_img.idx_k_raw.data()  + 27u * 128,  128  * sizeof(float), hipMemcpyHostToDevice));
+                const uint32_t s_kv = 27u, s_rp = 10u, s_p0[3] = {3u, 6u, 3u};
+                CHECK_HIP(hipMemcpy(d_dpos,  &s_kv, sizeof(uint32_t),     hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_drope, &s_rp, sizeof(uint32_t),     hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_dpool, s_p0,  3 * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+                QsaKvCacheView kv_s1{d_ck, d_cv, m.kf, m.vf, d_pt, kPagesPerSess, 1u, 0u, m.xf};
+                QsaIndexerCacheView ic_s1{d_kp, d_tl + tail_stride, nullptr, d_pt, kPagesPerSess, 1u, 0u};
+
+                hipGraph_t g1 = nullptr;
+                hipGraphExec_t ex1 = nullptr;
+                CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+                qsa_prep_select_and_attn_decode(
+                    d_qg, d_k, d_v, d_qw, d_kw, kv_s1, d_iq, d_ik, d_iqw, d_ikw, ic_s1,
+                    d_dpos, 16u, d_out_s, d_ws, dec_ws_bytes, 16, stream, nullptr, nullptr, d_drope, d_dpool);
+                CHECK_HIP(hipStreamEndCapture(stream, &g1));
+                CHECK_HIP(hipGraphInstantiate(&ex1, g1, nullptr, nullptr, 0));
+                CHECK_HIP(hipGraphLaunch(ex1, stream));
+                CHECK_HIP(hipStreamSynchronize(stream));
+                CHECK_HIP(hipGraphExecDestroy(ex1)); CHECK_HIP(hipGraphDestroy(g1));
+
+                std::vector<float> h_out_s(4096);
+                CHECK_HIP(hipMemcpy(h_out_s.data(), d_out_s, 4096 * sizeof(float), hipMemcpyDeviceToHost));
+                const auto cpu_img27 = ref_img.cpu_qsa_attn_at(27, m.kf, m.vf, is_had);
+                const float err_s = compare_vecs(h_out_s.data(), cpu_img27.data(), 4096).max_abs;
+
+                // Read stored k_pooled[6] for session 1 (page table row 1, logical page 0 -> phys h_pt[2]=3, blk 6)
+                const uint32_t blk6_slot_s1 = (uint32_t(h_pt[1 * kPagesPerSess + 0]) << kQsaBlocksPerPageShift) | 6u;
+                const auto h_kp6_s1 = read_f16_vec(d_kp + size_t(blk6_slot_s1) * 128u, 128u);
+                float err_kp6_s = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    err_kp6_s = std::max(err_kp6_s, std::fabs(h_kp6_s1[size_t(d)] - float(ref_img.k_pooled_f16[6u * 128u + size_t(d)])));
+                }
+                CHECK_TRUE(err_s < m.tol && err_kp6_s < 2e-3f,
+                           "Test 16C-1b fused graph B=1 %s kv=27 rope=10: out=%.3e k_pooled[6]=%.3e",
+                           m.name, double(err_s), double(err_kp6_s));
+
+                // 2) Restore caches, run B=2 MIXED batch (row 0 = text sid 0, row 1 = image sid 1) in HIP Graph!
+                CHECK_HIP(hipMemcpy(d_ck, ck_snap.data(), ck_bytes, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_cv, cv_snap.data(), cv_bytes, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_kp, kp_snap.data(), kp_bytes, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_tl, tl_snap.data(), tl_bytes, hipMemcpyHostToDevice));
+
+                // Pack B=2 inputs: row 0 = ref_txt[27], row 1 = ref_img[27]
+                CHECK_HIP(hipMemcpy(d_qg,        ref_txt.q_gate_raw.data() + 27u * 8192, 8192 * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_qg + 8192, ref_img.q_gate_raw.data() + 27u * 8192, 8192 * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_k,         ref_txt.k_raw_in.data()   + 27u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_k  + 512,  ref_img.k_raw_in.data()   + 27u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v,         ref_txt.v_in.data()       + 27u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v  + 512,  ref_img.v_in.data()       + 27u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_iq,        ref_txt.idx_q_raw.data()  + 27u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_iq + 512,  ref_img.idx_q_raw.data()  + 27u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_ik,        ref_txt.idx_k_raw.data()  + 27u * 128,  128  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_ik + 128,  ref_img.idx_k_raw.data()  + 27u * 128,  128  * sizeof(float), hipMemcpyHostToDevice));
+
+                const uint32_t b_sids[2] = {0u, 1u};
+                const uint32_t b_kv[2]   = {27u, 27u};
+                const uint32_t b_rp[2]   = {27u, 10u};
+                const uint32_t b_p0[6]   = {24u, 24u, 24u, 3u, 6u, 3u};
+                CHECK_HIP(hipMemcpy(d_sids,  b_sids, 2 * sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_dpos,  b_kv,   2 * sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_drope, b_rp,   2 * sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_dpool, b_p0,   6 * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+                QsaKvCacheView kv_all{d_ck, d_cv, m.kf, m.vf, d_pt, kPagesPerSess, 0u, 0u, m.xf};
+                QsaIndexerCacheView ic_all{d_kp, d_tl, nullptr, d_pt, kPagesPerSess, 0u, 0u};
+
+                hipGraph_t g2 = nullptr;
+                hipGraphExec_t ex2 = nullptr;
+                CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+                qsa_prep_select_and_attn_decode_batch_sessions(
+                    d_qg, d_k, d_v, d_qw, d_kw, kv_all, d_iq, d_ik, d_iqw, d_ikw, ic_all,
+                    tail_stride, d_sids, d_dpos, 16u, 2, d_out_b, d_bws, bdec_ws_bytes,
+                    stream, nullptr, nullptr, d_drope, d_dpool);
+                CHECK_HIP(hipStreamEndCapture(stream, &g2));
+                CHECK_HIP(hipGraphInstantiate(&ex2, g2, nullptr, nullptr, 0));
+                CHECK_HIP(hipGraphLaunch(ex2, stream));
+                CHECK_HIP(hipStreamSynchronize(stream));
+                CHECK_HIP(hipGraphExecDestroy(ex2)); CHECK_HIP(hipGraphDestroy(g2));
+
+                std::vector<float> h_out_b(2 * 4096);
+                CHECK_HIP(hipMemcpy(h_out_b.data(), d_out_b, 2 * 4096 * sizeof(float), hipMemcpyDeviceToHost));
+                const auto cpu_txt27 = ref_txt.cpu_qsa_attn_at(27, m.kf, m.vf, is_had);
+                const float err_b0 = compare_vecs(h_out_b.data(),        cpu_txt27.data(), 4096).max_abs;
+                const float err_b1 = compare_vecs(h_out_b.data() + 4096, cpu_img27.data(), 4096).max_abs;
+                const auto h_kp6_b0 = read_f16_vec(d_kp + size_t((uint32_t(h_pt[0]) << kQsaBlocksPerPageShift) | 6u) * 128u, 128u);
+                const auto h_kp6_b1 = read_f16_vec(d_kp + size_t(blk6_slot_s1) * 128u, 128u);
+                float err_kp6_b0 = 0.0f, err_kp6_b1 = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    err_kp6_b0 = std::max(err_kp6_b0, std::fabs(h_kp6_b0[size_t(d)] - float(ref_txt.k_pooled_f16[6u * 128u + size_t(d)])));
+                    err_kp6_b1 = std::max(err_kp6_b1, std::fabs(h_kp6_b1[size_t(d)] - float(ref_img.k_pooled_f16[6u * 128u + size_t(d)])));
+                }
+                CHECK_TRUE(err_b0 < m.tol && err_b1 < m.tol && err_kp6_b0 < 2e-3f && err_kp6_b1 < 2e-3f,
+                           "Test 16C-1b B=2 mixed %s err: txt=%.3e img=%.3e kp0=%.3e kp1=%.3e",
+                           m.name, double(err_b0), double(err_b1), double(err_kp6_b0), double(err_kp6_b1));
+                std::printf("  PASS [16C-1b HIP-Graph %s kv=27 rope=10 pool0=(3,6,3)]: B=1=%.2e kp6=%.2e | B=2 mixed txt=%.2e img=%.2e\n",
+                            m.name, double(err_s), double(err_kp6_s), double(err_b0), double(err_b1));
+
+                CHECK_HIP(hipFree(d_ck)); CHECK_HIP(hipFree(d_cv));
+                CHECK_HIP(hipFree(d_kp)); CHECK_HIP(hipFree(d_tl));
+            }
+
+            CHECK_HIP(hipFree(d_pt));
+            CHECK_HIP(hipFree(d_qw)); CHECK_HIP(hipFree(d_kw)); CHECK_HIP(hipFree(d_iqw)); CHECK_HIP(hipFree(d_ikw));
+            CHECK_HIP(hipFree(d_ws)); CHECK_HIP(hipFree(d_bws));
+            CHECK_HIP(hipFree(d_qg)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
+            CHECK_HIP(hipFree(d_iq)); CHECK_HIP(hipFree(d_ik));
+            CHECK_HIP(hipFree(d_qo)); CHECK_HIP(hipFree(d_go)); CHECK_HIP(hipFree(d_iqo));
+            CHECK_HIP(hipFree(d_out_s)); CHECK_HIP(hipFree(d_out_b));
+            CHECK_HIP(hipFree(d_pos_thw)); CHECK_HIP(hipFree(d_pool_thw));
+            CHECK_HIP(hipFree(d_sids)); CHECK_HIP(hipFree(d_dpos)); CHECK_HIP(hipFree(d_drope)); CHECK_HIP(hipFree(d_dpool));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 16C-2 & 16C-3: Mid-Context Path 2 Dense (kv_pos=259) + Sparse Regime
+    //                (kv_pos=2051, n_vis=513 > 512, completes_blk=true!)
+    //                Verifies wave==4 s_k_cur (scores_buf[512]!), wave<4 s_idx_q,
+    //                wave==5 k_pooled[512], exact Top-512 set, attention output,
+    //                1D rope_pos-3 fallback at kv=2055, and B=2 mixed batch!
+    // ------------------------------------------------------------------------
+    {
+        // Sequence of 2056 tokens (kv 0..2055):
+        //   - kv 0..2023    : text tokens at (i,i,i) -> wait: put image grid at kv 2027..2050 (24 tokens, nx=6, ny=4, base rope=500)!
+        //     Let kv 0..499 = text (0..499); kv 500..2026 = image tokens with 3D coords <= 499;
+        //     kv 2027..2050 = 24-token image (nx=6, ny=4) with kv_pos=2048 explicitly (t=500, h=506, w=503)!
+        //     kv 2051 = decode text token at rope_pos = 510 (completes blk 512 whose first member is kv=2048 = (500,506,503)!)
+        //     kv 2052..2055 = 4 post-image text tokens at rope_pos = 511, 512, 513, 514
+        //       (completes blk 513 at kv=2055 with d_pool_pos0_thw_opt == nullptr -> tests rope_pos - 3 = 511 fallback!)
+        //   - Also kv_pos=259 (mid Path 2 dense): kv 256 has (t=100, h=119, w=107), kv 259 has rope_pos=125!
+        constexpr uint32_t kTotalToks = 2056u;
+        constexpr uint32_t kPagesPerSess = kv_pages_for_tokens(kTotalToks); // 33 pages (2112 toks)
+        constexpr uint32_t kMaxBlocks = qsa_completed_blocks(kTotalToks);   // 514 blocks (> 512!)
+        std::vector<Pos3D> pos_sp(kTotalToks);
+        for (uint32_t i = 0; i < kTotalToks; ++i) {
+            if (i < 100u) {
+                pos_sp[i] = {i, i, i};
+            } else if (i < 259u) {
+                const uint32_t idx = i - 100u;
+                pos_sp[i] = {100u, 100u + (idx / 8u), 100u + (idx % 8u)};
+            } else if (i == 259u) {
+                pos_sp[i] = {125u, 125u, 125u};
+            } else if (i < 2051u) {
+                const uint32_t idx = i - 260u;
+                pos_sp[i] = {200u + (idx / 64u), 200u + ((idx / 8u) & 7u), 200u + (idx & 7u)};
+            } else {
+                const uint32_t rp = 510u + (i - 2051u); // 510, 511, 512, 513, 514
+                pos_sp[i] = {rp, rp, rp};
+            }
+        }
+        pos_sp[256]  = {100u, 119u, 107u}; // first member of blk 64 (completed at kv=259!)
+        pos_sp[2048] = {500u, 506u, 503u}; // first member of blk 512 (completed at kv=2051!)
+
+        CpuImRope3DRef ref_sp;
+        ref_sp.generate(pos_sp, 16005ULL);
+
+        // Text-only peer for B=2 mixed sparse batch
+        std::vector<Pos3D> pos_txt(kTotalToks);
+        for (uint32_t i = 0; i < kTotalToks; ++i) pos_txt[i] = {i, i, i};
+        CpuImRope3DRef ref_t;
+        ref_t.generate(pos_txt, 16006ULL);
+        ref_t.q_norm_w     = ref_sp.q_norm_w;
+        ref_t.k_norm_w     = ref_sp.k_norm_w;
+        ref_t.idx_q_norm_w = ref_sp.idx_q_norm_w;
+        ref_t.idx_k_norm_w = ref_sp.idx_k_norm_w;
+        ref_t.compute_prepped();
+
+        // Scrambled 2-session page table
+        constexpr uint32_t kTotalPages = 2u * kPagesPerSess;
+        std::vector<int32_t> h_pt(kTotalPages);
+        for (uint32_t i = 0; i < kTotalPages; ++i) h_pt[i] = int32_t((i * 23u + 11u) % kTotalPages);
+        int32_t* d_pt = nullptr;
+        CHECK_HIP(hipMalloc(&d_pt, h_pt.size() * sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+
+        float *d_qw = nullptr, *d_kw = nullptr, *d_iqw = nullptr, *d_ikw = nullptr;
+        CHECK_HIP(hipMalloc(&d_qw, 256 * sizeof(float))); CHECK_HIP(hipMalloc(&d_kw, 256 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqw, 128 * sizeof(float))); CHECK_HIP(hipMalloc(&d_ikw, 128 * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_qw,  ref_sp.q_norm_w.data(),     256 * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_kw,  ref_sp.k_norm_w.data(),     256 * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_iqw, ref_sp.idx_q_norm_w.data(), 128 * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ikw, ref_sp.idx_k_norm_w.data(), 128 * sizeof(float), hipMemcpyHostToDevice));
+
+        const size_t dec_ws_bytes  = qsa_decode_workspace_bytes(kMaxBlocks, 16);
+        const size_t bdec_ws_bytes = qsa_batch_decode_workspace_bytes(2, kMaxBlocks);
+        const size_t tail_stride   = size_t(kQsaTailMaxTokens) * kQsaIdxHeadDim;
+        void *d_ws = nullptr, *d_bws = nullptr;
+        CHECK_HIP(hipMalloc(&d_ws, dec_ws_bytes));
+        CHECK_HIP(hipMalloc(&d_bws, bdec_ws_bytes));
+
+        float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr, *d_iq = nullptr, *d_ik = nullptr;
+        float *d_qo = nullptr, *d_go = nullptr, *d_iqo = nullptr, *d_out_s = nullptr, *d_out_b = nullptr;
+        uint32_t *d_pos_thw = nullptr, *d_pool_thw = nullptr;
+        uint32_t *d_sids = nullptr, *d_dpos = nullptr, *d_drope = nullptr, *d_dpool = nullptr;
+        CHECK_HIP(hipMalloc(&d_qg,  size_t(kTotalToks) * 8192 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_k,   size_t(kTotalToks) * 512  * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_v,   size_t(kTotalToks) * 512  * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iq,  size_t(kTotalToks) * 512  * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ik,  size_t(kTotalToks) * 128  * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_qo,  size_t(kTotalToks) * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_go,  size_t(kTotalToks) * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqo, size_t(kTotalToks) * 512  * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out_s, 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out_b, 2 * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_pos_thw,  size_t(kTotalToks) * 3u * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_pool_thw, size_t(kMaxBlocks) * 3u * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_sids,  2 * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_dpos,  2 * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_drope, 2 * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_dpool, 6 * sizeof(uint32_t)));
+
+        struct Mode { const char* name; KvFormat kf; KvFormat vf; KvTransform xf; float tol; };
+        const Mode modes[] = {
+            {"f16 none",      KvFormat::f16,  KvFormat::f16,  KvTransform::none,     5e-5f},
+            {"K8V4 hadamard", KvFormat::q8_0, KvFormat::q4_0, KvTransform::hadamard, 5e-3f},
+        };
+
+        for (const auto& m : modes) {
+            const bool is_had = (m.xf == KvTransform::hadamard);
+            const size_t ck_bytes = size_t(kTotalPages) * qsa_kv_page_bytes(m.kf);
+            const size_t cv_bytes = size_t(kTotalPages) * qsa_kv_page_bytes(m.vf);
+            const size_t kp_bytes = size_t(kTotalPages) * qsa_idx_pooled_page_bytes();
+            const size_t tl_bytes = 2u * tail_stride * sizeof(float);
+            void *d_ck = nullptr, *d_cv = nullptr;
+            uint16_t* d_kp = nullptr;
+            float* d_tl = nullptr;
+            CHECK_HIP(hipMalloc(&d_ck, ck_bytes)); CHECK_HIP(hipMalloc(&d_cv, cv_bytes));
+            CHECK_HIP(hipMalloc(&d_kp, kp_bytes)); CHECK_HIP(hipMalloc(&d_tl, tl_bytes));
+            CHECK_HIP(hipMemset(d_tl, 0, tl_bytes));
+
+            QsaKvCacheView kv_s1{d_ck, d_cv, m.kf, m.vf, d_pt, kPagesPerSess, 1u, 0u, m.xf};
+            QsaIndexerCacheView ic_s1{d_kp, d_tl + tail_stride, nullptr, d_pt, kPagesPerSess, 1u, 0u};
+
+            // Upload ref_sp inputs
+            CHECK_HIP(hipMemcpy(d_qg, ref_sp.q_gate_raw.data(), ref_sp.q_gate_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_k,  ref_sp.k_raw_in.data(),   ref_sp.k_raw_in.size() * sizeof(float),   hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_v,  ref_sp.v_in.data(),       ref_sp.v_in.size() * sizeof(float),       hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_iq, ref_sp.idx_q_raw.data(),  ref_sp.idx_q_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_ik, ref_sp.idx_k_raw.data(),  ref_sp.idx_k_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+
+            // Capture ONE HIP Graph for fused single decode (with dynamic d_dpos, d_drope, d_dpool)!
+            qsa_decode_workspace_init(d_ws, dec_ws_bytes, kMaxBlocks, 16, stream);
+            hipGraph_t g_dec = nullptr;
+            hipGraphExec_t ex_dec = nullptr;
+            CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+            qsa_prep_select_and_attn_decode(
+                d_qg, d_k, d_v, d_qw, d_kw, kv_s1, d_iq, d_ik, d_iqw, d_ikw, ic_s1,
+                d_dpos, kMaxBlocks, d_out_s, d_ws, dec_ws_bytes, 16, stream,
+                nullptr, nullptr, d_drope, d_dpool);
+            CHECK_HIP(hipStreamEndCapture(stream, &g_dec));
+            CHECK_HIP(hipGraphInstantiate(&ex_dec, g_dec, nullptr, nullptr, 0));
+
+            // Prefill [0..258] (259 tokens)
+            {
+                const auto h_pt259 = pack_thw(pos_sp, 0u, 259u);
+                const auto h_pl259 = pack_pool_thw(pos_sp, 0u, 259u);
+                CHECK_HIP(hipMemcpyAsync(d_pos_thw,  h_pt259.data(), h_pt259.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                CHECK_HIP(hipMemcpyAsync(d_pool_thw, h_pl259.data(), h_pl259.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                qsa_qkv_prep_and_store_prefill(
+                    d_qg, d_k, d_v, d_qw, d_kw, d_qo, d_go, kv_s1,
+                    d_iq, d_ik, d_iqw, d_ikw, d_iqo, &ic_s1, 0u, 259, stream, d_pos_thw, d_pool_thw);
+                CHECK_HIP(hipStreamSynchronize(stream));
+            }
+
+            // 16C-2: Decode at kv_pos=259 (Path 2 mid dense, seq_len=260, rope_pos=125, pool0=(100,119,107)) via HIP Graph!
+            {
+                CHECK_HIP(hipMemcpy(d_qg, ref_sp.q_gate_raw.data() + 259u * 8192, 8192 * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_k,  ref_sp.k_raw_in.data()   + 259u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v,  ref_sp.v_in.data()       + 259u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_iq, ref_sp.idx_q_raw.data()  + 259u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_ik, ref_sp.idx_k_raw.data()  + 259u * 128,  128  * sizeof(float), hipMemcpyHostToDevice));
+                const uint32_t kv259 = 259u, rp259 = 125u, p0_259[3] = {100u, 119u, 107u};
+                CHECK_HIP(hipMemcpy(d_dpos,  &kv259, sizeof(uint32_t),     hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_drope, &rp259, sizeof(uint32_t),     hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_dpool, p0_259, 3 * sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipGraphLaunch(ex_dec, stream));
+                CHECK_HIP(hipStreamSynchronize(stream));
+
+                std::vector<float> h_o259(4096);
+                CHECK_HIP(hipMemcpy(h_o259.data(), d_out_s, 4096 * sizeof(float), hipMemcpyDeviceToHost));
+                const auto cpu_o259 = ref_sp.cpu_qsa_attn_at(259, m.kf, m.vf, is_had);
+                const float err259 = compare_vecs(h_o259.data(), cpu_o259.data(), 4096).max_abs;
+                const uint32_t blk64_slot = (uint32_t(h_pt[1 * kPagesPerSess + (64u >> 4)]) << 4) | (64u & 15u);
+                const auto h_kp64 = read_f16_vec(d_kp + size_t(blk64_slot) * 128u, 128u);
+                float err_kp64 = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    err_kp64 = std::max(err_kp64, std::fabs(h_kp64[size_t(d)] - float(ref_sp.k_pooled_f16[64u * 128u + size_t(d)])));
+                }
+                CHECK_TRUE(err259 < m.tol && err_kp64 < 2e-3f,
+                           "Test 16C-2 mid dense %s kv=259 rope=125: out=%.3e kp64=%.3e",
+                           m.name, double(err259), double(err_kp64));
+            }
+
+            // Re-upload ref_sp[260..2050] and prefill [260..2050] (1791 tokens)
+            {
+                CHECK_HIP(hipMemcpy(d_qg, ref_sp.q_gate_raw.data() + 260u * 8192, 1791u * 8192 * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_k,  ref_sp.k_raw_in.data()   + 260u * 512,  1791u * 512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v,  ref_sp.v_in.data()       + 260u * 512,  1791u * 512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_iq, ref_sp.idx_q_raw.data()  + 260u * 512,  1791u * 512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_ik, ref_sp.idx_k_raw.data()  + 260u * 128,  1791u * 128  * sizeof(float), hipMemcpyHostToDevice));
+                const auto h_pt_r = pack_thw(pos_sp, 260u, 1791u);
+                const auto h_pl_r = pack_pool_thw(pos_sp, 260u, 1791u);
+                CHECK_HIP(hipMemcpyAsync(d_pos_thw,  h_pt_r.data(), h_pt_r.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                CHECK_HIP(hipMemcpyAsync(d_pool_thw, h_pl_r.data(), h_pl_r.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+                qsa_qkv_prep_and_store_prefill(
+                    d_qg, d_k, d_v, d_qw, d_kw, d_qo, d_go, kv_s1,
+                    d_iq, d_ik, d_iqw, d_ikw, d_iqo, &ic_s1, 260u, 1791, stream, d_pos_thw, d_pool_thw);
+                CHECK_HIP(hipStreamSynchronize(stream));
+            }
+            // Also prefill text-only session 0 [0..2050] (2051 tokens)
+            {
+                QsaKvCacheView kv_s0{d_ck, d_cv, m.kf, m.vf, d_pt, kPagesPerSess, 0u, 0u, m.xf};
+                QsaIndexerCacheView ic_s0{d_kp, d_tl, nullptr, d_pt, kPagesPerSess, 0u, 0u};
+                CHECK_HIP(hipMemcpy(d_qg, ref_t.q_gate_raw.data(), 2051u * 8192 * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_k,  ref_t.k_raw_in.data(),   2051u * 512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v,  ref_t.v_in.data(),       2051u * 512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_iq, ref_t.idx_q_raw.data(),  2051u * 512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_ik, ref_t.idx_k_raw.data(),  2051u * 128  * sizeof(float), hipMemcpyHostToDevice));
+                qsa_qkv_prep_and_store_prefill(
+                    d_qg, d_k, d_v, d_qw, d_kw, d_qo, d_go, kv_s0,
+                    d_iq, d_ik, d_iqw, d_ikw, d_iqo, &ic_s0, 0u, 2051, stream);
+                CHECK_HIP(hipStreamSynchronize(stream));
+            }
+
+            // Snapshot at kv=2050 for B=2 mixed sparse check
+            std::vector<uint8_t> ck_snap(ck_bytes), cv_snap(cv_bytes), kp_snap(kp_bytes), tl_snap(tl_bytes);
+            CHECK_HIP(hipMemcpy(ck_snap.data(), d_ck, ck_bytes, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(cv_snap.data(), d_cv, cv_bytes, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(kp_snap.data(), d_kp, kp_bytes, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(tl_snap.data(), d_tl, tl_bytes, hipMemcpyDeviceToHost));
+
+            // 16C-3a: Sparse fused HIP-Graph decode at kv_pos=2051 (n_vis=513 > 512, completes_blk=true!)
+            //         rope_pos=510, pool0=(500,506,503)!
+            {
+                CHECK_HIP(hipMemcpy(d_qg, ref_sp.q_gate_raw.data() + 2051u * 8192, 8192 * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_k,  ref_sp.k_raw_in.data()   + 2051u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v,  ref_sp.v_in.data()       + 2051u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_iq, ref_sp.idx_q_raw.data()  + 2051u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_ik, ref_sp.idx_k_raw.data()  + 2051u * 128,  128  * sizeof(float), hipMemcpyHostToDevice));
+                const uint32_t kv2051 = 2051u, rp2051 = 510u, p0_2051[3] = {500u, 506u, 503u};
+                CHECK_HIP(hipMemcpy(d_dpos,  &kv2051, sizeof(uint32_t),     hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_drope, &rp2051, sizeof(uint32_t),     hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_dpool, p0_2051, 3 * sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipGraphLaunch(ex_dec, stream));
+                CHECK_HIP(hipStreamSynchronize(stream));
+
+                // Verify ALL 513 indexer scores (specifically scores[512] from wave==4 s_k_cur!)
+                std::vector<float> h_scores(513);
+                CHECK_HIP(hipMemcpy(h_scores.data(), d_ws, 513 * sizeof(float), hipMemcpyDeviceToHost));
+                const auto cpu_sc = ref_sp.cpu_indexer_scores_at(2051);
+                const float err_sc_all = compare_vecs(h_scores.data(), cpu_sc.data(), 513).max_abs;
+                const float err_sc_512 = std::fabs(h_scores[512] - cpu_sc[512]);
+
+                // Verify exact Top-512 block set
+                const size_t scores_bytes = qsa_align_up(size_t(kMaxBlocks) * sizeof(float));
+                std::vector<int32_t> gpu_sel(kQsaTopKBlocks);
+                CHECK_HIP(hipMemcpy(gpu_sel.data(), static_cast<unsigned char*>(d_ws) + scores_bytes,
+                                    kQsaTopKBlocks * sizeof(int32_t), hipMemcpyDeviceToHost));
+                const auto cpu_sel = ref_sp.cpu_top512_at(2051);
+                std::set<int32_t> s_gpu(gpu_sel.begin(), gpu_sel.end());
+                std::set<int32_t> s_cpu(cpu_sel.begin(), cpu_sel.end());
+                CHECK_TRUE(s_gpu.size() == kQsaTopKBlocks && s_gpu == s_cpu,
+                           "Test 16C-3a sparse %s kv=2051 top-512 set mismatch!", m.name);
+
+                // Verify stored k_pooled[512] (wave==5)
+                const uint32_t blk512_slot = (uint32_t(h_pt[1 * kPagesPerSess + (512u >> 4)]) << 4) | (512u & 15u);
+                const auto h_kp512 = read_f16_vec(d_kp + size_t(blk512_slot) * 128u, 128u);
+                float err_kp512 = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    err_kp512 = std::max(err_kp512, std::fabs(h_kp512[size_t(d)] - float(ref_sp.k_pooled_f16[512u * 128u + size_t(d)])));
+                }
+
+                // Verify attention output
+                std::vector<float> h_o2051(4096);
+                CHECK_HIP(hipMemcpy(h_o2051.data(), d_out_s, 4096 * sizeof(float), hipMemcpyDeviceToHost));
+                const auto cpu_o2051 = ref_sp.cpu_qsa_attn_at(2051, m.kf, m.vf, is_had);
+                const float err_o2051 = compare_vecs(h_o2051.data(), cpu_o2051.data(), 4096).max_abs;
+
+                CHECK_TRUE(err_sc_all < 5e-4f && err_sc_512 < 5e-4f && err_kp512 < 2e-3f && err_o2051 < m.tol,
+                           "Test 16C-3a sparse %s kv=2051 err: sc_all=%.3e sc_512=%.3e kp512=%.3e out=%.3e",
+                           m.name, double(err_sc_all), double(err_sc_512), double(err_kp512), double(err_o2051));
+
+                // 16C-3b: Decode 4 more 1D shifted text tokens (kv=2052..2055, rope=511..514) with
+                //         d_pool_pos0_thw_opt == nullptr -> tests rope_pos - 3 == 511 fallback (NOT 514 & ~3 == 512)!
+                for (uint32_t step = 2052u; step <= 2055u; ++step) {
+                    const uint32_t rp = 510u + (step - 2051u);
+                    CHECK_HIP(hipMemcpy(d_qg, ref_sp.q_gate_raw.data() + size_t(step) * 8192, 8192 * sizeof(float), hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_k,  ref_sp.k_raw_in.data()   + size_t(step) * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_v,  ref_sp.v_in.data()       + size_t(step) * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_iq, ref_sp.idx_q_raw.data()  + size_t(step) * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_ik, ref_sp.idx_k_raw.data()  + size_t(step) * 128,  128  * sizeof(float), hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_dpos,  &step, sizeof(uint32_t), hipMemcpyHostToDevice));
+                    CHECK_HIP(hipMemcpy(d_drope, &rp,   sizeof(uint32_t), hipMemcpyHostToDevice));
+                    qsa_prep_select_and_attn_decode(
+                        d_qg, d_k, d_v, d_qw, d_kw, kv_s1, d_iq, d_ik, d_iqw, d_ikw, ic_s1,
+                        d_dpos, kMaxBlocks, d_out_s, d_ws, dec_ws_bytes, 16, stream,
+                        nullptr, nullptr, d_drope, nullptr);
+                }
+                CHECK_HIP(hipStreamSynchronize(stream));
+                const uint32_t blk513_slot = (uint32_t(h_pt[1 * kPagesPerSess + (513u >> 4)]) << 4) | (513u & 15u);
+                const auto h_kp513 = read_f16_vec(d_kp + size_t(blk513_slot) * 128u, 128u);
+                float err_kp513 = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    err_kp513 = std::max(err_kp513, std::fabs(h_kp513[size_t(d)] - float(ref_sp.k_pooled_f16[513u * 128u + size_t(d)])));
+                }
+                std::vector<float> h_sc514(514);
+                CHECK_HIP(hipMemcpy(h_sc514.data(), d_ws, 514 * sizeof(float), hipMemcpyDeviceToHost));
+                const auto cpu_sc514 = ref_sp.cpu_indexer_scores_at(2055);
+                const float err_sc513 = std::fabs(h_sc514[513] - cpu_sc514[513]);
+                CHECK_TRUE(err_kp513 < 2e-3f && err_sc513 < 5e-4f,
+                           "Test 16C-3b 1D shifted rope-3 fallback %s kv=2055 rope=514: kp513=%.3e sc513=%.3e",
+                           m.name, double(err_kp513), double(err_sc513));
+
+                // 16C-3c: Restore kv=2050 snapshot and run B=2 MIXED SPARSE batch (HIP Graph!)
+                CHECK_HIP(hipMemcpy(d_ck, ck_snap.data(), ck_bytes, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_cv, cv_snap.data(), cv_bytes, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_kp, kp_snap.data(), kp_bytes, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_tl, tl_snap.data(), tl_bytes, hipMemcpyHostToDevice));
+
+                CHECK_HIP(hipMemcpy(d_qg,        ref_t.q_gate_raw.data()  + 2051u * 8192, 8192 * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_qg + 8192, ref_sp.q_gate_raw.data() + 2051u * 8192, 8192 * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_k,         ref_t.k_raw_in.data()    + 2051u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_k  + 512,  ref_sp.k_raw_in.data()   + 2051u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v,         ref_t.v_in.data()        + 2051u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_v  + 512,  ref_sp.v_in.data()       + 2051u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_iq,        ref_t.idx_q_raw.data()   + 2051u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_iq + 512,  ref_sp.idx_q_raw.data()  + 2051u * 512,  512  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_ik,        ref_t.idx_k_raw.data()   + 2051u * 128,  128  * sizeof(float), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_ik + 128,  ref_sp.idx_k_raw.data()  + 2051u * 128,  128  * sizeof(float), hipMemcpyHostToDevice));
+
+                const uint32_t b_sids[2] = {0u, 1u};
+                const uint32_t b_kv[2]   = {2051u, 2051u};
+                const uint32_t b_rp[2]   = {2051u, 510u};
+                const uint32_t b_p0[6]   = {2048u, 2048u, 2048u, 500u, 506u, 503u};
+                CHECK_HIP(hipMemcpy(d_sids,  b_sids, 2 * sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_dpos,  b_kv,   2 * sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_drope, b_rp,   2 * sizeof(uint32_t), hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(d_dpool, b_p0,   6 * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+                QsaKvCacheView kv_all{d_ck, d_cv, m.kf, m.vf, d_pt, kPagesPerSess, 0u, 0u, m.xf};
+                QsaIndexerCacheView ic_all{d_kp, d_tl, nullptr, d_pt, kPagesPerSess, 0u, 0u};
+
+                hipGraph_t g_b = nullptr;
+                hipGraphExec_t ex_b = nullptr;
+                CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+                qsa_prep_select_and_attn_decode_batch_sessions(
+                    d_qg, d_k, d_v, d_qw, d_kw, kv_all, d_iq, d_ik, d_iqw, d_ikw, ic_all,
+                    tail_stride, d_sids, d_dpos, kMaxBlocks, 2, d_out_b, d_bws, bdec_ws_bytes,
+                    stream, nullptr, nullptr, d_drope, d_dpool);
+                CHECK_HIP(hipStreamEndCapture(stream, &g_b));
+                CHECK_HIP(hipGraphInstantiate(&ex_b, g_b, nullptr, nullptr, 0));
+                CHECK_HIP(hipGraphLaunch(ex_b, stream));
+                CHECK_HIP(hipStreamSynchronize(stream));
+                CHECK_HIP(hipGraphExecDestroy(ex_b)); CHECK_HIP(hipGraphDestroy(g_b));
+
+                std::vector<float> h_ob(2 * 4096);
+                CHECK_HIP(hipMemcpy(h_ob.data(), d_out_b, 2 * 4096 * sizeof(float), hipMemcpyDeviceToHost));
+                const auto cpu_t2051 = ref_t.cpu_qsa_attn_at(2051, m.kf, m.vf, is_had);
+                const float err_bt = compare_vecs(h_ob.data(),        cpu_t2051.data(), 4096).max_abs;
+                const float err_bi = compare_vecs(h_ob.data() + 4096, cpu_o2051.data(), 4096).max_abs;
+                CHECK_TRUE(err_bt < m.tol && err_bi < m.tol,
+                           "Test 16C-3c B=2 mixed sparse %s kv=2051: txt=%.3e img=%.3e",
+                           m.name, double(err_bt), double(err_bi));
+
+                std::printf("  PASS [16C-2/3 HIP-Graph %s mid(259)+sparse(2051,2055)]: sc[512]=%.2e sc_all=%.2e kp512=%.2e out=%.2e | rope-3(511) kp513=%.2e | B=2 txt=%.2e img=%.2e\n",
+                            m.name, double(err_sc_512), double(err_sc_all), double(err_kp512), double(err_o2051),
+                            double(err_kp513), double(err_bt), double(err_bi));
+            }
+
+            CHECK_HIP(hipGraphExecDestroy(ex_dec)); CHECK_HIP(hipGraphDestroy(g_dec));
+            CHECK_HIP(hipFree(d_ck)); CHECK_HIP(hipFree(d_cv));
+            CHECK_HIP(hipFree(d_kp)); CHECK_HIP(hipFree(d_tl));
+        }
+
+        CHECK_HIP(hipFree(d_pt));
+        CHECK_HIP(hipFree(d_qw)); CHECK_HIP(hipFree(d_kw)); CHECK_HIP(hipFree(d_iqw)); CHECK_HIP(hipFree(d_ikw));
+        CHECK_HIP(hipFree(d_ws)); CHECK_HIP(hipFree(d_bws));
+        CHECK_HIP(hipFree(d_qg)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
+        CHECK_HIP(hipFree(d_iq)); CHECK_HIP(hipFree(d_ik));
+        CHECK_HIP(hipFree(d_qo)); CHECK_HIP(hipFree(d_go)); CHECK_HIP(hipFree(d_iqo));
+        CHECK_HIP(hipFree(d_out_s)); CHECK_HIP(hipFree(d_out_b));
+        CHECK_HIP(hipFree(d_pos_thw)); CHECK_HIP(hipFree(d_pool_thw));
+        CHECK_HIP(hipFree(d_sids)); CHECK_HIP(hipFree(d_dpos)); CHECK_HIP(hipFree(d_drope)); CHECK_HIP(hipFree(d_dpool));
+    }
+
+    // ------------------------------------------------------------------------
+    // 16D. Causal BMS 3D IMRoPE Prefill (qsa_bms_prefill across 64-tok page seal!)
+    //      + BMS Post-Image Decode (kv_pos=67, completes_blk=true, rope_pos=12)
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t kToks = 68u; // 0..66 prefill (crosses page 0 -> page 1 seal at 64!), 67 decode
+        constexpr uint32_t kPages = 2u;
+        std::vector<Pos3D> bms_pos(kToks);
+        bms_pos[0] = {0u, 0u, 0u};
+        bms_pos[1] = {1u, 1u, 1u};
+        bms_pos[2] = {2u, 2u, 2u};
+        for (uint32_t i = 3u; i < 67u; ++i) {
+            const uint32_t idx = i - 3u;
+            bms_pos[i] = {3u, 3u + (idx / 8u), 3u + (idx % 8u)};
+        }
+        bms_pos[64] = {3u, 10u, 5u}; // explicit first member of blk 16 (completed at decode kv=67!)
+        bms_pos[67] = {12u, 12u, 12u};
+
+        CpuImRope3DRef ref_bms;
+        ref_bms.generate(bms_pos, 16007ULL);
+
+        const int32_t h_pt[2] = {1, 0};
+        int32_t* d_pt = nullptr;
+        void *d_ck = nullptr, *d_cv = nullptr, *d_ws = nullptr;
+        uint16_t *d_kp = nullptr, *d_mk = nullptr, *d_mv = nullptr;
+        uint8_t* d_seal = nullptr;
+        float *d_stage = nullptr, *d_tl = nullptr;
+        float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr, *d_iq = nullptr, *d_ik = nullptr;
+        float *d_qw = nullptr, *d_kw = nullptr, *d_iqw = nullptr, *d_ikw = nullptr;
+        float *d_qo = nullptr, *d_go = nullptr, *d_iqo = nullptr, *d_out = nullptr;
+        uint32_t *d_pos_thw = nullptr, *d_pool_thw = nullptr, *d_dpos = nullptr, *d_drope = nullptr, *d_dpool = nullptr;
+
+        const size_t ws_bytes = qsa_decode_workspace_bytes(32u, 16);
+        CHECK_HIP(hipMalloc(&d_pt, sizeof(h_pt)));
+        CHECK_HIP(hipMemcpy(d_pt, h_pt, sizeof(h_pt), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMalloc(&d_ck, size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMalloc(&d_cv, size_t(kPages) * qsa_kv_page_bytes(KvFormat::f16)));
+        CHECK_HIP(hipMalloc(&d_kp, size_t(kPages) * qsa_idx_pooled_page_bytes()));
+        CHECK_HIP(hipMalloc(&d_mk, size_t(kPages) * kQsaNumKvHeads * kQsaHeadDim * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_mv, size_t(kPages) * kQsaNumKvHeads * kQsaHeadDim * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_seal, size_t(kPages) * kQsaNumKvHeads * sizeof(uint8_t)));
+        CHECK_HIP(hipMalloc(&d_stage, qsa_bms_stage_bytes()));
+        CHECK_HIP(hipMalloc(&d_tl, qsa_idx_tail_bytes()));
+        CHECK_HIP(hipMalloc(&d_ws, ws_bytes));
+        CHECK_HIP(hipMemset(d_seal, 0, size_t(kPages) * kQsaNumKvHeads * sizeof(uint8_t)));
+        CHECK_HIP(hipMemset(d_tl, 0, qsa_idx_tail_bytes()));
+        qsa_decode_workspace_init(d_ws, ws_bytes, 32u, 16, stream);
+
+        CHECK_HIP(hipMalloc(&d_qg,  ref_bms.q_gate_raw.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_k,   ref_bms.k_raw_in.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_v,   ref_bms.v_in.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iq,  ref_bms.idx_q_raw.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ik,  ref_bms.idx_k_raw.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_qw,  256 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_kw,  256 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqw, 128 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ikw, 128 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_qo,  size_t(kToks) * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_go,  size_t(kToks) * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_iqo, size_t(kToks) * 512  * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out, size_t(kToks) * 4096 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_pos_thw,  size_t(kToks) * 3u * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_pool_thw, size_t(kToks) * 3u * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_dpos,  sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_drope, sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_dpool, 3 * sizeof(uint32_t)));
+
+        CHECK_HIP(hipMemcpy(d_qg,  ref_bms.q_gate_raw.data(),   ref_bms.q_gate_raw.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_k,   ref_bms.k_raw_in.data(),     ref_bms.k_raw_in.size() * sizeof(float),   hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_v,   ref_bms.v_in.data(),         ref_bms.v_in.size() * sizeof(float),       hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_iq,  ref_bms.idx_q_raw.data(),    ref_bms.idx_q_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ik,  ref_bms.idx_k_raw.data(),    ref_bms.idx_k_raw.size() * sizeof(float),  hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_qw,  ref_bms.q_norm_w.data(),     256 * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_kw,  ref_bms.k_norm_w.data(),     256 * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_iqw, ref_bms.idx_q_norm_w.data(), 128 * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ikw, ref_bms.idx_k_norm_w.data(), 128 * sizeof(float), hipMemcpyHostToDevice));
+
+        QsaKvCacheView kv_bms{d_ck, d_cv, KvFormat::f16, KvFormat::f16, d_pt, kPages, 0u, 0u,
+                              KvTransform::bms, d_mk, d_mv, d_seal, d_stage};
+        QsaIndexerCacheView ic_bms{d_kp, d_tl, nullptr, d_pt, kPages, 0u, 0u};
+
+        const auto h_pt67 = pack_thw(bms_pos, 0u, 67u);
+        const auto h_pl67 = pack_pool_thw(bms_pos, 0u, 67u);
+        CHECK_HIP(hipMemcpyAsync(d_pos_thw,  h_pt67.data(), h_pt67.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+        CHECK_HIP(hipMemcpyAsync(d_pool_thw, h_pl67.data(), h_pl67.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+
+        qsa_bms_prefill(
+            d_qg, d_k, d_v, d_qw, d_kw, d_qo, d_go, kv_bms,
+            d_iq, d_ik, d_iqw, d_ikw, d_iqo, ic_bms,
+            0u, 67, d_out, nullptr, 0, stream, d_pos_thw, d_pool_thw);
+
+        // Decode kv_pos=67, rope_pos=12, pool0=(3,10,5)
+        const uint32_t kv67 = 67u, rp67 = 12u, p0_67[3] = {3u, 10u, 5u};
+        CHECK_HIP(hipMemcpyAsync(d_dpos,  &kv67, sizeof(uint32_t),     hipMemcpyHostToDevice, stream));
+        CHECK_HIP(hipMemcpyAsync(d_drope, &rp67, sizeof(uint32_t),     hipMemcpyHostToDevice, stream));
+        CHECK_HIP(hipMemcpyAsync(d_dpool, p0_67, 3 * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+        qsa_prep_select_and_attn_decode(
+            d_qg + 67u * 8192, d_k + 67u * 512, d_v + 67u * 512, d_qw, d_kw, kv_bms,
+            d_iq + 67u * 512, d_ik + 67u * 128, d_iqw, d_ikw, ic_bms,
+            d_dpos, 32u, d_out + 67u * 4096, d_ws, ws_bytes, 16, stream,
+            nullptr, nullptr, d_drope, d_dpool);
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        std::vector<float> h_out_bms(size_t(kToks) * 4096);
+        CHECK_HIP(hipMemcpy(h_out_bms.data(), d_out, h_out_bms.size() * sizeof(float), hipMemcpyDeviceToHost));
+        float max_pre_err = 0.0f;
+        for (uint32_t t : {0u, 3u, 63u, 64u, 66u}) {
+            const auto cpu_o = ref_bms.cpu_qsa_attn_at(int(t), KvFormat::f16, KvFormat::f16);
+            max_pre_err = std::max(max_pre_err, compare_vecs(h_out_bms.data() + size_t(t) * 4096, cpu_o.data(), 4096).max_abs);
+        }
+        const auto cpu_o67 = ref_bms.cpu_qsa_attn_at(67, KvFormat::f16, KvFormat::f16);
+        const float dec_err = compare_vecs(h_out_bms.data() + 67u * 4096, cpu_o67.data(), 4096).max_abs;
+        const uint32_t blk16_slot = (uint32_t(h_pt[1]) << 4) | 0u; // blk 16 is logical page 1 (phys h_pt[1]=0), offset 0
+        const auto h_kp16 = read_f16_vec(d_kp + size_t(blk16_slot) * 128u, 128u);
+        float err_kp16 = 0.0f;
+        for (int d = 0; d < 128; ++d) {
+            err_kp16 = std::max(err_kp16, std::fabs(h_kp16[size_t(d)] - float(ref_bms.k_pooled_f16[16u * 128u + size_t(d)])));
+        }
+        CHECK_TRUE(max_pre_err < 5e-4f && dec_err < 5e-4f && err_kp16 < 2e-3f,
+                   "Test 16D BMS 3D IMRoPE err: prefill=%.3e decode=%.3e kp16=%.3e",
+                   double(max_pre_err), double(dec_err), double(err_kp16));
+        std::printf("  PASS [16D BMS 3D IMRoPE qsa_bms_prefill(0..66) + decode(kv=67,rope=12,pool0=(3,10,5))]: pre=%.2e dec=%.2e kp16=%.2e\n",
+                    double(max_pre_err), double(dec_err), double(err_kp16));
+
+        CHECK_HIP(hipFree(d_pt)); CHECK_HIP(hipFree(d_ck)); CHECK_HIP(hipFree(d_cv));
+        CHECK_HIP(hipFree(d_kp)); CHECK_HIP(hipFree(d_mk)); CHECK_HIP(hipFree(d_mv));
+        CHECK_HIP(hipFree(d_seal)); CHECK_HIP(hipFree(d_stage)); CHECK_HIP(hipFree(d_tl)); CHECK_HIP(hipFree(d_ws));
+        CHECK_HIP(hipFree(d_qg)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
+        CHECK_HIP(hipFree(d_iq)); CHECK_HIP(hipFree(d_ik));
+        CHECK_HIP(hipFree(d_qw)); CHECK_HIP(hipFree(d_kw)); CHECK_HIP(hipFree(d_iqw)); CHECK_HIP(hipFree(d_ikw));
+        CHECK_HIP(hipFree(d_qo)); CHECK_HIP(hipFree(d_go)); CHECK_HIP(hipFree(d_iqo)); CHECK_HIP(hipFree(d_out));
+        CHECK_HIP(hipFree(d_pos_thw)); CHECK_HIP(hipFree(d_pool_thw));
+        CHECK_HIP(hipFree(d_dpos)); CHECK_HIP(hipFree(d_drope)); CHECK_HIP(hipFree(d_dpool));
+    }
+
+    CHECK_HIP(hipStreamDestroy(stream));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--bms-causal") == 0) {
         test_kv_transform_qsa_parity(true);
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--imrope-3d") == 0) {
+        test_imrope_3d_and_kv_rope_separation();
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--tree") == 0) {
@@ -5061,6 +6606,7 @@ int main(int argc, char** argv) {
     test_verify_and_batch_sessions_parity();
     test_tree_verify_and_commit_parity();
     test_d5_f16_qkv_and_epilogues();
+    test_imrope_3d_and_kv_rope_separation();
 
     std::printf("ALL QWEN4 QSA ATTENTION TESTS PASSED!\n");
     return 0;

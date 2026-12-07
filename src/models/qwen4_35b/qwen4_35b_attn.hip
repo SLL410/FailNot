@@ -307,6 +307,55 @@ __device__ __forceinline__ void apply_imrope64_pair(
     v1 = r1;
 }
 
+// 3D Interleaved M-RoPE (IMRoPE) on first 64 dims with sections = [11, 11, 10, 0].
+// Verified against vendor/llama.cpp/ggml/src/ggml-cuda/rope.cu:267-277:
+//   h: 11 pairs (lanes 1,4,7,10,13,16,19,22,25,28,31)
+//   w: 10 pairs (lanes 2,5,8,11,14,17,20,23,26,29)
+//   t: 11 pairs (lanes 0,3,6,9,12,15,18,21,24,27,30)
+// When pos_t == pos_h == pos_w, evaluates p == pos_t and delegates identically
+// to apply_imrope64_pair (guaranteed 0.0 bit-exact with 1D text-only path).
+__device__ __forceinline__ void apply_imrope64_pair_3d(
+    float& v0,
+    float& v1,
+    uint32_t pos_t,
+    uint32_t pos_h,
+    uint32_t pos_w,
+    int lane,
+    float log2_theta_scale) {
+    const uint32_t p = (lane % 3 == 1)              ? pos_h
+                     : (lane % 3 == 2 && lane < 30) ? pos_w
+                                                    : pos_t;
+    apply_imrope64_pair(v0, v1, p, lane, log2_theta_scale);
+}
+
+// Resolve the 3D (pos_t, pos_h, pos_w) of the first member token (kv_pos & ~3u)
+// of a completing 4-token QSA pool during decode. Shared identically by both
+// current-step indexer scoring (s_k_cur) and persistent k_pooled cache writes.
+__device__ __forceinline__ void resolve_decode_pool_pos0_thw(
+    uint32_t kv_pos,
+    const uint32_t* __restrict__ d_rope_pos_ptr,
+    const uint32_t* __restrict__ d_pool_pos0_thw_ptr,
+    uint32_t& out_pt,
+    uint32_t& out_ph,
+    uint32_t& out_pw) {
+    if (d_pool_pos0_thw_ptr) {
+        out_pt = d_pool_pos0_thw_ptr[0];
+        out_ph = d_pool_pos0_thw_ptr[1];
+        out_pw = d_pool_pos0_thw_ptr[2];
+    } else if (d_rope_pos_ptr) {
+        const uint32_t rp = d_rope_pos_ptr[0];
+        const uint32_t p0 = (rp >= 3u) ? (rp - 3u) : 0u;
+        out_pt = p0;
+        out_ph = p0;
+        out_pw = p0;
+    } else {
+        const uint32_t p0 = kv_pos & ~3u;
+        out_pt = p0;
+        out_ph = p0;
+        out_pw = p0;
+    }
+}
+
 __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -1400,11 +1449,11 @@ __device__ __forceinline__ void fma_f16_u4_into_acc(uint4 u, float p, float acc[
 // 1. Q/gate Split + QK RMSNorm + IMRoPE(64) + KV Store + Indexer Prep & Pool
 // ============================================================================
 
-template <KvFormat KFmt, KvFormat VFmt>
+template <KvFormat KFmt, KvFormat VFmt, bool Use3DRope = false>
 __device__ __forceinline__ void qkv_prep_head_wave(
     int kind,
     uint32_t tok,
-    uint32_t pos,
+    uint32_t kv_pos,
     const float* __restrict__ q_gate_raw,
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
@@ -1418,8 +1467,15 @@ __device__ __forceinline__ void qkv_prep_head_wave(
     const float* __restrict__ idx_q_raw,
     const float* __restrict__ idx_q_norm_w,
     float* __restrict__ idx_q_out,
-    float log2_theta_scale) {
+    float log2_theta_scale,
+    uint32_t rope_t,
+    uint32_t rope_h = 0u,
+    uint32_t rope_w = 0u) {
     const int lane = int(threadIdx.x & 31u);
+    if constexpr (!Use3DRope) {
+        (void)rope_h;
+        (void)rope_w;
+    }
 
     if (kind < kQsaNumHeads) {
         const int qh = kind;
@@ -1438,7 +1494,11 @@ __device__ __forceinline__ void qkv_prep_head_wave(
         for (int b = 0; b < 8; ++b) {
             qv[b] = qv[b] * inv_rms * q_norm_w[(b << 5) + lane];
         }
-        apply_imrope64_pair(qv[0], qv[1], pos, lane, log2_theta_scale);
+        if constexpr (Use3DRope) {
+            apply_imrope64_pair_3d(qv[0], qv[1], rope_t, rope_h, rope_w, lane, log2_theta_scale);
+        } else {
+            apply_imrope64_pair(qv[0], qv[1], rope_t, lane, log2_theta_scale);
+        }
 
         float* __restrict__ q_dst =
             q_out + (size_t(tok) * kQsaNumHeads + size_t(qh)) * kQsaHeadDim;
@@ -1478,9 +1538,13 @@ __device__ __forceinline__ void qkv_prep_head_wave(
         for (int b = 0; b < 8; ++b) {
             kv[b] = kv[b] * inv_rms * k_norm_w[(b << 5) + lane];
         }
-        apply_imrope64_pair(kv[0], kv[1], pos, lane, log2_theta_scale);
+        if constexpr (Use3DRope) {
+            apply_imrope64_pair_3d(kv[0], kv[1], rope_t, rope_h, rope_w, lane, log2_theta_scale);
+        } else {
+            apply_imrope64_pair(kv[0], kv[1], rope_t, lane, log2_theta_scale);
+        }
 
-        const uint32_t slot = map_kv_slot(kv_pt, pos);
+        const uint32_t slot = map_kv_slot(kv_pt, kv_pos);
         constexpr size_t k_row_bytes = kv_head_row_bytes(KFmt, uint32_t(kQsaHeadDim));
         constexpr size_t v_row_bytes = kv_head_row_bytes(VFmt, uint32_t(kQsaHeadDim));
         unsigned char* __restrict__ k_dst =
@@ -1517,13 +1581,49 @@ __device__ __forceinline__ void qkv_prep_head_wave(
         for (int b = 0; b < 4; ++b) {
             qv[b] = qv[b] * inv_rms * idx_q_norm_w[(b << 5) + lane];
         }
-        apply_imrope64_pair(qv[0], qv[1], pos, lane, log2_theta_scale);
+        if constexpr (Use3DRope) {
+            apply_imrope64_pair_3d(qv[0], qv[1], rope_t, rope_h, rope_w, lane, log2_theta_scale);
+        } else {
+            apply_imrope64_pair(qv[0], qv[1], rope_t, lane, log2_theta_scale);
+        }
 
         float* __restrict__ dst = idx_q_out + off;
         #pragma unroll
         for (int b = 0; b < 4; ++b) {
             dst[(b << 5) + lane] = qv[b];
         }
+    }
+}
+
+__device__ __forceinline__ void pool_and_store_idx_block_wave(
+    float mean_v[4],
+    const float* __restrict__ idx_k_norm_w,
+    uint32_t blk,
+    uint32_t pos_t,
+    uint32_t pos_h,
+    uint32_t pos_w,
+    uint16_t* __restrict__ k_pooled,
+    const int32_t* __restrict__ idx_pt,
+    float log2_theta_scale) {
+    const int lane = int(threadIdx.x & 31u);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        ss = fmaf(mean_v[b], mean_v[b], ss);
+    }
+    const float inv_rms = rsqrtf(wave_sum(ss) * (1.0f / float(kQsaIdxHeadDim)) + kQsaRmsEps);
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        mean_v[b] = mean_v[b] * inv_rms * idx_k_norm_w[(b << 5) + lane];
+    }
+    apply_imrope64_pair_3d(mean_v[0], mean_v[1], pos_t, pos_h, pos_w, lane, log2_theta_scale);
+
+    const uint32_t blk_slot = map_idx_block_slot(idx_pt, blk);
+    __half* __restrict__ dst =
+        reinterpret_cast<__half*>(k_pooled) + size_t(blk_slot) * kQsaIdxHeadDim;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        dst[(b << 5) + lane] = __float2half_rn(mean_v[b]);
     }
 }
 
@@ -1556,8 +1656,9 @@ __device__ __forceinline__ void pool_and_store_idx_block_wave(
     }
 }
 
+template <bool HasCustomRope = false>
 __device__ __forceinline__ void qsa_idx_k_update_decode_wave(
-    uint32_t pos,
+    uint32_t kv_pos,
     int lane,
     const float* __restrict__ idx_k_raw,
     const float* __restrict__ idx_k_norm_w,
@@ -1565,7 +1666,9 @@ __device__ __forceinline__ void qsa_idx_k_update_decode_wave(
     float* __restrict__ tail_k_raw,
     uint16_t* __restrict__ k_raw_optional,
     const int32_t* __restrict__ idx_pt,
-    float log2_theta_scale) {
+    float log2_theta_scale,
+    const uint32_t* __restrict__ d_rope_pos_ptr = nullptr,
+    const uint32_t* __restrict__ d_pool_pos0_thw_ptr = nullptr) {
     if (!idx_k_raw || !k_pooled || !tail_k_raw) return;
 
     float k3[4];
@@ -1575,7 +1678,7 @@ __device__ __forceinline__ void qsa_idx_k_update_decode_wave(
     }
 
     if (k_raw_optional) {
-        const uint32_t slot = map_kv_slot(idx_pt, pos);
+        const uint32_t slot = map_kv_slot(idx_pt, kv_pos);
         __half* __restrict__ raw_dst =
             reinterpret_cast<__half*>(k_raw_optional) + size_t(slot) * kQsaIdxHeadDim;
         #pragma unroll
@@ -1584,7 +1687,7 @@ __device__ __forceinline__ void qsa_idx_k_update_decode_wave(
         }
     }
 
-    const uint32_t rem = pos & 3u;
+    const uint32_t rem = kv_pos & 3u;
     if (rem < 3u) {
         float* __restrict__ t_dst = tail_k_raw + size_t(rem) * kQsaIdxHeadDim;
         #pragma unroll
@@ -1603,7 +1706,17 @@ __device__ __forceinline__ void qsa_idx_k_update_decode_wave(
         const float k2 = tail_k_raw[2 * kQsaIdxHeadDim + d];
         mean_v[b] = 0.25f * (((k0 + k1) + k2) + k3[b]);
     }
-    pool_and_store_idx_block_wave(mean_v, idx_k_norm_w, pos >> 2, k_pooled, idx_pt, log2_theta_scale);
+    if constexpr (HasCustomRope) {
+        uint32_t pt, ph, pw;
+        resolve_decode_pool_pos0_thw(kv_pos, d_rope_pos_ptr, d_pool_pos0_thw_ptr, pt, ph, pw);
+        pool_and_store_idx_block_wave(
+            mean_v, idx_k_norm_w, kv_pos >> 2, pt, ph, pw, k_pooled, idx_pt, log2_theta_scale);
+    } else {
+        (void)d_rope_pos_ptr;
+        (void)d_pool_pos0_thw_ptr;
+        pool_and_store_idx_block_wave(
+            mean_v, idx_k_norm_w, kv_pos >> 2, k_pooled, idx_pt, log2_theta_scale);
+    }
 }
 
 template <KvFormat KFmt, KvFormat VFmt>
@@ -1629,58 +1742,27 @@ void qsa_qkv_prep_decode_kernel(
     uint16_t* __restrict__ k_raw_optional,
     const int32_t* __restrict__ idx_pt,
     const uint32_t* __restrict__ device_pos,
-    float log2_theta_scale) {
-    const uint32_t pos = device_pos[0];
+    float log2_theta_scale,
+    const uint32_t* __restrict__ d_rope_positions_opt,
+    const uint32_t* __restrict__ d_pool_pos0_thw_opt) {
+    const uint32_t kv_pos   = device_pos[0];
+    const uint32_t rope_pos = d_rope_positions_opt ? d_rope_positions_opt[0] : kv_pos;
     const int kind = blockIdx.x;
     const int lane = threadIdx.x;
 
     if (kind < kQsaNumHeads + kQsaNumKvHeads + kQsaIdxNumHeads) {
         qkv_prep_head_wave<KFmt, VFmt>(
-            kind, 0u, pos,
+            kind, 0u, kv_pos,
             q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
             q_out, gate_out, cache_k, cache_v, kv_pt,
-            idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
+            idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale, rope_pos);
         return;
     }
 
-    if (!idx_k_raw || !k_pooled || !tail_k_raw) return;
-
-    float k3[4];
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        k3[b] = idx_k_raw[(b << 5) + lane];
-    }
-
-    if (k_raw_optional) {
-        const uint32_t slot = map_kv_slot(idx_pt, pos);
-        __half* __restrict__ raw_dst =
-            reinterpret_cast<__half*>(k_raw_optional) + size_t(slot) * kQsaIdxHeadDim;
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            raw_dst[(b << 5) + lane] = __float2half_rn(k3[b]);
-        }
-    }
-
-    const uint32_t rem = pos & 3u;
-    if (rem < 3u) {
-        float* __restrict__ t_dst = tail_k_raw + size_t(rem) * kQsaIdxHeadDim;
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            t_dst[(b << 5) + lane] = k3[b];
-        }
-        return;
-    }
-
-    float mean_v[4];
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        const int d = (b << 5) + lane;
-        const float k0 = tail_k_raw[0 * kQsaIdxHeadDim + d];
-        const float k1 = tail_k_raw[1 * kQsaIdxHeadDim + d];
-        const float k2 = tail_k_raw[2 * kQsaIdxHeadDim + d];
-        mean_v[b] = 0.25f * (((k0 + k1) + k2) + k3[b]);
-    }
-    pool_and_store_idx_block_wave(mean_v, idx_k_norm_w, pos >> 2, k_pooled, idx_pt, log2_theta_scale);
+    qsa_idx_k_update_decode_wave<true>(
+        kv_pos, lane, idx_k_raw, idx_k_norm_w,
+        k_pooled, tail_k_raw, k_raw_optional, idx_pt, log2_theta_scale,
+        d_rope_positions_opt, d_pool_pos0_thw_opt);
 }
 
 template <KvFormat KFmt, KvFormat VFmt>
@@ -1700,15 +1782,24 @@ void qsa_qkv_prep_prefill_kernel(
     const float* __restrict__ idx_q_norm_w,
     float* __restrict__ idx_q_out,
     uint32_t start_pos,
-    float log2_theta_scale) {
+    float log2_theta_scale,
+    const uint32_t* __restrict__ d_pos_thw_opt) {
     const int kind = blockIdx.x;
     const uint32_t tok = blockIdx.y;
-    const uint32_t pos = start_pos + tok;
-    qkv_prep_head_wave<KFmt, VFmt>(
-        kind, tok, pos,
+    const uint32_t kv_pos = start_pos + tok;
+    uint32_t rope_t = kv_pos, rope_h = kv_pos, rope_w = kv_pos;
+    if (d_pos_thw_opt) {
+        const size_t base = size_t(tok) * 3u;
+        rope_t = d_pos_thw_opt[base + 0u];
+        rope_h = d_pos_thw_opt[base + 1u];
+        rope_w = d_pos_thw_opt[base + 2u];
+    }
+    qkv_prep_head_wave<KFmt, VFmt, true>(
+        kind, tok, kv_pos,
         q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
         q_out, gate_out, cache_k, cache_v, kv_pt,
-        idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
+        idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale,
+        rope_t, rope_h, rope_w);
 }
 
 // Clear BMS sealed flags for all physical pages mapped in a session's page table row.
@@ -1729,11 +1820,11 @@ void qsa_bms_clear_session_sealed_kernel(
 
 // Store ordinary per-row KV for the current page's queries. BMS also retains
 // the transformed FP32 inputs so sealing never reads quantized rows.
-template <KvFormat KFmt, KvFormat VFmt, bool ApplyHadamard, bool HasBms>
+template <KvFormat KFmt, KvFormat VFmt, bool ApplyHadamard, bool HasBms, bool Use3DRope = false>
 __device__ __forceinline__ void qkv_prep_head_wave_transform(
     int kind,
     uint32_t tok,
-    uint32_t pos,
+    uint32_t kv_pos,
     const float* __restrict__ q_gate_raw,
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
@@ -1749,8 +1840,15 @@ __device__ __forceinline__ void qkv_prep_head_wave_transform(
     const float* __restrict__ idx_q_raw,
     const float* __restrict__ idx_q_norm_w,
     float* __restrict__ idx_q_out,
-    float log2_theta_scale) {
+    float log2_theta_scale,
+    uint32_t rope_t,
+    uint32_t rope_h = 0u,
+    uint32_t rope_w = 0u) {
     const int lane = int(threadIdx.x & 31u);
+    if constexpr (!Use3DRope) {
+        (void)rope_h;
+        (void)rope_w;
+    }
 
     if (kind < kQsaNumHeads) {
         const int qh = kind;
@@ -1769,7 +1867,11 @@ __device__ __forceinline__ void qkv_prep_head_wave_transform(
         for (int b = 0; b < 8; ++b) {
             qv[b] = qv[b] * inv_rms * q_norm_w[(b << 5) + lane];
         }
-        apply_imrope64_pair(qv[0], qv[1], pos, lane, log2_theta_scale);
+        if constexpr (Use3DRope) {
+            apply_imrope64_pair_3d(qv[0], qv[1], rope_t, rope_h, rope_w, lane, log2_theta_scale);
+        } else {
+            apply_imrope64_pair(qv[0], qv[1], rope_t, lane, log2_theta_scale);
+        }
         if constexpr (ApplyHadamard) {
             fwht_256_wave32_strided(qv, lane);
         }
@@ -1812,13 +1914,17 @@ __device__ __forceinline__ void qkv_prep_head_wave_transform(
         for (int b = 0; b < 8; ++b) {
             kv[b] = kv[b] * inv_rms * k_norm_w[(b << 5) + lane];
         }
-        apply_imrope64_pair(kv[0], kv[1], pos, lane, log2_theta_scale);
+        if constexpr (Use3DRope) {
+            apply_imrope64_pair_3d(kv[0], kv[1], rope_t, rope_h, rope_w, lane, log2_theta_scale);
+        } else {
+            apply_imrope64_pair(kv[0], kv[1], rope_t, lane, log2_theta_scale);
+        }
         if constexpr (ApplyHadamard) {
             fwht_256_wave32_strided(kv, lane);
         }
 
-        const uint32_t logical_page = pos >> kKvPageShift;
-        const uint32_t in_page      = pos & kKvPageMask;
+        const uint32_t logical_page = kv_pos >> kKvPageShift;
+        const uint32_t in_page      = kv_pos & kKvPageMask;
         const uint32_t phys_page    = kv_pt ? uint32_t(kv_pt[logical_page]) : logical_page;
         const uint32_t slot         = (phys_page << kKvPageShift) | in_page;
 
@@ -1874,7 +1980,11 @@ __device__ __forceinline__ void qkv_prep_head_wave_transform(
         for (int b = 0; b < 4; ++b) {
             qv[b] = qv[b] * inv_rms * idx_q_norm_w[(b << 5) + lane];
         }
-        apply_imrope64_pair(qv[0], qv[1], pos, lane, log2_theta_scale);
+        if constexpr (Use3DRope) {
+            apply_imrope64_pair_3d(qv[0], qv[1], rope_t, rope_h, rope_w, lane, log2_theta_scale);
+        } else {
+            apply_imrope64_pair(qv[0], qv[1], rope_t, lane, log2_theta_scale);
+        }
 
         float* __restrict__ dst = idx_q_out + off;
         #pragma unroll
@@ -1903,16 +2013,25 @@ void qsa_qkv_prep_prefill_transform_kernel(
     const float* __restrict__ idx_q_norm_w,
     float* __restrict__ idx_q_out,
     uint32_t start_pos,
-    float log2_theta_scale) {
+    float log2_theta_scale,
+    const uint32_t* __restrict__ d_pos_thw_opt) {
     const int kind = blockIdx.x;
     const uint32_t tok = blockIdx.y;
-    const uint32_t pos = start_pos + tok;
-    qkv_prep_head_wave_transform<KFmt, VFmt, ApplyHadamard, HasBms>(
-        kind, tok, pos,
+    const uint32_t kv_pos = start_pos + tok;
+    uint32_t rope_t = kv_pos, rope_h = kv_pos, rope_w = kv_pos;
+    if (d_pos_thw_opt) {
+        const size_t base = size_t(tok) * 3u;
+        rope_t = d_pos_thw_opt[base + 0u];
+        rope_h = d_pos_thw_opt[base + 1u];
+        rope_w = d_pos_thw_opt[base + 2u];
+    }
+    qkv_prep_head_wave_transform<KFmt, VFmt, ApplyHadamard, HasBms, true>(
+        kind, tok, kv_pos,
         q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
         q_out, gate_out, cache_k, cache_v, kv_pt,
         bms_stage, bms_sealed,
-        idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
+        idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale,
+        rope_t, rope_h, rope_w);
 }
 
 // Both prefill and decode call this before overwriting the stage at a page
@@ -2032,24 +2151,28 @@ void qsa_qkv_prep_decode_transform_kernel(
     uint16_t* __restrict__ k_raw_optional,
     const int32_t* __restrict__ idx_pt,
     const uint32_t* __restrict__ device_pos,
-    float log2_theta_scale) {
-    const uint32_t pos = device_pos[0];
+    float log2_theta_scale,
+    const uint32_t* __restrict__ d_rope_positions_opt,
+    const uint32_t* __restrict__ d_pool_pos0_thw_opt) {
+    const uint32_t kv_pos   = device_pos[0];
+    const uint32_t rope_pos = d_rope_positions_opt ? d_rope_positions_opt[0] : kv_pos;
     const int kind = blockIdx.x;
     const int lane = threadIdx.x;
 
     if (kind < kQsaNumHeads + kQsaNumKvHeads + kQsaIdxNumHeads) {
         qkv_prep_head_wave_transform<KFmt, VFmt, ApplyHadamard, HasBms>(
-            kind, 0u, pos,
+            kind, 0u, kv_pos,
             q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
             q_out, gate_out, cache_k, cache_v, kv_pt,
             bms_stage, bms_sealed,
-            idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
+            idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale, rope_pos);
         return;
     }
 
-    qsa_idx_k_update_decode_wave(
-        pos, lane, idx_k_raw, idx_k_norm_w,
-        k_pooled, tail_k_raw, k_raw_optional, idx_pt, log2_theta_scale);
+    qsa_idx_k_update_decode_wave<true>(
+        kv_pos, lane, idx_k_raw, idx_k_norm_w,
+        k_pooled, tail_k_raw, k_raw_optional, idx_pt, log2_theta_scale,
+        d_rope_positions_opt, d_pool_pos0_thw_opt);
 }
 
 __global__ __launch_bounds__(32)
@@ -2079,7 +2202,9 @@ void qsa_idx_k_pool_prefill_kernel(
     const int32_t* __restrict__ idx_pt,
     uint32_t start_pos,
     uint32_t tokens,
-    float log2_theta_scale) {
+    float log2_theta_scale,
+    const uint32_t* __restrict__ d_pos_thw_opt,
+    const uint32_t* __restrict__ d_pool_pos_thw_opt) {
     const int lane = threadIdx.x;
     const uint32_t end_pos = start_pos + tokens;
     const uint32_t b_begin = start_pos >> 2;
@@ -2151,7 +2276,23 @@ void qsa_idx_k_pool_prefill_kernel(
     for (int b = 0; b < 4; ++b) {
         mean_v[b] = 0.25f * (((k0[b] + k1[b]) + k2[b]) + k3[b]);
     }
-    pool_and_store_idx_block_wave(mean_v, idx_k_norm_w, blk, k_pooled, idx_pt, log2_theta_scale);
+    if (d_pool_pos_thw_opt || d_pos_thw_opt) {
+        uint32_t pt = p0, ph = p0, pw = p0;
+        if (d_pool_pos_thw_opt) {
+            const size_t base = size_t(bid) * 3u;
+            pt = d_pool_pos_thw_opt[base + 0u];
+            ph = d_pool_pos_thw_opt[base + 1u];
+            pw = d_pool_pos_thw_opt[base + 2u];
+        } else if (p0 >= start_pos) {
+            const size_t base = size_t(p0 - start_pos) * 3u;
+            pt = d_pos_thw_opt[base + 0u];
+            ph = d_pos_thw_opt[base + 1u];
+            pw = d_pos_thw_opt[base + 2u];
+        }
+        pool_and_store_idx_block_wave(mean_v, idx_k_norm_w, blk, pt, ph, pw, k_pooled, idx_pt, log2_theta_scale);
+    } else {
+        pool_and_store_idx_block_wave(mean_v, idx_k_norm_w, blk, k_pooled, idx_pt, log2_theta_scale);
+    }
 }
 
 __global__ __launch_bounds__(32)
@@ -4668,7 +4809,7 @@ constexpr uint32_t kIdxScoreZeroSpinCtas = 192u;
 // When n_vis > 512: 192 CTAs saturate RX 7900 XTX / RDNA4 HBM bandwidth for k_pooled streaming
 // while storing current K/V + updating idx_k pool + Pass-0 hist; winning 192nd CTA runs
 // L2-resident 4x-unrolled float4 Pass 1/2 + double-buffered float4 Gather in LDS!
-template <KvFormat KFmt, KvFormat VFmt, bool StoreKvAndIdxK = true>
+template <KvFormat KFmt, KvFormat VFmt, bool StoreKvAndIdxK = true, bool HasCustomRope = false>
 __global__ __launch_bounds__(256)
 void qsa_idx_score_and_top512_zerospin_kernel(
     const float* __restrict__ k_in,
@@ -4690,7 +4831,9 @@ void qsa_idx_score_and_top512_zerospin_kernel(
     int32_t* __restrict__ selected_buf,
     uint32_t* __restrict__ count_buf,
     RadixMultiState* __restrict__ st,
-    float log2_theta_scale) {
+    float log2_theta_scale,
+    const uint32_t* __restrict__ d_rope_positions_opt = nullptr,
+    const uint32_t* __restrict__ d_pool_pos0_thw_opt = nullptr) {
     const uint32_t pos     = device_pos[0];
     const uint32_t seq_len = pos + 1u;
     const uint32_t n_vis   = seq_len >> 2;
@@ -4713,6 +4856,11 @@ void qsa_idx_score_and_top512_zerospin_kernel(
     const int lane      = int(tid & 31u);
     const int wave      = int(tid >> 5);
     const bool completes_blk = StoreKvAndIdxK && ((pos & 3u) == 3u);
+    const uint32_t rope_pos  = (HasCustomRope && d_rope_positions_opt) ? d_rope_positions_opt[0] : pos;
+    if constexpr (!HasCustomRope) {
+        (void)d_rope_positions_opt;
+        (void)d_pool_pos0_thw_opt;
+    }
 
     __shared__ uint32_t s_hist[2048];
     __shared__ float    s_idx_q[kQsaIdxNumHeads][kQsaIdxHeadDim];
@@ -4746,7 +4894,7 @@ void qsa_idx_score_and_top512_zerospin_kernel(
         for (int b = 0; b < 4; ++b) {
             qv[b] = qv[b] * inv_rms * idx_q_norm_w[(b << 5) + lane];
         }
-        apply_imrope64_pair(qv[0], qv[1], pos, lane, log2_theta_scale);
+        apply_imrope64_pair(qv[0], qv[1], rope_pos, lane, log2_theta_scale);
         #pragma unroll
         for (int b = 0; b < 4; ++b) {
             s_idx_q[wave][(b << 5) + lane] = qv[b];
@@ -4769,7 +4917,13 @@ void qsa_idx_score_and_top512_zerospin_kernel(
         for (int b = 0; b < 4; ++b) {
             mv[b] = mv[b] * inv_rms * idx_k_norm_w[(b << 5) + lane];
         }
-        apply_imrope64_pair(mv[0], mv[1], pos & ~3u, lane, log2_theta_scale);
+        if constexpr (HasCustomRope) {
+            uint32_t pt, ph, pw;
+            resolve_decode_pool_pos0_thw(pos, d_rope_positions_opt, d_pool_pos0_thw_opt, pt, ph, pw);
+            apply_imrope64_pair_3d(mv[0], mv[1], pt, ph, pw, lane, log2_theta_scale);
+        } else {
+            apply_imrope64_pair(mv[0], mv[1], pos & ~3u, lane, log2_theta_scale);
+        }
         #pragma unroll
         for (int b = 0; b < 4; ++b) {
             s_k_cur[(b << 5) + lane] = __half2float(__float2half_rn(mv[b]));
@@ -4780,11 +4934,12 @@ void qsa_idx_score_and_top512_zerospin_kernel(
                 kQsaNumHeads + int(cid), 0u, pos,
                 nullptr, k_in, v_in, nullptr, k_norm_w,
                 nullptr, nullptr, cache_k, cache_v, kv_pt,
-                nullptr, nullptr, nullptr, log2_theta_scale);
+                nullptr, nullptr, nullptr, log2_theta_scale, rope_pos);
         } else if (cid == uint32_t(kQsaNumKvHeads)) {
-            qsa_idx_k_update_decode_wave(
+            qsa_idx_k_update_decode_wave<HasCustomRope>(
                 pos, lane, idx_k_raw, idx_k_norm_w,
-                k_pooled, tail_k_raw, k_raw_optional, idx_pt, log2_theta_scale);
+                k_pooled, tail_k_raw, k_raw_optional, idx_pt, log2_theta_scale,
+                d_rope_positions_opt, d_pool_pos0_thw_opt);
         }
     }
     __syncthreads();
@@ -5156,7 +5311,7 @@ void qsa_idx_score_and_top512_zerospin_kernel(
 //                     sharing 1 cooperative 0-bank-conflict 4-token KV LDS tile -> 8x less KV DRAM reads,
 //                     8x less Q8_0/Q4_0 dequant, 8x fewer selected_buf/kv_pt gathers, and 1-way last-CTA
 //                     atomic split_done[kh] merge!).
-template <KvFormat KFmt, KvFormat VFmt>
+template <KvFormat KFmt, KvFormat VFmt, bool HasCustomRope = false>
 __global__ __launch_bounds__(256)
 void qsa_prep_and_attn_zerospin_kernel(
     const float* __restrict__ q_gate_raw,
@@ -5182,13 +5337,20 @@ void qsa_prep_and_attn_zerospin_kernel(
     g4::quant::BlockQ8_1* __restrict__ out_q8_opt,
     __half* __restrict__ out_f16_opt,
     uint32_t gqa_splits,
-    float log2_theta_scale) {
+    float log2_theta_scale,
+    const uint32_t* __restrict__ d_rope_positions_opt = nullptr,
+    const uint32_t* __restrict__ d_pool_pos0_thw_opt = nullptr) {
     const uint32_t cid  = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
     const int lane      = int(tid & 31u);
     const int wave      = int(tid >> 5);
 
     const uint32_t pos     = device_pos[0];
+    const uint32_t rope_pos = (HasCustomRope && d_rope_positions_opt) ? d_rope_positions_opt[0] : pos;
+    if constexpr (!HasCustomRope) {
+        (void)d_rope_positions_opt;
+        (void)d_pool_pos0_thw_opt;
+    }
     const uint32_t seq_len = pos + 1u;
     const uint32_t n_vis   = seq_len >> 2;
     const uint32_t n_tail  = seq_len & 3u;
@@ -5244,7 +5406,7 @@ void qsa_prep_and_attn_zerospin_kernel(
                 for (int b = 0; b < 8; ++b) {
                     qv_p[b] = qv_p[b] * inv_rms * q_norm_w[(b << 5) + lane];
                 }
-                apply_imrope64_pair(qv_p[0], qv_p[1], pos, lane, log2_theta_scale);
+                apply_imrope64_pair(qv_p[0], qv_p[1], rope_pos, lane, log2_theta_scale);
                 #pragma unroll
                 for (int b = 0; b < 8; ++b) u_lds.s_prep.q[(b << 5) + lane] = qv_p[b];
             } else if (wave == 1) {
@@ -5261,7 +5423,7 @@ void qsa_prep_and_attn_zerospin_kernel(
                 for (int b = 0; b < 8; ++b) {
                     kv_p[b] = kv_p[b] * inv_rms * k_norm_w[(b << 5) + lane];
                 }
-                apply_imrope64_pair(kv_p[0], kv_p[1], pos, lane, log2_theta_scale);
+                apply_imrope64_pair(kv_p[0], kv_p[1], rope_pos, lane, log2_theta_scale);
                 #pragma unroll
                 for (int b = 0; b < 8; ++b) {
                     u_lds.s_prep.k[(b << 5) + lane] = quant_roundtrip_wave32_d256<KFmt>(kv_p[b], lane);
@@ -5344,16 +5506,17 @@ void qsa_prep_and_attn_zerospin_kernel(
                     int(cid), 0u, pos,
                     q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
                     nullptr, nullptr, cache_k, cache_v, kv_pt,
-                    nullptr, nullptr, nullptr, log2_theta_scale);
+                    nullptr, nullptr, nullptr, log2_theta_scale, rope_pos);
             }
             return;
         }
         if (cid == uint32_t(kQsaNumHeads + kQsaNumKvHeads)) {
             if (tid == 0u && count_buf) *count_buf = n_vis;
             if (wave == 0) {
-                qsa_idx_k_update_decode_wave(
+                qsa_idx_k_update_decode_wave<HasCustomRope>(
                     pos, lane, idx_k_raw, idx_k_norm_w,
-                    k_pooled, tail_k_raw, k_raw_optional, idx_pt, log2_theta_scale);
+                    k_pooled, tail_k_raw, k_raw_optional, idx_pt, log2_theta_scale,
+                    d_rope_positions_opt, d_pool_pos0_thw_opt);
             }
         }
         return;
@@ -5392,7 +5555,7 @@ void qsa_prep_and_attn_zerospin_kernel(
         for (int b = 0; b < 8; ++b) {
             qv_p[b] = qv_p[b] * inv_rms * q_norm_w[(b << 5) + lane];
         }
-        apply_imrope64_pair(qv_p[0], qv_p[1], pos, lane, log2_theta_scale);
+        apply_imrope64_pair(qv_p[0], qv_p[1], rope_pos, lane, log2_theta_scale);
         #pragma unroll
         for (int b = 0; b < 8; ++b) {
             u_lds.s_q8[wave][(b << 5) + lane] = qv_p[b];
@@ -5429,7 +5592,7 @@ void qsa_prep_and_attn_zerospin_kernel(
             for (int b = 0; b < 8; ++b) {
                 kv_p[b] = kv_p[b] * inv_rms * k_norm_w[(b << 5) + lane];
             }
-            apply_imrope64_pair(kv_p[0], kv_p[1], pos, lane, log2_theta_scale);
+            apply_imrope64_pair(kv_p[0], kv_p[1], rope_pos, lane, log2_theta_scale);
             const uint32_t slot = map_kv_slot(kv_pt, pos);
             unsigned char* __restrict__ k_dst =
                 cache_k + (size_t(slot) * kQsaNumKvHeads + size_t(kh)) * k_row_bytes;
@@ -5454,9 +5617,10 @@ void qsa_prep_and_attn_zerospin_kernel(
             }
         } else if (wave == 2 && kh == 0) {
             if (lane == 0 && count_buf) *count_buf = n_vis;
-            qsa_idx_k_update_decode_wave(
+            qsa_idx_k_update_decode_wave<HasCustomRope>(
                 pos, lane, idx_k_raw, idx_k_norm_w,
-                k_pooled, tail_k_raw, k_raw_optional, idx_pt, log2_theta_scale);
+                k_pooled, tail_k_raw, k_raw_optional, idx_pt, log2_theta_scale,
+                d_rope_positions_opt, d_pool_pos0_thw_opt);
         }
         __syncthreads();
 
@@ -8814,14 +8978,14 @@ void qsa_qkv_prep_verify_device_kernel(
             kind, gt, pos,
             q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
             q_out, gate_out, cache_k, cache_v, kv_pt,
-            idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
+            idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale, pos);
     } else {
         qkv_prep_head_wave_transform<KFmt, VFmt, true, false>(
             kind, gt, pos,
             q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
             q_out, gate_out, cache_k, cache_v, kv_pt,
             nullptr, nullptr,
-            idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
+            idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale, pos);
     }
 }
 
@@ -8852,42 +9016,49 @@ void qsa_qkv_prep_decode_batch_sessions_kernel(
     uint32_t idx_pt_stride,
     const uint32_t* __restrict__ d_sess_ids,
     const uint32_t* __restrict__ d_positions,
-    float log2_theta_scale) {
-    const int kind     = int(blockIdx.x);
-    const uint32_t s   = blockIdx.y;
-    const int lane     = int(threadIdx.x);
-    const uint32_t sid = d_sess_ids[s];
-    const uint32_t pos = d_positions[s];
+    float log2_theta_scale,
+    const uint32_t* __restrict__ d_rope_positions_opt,
+    const uint32_t* __restrict__ d_pool_pos0_thw_opt) {
+    const int kind        = int(blockIdx.x);
+    const uint32_t s      = blockIdx.y;
+    const int lane        = int(threadIdx.x);
+    const uint32_t sid    = d_sess_ids[s];
+    const uint32_t kv_pos = d_positions[s];
+    const uint32_t rope_pos = d_rope_positions_opt ? d_rope_positions_opt[s] : kv_pos;
     const int32_t* kv_pt = kv_pt_base ? (kv_pt_base + size_t(sid) * size_t(kv_pt_stride)) : nullptr;
 
     if (kind < kQsaNumHeads + kQsaNumKvHeads + kQsaIdxNumHeads) {
         if constexpr (!ApplyHadamard) {
             qkv_prep_head_wave<KFmt, VFmt>(
-                kind, s, pos,
+                kind, s, kv_pos,
                 q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
                 q_out, gate_out, cache_k, cache_v, kv_pt,
-                idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
+                idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale, rope_pos);
         } else {
             qkv_prep_head_wave_transform<KFmt, VFmt, true, false>(
-                kind, s, pos,
+                kind, s, kv_pos,
                 q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
                 q_out, gate_out, cache_k, cache_v, kv_pt,
                 nullptr, nullptr,
-                idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale);
+                idx_q_raw, idx_q_norm_w, idx_q_out, log2_theta_scale, rope_pos);
         }
         return;
     }
 
     const int32_t* idx_pt = idx_pt_base ? (idx_pt_base + size_t(sid) * size_t(idx_pt_stride)) : nullptr;
-    qsa_idx_k_update_decode_wave(
-        pos, lane,
+    const uint32_t* row_rope = d_rope_positions_opt ? (d_rope_positions_opt + s) : nullptr;
+    const uint32_t* row_pool = d_pool_pos0_thw_opt ? (d_pool_pos0_thw_opt + size_t(s) * 3u) : nullptr;
+    qsa_idx_k_update_decode_wave<true>(
+        kv_pos, lane,
         idx_k_raw + size_t(s) * kQsaIdxHeadDim,
         idx_k_norm_w,
         k_pooled,
         tail_k_raw_base + size_t(sid) * tail_session_stride_floats,
         k_raw_optional,
         idx_pt,
-        log2_theta_scale);
+        log2_theta_scale,
+        row_rope,
+        row_pool);
 }
 
 __global__ __launch_bounds__(32)
@@ -10734,7 +10905,9 @@ void qsa_qkv_prep_and_store_prefill(
     const QsaIndexerCacheView* idx_cache,
     uint32_t start_pos,
     int tokens,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const uint32_t* d_pos_thw_opt,
+    const uint32_t* d_pool_pos_thw_opt) {
     require(tokens > 0, "qsa_qkv_prep_and_store_prefill: tokens must be > 0");
     require(q_gate_raw && k_in && v_in && q_norm_w && k_norm_w && q_out,
             "qsa_qkv_prep_and_store_prefill: null required pointer");
@@ -10750,6 +10923,13 @@ void qsa_qkv_prep_and_store_prefill(
     if (idx_k_raw) {
         require(idx_cache && idx_cache->k_pooled && idx_cache->tail_k_raw && idx_k_norm_w,
                 "qsa_qkv_prep_and_store_prefill: null idx_k cache/norm");
+        if (d_pos_thw_opt && !d_pool_pos_thw_opt) {
+            const uint32_t b_begin = start_pos >> 2;
+            const uint32_t b_end   = (start_pos + uint32_t(tokens)) >> 2;
+            require(!(b_end > b_begin && (start_pos & 3u) != 0u),
+                    "qsa_qkv_prep_and_store_prefill: d_pool_pos_thw_opt is required when "
+                    "d_pos_thw_opt is set and a cross-chunk 4-token pool completes (start_pos % 4 != 0)");
+        }
     }
 
     const float log2_theta_scale = host_imrope_log2_theta_scale();
@@ -10780,7 +10960,7 @@ void qsa_qkv_prep_and_store_prefill(
                 static_cast<unsigned char*>(kv_cache.cache_v),
                 kv_pt,
                 idx_q_raw, idx_q_norm_w, idx_q_out,
-                start_pos, log2_theta_scale);
+                start_pos, log2_theta_scale, d_pos_thw_opt);
         });
         hip_check(hipGetLastError());
     } else {
@@ -10803,7 +10983,7 @@ void qsa_qkv_prep_and_store_prefill(
                     kv_pt,
                     kv_cache.bms_stage, kv_cache.bms_sealed,
                     idx_q_raw, idx_q_norm_w, idx_q_out,
-                    start_pos, log2_theta_scale);
+                    start_pos, log2_theta_scale, d_pos_thw_opt);
                 hip_check(hipGetLastError());
             };
             if (has_hadamard && has_bms)      launch_prep.template operator()<true, true>();
@@ -10837,7 +11017,8 @@ void qsa_qkv_prep_and_store_prefill(
             stream,
             idx_k_raw, idx_k_norm_w,
             idx_cache->k_pooled, idx_cache->tail_k_raw,
-            idx_pt, start_pos, uint32_t(tokens), log2_theta_scale);
+            idx_pt, start_pos, uint32_t(tokens), log2_theta_scale,
+            d_pos_thw_opt, d_pool_pos_thw_opt);
         hip_check(hipGetLastError());
     }
 }
@@ -10858,7 +11039,9 @@ void qsa_qkv_prep_and_store_decode(
     float* idx_q_out,
     const QsaIndexerCacheView* idx_cache,
     const uint32_t* device_pos,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const uint32_t* d_rope_positions_opt,
+    const uint32_t* d_pool_pos0_thw_opt) {
     require(q_gate_raw && k_in && v_in && q_norm_w && k_norm_w && q_out && device_pos,
             "qsa_qkv_prep_and_store_decode: null required pointer");
     require(kv_cache.cache_k && kv_cache.cache_v,
@@ -10901,7 +11084,9 @@ void qsa_qkv_prep_and_store_decode(
                 idx_cache ? idx_cache->k_raw_optional : nullptr,
                 idx_pt,
                 device_pos,
-                log2_theta_scale);
+                log2_theta_scale,
+                d_rope_positions_opt,
+                d_pool_pos0_thw_opt);
         });
         hip_check(hipGetLastError());
     } else {
@@ -10934,7 +11119,9 @@ void qsa_qkv_prep_and_store_decode(
                     idx_cache ? idx_cache->k_raw_optional : nullptr,
                     idx_pt,
                     device_pos,
-                    log2_theta_scale);
+                    log2_theta_scale,
+                    d_rope_positions_opt,
+                    d_pool_pos0_thw_opt);
             };
             if (has_hadamard && has_bms)      launch_dec.template operator()<true, true>();
             else if (has_hadamard)            launch_dec.template operator()<true, false>();
@@ -11380,7 +11567,9 @@ void qsa_prep_select_and_attn_decode(
     int max_splits,
     hipStream_t stream,
     g4::quant::BlockQ8_1* out_q8_opt,
-    __half* out_f16_opt) {
+    __half* out_f16_opt,
+    const uint32_t* d_rope_positions_opt,
+    const uint32_t* d_pool_pos0_thw_opt) {
     require(q_gate_raw && k_in && v_in && q_norm_w && k_norm_w && device_pos && out,
             "qsa_prep_select_and_attn_decode: null required pointer");
     require(kv_cache.cache_k && kv_cache.cache_v,
@@ -11427,6 +11616,7 @@ void qsa_prep_select_and_attn_decode(
         kv_cache.page_table, kv_cache.page_table_stride, kv_cache.session_id);
     const int32_t* idx_pt = session_page_table(
         idx_cache.page_table, idx_cache.page_table_stride, idx_cache.session_id);
+    const bool has_custom_rope = (d_rope_positions_opt != nullptr) || (d_pool_pos0_thw_opt != nullptr);
 
     // Zero-spin standard-launch fast path (requires partials for >= 4 splits/head):
     //   - Default (kv_transform == none):
@@ -11448,32 +11638,38 @@ void qsa_prep_select_and_attn_decode(
 
         if (kv_cache.kv_transform == KvTransform::none) {
             dispatch_kv_formats(kv_cache.k_fmt, kv_cache.v_fmt, [&]<KvFormat KF, KvFormat VF>() {
-                if (need_sparse_stage) {
+                auto launch_pair = [&]<bool CustomRope>() {
+                    if (need_sparse_stage) {
+                        hipLaunchKernelGGL(
+                            (qsa_idx_score_and_top512_zerospin_kernel<KF, VF, true, CustomRope>),
+                            dim3(kIdxScoreZeroSpinCtas),
+                            dim3(256),
+                            0,
+                            stream,
+                            k_in, v_in, k_norm_w, ck, cv, kv_pt,
+                            idx_q_raw, idx_k_raw, idx_q_norm_w, idx_k_norm_w,
+                            idx_cache.k_pooled, idx_cache.tail_k_raw, idx_cache.k_raw_optional, idx_pt,
+                            device_pos, scores_buf, selected_buf, count_buf, st, log2_theta_scale,
+                            d_rope_positions_opt, d_pool_pos0_thw_opt);
+                        hip_check(hipGetLastError());
+                    }
                     hipLaunchKernelGGL(
-                        (qsa_idx_score_and_top512_zerospin_kernel<KF, VF, true>),
-                        dim3(kIdxScoreZeroSpinCtas),
+                        (qsa_prep_and_attn_zerospin_kernel<KF, VF, CustomRope>),
+                        dim3(attn_grid_ctas),
                         dim3(256),
                         0,
                         stream,
-                        k_in, v_in, k_norm_w, ck, cv, kv_pt,
-                        idx_q_raw, idx_k_raw, idx_q_norm_w, idx_k_norm_w,
+                        q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
+                        ck, cv, kv_pt,
+                        idx_k_raw, idx_k_norm_w,
                         idx_cache.k_pooled, idx_cache.tail_k_raw, idx_cache.k_raw_optional, idx_pt,
-                        device_pos, scores_buf, selected_buf, count_buf, st, log2_theta_scale);
+                        device_pos, need_sparse_stage ? selected_buf : nullptr, count_buf,
+                        partials, split_done, out, out_q8_opt, out_f16_opt, gqa_splits, log2_theta_scale,
+                        d_rope_positions_opt, d_pool_pos0_thw_opt);
                     hip_check(hipGetLastError());
-                }
-                hipLaunchKernelGGL(
-                    (qsa_prep_and_attn_zerospin_kernel<KF, VF>),
-                    dim3(attn_grid_ctas),
-                    dim3(256),
-                    0,
-                    stream,
-                    q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
-                    ck, cv, kv_pt,
-                    idx_k_raw, idx_k_norm_w,
-                    idx_cache.k_pooled, idx_cache.tail_k_raw, idx_cache.k_raw_optional, idx_pt,
-                    device_pos, need_sparse_stage ? selected_buf : nullptr, count_buf,
-                    partials, split_done, out, out_q8_opt, out_f16_opt, gqa_splits, log2_theta_scale);
-                hip_check(hipGetLastError());
+                };
+                if (has_custom_rope) launch_pair.template operator()<true>();
+                else                 launch_pair.template operator()<false>();
             });
             return;
         }
@@ -11485,22 +11681,28 @@ void qsa_prep_select_and_attn_decode(
             q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
             q_scratch, gate_fallback, kv_cache,
             idx_q_raw, idx_k_raw, idx_q_norm_w, idx_k_norm_w,
-            idx_q_scratch, &idx_cache, device_pos, stream);
+            idx_q_scratch, &idx_cache, device_pos, stream,
+            d_rope_positions_opt, d_pool_pos0_thw_opt);
 
         // 2. Optional zero-spin HIP-Graph-safe indexer score + Top-512 radix select (StoreKvAndIdxK=false).
         dispatch_kv_formats(kv_cache.k_fmt, kv_cache.v_fmt, [&]<KvFormat KF, KvFormat VF>() {
             if (need_sparse_stage) {
-                hipLaunchKernelGGL(
-                    (qsa_idx_score_and_top512_zerospin_kernel<KF, VF, false>),
-                    dim3(kIdxScoreZeroSpinCtas),
-                    dim3(256),
-                    0,
-                    stream,
-                    k_in, v_in, k_norm_w, ck, cv, kv_pt,
-                    idx_q_raw, idx_k_raw, idx_q_norm_w, idx_k_norm_w,
-                    idx_cache.k_pooled, idx_cache.tail_k_raw, idx_cache.k_raw_optional, idx_pt,
-                    device_pos, scores_buf, selected_buf, count_buf, st, log2_theta_scale);
-                hip_check(hipGetLastError());
+                auto launch_idx = [&]<bool CustomRope>() {
+                    hipLaunchKernelGGL(
+                        (qsa_idx_score_and_top512_zerospin_kernel<KF, VF, false, CustomRope>),
+                        dim3(kIdxScoreZeroSpinCtas),
+                        dim3(256),
+                        0,
+                        stream,
+                        k_in, v_in, k_norm_w, ck, cv, kv_pt,
+                        idx_q_raw, idx_k_raw, idx_q_norm_w, idx_k_norm_w,
+                        idx_cache.k_pooled, idx_cache.tail_k_raw, idx_cache.k_raw_optional, idx_pt,
+                        device_pos, scores_buf, selected_buf, count_buf, st, log2_theta_scale,
+                        d_rope_positions_opt, d_pool_pos0_thw_opt);
+                    hip_check(hipGetLastError());
+                };
+                if (has_custom_rope) launch_idx.template operator()<true>();
+                else                 launch_idx.template operator()<false>();
             }
 
             // 3. GQA-8 Grouped KV-Shared zero-spin transform + BMS decode attention + inverse FWHT + Q8_1!
@@ -11526,7 +11728,8 @@ void qsa_prep_select_and_attn_decode(
         q_gate_raw, k_in, v_in, q_norm_w, k_norm_w,
         q_scratch, gate_fallback, kv_cache,
         idx_q_raw, idx_k_raw, idx_q_norm_w, idx_k_norm_w,
-        idx_q_scratch, &idx_cache, device_pos, stream);
+        idx_q_scratch, &idx_cache, device_pos, stream,
+        d_rope_positions_opt, d_pool_pos0_thw_opt);
     qsa_decode_select_and_attn(
         q_scratch, gate_fallback, idx_q_scratch, kv_cache, idx_cache,
         device_pos, max_blocks, out, workspace, header_bytes + avail_attn_bytes,
@@ -11835,7 +12038,9 @@ void qsa_bms_prefill(
     float* out,
     void* workspace,
     size_t workspace_bytes,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const uint32_t* d_pos_thw_opt,
+    const uint32_t* d_pool_pos_thw_opt) {
     require(tokens > 0 && out, "qsa_bms_prefill: invalid tokens/output");
     require(kv_transform_has_bms(kv_cache.kv_transform) && bms_has_stage(kv_cache),
             "qsa_bms_prefill: BMS requires FP32 staging and page metadata");
@@ -11859,6 +12064,7 @@ void qsa_bms_prefill(
     auto row_at = [](auto* base, size_t row_offset) {
         return base ? base + row_offset : nullptr;
     };
+    const uint32_t b_begin_all = start_pos >> 2;
 
     for (uint32_t pos = start_pos; pos < end_pos;) {
         const uint32_t rows_in_page = kKvPageTokens - (pos & kKvPageMask);
@@ -11871,6 +12077,18 @@ void qsa_bms_prefill(
         }
 
         const size_t offset = pos - start_pos;
+        const uint32_t* pos_thw_sub = d_pos_thw_opt ? (d_pos_thw_opt + offset * 3u) : nullptr;
+        const uint32_t* pool_thw_sub = nullptr;
+        const uint32_t b_begin_sub = pos >> 2;
+        const uint32_t b_end_sub   = (pos + uint32_t(rows)) >> 2;
+        if (d_pool_pos_thw_opt) {
+            pool_thw_sub = d_pool_pos_thw_opt + size_t(b_begin_sub - b_begin_all) * 3u;
+        } else if (d_pos_thw_opt && b_end_sub > b_begin_sub && (pos & 3u) != 0u) {
+            const uint32_t p0 = pos & ~3u;
+            if (p0 >= start_pos && (b_end_sub - b_begin_sub) == 1u) {
+                pool_thw_sub = d_pos_thw_opt + size_t(p0 - start_pos) * 3u;
+            }
+        }
         float* q = row_at(q_out, offset * q_stride);
         float* gate = row_at(gate_out, offset * q_stride);
         float* idx_q = row_at(idx_q_out, offset * idx_q_stride);
@@ -11879,7 +12097,8 @@ void qsa_bms_prefill(
             row_at(k_in, offset * kv_stride), row_at(v_in, offset * kv_stride),
             q_norm_w, k_norm_w, q, gate, kv_cache,
             row_at(idx_q_raw, offset * idx_q_stride), row_at(idx_k_raw, offset * kQsaIdxHeadDim),
-            idx_q_norm_w, idx_k_norm_w, idx_q, &idx_cache, pos, rows, stream);
+            idx_q_norm_w, idx_k_norm_w, idx_q, &idx_cache, pos, rows, stream,
+            pos_thw_sub, pool_thw_sub);
         qsa_prefill_attn(q, gate, idx_q, kv_cache, idx_cache, pos, rows,
                          out + offset * q_stride, workspace, workspace_bytes, stream);
         pos += uint32_t(rows);
@@ -12355,7 +12574,9 @@ void qsa_prep_select_and_attn_decode_batch_sessions(
     size_t workspace_bytes,
     hipStream_t stream,
     g4::quant::BlockQ8_1* out_q8_opt,
-    __half* out_f16_opt) {
+    __half* out_f16_opt,
+    const uint32_t* d_rope_positions_opt,
+    const uint32_t* d_pool_pos0_thw_opt) {
     require(n_seqs >= 1 && n_seqs <= 4,
             "qsa_prep_select_and_attn_decode_batch_sessions: n_seqs must be in 1..4");
     require(q_gate_raw && k_in && v_in && q_norm_w && k_norm_w &&
@@ -12404,7 +12625,8 @@ void qsa_prep_select_and_attn_decode_batch_sessions(
                 idx_cache.k_pooled, idx_cache.tail_k_raw, tail_session_stride_floats,
                 idx_cache.k_raw_optional,
                 idx_cache.page_table, idx_cache.page_table_stride,
-                d_sess_ids, d_positions, log2_theta_scale);
+                d_sess_ids, d_positions, log2_theta_scale,
+                d_rope_positions_opt, d_pool_pos0_thw_opt);
         };
         if (apply_hadamard) launch_prep.template operator()<true>();
         else                launch_prep.template operator()<false>();

@@ -143,6 +143,8 @@ struct MockCopyOps {
     uint64_t fail_h2d_async_at = 0;
     uint64_t fail_d2d_async_at = 0;
     uint64_t fail_event_record_at = 0;
+    uint64_t fail_stream_sync_at = 0;
+    bool fail_all_stream_syncs = false;
     bool poison_on_fail = true;
 
     bool h2d_complete = true;
@@ -151,7 +153,9 @@ struct MockCopyOps {
     void reset_counters() {
         h2d_calls = d2h_calls = h2d_async_calls = d2d_async_calls = 0;
         event_record_calls = event_sync_calls = stream_sync_calls = 0;
-        fail_h2d_at = fail_h2d_at_2 = fail_d2h_at = fail_h2d_async_at = fail_d2d_async_at = fail_event_record_at = 0;
+        fail_h2d_at = fail_h2d_at_2 = fail_d2h_at = fail_h2d_async_at = fail_d2d_async_at =
+            fail_event_record_at = fail_stream_sync_at = 0;
+        fail_all_stream_syncs = false;
     }
 
     hipError_t h2d(void* dst, const void* src, size_t bytes) noexcept {
@@ -217,6 +221,7 @@ struct MockCopyOps {
 
     hipError_t stream_synchronize(hipStream_t) noexcept {
         ++stream_sync_calls;
+        if (fail_all_stream_syncs || stream_sync_calls == fail_stream_sync_at) return hipErrorRuntimeOther;
         return hipSuccess;
     }
 };
@@ -643,7 +648,22 @@ void test_online_promotion_state_machine_synthetic() {
                 "host cold slot 240 holds demoted 0");
     }
 
-    // Staging retirement: while commit_complete == false, cannot begin a new H2D into staging!
+    // Synchronized device mapping publication waits on compute_stream before committing,
+    // confirming both weight D2D and permutation H2D completion and retiring staging immediately.
+    require(ops.stream_sync_calls == 1u,
+            "sync_dev_table_fn commit must synchronize compute_stream before committing");
+    require(!offload.online_staging_busy(),
+            "staging must retire immediately once publication stream_synchronize succeeds");
+
+    // 3b. Async no-callback commit keeps staging retirement guarded until commit event completes.
+    ops.reset_counters();
+    ops.h2d_complete = true;
+    ops.commit_complete = false;
+    require(offload.try_begin_online_promotion_with_ops(make_cand(0u, 250u, 10u), nullptr, ops),
+            "begin async no-callback online promo");
+    require(offload.commit_online_promotion_with_ops(nullptr, {}, ops),
+            "async no-callback commit must succeed");
+    require(ops.stream_sync_calls == 0u, "no-callback commit keeps event-based async staging retirement");
     require(offload.online_staging_busy(), "staging must be busy until commit event retires");
     require(!offload.try_begin_online_promotion_with_ops(make_cand(1u, 240u, 0u), nullptr, ops),
             "must not reuse staging before prior commit D2D retires");
@@ -723,6 +743,347 @@ void test_online_promotion_state_machine_synthetic() {
             "D2D rollback failure marks unhealthy & increments corrupt");
 
     std::cout << "[PASS] Online promotion state machine (unrecorded event, pending, stale gen, cancel, D2D rollback)\n";
+}
+
+void test_online_promotion_sync_dev_table_failure_safety() {
+    const auto st = make_uniform_strides(512u, 512u, 768u);
+
+    auto make_cand = [](const ExpertOffload& offload, unsigned l, unsigned e_cold, unsigned e_hot) {
+        PromotionCandidate c{};
+        c.layer = l;
+        c.promote_logical = e_cold;
+        c.victim_logical = e_hot;
+        c.phys_cold = unsigned(offload.perm(l)[e_cold]);
+        c.phys_hot = unsigned(offload.perm(l)[e_hot]);
+        c.source = PromotionSource::decode;
+        return c;
+    };
+
+    auto attach_staging = [&](ExpertOffload& offload, MockCopyOps& ops,
+                              std::array<std::vector<uint8_t>, 3>& stage_buf) {
+        std::array<uint8_t*, 3> stage_ptrs{};
+        uint64_t stage_bytes = 0;
+        for (unsigned p = 0; p < 3u; ++p) {
+            stage_buf[p].assign(st[0][p], 0u);
+            stage_ptrs[p] = stage_buf[p].data();
+            stage_bytes += ExpertOffload::align256(st[0][p]);
+        }
+        offload.set_online_staging_for_test(stage_ptrs, stage_bytes, ops.h2d_ev_id, ops.commit_ev_id);
+    };
+
+    // Case A (verified mirror layer 0 & unmirrored D2H-snapshot layer 1):
+    // sync_dev_table_fn throws on commit, GPU plane restore + restore-table sync both succeed.
+    for (unsigned layer : {0u, 1u}) {
+        const bool verified = (layer == 0u);
+        auto plan = make_synthetic_plan(st, 16u);
+        ExpertOffload offload(plan, st, 256ull << 20, 16u, false, false, false, 4096u, 4096u);
+        SyntheticGpuBacking backing;
+        backing.init_and_attach(offload, st, /*mirror_layers=*/{0u});
+        MockCopyOps ops;
+        std::array<std::vector<uint8_t>, 3> stage_buf;
+        attach_staging(offload, ops, stage_buf);
+
+        ops.h2d_complete = true;
+        ops.commit_complete = false; // ensure staging retirement is verified via rollback sync
+        require(offload.try_begin_online_promotion_with_ops(make_cand(offload, layer, 240u, 0u), nullptr, ops),
+                "Case A: begin promo");
+        const uint64_t gen_before = offload.placement_gen();
+
+        unsigned sync_calls = 0u;
+        bool saw_proposed_and_unmutated_host = false;
+        bool saw_restored_table_sync = false;
+        bool caught = false;
+        try {
+            (void)offload.commit_online_promotion_with_ops(
+                nullptr,
+                [&](unsigned l, const int32_t* perm, uint32_t hot) {
+                    ++sync_calls;
+                    require(l == layer && hot == 240u, "Case A: sync callback args");
+                    if (sync_calls == 1u) {
+                        saw_proposed_and_unmutated_host =
+                            (perm[240] == 0 && perm[0] == 240 &&
+                             offload.perm(layer)[240] == 240 && offload.perm(layer)[0] == 0);
+                        throw std::runtime_error("injected sync_dev_table_fn commit failure");
+                    }
+                    saw_restored_table_sync = (perm[240] == 240 && perm[0] == 0);
+                },
+                ops);
+        } catch (const std::runtime_error& e) {
+            caught = (std::string(e.what()) == "injected sync_dev_table_fn commit failure");
+        }
+
+        require(caught, "Case A: original sync_dev_table_fn exception must be rethrown");
+        require(sync_calls == 2u, "Case A: sync_dev_table_fn called for commit and restore");
+        require(saw_proposed_and_unmutated_host,
+                "Case A: host perm_ must stay unmutated during sync_dev_table_fn");
+        require(saw_restored_table_sync, "Case A: restore call must pass original perm_");
+        require(!offload.unhealthy() && !offload.telemetry().unhealthy, "Case A: clean restore stays healthy");
+        require(offload.telemetry().online_committed == 0u && offload.telemetry().total_swaps == 0u &&
+                offload.telemetry().mirror_verified_swaps == 0u &&
+                offload.telemetry().d2h_snapshot_swaps == 0u,
+                "Case A: failed publication must not increment commit/swap counters");
+        require(offload.telemetry().online_failed_restored == 1u &&
+                offload.telemetry().online_failed_corrupt == 0u,
+                "Case A: clean restore increments online_failed_restored");
+        require(offload.placement_gen() == gen_before, "Case A: placement_gen must not change");
+        require(!offload.has_pending_promotion() && !offload.online_staging_busy(),
+                "Case A: pending promotion and staging cleared after synced rollback");
+        require(offload.perm(layer)[240u] == 240 && offload.perm(layer)[0u] == 0 &&
+                offload.inv_perm(layer)[240u] == 240 && offload.inv_perm(layer)[0u] == 0 &&
+                !offload.layer_permuted(layer) && !offload.any_permuted(),
+                "Case A: perm_/inv_perm_ restored to original");
+        require(offload.check_vmm_invariants(), "Case A: invariants intact");
+        for (unsigned p = 0; p < 3u; ++p) {
+            require(check_expert_pattern(backing.gpu_planes[layer][p].data(), st[layer][p], layer, 0u, p),
+                    "Case A: GPU weight plane restored to original victim");
+            require(check_expert_pattern(offload.host_expert_ptr(layer, 240u, p), st[layer][p], layer, 240u, p),
+                    "Case A: host cold slot retains original promoted expert");
+            if (verified) {
+                require(check_expert_pattern(offload.host_expert_ptr(layer, 0u, p), st[layer][p], layer, 0u, p),
+                        "Case A: verified host hot mirror retains original victim");
+            }
+        }
+
+        // Subsequent promotion after clean restore must succeed without staging deadlock.
+        ops.reset_counters();
+        ops.h2d_complete = true;
+        ops.commit_complete = true;
+        require(offload.try_begin_online_promotion_with_ops(make_cand(offload, layer, 240u, 0u), nullptr, ops),
+                "Case A: follow-up promotion begins cleanly");
+        require(offload.commit_online_promotion_with_ops(nullptr, {}, ops),
+                "Case A: follow-up promotion commits cleanly");
+        require(offload.telemetry().online_committed == 1u && offload.perm(layer)[240u] == 0,
+                "Case A: follow-up promotion state updated");
+        offload.cancel_pending_promotion_with_ops(true, ops);
+    }
+
+    // Case B: sync_dev_table_fn throws on commit AND throws on restore-table sync -> unhealthy + corrupt!
+    {
+        auto plan = make_synthetic_plan(st, 16u);
+        ExpertOffload offload(plan, st, 256ull << 20, 16u, false, false, false, 4096u, 4096u);
+        SyntheticGpuBacking backing;
+        backing.init_and_attach(offload, st, /*mirror_layers=*/{0u});
+        MockCopyOps ops;
+        std::array<std::vector<uint8_t>, 3> stage_buf;
+        attach_staging(offload, ops, stage_buf);
+
+        ops.h2d_complete = true;
+        require(offload.try_begin_online_promotion_with_ops(make_cand(offload, 0u, 241u, 1u), nullptr, ops),
+                "Case B: begin promo");
+        const uint64_t gen_before = offload.placement_gen();
+
+        unsigned sync_calls = 0u;
+        bool caught_orig = false;
+        try {
+            (void)offload.commit_online_promotion_with_ops(
+                nullptr,
+                [&](unsigned, const int32_t*, uint32_t) {
+                    ++sync_calls;
+                    if (sync_calls == 1u) {
+                        throw std::runtime_error("Case B commit sync error");
+                    }
+                    throw std::runtime_error("Case B restore sync error");
+                },
+                ops);
+        } catch (const std::runtime_error& e) {
+            caught_orig = (std::string(e.what()) == "Case B commit sync error");
+        }
+
+        require(caught_orig, "Case B: original commit exception must be rethrown");
+        require(sync_calls == 2u, "Case B: restore sync attempted");
+        require(offload.unhealthy() && offload.telemetry().unhealthy,
+                "Case B: failed restore sync must mark unhealthy");
+        require(offload.telemetry().online_committed == 0u && offload.telemetry().total_swaps == 0u &&
+                offload.telemetry().online_failed_restored == 0u &&
+                offload.telemetry().online_failed_corrupt == 1u,
+                "Case B: telemetry records online_failed_corrupt == 1");
+        require(offload.placement_gen() == gen_before, "Case B: placement_gen unchanged");
+        require(!offload.has_pending_promotion(), "Case B: pending_promo cleared");
+        require(offload.perm(0u)[241u] == 241 && offload.perm(0u)[1u] == 1 &&
+                offload.inv_perm(0u)[241u] == 241 && offload.inv_perm(0u)[1u] == 1,
+                "Case B: host perm_/inv_perm_ left untouched");
+        require(!offload.try_begin_online_promotion_with_ops(make_cand(offload, 0u, 242u, 2u), nullptr, ops),
+                "Case B: unhealthy cache rejects try_begin_online_promotion");
+        require(!offload.commit_online_promotion_with_ops(nullptr, {}, ops),
+                "Case B: unhealthy cache rejects commit_online_promotion");
+    }
+
+    // Case C: sync_dev_table_fn throws on commit AND GPU plane rollback fails on plane 1 -> unhealthy + corrupt!
+    {
+        auto plan = make_synthetic_plan(st, 16u);
+        ExpertOffload offload(plan, st, 256ull << 20, 16u, false, false, false, 4096u, 4096u);
+        SyntheticGpuBacking backing;
+        backing.init_and_attach(offload, st, /*mirror_layers=*/{0u});
+        MockCopyOps ops;
+        std::array<std::vector<uint8_t>, 3> stage_buf;
+        attach_staging(offload, ops, stage_buf);
+
+        ops.h2d_complete = true;
+        require(offload.try_begin_online_promotion_with_ops(make_cand(offload, 0u, 242u, 2u), nullptr, ops),
+                "Case C: begin promo");
+        const uint64_t gen_before = offload.placement_gen();
+        ops.fail_h2d_at = 2u; // fail plane 1 during 3-plane GPU weight rollback
+
+        unsigned sync_calls = 0u;
+        bool caught_orig = false;
+        try {
+            (void)offload.commit_online_promotion_with_ops(
+                nullptr,
+                [&](unsigned, const int32_t*, uint32_t) {
+                    ++sync_calls;
+                    throw std::runtime_error("Case C commit sync error");
+                },
+                ops);
+        } catch (const std::runtime_error& e) {
+            caught_orig = (std::string(e.what()) == "Case C commit sync error");
+        }
+
+        require(caught_orig, "Case C: original commit exception must be rethrown");
+        require(sync_calls == 1u, "Case C: restore table sync skipped after corrupt weight rollback");
+        require(ops.h2d_calls == 3u, "Case C: attempted rollback on all 3 planes");
+        require(offload.unhealthy() && offload.telemetry().unhealthy,
+                "Case C: plane 1 rollback failure must mark unhealthy");
+        require(offload.telemetry().online_committed == 0u && offload.telemetry().total_swaps == 0u &&
+                offload.telemetry().online_failed_restored == 0u &&
+                offload.telemetry().online_failed_corrupt == 1u,
+                "Case C: telemetry records online_failed_corrupt == 1");
+        require(offload.placement_gen() == gen_before, "Case C: placement_gen unchanged");
+        require(offload.perm(0u)[242u] == 242 && offload.perm(0u)[2u] == 2,
+                "Case C: host perm_ untouched");
+        require(!offload.try_begin_online_promotion_with_ops(make_cand(offload, 0u, 243u, 3u), nullptr, ops),
+                "Case C: unhealthy cache rejects try_begin_online_promotion");
+        require(!offload.commit_online_promotion_with_ops(nullptr, {}, ops),
+                "Case C: unhealthy cache rejects commit_online_promotion");
+    }
+
+    // Case D: sync_dev_table_fn throws on commit, weights & restore-table sync succeed,
+    // but post-restore stream_synchronize fails -> unhealthy + corrupt!
+    {
+        auto plan = make_synthetic_plan(st, 16u);
+        ExpertOffload offload(plan, st, 256ull << 20, 16u, false, false, false, 4096u, 4096u);
+        SyntheticGpuBacking backing;
+        backing.init_and_attach(offload, st, /*mirror_layers=*/{0u});
+        MockCopyOps ops;
+        std::array<std::vector<uint8_t>, 3> stage_buf;
+        attach_staging(offload, ops, stage_buf);
+
+        ops.h2d_complete = true;
+        require(offload.try_begin_online_promotion_with_ops(make_cand(offload, 0u, 243u, 3u), nullptr, ops),
+                "Case D: begin promo");
+        ops.fail_stream_sync_at = 2u; // 1st sync drains D2D; 2nd sync confirms restore table H2D
+
+        unsigned sync_calls = 0u;
+        bool caught_orig = false;
+        try {
+            (void)offload.commit_online_promotion_with_ops(
+                nullptr,
+                [&](unsigned, const int32_t*, uint32_t) {
+                    ++sync_calls;
+                    if (sync_calls == 1u) throw std::runtime_error("Case D commit sync error");
+                },
+                ops);
+        } catch (const std::runtime_error& e) {
+            caught_orig = (std::string(e.what()) == "Case D commit sync error");
+        }
+
+        require(caught_orig, "Case D: original commit exception must be rethrown");
+        require(offload.unhealthy() && offload.telemetry().unhealthy,
+                "Case D: post-restore stream_synchronize failure must mark unhealthy");
+        require(offload.telemetry().online_failed_restored == 0u &&
+                offload.telemetry().online_failed_corrupt == 1u,
+                "Case D: online_failed_corrupt == 1");
+    }
+
+    // Case E1: sync_dev_table_fn enqueues without throwing, but post-publication stream_synchronize
+    // fails transiently -> GPU planes & device mapping rolled back cleanly, host perm_/mirrors untouched.
+    {
+        auto plan = make_synthetic_plan(st, 16u);
+        ExpertOffload offload(plan, st, 256ull << 20, 16u, false, false, false, 4096u, 4096u);
+        SyntheticGpuBacking backing;
+        backing.init_and_attach(offload, st, /*mirror_layers=*/{0u});
+        MockCopyOps ops;
+        std::array<std::vector<uint8_t>, 3> stage_buf;
+        attach_staging(offload, ops, stage_buf);
+
+        ops.h2d_complete = true;
+        ops.commit_complete = false;
+        require(offload.try_begin_online_promotion_with_ops(make_cand(offload, 0u, 244u, 4u), nullptr, ops),
+                "Case E1: begin promo");
+        const uint64_t gen_before = offload.placement_gen();
+        ops.fail_stream_sync_at = 1u; // post-publication sync fails; rollback sync (#2) and post-restore sync (#3) succeed
+
+        unsigned sync_calls = 0u;
+        bool saw_restore = false;
+        bool caught = false;
+        try {
+            (void)offload.commit_online_promotion_with_ops(
+                nullptr,
+                [&](unsigned, const int32_t* perm, uint32_t) {
+                    ++sync_calls;
+                    if (sync_calls == 2u) saw_restore = (perm[244] == 244 && perm[4] == 4);
+                },
+                ops);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        require(caught, "Case E1: post-publication stream_synchronize failure must throw");
+        require(sync_calls == 2u && saw_restore, "Case E1: original mapping must be restored");
+        require(ops.stream_sync_calls == 3u, "Case E1: expected 3 stream_synchronize calls (pub + rollback + restore)");
+        require(!offload.unhealthy() && !offload.online_staging_busy(),
+                "Case E1: clean restore stays healthy and retires staging");
+        require(offload.placement_gen() == gen_before &&
+                offload.perm(0u)[244] == 244 && offload.perm(0u)[4] == 4,
+                "Case E1: host perm_ and placement_gen_ must remain unmutated");
+        require(offload.telemetry().online_committed == 0u &&
+                offload.telemetry().online_failed_restored == 1u &&
+                offload.telemetry().online_failed_corrupt == 0u,
+                "Case E1: telemetry mismatch");
+        for (unsigned p = 0; p < 3u; ++p) {
+            require(check_expert_pattern(backing.gpu_planes[0][p].data() + 4u * st[0][p], st[0][p], 0u, 4u, p),
+                    "Case E1: GPU slot 4 restored to original expert 4");
+        }
+    }
+
+    // Case E2: sync_dev_table_fn enqueues without throwing, post-publication stream_synchronize AND
+    // rollback stream_synchronize both fail (sticky GPU error) -> unhealthy + corrupt + staging held busy.
+    {
+        auto plan = make_synthetic_plan(st, 16u);
+        ExpertOffload offload(plan, st, 256ull << 20, 16u, false, false, false, 4096u, 4096u);
+        SyntheticGpuBacking backing;
+        backing.init_and_attach(offload, st, /*mirror_layers=*/{0u});
+        MockCopyOps ops;
+        std::array<std::vector<uint8_t>, 3> stage_buf;
+        attach_staging(offload, ops, stage_buf);
+
+        ops.h2d_complete = true;
+        ops.commit_complete = false;
+        require(offload.try_begin_online_promotion_with_ops(make_cand(offload, 0u, 245u, 5u), nullptr, ops),
+                "Case E2: begin promo");
+        ops.fail_all_stream_syncs = true;
+
+        bool caught = false;
+        try {
+            (void)offload.commit_online_promotion_with_ops(
+                nullptr, [](unsigned, const int32_t*, uint32_t) {}, ops);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        require(caught, "Case E2: sticky stream_synchronize failure must throw");
+        require(offload.unhealthy() && offload.telemetry().unhealthy,
+                "Case E2: sticky sync failure must mark unhealthy");
+        require(offload.online_staging_busy(),
+                "Case E2: staging must stay busy when rollback sync also fails");
+        require(offload.telemetry().online_committed == 0u &&
+                offload.telemetry().online_failed_restored == 0u &&
+                offload.telemetry().online_failed_corrupt == 1u,
+                "Case E2: online_failed_corrupt == 1");
+        require(offload.perm(0u)[245] == 245 && offload.perm(0u)[5] == 5,
+                "Case E2: host perm_ must stay unmutated");
+        require(!offload.try_begin_online_promotion_with_ops(make_cand(offload, 0u, 246u, 6u), nullptr, ops),
+                "Case E2: unhealthy cache rejects subsequent promotion");
+    }
+
+    std::cout << "[PASS] Online promotion sync_dev_table_fn failure safety (Cases A/B/C/D/E1/E2)\n";
 }
 
 void test_vmm_spread_tail_vs_reverse_cpu_geometry() {
@@ -1012,6 +1373,7 @@ int main(int argc, char** argv) {
         test_confirmed_mirror_swap_and_second_swap_recovery();
         test_swap_fault_injection_each_plane_and_rollback_failure();
         test_online_promotion_state_machine_synthetic();
+        test_online_promotion_sync_dev_table_failure_safety();
         test_vmm_spread_tail_vs_reverse_cpu_geometry();
         if (!cpu_only) {
             test_gpu_live_online_promotion_and_vmm_cross_layer();

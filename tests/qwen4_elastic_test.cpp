@@ -14,12 +14,14 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -606,10 +608,52 @@ std::vector<Sample> exercise_short(g4::Model& m, bool check_evict,
     return result;
 }
 
+void test_vision_lease_guards(g4::Model& model) {
+    const ScopedEnv force_borrow("G4_VISION_DYNAMIC_FORCE_BORROW", "0");
+    bool rejected = false;
+    const std::array<uint32_t, 2> tokens{1200u, 1201u};
+    (void)model.prefill_with_logits(0, tokens, [&](std::span<const float>) {
+        if (rejected) return;
+        try {
+            (void)model.acquire_vision_arena(4096);
+        } catch (const std::logic_error& e) {
+            rejected = std::string_view(e.what()).find("during Qwen4-35B prefill") != std::string_view::npos;
+        }
+        require(rejected, "prefill callback accepted a vision lease");
+    });
+    require(rejected, "prefill did not call the logits sink");
+
+    auto lease = model.acquire_vision_arena(4096);
+    require(lease.active(), "could not acquire a vision lease after prefill");
+    g4::Model moved(std::move(model));
+    lease.reset();
+    moved.reset(0);
+    model = std::move(moved);
+}
+
+void test_staged_ple_decode(g4::Model& model) {
+    const std::array<uint32_t, 2> prompt{1200u, 1201u};
+    const uint32_t first = model.prefill(0, prompt);
+    const Sample cold{{model.step(0, first)}, model.logits()};
+    model.reset(0);
+    const uint32_t warm_first = model.prefill(0, prompt);
+    require(warm_first == first, "warming the PLE cache changed prefill output");
+    const Sample warm{{model.step(0, warm_first)}, model.logits()};
+    compare_samples("staged-ple-graph", {cold}, {warm}, model.inspection().vocab_size);
+    model.reset(0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        const std::array<std::string_view, 7> scenarios = {"elastic-pre-mirrored", "elastic-lazy-d2h",
+            "elastic-vmm-64k", "elastic-eager-pinned", "static-manual-16", "static-auto",
+            "online-promo-parity"};
+        if (argc == 2 && std::string_view(argv[1]) == "--list-scenarios") {
+            for (const auto sc : scenarios) std::cout << sc << '\n';
+            return 0;
+        }
         test_cpu_geometry();
         test_prefill_dma_budget();
         test_cpu_simd_bit_exact();
@@ -621,23 +665,59 @@ int main(int argc, char** argv) {
             test_gpu_vs_cpu_expert_dtypes();
             return 0;
         }
-        if (argc < 2 || argc > 3) {
-            std::cerr << "usage: qwen4_elastic_test [--cpu-only | <model.gguf> [only_scenario]]\n";
+        std::string model_path;
+        std::string only;
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--only") {
+                if (++i >= argc) {
+                    std::cerr << "missing scenario after --only\n";
+                    return 2;
+                }
+                only = argv[i];
+            } else if (model_path.empty()) {
+                model_path = std::string(arg);
+            } else if (only.empty()) {
+                only = std::string(arg);
+            } else {
+                std::cerr << "usage: qwen4_elastic_test [--list-scenarios | --cpu-only | --gpu-dtype-only | <model.gguf> [--only <scenario>]]\n";
+                return 2;
+            }
+        }
+        if (model_path.empty()) {
+            std::cerr << "usage: qwen4_elastic_test [--list-scenarios | --cpu-only | --gpu-dtype-only | <model.gguf> [--only <scenario>]]\n";
             return 2;
         }
-        const std::string only = (argc == 3) ? std::string(argv[2]) : std::string{};
-        const std::array<std::string_view, 7> scenarios = {"elastic-pre-mirrored", "elastic-lazy-d2h",
-            "elastic-vmm-64k", "elastic-eager-pinned", "static-manual-16", "static-auto",
-            "online-promo-parity"};
         require(only.empty() || std::find(scenarios.begin(), scenarios.end(), only) != scenarios.end(),
                 "unknown offload test scenario");
+        auto requires_vmm = [](std::string_view sc) {
+            return sc == "elastic-pre-mirrored" || sc == "elastic-lazy-d2h" ||
+                   sc == "elastic-vmm-64k" || sc == "elastic-eager-pinned" ||
+                   sc == "online-promo-parity";
+        };
+        int vmm_dev = 0;
+        size_t vmm_gran = 0;
+        const bool vmm_supported = g4::qwen4::query_vmm_granularity(vmm_dev, vmm_gran);
+        if (!vmm_supported) {
+            if (!only.empty() && requires_vmm(only)) {
+                std::cout << "[SKIP] " << only
+                          << ": ROCm VMM is unsupported on this device/driver (e.g. non-VMM Windows WDDM)\n";
+                return 77;
+            }
+            if (only.empty()) {
+                std::cout << "[SKIP] ROCm VMM unsupported on this device/driver; skipping elastic-* and online-promo-parity scenarios\n";
+            }
+        }
         test_gpu_vs_cpu_expert_dtypes();
-        auto want = [&](const char* name) { return only.empty() || only == name; };
+        auto want = [&](const char* name) {
+            if (!only.empty()) return only == name;
+            return vmm_supported || !requires_vmm(name);
+        };
 
         // Compare the same hipBLASLt prefill algorithm on independently loaded models.
         ScopedEnv env_det("G4_QWEN4_BLAS_DETERMINISTIC", "1");
 
-        g4::GgufReader reader(argv[1]);
+        g4::GgufReader reader(model_path);
         g4::ModelOptions base;
         base.context = 2048;
         base.sessions = 2;
@@ -656,17 +736,33 @@ int main(int argc, char** argv) {
         auto full_plan = g4::inspect_model(reader, base);
         const uint64_t tight_budget = full_plan.total_bytes() - (full_plan.global_kv_pages - 14u) * page_bytes;
 
-        // 1. GPU-resident reference (full + short sequences).
+        // 1. GPU-resident reference (full + short sequences, computed only as needed).
+        const bool need_full = want("elastic-pre-mirrored") || want("online-promo-parity");
+        const bool need_short = want("elastic-lazy-d2h") || want("elastic-vmm-64k") ||
+                                want("elastic-eager-pinned") || want("static-manual-16") ||
+                                want("static-auto") || want("online-promo-parity");
         std::vector<Sample> ref_full;
         std::vector<Sample> ref_short;
         {
             std::cout << "--- Reference (100% GPU-resident) ---\n";
+            std::optional<ScopedEnv> ple_coherent;
+            if (want("static-auto")) ple_coherent.emplace("G4_QWEN4_PLE_COHERENT", "0");
             g4::Model m(reader, base);
             require(!m.inspection().offload_experts_per_layer, "reference must be GPU-resident");
-            ref_full = exercise_full(m, false, false, false, true);
-            m.reset(0);
-            m.reset(1);
-            ref_short = exercise_short(m, false);
+            if (want("elastic-pre-mirrored")) {
+                test_vision_lease_guards(m);
+            }
+            if (want("static-auto")) {
+                test_staged_ple_decode(m);
+            }
+            if (need_full) {
+                ref_full = exercise_full(m, false, false, false, true);
+                m.reset(0);
+                m.reset(1);
+            }
+            if (need_short) {
+                ref_short = exercise_short(m, false);
+            }
         }
 
         // 2. Elastic pre-mirrored (coherent mailbox + HIP graph + drained rebalance + reclaim).
@@ -751,6 +847,7 @@ int main(int argc, char** argv) {
         // 7. Non-VMM static offload: auto_offload=true, elastic_offload=false.
         if (want("static-auto")) {
             std::cout << "--- Static non-VMM auto offload ---\n";
+            const ScopedEnv mailbox("G4_QWEN4_OFFLOAD_MAILBOX", "0");
             g4::ModelOptions o = base;
             o.auto_offload = true;
             o.elastic_offload = false;

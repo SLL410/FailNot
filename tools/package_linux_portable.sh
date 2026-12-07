@@ -178,25 +178,66 @@ for b in "${BINS[@]}"; do
   collect_deps "$STAGE_DIR/$b"
 done
 
-# Bundle Tensile / hipBLASLt kernel tables.
+# Bundle Tensile / hipBLASLt kernel tables (filtering hipblaslt gfx* subdirs to TARGET_ARCHES when present).
 if [[ -d "$ROCM_ROOT/lib/rocblas/library" ]]; then
   mkdir -p "$STAGE_DIR/lib/rocblas"
   cp -aL "$ROCM_ROOT/lib/rocblas/library" "$STAGE_DIR/lib/rocblas/library"
 fi
 if [[ -d "$ROCM_ROOT/lib/hipblaslt/library" ]]; then
-  mkdir -p "$STAGE_DIR/lib/hipblaslt"
-  cp -aL "$ROCM_ROOT/lib/hipblaslt/library" "$STAGE_DIR/lib/hipblaslt/library"
+  _lt_src="$ROCM_ROOT/lib/hipblaslt/library"
+  _lt_dst="$STAGE_DIR/lib/hipblaslt/library"
+  _lt_matched=()
+  _lt_missing=()
+  for raw_arch in "${TARGET_ARCHES[@]}"; do
+    base_arch="${raw_arch%%:*}"
+    [[ -n "$base_arch" ]] || continue
+    if [[ -d "$_lt_src/$base_arch" ]]; then
+      _lt_matched+=("$base_arch")
+    else
+      _lt_missing+=("$base_arch")
+    fi
+  done
+  if [[ "${#_lt_matched[@]}" -gt 0 ]]; then
+    mkdir -p "$_lt_dst"
+    find -L "$_lt_src" -maxdepth 1 -type f -exec cp -aL {} "$_lt_dst/" \;
+    for base_arch in "${_lt_matched[@]}"; do
+      cp -aL "$_lt_src/$base_arch" "$_lt_dst/$base_arch"
+    done
+    if [[ "${#_lt_missing[@]}" -gt 0 ]]; then
+      echo "note: hipblaslt kernel tables absent in ROCM_ROOT for: ${_lt_missing[*]} (native HIP kernels still embedded)." >&2
+    fi
+  else
+    mkdir -p "$STAGE_DIR/lib/hipblaslt"
+    cp -aL "$_lt_src" "$_lt_dst"
+  fi
 fi
 
-# Bundle kpack device code archives for all targeted architectures (ROCm kpack SDKs).
-for raw_arch in "${TARGET_ARCHES[@]}"; do
-  base_arch="${raw_arch%%:*}"
-  [[ -n "$base_arch" ]] || continue
-  if [[ -f "$ROCM_ROOT/.kpack/blas_lib_${base_arch}.kpack" ]]; then
-    mkdir -p "$STAGE_DIR/.kpack"
-    cp -L "$ROCM_ROOT/.kpack/blas_lib_${base_arch}.kpack" "$STAGE_DIR/.kpack/"
-  fi
-done
+# Bundle BLAS/HIP kpack device code archives for all targeted architectures (ROCm kpack SDKs).
+if [[ -d "$ROCM_ROOT/.kpack" ]]; then
+  declare -A _KP_COPIED=()
+  for raw_arch in "${TARGET_ARCHES[@]}"; do
+    base_arch="${raw_arch%%:*}"
+    [[ -n "$base_arch" ]] || continue
+    shopt -s nullglob
+    _kp_matches=("$ROCM_ROOT/.kpack"/*blas*"${base_arch}"*.kpack "$ROCM_ROOT/.kpack"/*hip*"${base_arch}"*.kpack)
+    shopt -u nullglob
+    _kp_found=0
+    for _kp in "${_kp_matches[@]}"; do
+      [[ -f "$_kp" ]] || continue
+      _kp_found=1
+      _kp_base="$(basename "$_kp")"
+      if [[ -z "${_KP_COPIED[$_kp_base]:-}" ]]; then
+        mkdir -p "$STAGE_DIR/.kpack"
+        cp -L "$_kp" "$STAGE_DIR/.kpack/$_kp_base"
+        _KP_COPIED["$_kp_base"]=1
+      fi
+    done
+    if (( _kp_found == 0 )); then
+      echo "note: no BLAS/HIP .kpack archive found in $ROCM_ROOT/.kpack for $base_arch." >&2
+    fi
+  done
+  unset _KP_COPIED _kp_matches _kp_found _kp _kp_base
+fi
 
 # Write shared runtime environment resolver used by wrapper scripts (supports single-arch,
 # multi-arch, APU iGPU + dGPU filtering, and heterogeneous mixed-GPU RDNA3+RDNA4 hosts).
@@ -445,6 +486,7 @@ source "$ROOT/lib/resolve_rocm_env.sh" ${1+"$@"}
 if [[ $# -ge 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
   cat << 'USAGE'
 Usage: ./run_gemma4.sh [model_path_or_name] [extra g4_infer args...]
+Supports Gemma 4 26B-A4B / 31B and Qwen4-35B-A3B GGUF checkpoints.
 
 GPU selection (automatic sysfs-first skips unsupported APU iGPUs):
   --gpu <auto|N>               Select AMD GPU by KFD index N or auto (largest-VRAM supported dGPU)
@@ -452,28 +494,38 @@ GPU selection (automatic sysfs-first skips unsupported APU iGPUs):
   --list-gpus                  List AMD GPUs via Linux KFD sysfs (no HIP/HSA init) and exit
 
 Model & projector discovery:
-  Place .gguf checkpoints in ./model and optional vision projectors in ./mmproj.
+  Place .gguf checkpoints in ./model (keep all shards of a split GGUF together) and optional
+  Gemma 4 / Qwen4 vision projectors in ./mmproj.
   Omit [model_path_or_name] (or pass auto) to auto-select a unique .gguf in ./model.
   --list-models                List discovered models in model/ and projectors in mmproj/
   --model-dir <DIR>            Override model directory (env: G4_MODEL_DIR)
   --mmproj-dir <DIR>           Override mmproj directory (env: G4_MMPROJ_DIR)
 
-Speed & MTP speculative modes (default: lossless skip0 prefill + two_pass verify):
+Speed, LoRA & MTP speculative modes (default: lossless skip0 prefill + two_pass verify):
   --fast | --no-fast           Unified fast mode (env: G4_FAST=1): enables ULTRA_FAST prefill
                                and, when --mtp-model is attached, fast_fp16 verify + fastest MTP schedule
   --mtp-model <path|name|auto> Opt-in Gemma 4 26B/31B MTP assistant GGUF (omitted = +0 B VRAM)
+  --lora <path> [--lora-scale F]  Optional Qwen4-35B GGUF LoRA adapter
+  --ple-cache-mib <N>          Qwen4 Layer-1 PLE host RAM cache in MiB (0 = direct NVMe streaming)
   G4_ULTRA_FAST=1              Ultra-fast skip3 1-pass prefill mode
   G4_FP16_PREFILL_FAST_WMMA=0  0-bit exact FP32 prefill mode
 
-Sampling modes (default: non-greedy --temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05):
+Sampling & tool parsing (default: non-greedy --temp 0.3 --top-k 64 --top-p 0.95 --min-p 0.05):
   --greedy                     Deterministic exact argmax decoding
+  --tools-json <path>          OpenAI tool schema JSON for chat tool-call parsing
 
-KV cache quantization & paged global KV pool (default: --kv-format f16, max context 262144):
+KV cache quantization, transform, paged pool & hybrid offload:
   --kv-k-format <f16|q8_0|q4_0> --kv-v-format <f16|q8_0|q4_0>
+  --kv-transform <none|hadamard|bms|hadamard_bms>
   --paged-kv --kv-pool-tokens <N|auto>
+  --auto-offload | --no-auto-offload  --elastic-offload | --no-elastic-offload
+  --offload-experts-per-layer <N> --vram-budget-mib <N> --vram-reserve-mib <N>
 
-Opt-in multimodal vision (omitted = strictly text-only, +0 B VRAM):
-  --mmproj <path|name|auto> --image <path> [--vision-max-tokens <70|140|280|560|1120>]
+Opt-in multimodal still-image vision (omitted = strictly text-only, +0 B VRAM):
+  --mmproj <path|name|auto> --image <path>
+  --vision <resident|dynamic>  dynamic pins weights in host RAM and borrows up to 1.55 GiB on demand
+  --vision-max-tokens <N>      Gemma 4: 70|140|280|560|1120 (def 280); Qwen4: 16..4096 (def 576)
+  --vision-batch-tokens <auto|N>
 USAGE
   exit 0
 fi
@@ -524,6 +576,7 @@ source "$ROOT/lib/resolve_rocm_env.sh" ${1+"$@"}
 if [[ $# -ge 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
   cat << 'USAGE'
 Usage: ./serve_gemma4.sh [model_path_or_name] [extra failnot-server args...]
+Supports Gemma 4 26B-A4B / 31B and Qwen4-35B-A3B GGUF checkpoints.
 
 GPU selection (automatic sysfs-first skips unsupported APU iGPUs):
   --gpu <auto|N>               Select AMD GPU by KFD index N or auto (largest-VRAM supported dGPU)
@@ -531,19 +584,26 @@ GPU selection (automatic sysfs-first skips unsupported APU iGPUs):
   --list-gpus                  List AMD GPUs via Linux KFD sysfs (no HIP/HSA init) and exit
 
 Model & projector discovery:
-  Place .gguf checkpoints in ./model and optional vision projectors in ./mmproj.
+  Place .gguf checkpoints in ./model (keep all shards of a split GGUF together) and optional
+  Gemma 4 / Qwen4 vision projectors in ./mmproj.
   Omit [model_path_or_name] (or pass auto) to auto-select a unique .gguf in ./model.
   --list-models                List discovered models in model/ and projectors in mmproj/
   --model-dir <DIR>            Override model directory (env: G4_MODEL_DIR)
   --mmproj-dir <DIR>           Override mmproj directory (env: G4_MMPROJ_DIR)
 
 Default: OpenAI-compatible HTTP/SSE server on http://127.0.0.1:8080
-  --host 0.0.0.0 --port 8080
+  --host 127.0.0.1 --port 8080
   --fast | --no-fast           Unified fast mode (env: G4_FAST=1; opt-in --mtp-model stays explicit)
   --mtp-model <path|name|auto> Opt-in Gemma 4 26B/31B MTP assistant GGUF
-  --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144
+  --lora <path> [--lora-scale F]  Optional Qwen4-35B GGUF LoRA adapter
+  --ple-cache-mib <N>          Qwen4 Layer-1 PLE host RAM cache in MiB (0 = direct NVMe streaming)
+  --sessions 4 --context 200000 --paged-kv --kv-pool-tokens <N|auto>
+  --kv-k-format <f16|q8_0|q4_0> --kv-v-format <f16|q8_0|q4_0>
+  --kv-transform <none|hadamard|bms|hadamard_bms>
+  --auto-offload | --no-auto-offload  --elastic-offload | --no-elastic-offload
+  --offload-experts-per-layer <N> --vram-budget-mib <N> --vram-reserve-mib <N>
   --prefix-cache | --no-prefix-cache | --shared-prefix-cache
-  --mmproj <path|name|auto> [--vision-max-tokens <70|140|280|560|1120>]
+  --mmproj <path|name|auto> [--vision <resident|dynamic>] [--vision-max-tokens <N>]
   --thinking | --no-thinking | --thinking-budget <N>
   --temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0
 USAGE
@@ -588,6 +648,30 @@ for notice_dir in share/doc share/licenses lib/rocm_sysdeps/share/doc lib/rocm_s
   done < <(find -L "$ROCM_ROOT/$notice_dir" -type f \
     \( -iname 'license*' -o -iname '*licenses*' -o -iname 'notice*' -o -iname 'copying*' -o -name copyright \) -print0)
 done
+
+echo "Verifying self-contained runtime linkage and executable startup..."
+for b in "${BINS[@]}"; do
+  _ldd_out="$(env -i PATH=/usr/bin:/bin ldd "$STAGE_DIR/$b" 2>&1)"
+  if grep -q "not found" <<< "$_ldd_out"; then
+    echo "error: unresolved shared library in $STAGE_DIR/$b:" >&2
+    grep "not found" <<< "$_ldd_out" >&2
+    exit 1
+  fi
+  if grep -Fq "$ROCM_ROOT/" <<< "$_ldd_out"; then
+    echo "error: $STAGE_DIR/$b still references build-host ROCM_ROOT ($ROCM_ROOT):" >&2
+    grep -F "$ROCM_ROOT/" <<< "$_ldd_out" >&2
+    exit 1
+  fi
+  env -i PATH=/usr/bin:/bin HOME="${HOME:-/tmp}" "$STAGE_DIR/$b" --help >/dev/null
+done
+env -i PATH=/usr/bin:/bin HOME="${HOME:-/tmp}" "$STAGE_DIR/run_gemma4.sh" --help >/dev/null
+env -i PATH=/usr/bin:/bin HOME="${HOME:-/tmp}" "$STAGE_DIR/serve_gemma4.sh" --help >/dev/null
+echo "Self-contained ldd + --help checks passed for all ${#BINS[@]} binaries."
+
+if [[ "${G4_SKIP_TAR:-0}" == "1" ]]; then
+  echo "G4_SKIP_TAR=1; portable bundle staged at $STAGE_DIR."
+  exit 0
+fi
 
 echo "Creating compressed archive $ARCHIVE_PATH..."
 rm -f "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256"

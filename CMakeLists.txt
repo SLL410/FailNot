@@ -341,7 +341,7 @@ if(G4_ENABLE_HIP)
   target_link_libraries(g4_engine_bench PRIVATE g4_model g4_tokenizer)
   add_executable(g4_precision_probe EXCLUDE_FROM_ALL tools/precision_failnot_probe.cpp)
   target_link_libraries(g4_precision_probe PRIVATE g4_model g4_tokenizer)
-  if(G4_ENABLE_QWEN4_35B)
+  if(G4_ENABLE_QWEN4_35B AND NOT WIN32)
     add_executable(precision_qwen4_probe tools/precision_qwen4_probe.cpp)
     target_include_directories(precision_qwen4_probe PRIVATE src/models/qwen4_35b)
     target_link_libraries(precision_qwen4_probe PRIVATE g4_model g4_tokenizer g4_chat Threads::Threads)
@@ -459,6 +459,7 @@ if(G4_ENABLE_HIP)
         add_test(NAME local_paged_kv_model COMMAND paged_kv_test "${G4_MODEL}")
         add_test(NAME local_mm_mask_model COMMAND mm_mask_test "${G4_MODEL}")
         add_test(NAME local_elastic_vmm COMMAND elastic_vmm_test "${G4_MODEL}")
+        set_tests_properties(local_elastic_vmm PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME local_model_prefill_contract COMMAND model_prefill_test "${G4_MODEL}")
         add_test(NAME local_model_contract COMMAND model_contract_test "${G4_MODEL}")
       endif()
@@ -541,11 +542,37 @@ if(G4_ENABLE_HIP)
       target_compile_options(qwen4_kv_transform_test PRIVATE ${G4_CXX_WARN_FLAGS})
       add_test(NAME qwen4_kv_transform_cpu COMMAND qwen4_kv_transform_test --cpu-only)
 
+      add_executable(qwen4_vision_test tests/qwen4_vision_test.cpp)
+      target_link_libraries(qwen4_vision_test PRIVATE g4_vision g4_image Threads::Threads)
+      target_compile_options(qwen4_vision_test PRIVATE ${G4_CXX_WARN_FLAGS})
+      add_test(NAME qwen4_vision COMMAND qwen4_vision_test)
+      set(G4_MMPROJ_QWEN4 "" CACHE FILEPATH "Optional local Qwen4 mmproj GGUF for vision CTest")
+      if(NOT G4_MMPROJ_QWEN4 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mmproj/mmproj-Qwen4-35B-A3B-BF16.gguf")
+        set(G4_MMPROJ_QWEN4 "${CMAKE_CURRENT_SOURCE_DIR}/mmproj/mmproj-Qwen4-35B-A3B-BF16.gguf")
+      endif()
+      if(G4_MMPROJ_QWEN4)
+        add_test(NAME local_qwen4_vision COMMAND qwen4_vision_test --mmproj "${G4_MMPROJ_QWEN4}")
+      endif()
+
       add_executable(qwen4_elastic_test tests/qwen4_elastic_test.cpp)
       target_include_directories(qwen4_elastic_test PRIVATE src/models/qwen4_35b)
       target_link_libraries(qwen4_elastic_test PRIVATE g4_model)
       if(G4_MODEL_QWEN4)
-        add_test(NAME local_qwen4_elastic COMMAND qwen4_elastic_test "${G4_MODEL_QWEN4}")
+        foreach(_q4_elastic_sc
+          elastic-pre-mirrored
+          elastic-lazy-d2h
+          elastic-vmm-64k
+          elastic-eager-pinned
+          static-manual-16
+          static-auto
+          online-promo-parity)
+          add_test(NAME "local_qwen4_elastic_${_q4_elastic_sc}"
+            COMMAND qwen4_elastic_test "${G4_MODEL_QWEN4}" --only "${_q4_elastic_sc}")
+          set_tests_properties("local_qwen4_elastic_${_q4_elastic_sc}" PROPERTIES
+            SKIP_RETURN_CODE 77)
+        endforeach()
+        set_tests_properties(local_qwen4_elastic_online-promo-parity PROPERTIES
+          ENVIRONMENT "G4_QWEN4_ONLINE_PROMO=1")
       endif()
       add_executable(qwen4_cpu_expert_test tests/qwen4_cpu_expert_test.cpp)
       target_include_directories(qwen4_cpu_expert_test PRIVATE src/models/qwen4_35b)

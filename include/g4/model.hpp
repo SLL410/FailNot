@@ -1,5 +1,6 @@
 #pragma once
 #include "g4/gguf.hpp"
+#include "g4/image.hpp"
 #include "g4/kv_format.hpp"
 #include "g4/parallel.hpp"
 #include <hip/hip_runtime.h>
@@ -89,6 +90,11 @@ struct ModelOptions {
     // image spans. Preallocates shared staging when the cap exceeds the direct
     // prefill limit, without expanding the per-session local KV rings.
     uint32_t vision_max_tokens = 0;
+    // Dynamic vision mode (--vision dynamic): contiguous GPU arena bytes required transiently
+    // when an image request arrives (0 = resident/disabled). On Qwen4-35B, prepares up to
+    // ~1.55 GiB (1588 MiB) of VMM-backed routed expert planes that remain 100% GPU-resident
+    // during text decode and are temporarily lent/restored only during image encoding.
+    uint64_t vision_dynamic_borrow_bytes = 0;
     // Hybrid CPU-GPU MoE OOM-guard offload:
     // - auto_offload=true: if worst-case static VRAM exceeds available device memory,
     //   automatically offloads the minimum cold experts/layer to host RAM and logs a WARNING.
@@ -155,6 +161,8 @@ struct MtpInspection {
     uint32_t vocab_size = 0;
     uint32_t tensor_count = 0;
     uint64_t weight_bytes = 0;
+    uint64_t weight_arena_bytes = 0; // Exact 256B-aligned device weight slab bytes.
+    uint64_t scratch_bytes = 0;      // Exact assistant device scratch slab bytes.
     uint64_t kv_bytes = 0; // Always 0: MTP shares target backbone KV layers.
 };
 // Compile-time / build-time model family support queries.
@@ -165,6 +173,9 @@ bool supports_qwen4_35b() noexcept;
 // Dispatches to Gemma 4 26B-A4B (backbone_hidden_dim=2816) or 31B Dense (5376).
 bool is_mtp_model(const GgufReader&);
 MtpInspection inspect_mtp(const GgufReader&);
+// Exact worst-case device VRAM to reserve before target Model construction when attaching MTP
+// (aligned assistant weights + assistant scratch slab + target verify workspace, SWA backup & logit buffer).
+uint64_t estimate_mtp_reserve_bytes(const MtpInspection&, const ModelOptions&);
 // Host inspection returns the minimum admitted plan. Model::inspection() includes
 // a second prefill lane when the device can hold it in addition to the reserve.
 ModelInspection inspect_model(const GgufReader&, const ModelOptions& = {});
@@ -185,10 +196,15 @@ struct DecodeInput {
 struct ImageEmbeddingSpan {
     uint32_t token_offset = 0;                // Start index in `tokens` span.
     uint32_t token_count = 0;                 // Number of soft image tokens (> 0).
-    uint32_t embedding_dim = 0;               // Width of each embedding row; must equal Model::hidden_dim() (2816).
+    uint32_t embedding_dim = 0;               // Width of each embedding row; must equal Model::hidden_dim() (2816 / 2048).
     const float* host_embeddings = nullptr;   // Host FP32 [token_count, embedding_dim] row-major (set exactly one of host/device).
     const float* device_embeddings = nullptr; // Optional device FP32 [token_count, embedding_dim] row-major.
+    MediaKind kind = MediaKind::image;        // Media kind (PR #1 supports image; audio/video fail closed).
+    uint32_t grid_t = 1;                      // Temporal grid size (1 for still images).
+    uint32_t grid_h = 0;                      // Soft-token spatial grid height (ny; required for Qwen4 3D IMRoPE).
+    uint32_t grid_w = 0;                      // Soft-token spatial grid width (nx; required for Qwen4 3D IMRoPE).
 };
+using MediaEmbeddingSpan = ImageEmbeddingSpan;
 struct GenerationRequest {
     uint32_t session;
     std::span<const uint32_t> prompt;
@@ -202,6 +218,8 @@ struct GenerationResult {
 // One shared execution workspace: calls must be serialized across sessions.
 // All Q4_0/F32 weights stay packed on device; KV defaults to FP16 with native local rings; FP32 requires a named diagnostic.
 class Model {
+    struct Impl;
+
 public:
     explicit Model(const GgufReader&, ModelOptions = {});
     ~Model();
@@ -295,6 +313,58 @@ public:
     void attach_mtp(const GgufReader& mtp_gguf, const MtpOptions& opts = {});
     bool has_mtp() const noexcept;
     MtpStats mtp_stats() const;
+    // Transient GPU arena leasing for --vision dynamic (borrows free VRAM first, then
+    // temporarily unmaps & restores up to ~1.55 GiB of VMM-backed MoE expert planes on demand).
+    struct VisionArenaStats {
+        bool vmm_lender_ready = false;
+        uint64_t lender_capacity_bytes = 0;
+        uint64_t total_leases = 0;
+        uint64_t expert_borrow_leases = 0;
+        uint64_t last_borrowed_bytes = 0;
+        double last_evict_ms = 0.0;
+        double last_restore_ms = 0.0;
+    };
+    struct VisionArenaLease {
+        void* device_ptr = nullptr;
+        size_t bytes = 0;
+        size_t borrowed_expert_bytes = 0;
+        bool active = false;
+    };
+    class ScopedVisionArena {
+    public:
+        ScopedVisionArena() noexcept = default;
+        ScopedVisionArena(Model& model, VisionArenaLease lease, hipStream_t stream) noexcept
+            : impl_(model.impl_), lease_(lease), stream_(stream) {}
+        ~ScopedVisionArena() noexcept { reset(); }
+        ScopedVisionArena(ScopedVisionArena&& o) noexcept
+            : impl_(std::move(o.impl_)), lease_(std::exchange(o.lease_, {})),
+              stream_(std::exchange(o.stream_, nullptr)) {}
+        ScopedVisionArena& operator=(ScopedVisionArena&& o) noexcept {
+            if (this != &o) {
+                reset();
+                impl_ = std::move(o.impl_);
+                lease_ = std::exchange(o.lease_, {});
+                stream_ = std::exchange(o.stream_, nullptr);
+            }
+            return *this;
+        }
+        ScopedVisionArena(const ScopedVisionArena&) = delete;
+        ScopedVisionArena& operator=(const ScopedVisionArena&) = delete;
+
+        void* device_ptr() const noexcept { return lease_.device_ptr; }
+        size_t bytes() const noexcept { return lease_.bytes; }
+        size_t borrowed_expert_bytes() const noexcept { return lease_.borrowed_expert_bytes; }
+        bool active() const noexcept { return lease_.active && lease_.device_ptr != nullptr; }
+        void reset() noexcept;
+
+    private:
+        std::shared_ptr<Impl> impl_;
+        VisionArenaLease lease_{};
+        hipStream_t stream_ = nullptr;
+    };
+    ScopedVisionArena acquire_vision_arena(size_t bytes, hipStream_t stream = nullptr);
+    void release_vision_arena(VisionArenaLease& lease, hipStream_t stream = nullptr) noexcept;
+    VisionArenaStats vision_arena_stats() const;
     // Primary HIP execution stream used by prefill/decode (for zero-copy device handoff).
     hipStream_t execution_stream() const noexcept;
     // Safe quiescent-point expert cache rebalance: synchronizes all streams and promotes
@@ -377,7 +447,6 @@ public:
     // Last post-output-norm hidden vector, the tied LM-head input.
     std::vector<float> final_hidden() const;
 private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 }

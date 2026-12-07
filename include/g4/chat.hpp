@@ -63,13 +63,16 @@ struct ChatTemplateOptions {
 };
 
 struct ChatImageSpan {
-    uint32_t boi_token_offset = 0;  // Position of <|image> (255999)
-    uint32_t soft_token_offset = 0; // First <|image|> (258880) soft token position
-    uint32_t soft_token_count = 0;  // Number of soft tokens (70..1120)
-    uint32_t eoi_token_offset = 0;  // Position of <image|> (258882)
+    uint32_t boi_token_offset = 0;  // Position of <|image> (255999) or <|vision_start|> (248053)
+    uint32_t soft_token_offset = 0; // First <|image|> (258880) or <|image_pad|> (248056) soft token position
+    uint32_t soft_token_count = 0;  // Number of soft tokens
+    uint32_t eoi_token_offset = 0;  // Position of <image|> (258882) or <|vision_end|> (248054)
     ImageHash content_hash{};       // 128-bit content hash of the source image
     size_t message_index = 0;       // Index into ChatMessage vector
     size_t image_index = 0;         // Index into messages[message_index].images
+    MediaKind kind = MediaKind::image;
+    uint32_t grid_h = 0;            // Soft-token spatial grid height (ny)
+    uint32_t grid_w = 0;            // Soft-token spatial grid width (nx)
 
     uint32_t atomic_start() const noexcept { return boi_token_offset; }
     uint32_t atomic_end() const noexcept { return eoi_token_offset + 1; }
@@ -82,11 +85,15 @@ struct CachedImageSpan {
     ImageHash content_hash{};
     uint32_t soft_start = 0;   // Start of soft image tokens [soft_start, soft_end) in Model::prefill_multimodal
     uint32_t soft_end = 0;     // End of soft image tokens (0 => falls back to atomic_start/atomic_end)
+    MediaKind kind = MediaKind::image;
+    uint32_t grid_h = 0;
+    uint32_t grid_w = 0;
 
     uint32_t chunk_start() const noexcept { return soft_end > soft_start ? soft_start : atomic_start; }
     uint32_t chunk_end() const noexcept { return soft_end > soft_start ? soft_end : atomic_end; }
     bool operator==(const CachedImageSpan&) const noexcept = default;
 };
+using CachedMediaSpan = CachedImageSpan;
 
 struct EncodedChatPrompt {
     std::vector<TokenId> tokens;
@@ -205,15 +212,29 @@ private:
 // Encodes multi-turn text-only messages using the official Qwen4 ChatML/XML-tool template
 // (mandatory opening system effort turn, optional # Tools XML block, tool-result reordering
 // by tool_call_id, anti-injection parse_special=false on all message/tool payloads).
+// Rejects messages containing images (call encode_qwen_chat_multimodal instead).
 std::vector<TokenId> encode_qwen_chat(const Tokenizer& tokenizer,
                                       const std::vector<ChatMessage>& messages,
                                       const ChatTemplateOptions& opts = {});
+
+// Encodes multi-turn Qwen4 messages with opt-in still-image boundary & pad spans:
+// [<|vision_start|> (248053)] + [<|image_pad|> (248056)] * N_soft + [<|vision_end|> (248054)].
+// All literal text segments are encoded with parse_special=false (anti-injection).
+EncodedChatPrompt encode_qwen_chat_multimodal(const Tokenizer& tokenizer,
+                                              const std::vector<ChatMessage>& messages,
+                                              const ChatTemplateOptions& opts = {});
 
 // Family-dispatched text-only chat encoder selecting encode_gemma4_chat or encode_qwen_chat
 // based on tokenizer.family().
 std::vector<TokenId> encode_chat(const Tokenizer& tokenizer,
                                  const std::vector<ChatMessage>& messages,
                                  const ChatTemplateOptions& opts = {});
+
+// Family-dispatched multimodal chat encoder selecting encode_gemma4_chat_multimodal or
+// encode_qwen_chat_multimodal based on tokenizer.family().
+EncodedChatPrompt encode_chat_multimodal(const Tokenizer& tokenizer,
+                                         const std::vector<ChatMessage>& messages,
+                                         const ChatTemplateOptions& opts = {});
 
 // Returns whether the generation prompt produced by encode_chat() leaves the model
 // immediately inside a thinking block (e.g., Qwen4 when reasoning effort != "off").

@@ -5,15 +5,20 @@
 #include <hipblaslt/hipblaslt-ext.hpp>
 #include <rocblas/rocblas.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -39,6 +44,9 @@ constexpr size_t kAlign = 256;
 constexpr size_t kRocblasWsBytes = 4ull << 20;      // 4 MiB fixed rocBLAS workspace inside arena
 constexpr uint32_t kMaxQkvChunk = 2560;             // Larger QKV chunk reduces GEMM launches within L3
 constexpr uint32_t kMaxMlpChunk = 1536;             // Keeps 2*I FP32 + I BF16 MLP chunk inside 96 MiB L3
+constexpr uint32_t kQwen4MaxQkvChunk = 2048;        // Bounds [C_qkv, 3*H] FP32 scratch for Qwen4
+constexpr uint32_t kQwen4MaxMlpChunk = 1024;        // Bounds [C_mlp, I] FP32+BF16 MLP scratch inside L3
+constexpr uint32_t kQwen4MaxMergerChunk = 1024;     // Bounds [C_mm, 4*H] FP32+BF16 merger scratch
 constexpr size_t kDequantFp32Elems = 2479104;       // ~9.46 MiB (allocated only if F16/Q8_0 weights exist)
 
 [[noreturn]] void fail(const std::string& msg) {
@@ -147,10 +155,10 @@ struct WeightSlot {
 };
 
 struct LayerPlan {
-    WeightSlot ln1, attn_q_norm, attn_k_norm, attn_post_norm, ln2, ffn_post_norm;
-    WeightSlot attn_q, attn_k, attn_v, attn_out;
+    WeightSlot ln1, ln1_b, attn_q_norm, attn_k_norm, attn_post_norm, ln2, ln2_b, ffn_post_norm;
+    WeightSlot attn_q, attn_k, attn_v, attn_qkv, attn_out;
     WeightSlot ffn_gate, ffn_up, ffn_down;
-    WeightSlot attn_q_b, attn_k_b, attn_v_b, attn_out_b;
+    WeightSlot attn_q_b, attn_k_b, attn_v_b, attn_qkv_b, attn_out_b;
     WeightSlot ffn_gate_b, ffn_up_b, ffn_down_b;
     bool can_fuse_qkv = false;
     bool can_fuse_gate_up = false;
@@ -187,14 +195,18 @@ struct ScratchLayout {
     size_t mlp_gate_fp32_off = 0;
     size_t mlp_up_fp32_off = 0;
     size_t mlp_mid_bf16_off = 0;
-    // Phase 3: 3x3 pooling + standardization + projector
+    // Phase 3: 3x3 pooling + standardization + projector (Gemma 4) OR 2x2 merger (Qwen4)
     size_t pooled_fp32_off = 0;
     size_t pooled_bf16_off = 0;
     size_t proj_out_fp32_off = 0;
+    size_t merger_in_off = 0;
+    size_t merger_mid_fp32_off = 0;
+    size_t merger_mid_bf16_off = 0;
 
     uint32_t max_patches = 0;
     uint32_t qkv_chunk_size = 0;
     uint32_t mlp_chunk_size = 0;
+    uint32_t merger_chunk_size = 0;
 };
 
 struct VisionPlan {
@@ -207,6 +219,16 @@ struct VisionPlan {
     WeightSlot std_scale;
     WeightSlot mm_proj;
     WeightSlot mm_proj_bias;
+    // Qwen4 qwen3vl_merger global tensors
+    WeightSlot post_ln;
+    WeightSlot post_ln_b;
+    WeightSlot mm_0;
+    WeightSlot mm_0_b;
+    WeightSlot mm_2;
+    WeightSlot mm_2_b;
+    bool has_patch_embd_1 = false;
+    bool has_non_bf16_qkv = false;
+    bool has_non_bf16_mm0 = false;
     std::vector<LayerPlan> layers;
     bool has_dequant_weights = false;
     ScratchLayout scratch{};
@@ -323,11 +345,380 @@ ScratchLayout compute_scratch_layout(const VisionConfig& cfg,
     return s;
 }
 
-VisionPlan build_plan(const GgufReader& gguf, const VisionOptions& options) {
-    if (!options.allow_custom_tier && !is_valid_vision_tier(options.max_soft_tokens)) {
-        fail("unsupported max_soft_tokens tier " + std::to_string(options.max_soft_tokens) +
-             " (expected one of 70, 140, 280, 560, 1120)");
+ScratchLayout compute_qwen4_scratch_layout(const VisionConfig& cfg,
+                                           uint32_t max_soft_tokens,
+                                           bool has_dequant_weights,
+                                           bool has_non_bf16_qkv,
+                                           bool has_non_bf16_mm0) {
+    ScratchLayout s{};
+    const size_t pool_area = mul_checked(cfg.pooling_kernel_size, cfg.pooling_kernel_size);
+    const size_t max_patches_sz = mul_checked(max_soft_tokens, pool_area);
+    if (max_patches_sz == 0 || max_patches_sz > std::numeric_limits<uint32_t>::max()) {
+        fail("invalid Qwen4 max_patches");
     }
+    const uint32_t S = static_cast<uint32_t>(max_patches_sz);
+    const uint32_t N = max_soft_tokens;
+    const uint32_t C_qkv = std::min<uint32_t>(S, kQwen4MaxQkvChunk);
+    const uint32_t C_mlp = std::min<uint32_t>(S, kQwen4MaxMlpChunk);
+    const uint32_t C_mm = std::min<uint32_t>(N, kQwen4MaxMergerChunk);
+    const size_t H = cfg.hidden_size;
+    const size_t H4 = mul_checked(4, H);
+    const size_t I = cfg.intermediate_size;
+    const size_t P = mul_checked(3, mul_checked(cfg.patch_size, cfg.patch_size));
+    const size_t D_proj = cfg.projection_dim;
+
+    s.max_patches = S;
+    s.qkv_chunk_size = C_qkv;
+    s.mlp_chunk_size = C_mlp;
+    s.merger_chunk_size = C_mm;
+
+    size_t cursor = 0;
+    s.x_fp32_off = cursor;
+    cursor = align_up(cursor + mul_checked(mul_checked(S, H), sizeof(float)));
+
+    s.pos_x_off = cursor;
+    cursor = align_up(cursor + mul_checked(S, sizeof(int32_t)));
+
+    s.pos_y_off = cursor;
+    cursor = align_up(cursor + mul_checked(S, sizeof(int32_t)));
+
+    s.rocblas_ws_off = cursor;
+    cursor = align_up(cursor + kRocblasWsBytes);
+
+    if (has_dequant_weights) {
+        s.dequant_fp32_off = cursor;
+        s.dequant_fp32_elems = kDequantFp32Elems;
+        cursor = align_up(cursor + mul_checked(kDequantFp32Elems, sizeof(float)));
+    }
+
+    s.union_base = cursor;
+
+    // Phase 0: patch_in_fp32 [S, P]
+    s.patch_in_fp32_off = s.union_base;
+    const size_t phase0_bytes = align_up(mul_checked(mul_checked(S, P), sizeof(float)));
+
+    // Phase 1: Tiled online attention + chunked QKV
+    const size_t sh_bf16_bytes = align_up(mul_checked(mul_checked(S, H), sizeof(uint16_t)));
+    const size_t qkv_h_bytes = has_non_bf16_qkv
+        ? align_up(mul_checked(mul_checked(C_qkv, H), sizeof(float)))
+        : align_up(mul_checked(mul_checked(C_qkv, H), sizeof(uint16_t)));
+    const size_t qkv_tmp_bytes = align_up(mul_checked(mul_checked(C_qkv, mul_checked(3, H)), sizeof(float)));
+    const size_t front_bytes = std::max(sh_bf16_bytes, qkv_h_bytes + qkv_tmp_bytes);
+
+    s.attn_ctx_bf16_off = s.union_base;
+    s.qkv_h_chunk_off = s.union_base;
+    s.qkv_tmp_chunk_off = s.union_base + qkv_h_bytes;
+
+    const size_t qkv_base = s.union_base + front_bytes;
+    s.q_bf16_off = qkv_base;
+    s.k_bf16_off = qkv_base + sh_bf16_bytes;
+    s.v_bf16_off = qkv_base + mul_checked(2, sh_bf16_bytes);
+    const size_t mlp_ch_fp32_bytes = align_up(mul_checked(mul_checked(C_mlp, H), sizeof(float)));
+    s.out_h_chunk_off = qkv_base;
+    s.out_tmp_chunk_off = qkv_base + mlp_ch_fp32_bytes;
+
+    const size_t back_bytes = std::max(mul_checked(3, sh_bf16_bytes), mul_checked(2, mlp_ch_fp32_bytes));
+    const size_t phase1_bytes = front_bytes + back_bytes;
+
+    // Phase 2: Chunked plain GELU MLP (C_mlp <= 1024)
+    const size_t ci_fp32_bytes = align_up(mul_checked(mul_checked(C_mlp, I), sizeof(float)));
+    const size_t ci_bf16_bytes = align_up(mul_checked(mul_checked(C_mlp, I), sizeof(uint16_t)));
+    s.mlp_norm_off = s.union_base;
+    s.mlp_up_fp32_off = s.mlp_norm_off + mlp_ch_fp32_bytes;
+    s.mlp_mid_bf16_off = s.mlp_up_fp32_off + ci_fp32_bytes;
+    const size_t phase2_bytes = mlp_ch_fp32_bytes + ci_fp32_bytes + ci_bf16_bytes;
+
+    // Phase 3: Chunked qwen3vl_merger (post_ln -> mm.0 -> gelu_erf -> mm.2 + bias)
+    // proj_out_fp32_off sits at union_base (strictly disjoint from chunked merger scratch & x_fp32).
+    const size_t nd_fp32_bytes = align_up(mul_checked(mul_checked(N, D_proj), sizeof(float)));
+    const size_t cmm_4h_in_bytes = has_non_bf16_mm0
+        ? align_up(mul_checked(mul_checked(C_mm, H4), sizeof(float)))
+        : align_up(mul_checked(mul_checked(C_mm, H4), sizeof(uint16_t)));
+    const size_t cmm_4h_fp32_bytes = align_up(mul_checked(mul_checked(C_mm, H4), sizeof(float)));
+    const size_t cmm_4h_bf16_bytes = align_up(mul_checked(mul_checked(C_mm, H4), sizeof(uint16_t)));
+    s.proj_out_fp32_off = s.union_base;
+    s.merger_in_off = s.proj_out_fp32_off + nd_fp32_bytes;
+    s.merger_mid_fp32_off = s.merger_in_off + cmm_4h_in_bytes;
+    s.merger_mid_bf16_off = s.merger_mid_fp32_off + cmm_4h_fp32_bytes;
+    const size_t phase3_bytes = nd_fp32_bytes + cmm_4h_in_bytes + cmm_4h_fp32_bytes + cmm_4h_bf16_bytes;
+
+    const size_t max_phase = std::max({phase0_bytes, phase1_bytes, phase2_bytes, phase3_bytes});
+    s.total_bytes = align_up(s.union_base + max_phase);
+    return s;
+}
+
+void assert_no_deepstack(const GgufReader& gguf) {
+    const auto& meta = gguf.metadata();
+    if (auto it = meta.find("clip.vision.is_deepstack_layers"); it != meta.end()) {
+        const auto* arr = std::get_if<MetadataArray>(&it->second.value);
+        if (!arr) {
+            fail("expected array metadata for clip.vision.is_deepstack_layers");
+        }
+        for (size_t i = 0; i < arr->values.size(); ++i) {
+            const bool is_ds = std::visit([&](auto v) -> bool {
+                using T = std::decay_t<decltype(v)>;
+                if constexpr (std::is_same_v<T, bool>) return v;
+                else if constexpr (std::is_integral_v<T>) return v != 0;
+                else fail("invalid element type in clip.vision.is_deepstack_layers");
+            }, arr->values[i]);
+            if (is_ds) {
+                fail("DeepStack layers are not supported (clip.vision.is_deepstack_layers[" +
+                     std::to_string(i) + "]=true)");
+            }
+        }
+    }
+    for (const auto& t : gguf.tensors()) {
+        if (t.name.find("deepstack") != std::string_view::npos) {
+            fail("DeepStack tensors are not supported: " + std::string(t.name));
+        }
+    }
+}
+
+VisionPlan build_plan_qwen4(const GgufReader& gguf, const VisionOptions& options) {
+    if (!options.allow_custom_tier && !is_valid_qwen4_vision_tier(options.max_soft_tokens)) {
+        fail("unsupported Qwen4 max_soft_tokens " + std::to_string(options.max_soft_tokens) +
+             " (expected range [16, 4096])");
+    }
+    auto has_v = get_bool_meta(gguf, "clip.has_vision_encoder");
+    if (!has_v || !*has_v) {
+        fail("qwen3vl_merger GGUF requires clip.has_vision_encoder=true");
+    }
+    assert_no_deepstack(gguf);
+
+    VisionPlan plan{};
+    VisionConfig& cfg = plan.cfg;
+    cfg.arch = VisionArch::qwen3vl_merger;
+    cfg.hidden_size = static_cast<uint32_t>(gguf.get_uint("clip.vision.embedding_length").value_or(1152));
+    cfg.intermediate_size = static_cast<uint32_t>(gguf.get_uint("clip.vision.feed_forward_length").value_or(4304));
+    cfg.num_layers = static_cast<uint32_t>(gguf.get_uint("clip.vision.block_count").value_or(27));
+    cfg.num_heads = static_cast<uint32_t>(gguf.get_uint("clip.vision.attention.head_count").value_or(16));
+    if (cfg.hidden_size == 0 || cfg.intermediate_size == 0 || cfg.num_layers == 0 || cfg.num_heads == 0) {
+        fail("invalid zero dimension in qwen3vl_merger metadata");
+    }
+    if ((cfg.hidden_size % cfg.num_heads) != 0) {
+        fail("hidden_size must be divisible by num_heads");
+    }
+    cfg.head_dim = static_cast<uint32_t>(
+        gguf.get_uint("clip.vision.attention.head_dim").value_or(cfg.hidden_size / cfg.num_heads));
+    if (cfg.head_dim != 72u || cfg.head_dim * cfg.num_heads != cfg.hidden_size) {
+        fail("qwen3vl_merger requires head_dim=72 and head_dim * num_heads == hidden_size");
+    }
+    cfg.patch_size = static_cast<uint32_t>(gguf.get_uint("clip.vision.patch_size").value_or(16));
+    if (cfg.patch_size != 16u) {
+        fail("qwen3vl_merger requires patch_size=16");
+    }
+    cfg.pooling_kernel_size = static_cast<uint32_t>(
+        gguf.get_uint("clip.vision.spatial_merge_size").value_or(2));
+    if (cfg.pooling_kernel_size != 2u) {
+        fail("qwen3vl_merger requires spatial_merge_size=2");
+    }
+    cfg.projection_dim = static_cast<uint32_t>(gguf.get_uint("clip.vision.projection_dim").value_or(2048));
+    if (cfg.projection_dim == 0) {
+        fail("invalid zero projection_dim in qwen3vl_merger metadata");
+    }
+    cfg.norm_eps = static_cast<float>(
+        gguf.get_float("clip.vision.attention.layer_norm_epsilon").value_or(1e-6));
+    cfg.rope_theta = static_cast<float>(
+        gguf.get_float("clip.vision.rope.freq_base").value_or(10000.0));
+    if (!(cfg.norm_eps > 0.0f) || !(cfg.rope_theta > 0.0f)) {
+        fail("invalid norm_eps or rope_theta in qwen3vl_merger metadata");
+    }
+    cfg.image_mean = {0.5f, 0.5f, 0.5f};
+    cfg.image_std = {0.5f, 0.5f, 0.5f};
+    if (auto mean = get_float3_meta(gguf, "clip.vision.image_mean")) cfg.image_mean = *mean;
+    if (auto stdd = get_float3_meta(gguf, "clip.vision.image_std")) cfg.image_std = *stdd;
+
+    size_t weight_cursor = 0;
+
+    auto plan_linear = [&](const TensorInfo& t, uint32_t expected_rows, uint32_t expected_cols) -> WeightSlot {
+        if (!is_supported_linear_dtype(t.dtype)) {
+            fail("unsupported linear tensor dtype " + std::to_string(t.dtype) + " for " + std::string(t.name));
+        }
+        if (t.dtype == kGgmlQ8_0 && (expected_cols % 32u) != 0u) {
+            fail("Q8_0 linear tensor requires cols divisible by 32 for " + std::string(t.name));
+        }
+        if (t.element_count != uint64_t(expected_rows) * expected_cols) {
+            fail("unexpected element count for " + std::string(t.name));
+        }
+        if (t.dtype == kGgmlF16 || t.dtype == kGgmlQ8_0) {
+            plan.has_dequant_weights = true;
+        }
+        WeightSlot slot{};
+        slot.offset = weight_cursor;
+        slot.bytes = static_cast<size_t>(t.byte_size);
+        slot.dtype = t.dtype;
+        slot.rows = expected_rows;
+        slot.cols = expected_cols;
+        slot.present = true;
+        weight_cursor = align_up(weight_cursor + slot.bytes);
+        return slot;
+    };
+
+    auto plan_fp32_vec = [&](const TensorInfo& t, uint64_t expected_elems) -> WeightSlot {
+        if (!is_supported_float_dtype(t.dtype)) {
+            fail("unsupported float tensor dtype " + std::to_string(t.dtype) + " for " + std::string(t.name));
+        }
+        if (t.element_count != expected_elems) {
+            fail("unexpected element count for " + std::string(t.name));
+        }
+        WeightSlot slot{};
+        slot.offset = weight_cursor;
+        slot.bytes = mul_checked(static_cast<size_t>(expected_elems), sizeof(float));
+        slot.dtype = kGgmlF32;
+        slot.rows = 1;
+        slot.cols = static_cast<uint32_t>(std::min<uint64_t>(expected_elems, UINT32_MAX));
+        slot.present = true;
+        weight_cursor = align_up(weight_cursor + slot.bytes);
+        return slot;
+    };
+
+    auto plan_opt_bias = [&](const std::string& name, uint32_t expected_len) -> WeightSlot {
+        const TensorInfo* t = gguf.find_tensor(name);
+        if (!t) return WeightSlot{};
+        return plan_fp32_vec(*t, expected_len);
+    };
+
+    // Global patch embedding: pre-sum W_still = W0 + W1 into a single FP32 [C, 768] weight slot.
+    const uint32_t patch_dim = 3u * cfg.patch_size * cfg.patch_size;
+    auto check_patch_tensor = [&](const TensorInfo& t) {
+        if (!is_supported_linear_dtype(t.dtype)) {
+            fail("unsupported dtype for " + std::string(t.name));
+        }
+        if (t.dimensions.size() == 4) {
+            if (t.dimensions[0] != cfg.patch_size || t.dimensions[1] != cfg.patch_size ||
+                t.dimensions[2] != 3 || t.dimensions[3] != cfg.hidden_size) {
+                fail(std::string(t.name) + " 4D shape mismatch");
+            }
+        } else if (t.dimensions.size() == 2) {
+            if (t.dimensions[0] != patch_dim || t.dimensions[1] != cfg.hidden_size) {
+                fail(std::string(t.name) + " 2D shape mismatch");
+            }
+        } else {
+            fail(std::string(t.name) + " must be 2D or 4D");
+        }
+        if (t.element_count != uint64_t(cfg.hidden_size) * patch_dim) {
+            fail(std::string(t.name) + " element count mismatch");
+        }
+    };
+    {
+        const auto& t0 = require_tensor(gguf, "v.patch_embd.weight");
+        check_patch_tensor(t0);
+        if (const TensorInfo* t1 = gguf.find_tensor("v.patch_embd.weight.1")) {
+            check_patch_tensor(*t1);
+            plan.has_patch_embd_1 = true;
+        }
+        WeightSlot slot{};
+        slot.offset = weight_cursor;
+        slot.bytes = mul_checked(mul_checked(cfg.hidden_size, patch_dim), sizeof(float));
+        slot.dtype = kGgmlF32;
+        slot.rows = cfg.hidden_size;
+        slot.cols = patch_dim;
+        slot.present = true;
+        weight_cursor = align_up(weight_cursor + slot.bytes);
+        plan.patch_embd = slot;
+    }
+    plan.patch_embd_bias = plan_opt_bias("v.patch_embd.bias", cfg.hidden_size);
+
+    // 2D learned positional embedding table: [hidden_size, side * side]
+    {
+        const auto& t = require_tensor(gguf, "v.position_embd.weight");
+        if (t.dimensions.size() != 2 || t.dimensions[0] != cfg.hidden_size || t.dimensions[1] == 0) {
+            fail("qwen3vl_merger v.position_embd.weight must have GGUF shape [hidden_size, side*side]");
+        }
+        const uint64_t num_pos = t.dimensions[1];
+        const uint32_t side = static_cast<uint32_t>(std::llround(std::sqrt(static_cast<double>(num_pos))));
+        if (side == 0 || uint64_t(side) * uint64_t(side) != num_pos) {
+            fail("qwen3vl_merger v.position_embd.weight second dimension must be a perfect square");
+        }
+        cfg.position_embedding_size = side;
+        plan.pos_embd = plan_fp32_vec(t, num_pos * cfg.hidden_size);
+    }
+
+    // Post-LayerNorm + 2-layer Patch Merger (mm.0 -> gelu_erf -> mm.2)
+    {
+        const auto& t = require_tensor(gguf, "v.post_ln.weight");
+        if (t.dimensions.size() != 1 || t.dimensions[0] != cfg.hidden_size) {
+            fail("v.post_ln.weight shape mismatch");
+        }
+        plan.post_ln = plan_fp32_vec(t, cfg.hidden_size);
+        plan.post_ln_b = plan_opt_bias("v.post_ln.bias", cfg.hidden_size);
+    }
+    const uint32_t merged_dim = 4u * cfg.hidden_size;
+    {
+        const auto& t0 = require_tensor(gguf, "mm.0.weight");
+        if (t0.dimensions.size() != 2 || t0.dimensions[0] != merged_dim || t0.dimensions[1] != merged_dim) {
+            fail("mm.0.weight shape mismatch");
+        }
+        plan.mm_0 = plan_linear(t0, merged_dim, merged_dim);
+        plan.mm_0_b = plan_opt_bias("mm.0.bias", merged_dim);
+        plan.has_non_bf16_mm0 = (plan.mm_0.dtype != kGgmlBF16);
+
+        const auto& t2 = require_tensor(gguf, "mm.2.weight");
+        if (t2.dimensions.size() != 2 || t2.dimensions[0] != merged_dim || t2.dimensions[1] != cfg.projection_dim) {
+            fail("mm.2.weight shape mismatch");
+        }
+        plan.mm_2 = plan_linear(t2, cfg.projection_dim, merged_dim);
+        plan.mm_2_b = plan_opt_bias("mm.2.bias", cfg.projection_dim);
+    }
+
+    // Per-layer tensors
+    plan.layers.resize(cfg.num_layers);
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const std::string pfx = "v.blk." + std::to_string(l) + ".";
+        auto& lp = plan.layers[l];
+
+        auto req_2d = [&](const char* suffix, uint32_t M, uint32_t K) -> WeightSlot {
+            const auto& t = require_tensor(gguf, pfx + suffix);
+            if (t.dimensions.size() != 2 || t.dimensions[0] != K || t.dimensions[1] != M) {
+                fail("tensor shape mismatch: " + pfx + suffix);
+            }
+            return plan_linear(t, M, K);
+        };
+        auto req_1d = [&](const char* suffix, uint32_t len) -> WeightSlot {
+            const auto& t = require_tensor(gguf, pfx + suffix);
+            if (t.dimensions.size() != 1 || t.dimensions[0] != len) {
+                fail("norm shape mismatch: " + pfx + suffix);
+            }
+            return plan_fp32_vec(t, len);
+        };
+
+        lp.ln1 = req_1d("ln1.weight", cfg.hidden_size);
+        lp.ln1_b = plan_opt_bias(pfx + "ln1.bias", cfg.hidden_size);
+        lp.attn_qkv = req_2d("attn_qkv.weight", 3u * cfg.hidden_size, cfg.hidden_size);
+        lp.attn_qkv_b = plan_opt_bias(pfx + "attn_qkv.bias", 3u * cfg.hidden_size);
+        lp.attn_out = req_2d("attn_out.weight", cfg.hidden_size, cfg.hidden_size);
+        lp.attn_out_b = plan_opt_bias(pfx + "attn_out.bias", cfg.hidden_size);
+        lp.ln2 = req_1d("ln2.weight", cfg.hidden_size);
+        lp.ln2_b = plan_opt_bias(pfx + "ln2.bias", cfg.hidden_size);
+        lp.ffn_up = req_2d("ffn_up.weight", cfg.intermediate_size, cfg.hidden_size);
+        lp.ffn_up_b = plan_opt_bias(pfx + "ffn_up.bias", cfg.intermediate_size);
+        lp.ffn_down = req_2d("ffn_down.weight", cfg.hidden_size, cfg.intermediate_size);
+        lp.ffn_down_b = plan_opt_bias(pfx + "ffn_down.bias", cfg.hidden_size);
+
+        if (lp.attn_qkv.dtype != kGgmlBF16) {
+            plan.has_non_bf16_qkv = true;
+        }
+    }
+
+    const uint32_t batch_soft = (options.max_batch_soft_tokens > 0)
+        ? options.max_batch_soft_tokens
+        : options.max_soft_tokens;
+    if (batch_soft < options.max_soft_tokens || batch_soft > 4096u) {
+        fail("max_batch_soft_tokens must be in [max_soft_tokens, 4096]");
+    }
+    plan.scratch = compute_qwen4_scratch_layout(
+        cfg, batch_soft, plan.has_dequant_weights, plan.has_non_bf16_qkv, plan.has_non_bf16_mm0);
+    plan.inspection.weight_bytes = weight_cursor;
+    plan.inspection.scratch_bytes = plan.scratch.total_bytes;
+    plan.inspection.max_soft_tokens = options.max_soft_tokens;
+    plan.inspection.max_batch_soft_tokens = batch_soft;
+    plan.inspection.max_patches = plan.scratch.max_patches;
+    plan.inspection.projection_dim = cfg.projection_dim;
+    plan.inspection.config = cfg;
+    return plan;
+}
+
+VisionPlan build_plan(const GgufReader& gguf, const VisionOptions& options) {
     if (options.max_soft_tokens == 0) {
         fail("max_soft_tokens must be positive");
     }
@@ -340,9 +731,16 @@ VisionPlan build_plan(const GgufReader& gguf, const VisionOptions& options) {
     }
     auto proj_type = gguf.get_string("clip.vision.projector_type");
     if (!proj_type) proj_type = gguf.get_string("clip.projector_type");
+    if (proj_type && *proj_type == "qwen3vl_merger") {
+        return build_plan_qwen4(gguf, options);
+    }
     if (!proj_type || *proj_type != "gemma4v") {
-        fail("expected Gemma 4 vision projector_type=\"gemma4v\", got \"" +
+        fail("expected vision projector_type \"gemma4v\" or \"qwen3vl_merger\", got \"" +
              (proj_type ? std::string(*proj_type) : std::string("<missing>")) + "\"");
+    }
+    if (!options.allow_custom_tier && !is_valid_vision_tier(options.max_soft_tokens)) {
+        fail("unsupported max_soft_tokens tier " + std::to_string(options.max_soft_tokens) +
+             " (expected one of 70, 140, 280, 560, 1120)");
     }
 
     VisionPlan plan{};
@@ -585,9 +983,25 @@ struct VisionEncoder::Impl {
     };
 
     int device_ = -1;
+    VisionMode mode_ = VisionMode::resident;
     VisionPlan plan_{};
     unsigned char* weight_arena_ = nullptr;
     unsigned char* scratch_arena_ = nullptr;
+    bool owns_gpu_arena_ = false;
+    bool combined_gpu_arena_ = false;
+    unsigned char* host_weight_buf_ = nullptr;
+    bool host_weight_pinned_ = false;
+    size_t weight_arena_aligned_ = 0;
+    size_t dynamic_arena_bytes_ = 0;
+    hipStream_t mounted_stream_ = nullptr;
+    hipEvent_t upload_ev0_ = nullptr;
+    hipEvent_t upload_ev1_ = nullptr;
+    bool upload_ev_recorded_ = false;
+    mutable std::mutex dyn_mu_;
+    std::atomic<bool> gpu_mounted_{false};
+    uint64_t dynamic_mounts_ = 0;
+    double last_upload_ms_ = 0.0;
+    double total_upload_ms_ = 0.0;
     rocblas_handle blas_ = nullptr;
     hipblasLtHandle_t blaslt_ = nullptr;
     std::map<std::tuple<int, int, int>, std::unique_ptr<LtPlan>> lt_plans_;
@@ -597,17 +1011,61 @@ struct VisionEncoder::Impl {
     bool profile_enabled_ = false;
     std::vector<hipEvent_t> prof_events_;
 
-    explicit Impl(const GgufReader& gguf, VisionOptions options) {
+    void alloc_host_weight_buffer(size_t bytes) {
+        if (bytes == 0) return;
+        void* p = nullptr;
+        if (hipHostMalloc(&p, bytes, hipHostMallocDefault) == hipSuccess && p) {
+            host_weight_buf_ = static_cast<unsigned char*>(p);
+            host_weight_pinned_ = true;
+            return;
+        }
+        (void)hipGetLastError();
+        const size_t aligned_bytes = (bytes + 63u) & ~size_t(63u);
+#ifdef _WIN32
+        p = _aligned_malloc(aligned_bytes, 64u);
+#else
+        p = std::aligned_alloc(64u, aligned_bytes);
+#endif
+        if (!p) {
+            fail("failed to allocate host RAM for dynamic vision weights (" +
+                 std::to_string(bytes >> 20) + " MiB)");
+        }
+        host_weight_buf_ = static_cast<unsigned char*>(p);
+        host_weight_pinned_ = false;
+    }
+
+    void free_host_weight_buffer() noexcept {
+        if (!host_weight_buf_) return;
+        if (host_weight_pinned_) {
+            (void)hipHostFree(host_weight_buf_);
+        } else {
+#ifdef _WIN32
+            _aligned_free(host_weight_buf_);
+#else
+            std::free(host_weight_buf_);
+#endif
+        }
+        host_weight_buf_ = nullptr;
+        host_weight_pinned_ = false;
+    }
+
+    void store_weight_bytes(size_t offset, const void* src, size_t bytes, const char* ctx) {
+        if (bytes == 0) return;
+        if (mode_ == VisionMode::dynamic) {
+            std::memcpy(host_weight_buf_ + offset, src, bytes);
+        } else {
+            hip_check(hipMemcpy(weight_arena_ + offset, src, bytes, hipMemcpyHostToDevice), ctx);
+        }
+    }
+
+    explicit Impl(const GgufReader& gguf, VisionOptions options) : mode_(options.mode) {
         plan_ = build_plan(gguf, options);
+        weight_arena_aligned_ = align_up(plan_.inspection.weight_bytes);
+        dynamic_arena_bytes_ = weight_arena_aligned_ + align_up(plan_.inspection.scratch_bytes);
         hip_check(hipGetDevice(&device_), "hipGetDevice");
 
         try {
-            hip_check(hipMalloc(&weight_arena_, plan_.inspection.weight_bytes), "hipMalloc weights");
-            hip_check(hipMalloc(&scratch_arena_, plan_.inspection.scratch_bytes), "hipMalloc scratch");
-
             blas_check(rocblas_create_handle(&blas_), "rocblas_create_handle");
-            blas_check(rocblas_set_workspace(blas_, scratch_arena_ + plan_.scratch.rocblas_ws_off,
-                                             kRocblasWsBytes), "rocblas_set_workspace");
             blas_check(rocblas_set_pointer_mode(blas_, rocblas_pointer_mode_host),
                        "rocblas_set_pointer_mode");
             blas_check(rocblas_set_atomics_mode(blas_, rocblas_atomics_not_allowed),
@@ -619,8 +1077,6 @@ struct VisionEncoder::Impl {
                 (void)hipGetLastError();
                 blaslt_ = nullptr;
             }
-
-            upload_all_weights(gguf);
 
             host_pos_x_.resize(plan_.scratch.max_patches);
             host_pos_y_.resize(plan_.scratch.max_patches);
@@ -635,9 +1091,67 @@ struct VisionEncoder::Impl {
                 }
             }
 
-            // Pre-tune all canonical BF16 linear shapes once using the static scratch arena (+0 B VRAM).
-            pretune_bf16_shapes();
+            if (mode_ == VisionMode::dynamic) {
+                alloc_host_weight_buffer(plan_.inspection.weight_bytes);
+                upload_all_weights(gguf);
+                if (hipEventCreate(&upload_ev0_) != hipSuccess || hipEventCreate(&upload_ev1_) != hipSuccess) {
+                    (void)hipGetLastError();
+                    if (upload_ev0_) { (void)hipEventDestroy(upload_ev0_); upload_ev0_ = nullptr; }
+                    if (upload_ev1_) { (void)hipEventDestroy(upload_ev1_); upload_ev1_ = nullptr; }
+                }
+                // One-time hipBLASLt pre-tuning while GPU is idle at startup (if headroom allows),
+                // then immediately free temporary GPU buffer so persistent weight/scratch VRAM is 0 B.
+                size_t free_b = 0, total_b = 0;
+                if (blaslt_ && hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+                    free_b >= dynamic_arena_bytes_ + (64ull << 20)) {
+                    unsigned char* tmp = nullptr;
+                    if (hipMalloc(&tmp, dynamic_arena_bytes_) == hipSuccess && tmp) {
+                        weight_arena_ = tmp;
+                        scratch_arena_ = tmp + weight_arena_aligned_;
+                        owns_gpu_arena_ = true;
+                        combined_gpu_arena_ = true;
+                        try {
+                            hip_check(hipMemset(weight_arena_, 0, plan_.inspection.weight_bytes),
+                                      "hipMemset pretune dynamic");
+                            blas_check(rocblas_set_workspace(blas_, scratch_arena_ + plan_.scratch.rocblas_ws_off,
+                                                             kRocblasWsBytes), "rocblas_set_workspace pretune");
+                            pretune_bf16_shapes();
+                        } catch (...) {
+                            (void)rocblas_set_workspace(blas_, nullptr, 0);
+                            (void)hipFree(tmp);
+                            weight_arena_ = nullptr;
+                            scratch_arena_ = nullptr;
+                            owns_gpu_arena_ = false;
+                            combined_gpu_arena_ = false;
+                            throw;
+                        }
+                        (void)rocblas_set_workspace(blas_, nullptr, 0);
+                        (void)hipFree(tmp);
+                        weight_arena_ = nullptr;
+                        scratch_arena_ = nullptr;
+                        owns_gpu_arena_ = false;
+                        combined_gpu_arena_ = false;
+                    } else {
+                        (void)hipGetLastError();
+                    }
+                }
+                gpu_mounted_.store(false, std::memory_order_release);
+            } else {
+                // Mark ownership BEFORE hipMalloc so cleanup() frees weight_arena_ if scratch allocation throws OOM.
+                owns_gpu_arena_ = true;
+                combined_gpu_arena_ = false;
+                hip_check(hipMalloc(&weight_arena_, plan_.inspection.weight_bytes), "hipMalloc weights");
+                hip_check(hipMalloc(&scratch_arena_, plan_.inspection.scratch_bytes), "hipMalloc scratch");
+
+                blas_check(rocblas_set_workspace(blas_, scratch_arena_ + plan_.scratch.rocblas_ws_off,
+                                                 kRocblasWsBytes), "rocblas_set_workspace");
+                upload_all_weights(gguf);
+                // Pre-tune all canonical BF16 linear shapes once using the static scratch arena (+0 B VRAM).
+                pretune_bf16_shapes();
+                gpu_mounted_.store(true, std::memory_order_release);
+            }
         } catch (...) {
+            (void)hipGetLastError();
             cleanup();
             throw;
         }
@@ -645,7 +1159,118 @@ struct VisionEncoder::Impl {
 
     ~Impl() noexcept { cleanup(); }
 
+    void mount_gpu(void* external_arena, size_t external_bytes, hipStream_t stream) {
+        if (mode_ != VisionMode::dynamic) return;
+        if (weight_arena_ || scratch_arena_) {
+            fail("VisionEncoder (dynamic) is already mounted on GPU");
+        }
+        int cur_dev = -1;
+        hip_check(hipGetDevice(&cur_dev), "hipGetDevice (mount_gpu)");
+        if (cur_dev != device_) {
+            fail("HIP device changed since VisionEncoder construction");
+        }
+        unsigned char* base = nullptr;
+        bool owned = false;
+        if (external_arena != nullptr) {
+            if ((reinterpret_cast<uintptr_t>(external_arena) & 255u) != 0u) {
+                fail("VisionEncoder::mount_gpu external_arena must be 256-byte aligned");
+            }
+            if (external_bytes < dynamic_arena_bytes_) {
+                fail("VisionEncoder::mount_gpu external_arena too small (" +
+                     std::to_string(external_bytes) + " < " + std::to_string(dynamic_arena_bytes_) + ")");
+            }
+            base = static_cast<unsigned char*>(external_arena);
+            owned = false;
+        } else {
+            hip_check(hipMalloc(&base, dynamic_arena_bytes_), "hipMalloc dynamic vision arena");
+            owned = true;
+        }
+
+        weight_arena_ = base;
+        scratch_arena_ = base + weight_arena_aligned_;
+        owns_gpu_arena_ = owned;
+        combined_gpu_arena_ = true;
+        upload_ev_recorded_ = false;
+
+        try {
+            blas_check(rocblas_set_workspace(blas_, scratch_arena_ + plan_.scratch.rocblas_ws_off,
+                                             kRocblasWsBytes), "rocblas_set_workspace (mount_gpu)");
+            if (upload_ev0_ && upload_ev1_) {
+                (void)hipEventRecord(upload_ev0_, stream);
+            }
+            hip_check(hipMemcpyAsync(weight_arena_, host_weight_buf_, plan_.inspection.weight_bytes,
+                                     hipMemcpyHostToDevice, stream),
+                      "hipMemcpyAsync dynamic vision weights H2D");
+            if (upload_ev0_ && upload_ev1_) {
+                if (hipEventRecord(upload_ev1_, stream) == hipSuccess) {
+                    upload_ev_recorded_ = true;
+                } else {
+                    (void)hipGetLastError();
+                }
+            }
+        } catch (...) {
+            (void)hipGetLastError();
+            if (blas_) (void)rocblas_set_workspace(blas_, nullptr, 0);
+            if (owned && base) (void)hipFree(base);
+            weight_arena_ = nullptr;
+            scratch_arena_ = nullptr;
+            owns_gpu_arena_ = false;
+            combined_gpu_arena_ = false;
+            upload_ev_recorded_ = false;
+            gpu_mounted_.store(false, std::memory_order_release);
+            throw;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(dyn_mu_);
+            ++dynamic_mounts_;
+        }
+        mounted_stream_ = stream;
+        gpu_mounted_.store(true, std::memory_order_release);
+    }
+
+    void unmount_gpu(hipStream_t stream) noexcept {
+        if (mode_ != VisionMode::dynamic) return;
+        if (!weight_arena_ && !scratch_arena_) return;
+        if (stream) {
+            if (stream != mounted_stream_) {
+                (void)hipStreamSynchronize(mounted_stream_);
+            }
+            (void)hipStreamSynchronize(stream);
+        } else {
+            (void)hipDeviceSynchronize();
+        }
+        if (upload_ev_recorded_ && upload_ev0_ && upload_ev1_) {
+            float ms = 0.0f;
+            if (hipEventElapsedTime(&ms, upload_ev0_, upload_ev1_) == hipSuccess && std::isfinite(ms)) {
+                std::lock_guard<std::mutex> lk(dyn_mu_);
+                last_upload_ms_ = static_cast<double>(ms);
+                total_upload_ms_ += static_cast<double>(ms);
+            } else {
+                (void)hipGetLastError();
+            }
+        }
+        upload_ev_recorded_ = false;
+        if (blas_) {
+            (void)rocblas_set_workspace(blas_, nullptr, 0);
+        }
+        if (owns_gpu_arena_ && weight_arena_) {
+            (void)hipFree(weight_arena_);
+        }
+        weight_arena_ = nullptr;
+        scratch_arena_ = nullptr;
+        mounted_stream_ = nullptr;
+        owns_gpu_arena_ = false;
+        combined_gpu_arena_ = false;
+        gpu_mounted_.store(false, std::memory_order_release);
+    }
+
     void cleanup() noexcept {
+        if (mode_ == VisionMode::dynamic) {
+            unmount_gpu(nullptr);
+        }
+        if (upload_ev0_) { (void)hipEventDestroy(upload_ev0_); upload_ev0_ = nullptr; }
+        if (upload_ev1_) { (void)hipEventDestroy(upload_ev1_); upload_ev1_ = nullptr; }
         for (hipEvent_t ev : prof_events_) {
             if (ev) (void)hipEventDestroy(ev);
         }
@@ -659,14 +1284,20 @@ struct VisionEncoder::Impl {
             (void)rocblas_destroy_handle(blas_);
             blas_ = nullptr;
         }
-        if (scratch_arena_) {
-            (void)hipFree(scratch_arena_);
-            scratch_arena_ = nullptr;
+        if (owns_gpu_arena_) {
+            if (combined_gpu_arena_) {
+                if (weight_arena_) (void)hipFree(weight_arena_);
+            } else {
+                if (scratch_arena_) (void)hipFree(scratch_arena_);
+                if (weight_arena_) (void)hipFree(weight_arena_);
+            }
         }
-        if (weight_arena_) {
-            (void)hipFree(weight_arena_);
-            weight_arena_ = nullptr;
-        }
+        scratch_arena_ = nullptr;
+        weight_arena_ = nullptr;
+        owns_gpu_arena_ = false;
+        combined_gpu_arena_ = false;
+        gpu_mounted_.store(false, std::memory_order_release);
+        free_host_weight_buffer();
     }
 
     // Builds and times up to 16 hipBLASLt heuristic candidates for TN BF16 x BF16 -> FP32
@@ -836,6 +1467,61 @@ struct VisionEncoder::Impl {
         hip_check(hipMemset(scratch_arena_ + sc.union_base, 0,
                             sc.total_bytes - sc.union_base), "hipMemset pretune");
 
+        if (cfg.arch == VisionArch::qwen3vl_merger) {
+            const int H4 = 4 * H;
+            const int C_mm = static_cast<int>(sc.merger_chunk_size);
+            if (lp.attn_qkv.dtype == kGgmlBF16) {
+                (void)get_or_tune_lt_plan(
+                    3 * H, C_qkv, H,
+                    weight_ptr<uint16_t>(lp.attn_qkv),
+                    scratch_ptr<uint16_t>(sc.qkv_h_chunk_off),
+                    scratch_ptr<float>(sc.qkv_tmp_chunk_off),
+                    nullptr, true);
+            }
+            if (lp.attn_out.dtype == kGgmlBF16) {
+                (void)get_or_tune_lt_plan(
+                    H, S_max, H,
+                    weight_ptr<uint16_t>(lp.attn_out),
+                    scratch_ptr<uint16_t>(sc.attn_ctx_bf16_off),
+                    scratch_ptr<float>(sc.out_h_chunk_off),
+                    nullptr, true);
+            }
+            if (lp.ffn_up.dtype == kGgmlBF16) {
+                (void)get_or_tune_lt_plan(
+                    I, C_mlp, H,
+                    weight_ptr<uint16_t>(lp.ffn_up),
+                    scratch_ptr<uint16_t>(sc.mlp_norm_off),
+                    scratch_ptr<float>(sc.mlp_up_fp32_off),
+                    nullptr, true);
+            }
+            if (lp.ffn_down.dtype == kGgmlBF16) {
+                (void)get_or_tune_lt_plan(
+                    H, C_mlp, I,
+                    weight_ptr<uint16_t>(lp.ffn_down),
+                    scratch_ptr<uint16_t>(sc.mlp_mid_bf16_off),
+                    scratch_ptr<float>(sc.mlp_norm_off),
+                    nullptr, true);
+            }
+            if (plan_.mm_0.dtype == kGgmlBF16) {
+                (void)get_or_tune_lt_plan(
+                    H4, C_mm, H4,
+                    weight_ptr<uint16_t>(plan_.mm_0),
+                    scratch_ptr<uint16_t>(sc.merger_in_off),
+                    scratch_ptr<float>(sc.merger_mid_fp32_off),
+                    nullptr, true);
+            }
+            if (plan_.mm_2.dtype == kGgmlBF16) {
+                (void)get_or_tune_lt_plan(
+                    D_proj, C_mm, H4,
+                    weight_ptr<uint16_t>(plan_.mm_2),
+                    scratch_ptr<uint16_t>(sc.merger_mid_bf16_off),
+                    scratch_ptr<float>(sc.proj_out_fp32_off),
+                    nullptr, true);
+            }
+            hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize pretune qwen4");
+            return;
+        }
+
         if (lp.can_fuse_qkv) {
             (void)get_or_tune_lt_plan(
                 3 * H, C_qkv, H,
@@ -926,6 +1612,15 @@ struct VisionEncoder::Impl {
         }
         const uint64_t foff = gguf.data_offset() + info->offset;
         constexpr size_t kStageMax = 32ull << 20;
+        if (mode_ == VisionMode::dynamic) {
+            for (size_t done = 0; done < slot.bytes;) {
+                const size_t c = std::min(slot.bytes - done, kStageMax);
+                gguf.read_at(foff + done, host_weight_buf_ + slot.offset + done, c);
+                gguf.drop_cache(foff + done, c);
+                done += c;
+            }
+            return;
+        }
         const size_t stage_bytes = std::min(slot.bytes, kStageMax);
         void* stage = nullptr;
         hip_check(hipHostMalloc(&stage, stage_bytes), "hipHostMalloc vision stage");
@@ -950,8 +1645,7 @@ struct VisionEncoder::Impl {
         const auto bytes = gguf.tensor_data(name);
         if (info->dtype == kGgmlF32) {
             if (bytes.size() != slot.bytes) fail("F32 upload size mismatch for " + std::string(name));
-            hip_check(hipMemcpy(weight_arena_ + slot.offset, bytes.data(), slot.bytes,
-                                hipMemcpyHostToDevice), "hipMemcpy F32 weight");
+            store_weight_bytes(slot.offset, bytes.data(), slot.bytes, "hipMemcpy F32 weight");
             return;
         }
         // Convert F16/BF16 metadata/norm/pos tensors to FP32 on host in bounded chunks.
@@ -968,13 +1662,92 @@ struct VisionEncoder::Impl {
             } else {
                 fail("unsupported float conversion dtype for " + std::string(name));
             }
-            hip_check(hipMemcpy(weight_arena_ + slot.offset + i * sizeof(float),
-                                tmp.data(), cnt * sizeof(float), hipMemcpyHostToDevice),
-                      "hipMemcpy converted F32 weight");
+            store_weight_bytes(slot.offset + i * sizeof(float),
+                               tmp.data(), cnt * sizeof(float),
+                               "hipMemcpy converted F32 weight");
+        }
+    }
+
+    void decode_tensor_to_fp32_host(const GgufReader& gguf, std::string_view name, std::vector<float>& out) {
+        const TensorInfo* info = gguf.find_tensor(name);
+        if (!info) fail("missing tensor during host FP32 decode: " + std::string(name));
+        const size_t n = static_cast<size_t>(info->element_count);
+        out.resize(n);
+        const auto bytes = gguf.tensor_data(name);
+        if (info->dtype == kGgmlF32) {
+            if (bytes.size() != n * sizeof(float)) fail("F32 decode size mismatch for " + std::string(name));
+            std::memcpy(out.data(), bytes.data(), bytes.size());
+        } else if (info->dtype == kGgmlF16) {
+            const auto* src16 = reinterpret_cast<const uint16_t*>(bytes.data());
+            for (size_t i = 0; i < n; ++i) out[i] = fp16_to_fp32_host(src16[i]);
+        } else if (info->dtype == kGgmlBF16) {
+            const auto* src16 = reinterpret_cast<const uint16_t*>(bytes.data());
+            for (size_t i = 0; i < n; ++i) out[i] = bf16_to_fp32_host(src16[i]);
+        } else if (info->dtype == kGgmlQ8_0) {
+            if ((n % 32) != 0) fail("Q8_0 decode element count must be divisible by 32");
+            const size_t blocks = n / 32;
+            const auto* raw = reinterpret_cast<const unsigned char*>(bytes.data());
+            for (size_t b = 0; b < blocks; ++b) {
+                const unsigned char* blk = raw + b * 34;
+                const uint16_t d_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+                const float scale = fp16_to_fp32_host(d_bits);
+                for (size_t j = 0; j < 32; ++j) {
+                    out[b * 32 + j] = scale * static_cast<float>(static_cast<int8_t>(blk[2 + j]));
+                }
+            }
+        } else {
+            fail("unsupported dtype in decode_tensor_to_fp32_host for " + std::string(name));
         }
     }
 
     void upload_all_weights(const GgufReader& gguf) {
+        if (plan_.cfg.arch == VisionArch::qwen3vl_merger) {
+            // Pre-sum W_still = W0 + W1 in FP32 at load time (saves 3.38 MiB VRAM + 1 SGEMM).
+            std::vector<float> w_still;
+            decode_tensor_to_fp32_host(gguf, "v.patch_embd.weight", w_still);
+            if (plan_.has_patch_embd_1) {
+                std::vector<float> w1;
+                decode_tensor_to_fp32_host(gguf, "v.patch_embd.weight.1", w1);
+                if (w1.size() != w_still.size()) fail("v.patch_embd.weight.1 size mismatch");
+                for (size_t i = 0; i < w_still.size(); ++i) {
+                    w_still[i] += w1[i];
+                }
+            }
+            if (w_still.size() * sizeof(float) != plan_.patch_embd.bytes) {
+                fail("v.patch_embd still weight byte size mismatch");
+            }
+            store_weight_bytes(plan_.patch_embd.offset, w_still.data(),
+                               plan_.patch_embd.bytes,
+                               "hipMemcpy qwen4 patch_embd W_still");
+
+            upload_fp32(gguf, "v.patch_embd.bias", plan_.patch_embd_bias);
+            upload_fp32(gguf, "v.position_embd.weight", plan_.pos_embd);
+            upload_fp32(gguf, "v.post_ln.weight", plan_.post_ln);
+            upload_fp32(gguf, "v.post_ln.bias", plan_.post_ln_b);
+            upload_raw(gguf, "mm.0.weight", plan_.mm_0);
+            upload_fp32(gguf, "mm.0.bias", plan_.mm_0_b);
+            upload_raw(gguf, "mm.2.weight", plan_.mm_2);
+            upload_fp32(gguf, "mm.2.bias", plan_.mm_2_b);
+
+            for (uint32_t l = 0; l < plan_.cfg.num_layers; ++l) {
+                const std::string pfx = "v.blk." + std::to_string(l) + ".";
+                const auto& lp = plan_.layers[l];
+                upload_fp32(gguf, pfx + "ln1.weight", lp.ln1);
+                upload_fp32(gguf, pfx + "ln1.bias", lp.ln1_b);
+                upload_raw(gguf, pfx + "attn_qkv.weight", lp.attn_qkv);
+                upload_fp32(gguf, pfx + "attn_qkv.bias", lp.attn_qkv_b);
+                upload_raw(gguf, pfx + "attn_out.weight", lp.attn_out);
+                upload_fp32(gguf, pfx + "attn_out.bias", lp.attn_out_b);
+                upload_fp32(gguf, pfx + "ln2.weight", lp.ln2);
+                upload_fp32(gguf, pfx + "ln2.bias", lp.ln2_b);
+                upload_raw(gguf, pfx + "ffn_up.weight", lp.ffn_up);
+                upload_fp32(gguf, pfx + "ffn_up.bias", lp.ffn_up_b);
+                upload_raw(gguf, pfx + "ffn_down.weight", lp.ffn_down);
+                upload_fp32(gguf, pfx + "ffn_down.bias", lp.ffn_down_b);
+            }
+            return;
+        }
+
         upload_raw(gguf, "v.patch_embd.weight", plan_.patch_embd);
         upload_fp32(gguf, "v.patch_embd.bias", plan_.patch_embd_bias);
         upload_fp32(gguf, "v.position_embd.weight", plan_.pos_embd);
@@ -1129,12 +1902,433 @@ struct VisionEncoder::Impl {
         }
     }
 
+    uint32_t encode_images_qwen4(std::span<const PatchInput> inputs,
+                                 hipStream_t stream,
+                                 float* out_embeddings,
+                                 bool out_is_device,
+                                 std::vector<uint32_t>* out_soft_offsets,
+                                 std::vector<uint32_t>* out_soft_counts) {
+        const auto& cfg = plan_.cfg;
+        const auto& sc = plan_.scratch;
+
+        if (inputs.empty() || !out_embeddings) {
+            fail("empty inputs or null out_embeddings");
+        }
+        const size_t B = inputs.size();
+        std::vector<uint32_t> patch_offsets(B);
+        std::vector<uint32_t> soft_offsets(B);
+        std::vector<uint32_t> soft_counts(B);
+        uint32_t total_patches = 0;
+        uint32_t total_soft = 0;
+        for (size_t b = 0; b < B; ++b) {
+            const auto& input = inputs[b];
+            if (!input.patches) {
+                fail("null input.patches in batch");
+            }
+            if (input.grid_w == 0 || input.grid_h == 0) {
+                fail("grid_w and grid_h must be positive");
+            }
+            if ((input.grid_w % cfg.pooling_kernel_size) != 0 ||
+                (input.grid_h % cfg.pooling_kernel_size) != 0) {
+                fail("grid_w and grid_h must be divisible by spatial_merge_size");
+            }
+            const uint64_t expected_patches = uint64_t(input.grid_w) * input.grid_h;
+            if (expected_patches != input.patch_count || input.patch_count == 0) {
+                fail("patch_count must equal grid_w * grid_h");
+            }
+            if ((input.pos_x == nullptr) != (input.pos_y == nullptr)) {
+                fail("pos_x and pos_y must either both be provided or both be null");
+            }
+            const uint32_t n_soft_b = (input.grid_w / cfg.pooling_kernel_size) *
+                                      (input.grid_h / cfg.pooling_kernel_size);
+            if (uint64_t(total_patches) + input.patch_count > sc.max_patches) {
+                fail("batch patch_count " + std::to_string(uint64_t(total_patches) + input.patch_count) +
+                     " exceeds static arena max_patches " + std::to_string(sc.max_patches));
+            }
+            if (uint64_t(total_soft) + n_soft_b > plan_.inspection.max_batch_soft_tokens) {
+                fail("batch soft_tokens " + std::to_string(uint64_t(total_soft) + n_soft_b) +
+                     " exceeds static arena max_batch_soft_tokens " +
+                     std::to_string(plan_.inspection.max_batch_soft_tokens));
+            }
+            patch_offsets[b] = total_patches;
+            soft_offsets[b] = total_soft;
+            soft_counts[b] = n_soft_b;
+            total_patches += input.patch_count;
+            total_soft += n_soft_b;
+        }
+
+        constexpr bool allow_timing = false;
+        const uint32_t S = total_patches;
+        const uint32_t P = 3u * cfg.patch_size * cfg.patch_size;
+
+        bool patches_contiguous = true;
+        bool pos_contiguous = (inputs[0].pos_x != nullptr);
+        for (size_t b = 0; b < B; ++b) {
+            const auto& input = inputs[b];
+            const uint32_t off = patch_offsets[b];
+            if (b > 0) {
+                if (input.patches != inputs[0].patches + size_t(off) * P) {
+                    patches_contiguous = false;
+                }
+                if (pos_contiguous) {
+                    if (!input.pos_x ||
+                        input.pos_x != inputs[0].pos_x + off ||
+                        input.pos_y != inputs[0].pos_y + off) {
+                        pos_contiguous = false;
+                    }
+                }
+            }
+            if (input.pos_x) {
+                for (uint32_t i = 0; i < input.patch_count; ++i) {
+                    if (input.pos_x[i] < 0 || input.pos_y[i] < 0 ||
+                        uint32_t(input.pos_x[i]) >= input.grid_w ||
+                        uint32_t(input.pos_y[i]) >= input.grid_h) {
+                        fail("Qwen4 patch coordinate out of image grid bounds");
+                    }
+                }
+            } else {
+                // Default 2x2 spatial-merge block order (ty, tx, dy, dx).
+                const uint32_t sm = cfg.pooling_kernel_size;
+                const uint32_t nx = input.grid_w / sm;
+                const uint32_t ny = input.grid_h / sm;
+                for (uint32_t ty = 0; ty < ny; ++ty) {
+                    for (uint32_t tx = 0; tx < nx; ++tx) {
+                        for (uint32_t dy = 0; dy < sm; ++dy) {
+                            for (uint32_t dx = 0; dx < sm; ++dx) {
+                                const uint32_t idx = off + ((ty * nx + tx) * sm + dy) * sm + dx;
+                                host_pos_x_[idx] = static_cast<int32_t>(tx * sm + dx);
+                                host_pos_y_[idx] = static_cast<int32_t>(ty * sm + dy);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        int cur_dev = -1;
+        hip_check(hipGetDevice(&cur_dev), "hipGetDevice");
+        if (cur_dev != device_) fail("HIP device changed since VisionEncoder construction");
+
+        blas_check(rocblas_set_stream(blas_, stream), "rocblas_set_stream");
+
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t H4 = 4u * H;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t D_proj = cfg.projection_dim;
+        const uint32_t C_qkv = sc.qkv_chunk_size;
+        const uint32_t C_mlp = sc.mlp_chunk_size;
+        const uint32_t C_mm = sc.merger_chunk_size;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+
+        float* x_fp32 = scratch_ptr<float>(sc.x_fp32_off);
+        int32_t* d_pos_x = scratch_ptr<int32_t>(sc.pos_x_off);
+        int32_t* d_pos_y = scratch_ptr<int32_t>(sc.pos_y_off);
+
+        size_t ev_idx = 0;
+        auto mark_ev = [&]() {
+            if (profile_enabled_) {
+                hip_check(hipEventRecord(prof_events_[ev_idx++], stream), "hipEventRecord profile");
+            }
+        };
+        mark_ev(); // 0: start
+
+        // Phase 0: Upload patches & 2D coordinates, pre-summed W_still SGEMM, bias + bilinear pos embed.
+        float* patch_in = scratch_ptr<float>(sc.patch_in_fp32_off);
+        if (patches_contiguous) {
+            hip_check(hipMemcpyAsync(patch_in, inputs[0].patches, size_t(S) * P * sizeof(float),
+                                     hipMemcpyHostToDevice, stream), "hipMemcpyAsync patches");
+        } else {
+            for (size_t b = 0; b < B; ++b) {
+                hip_check(hipMemcpyAsync(patch_in + size_t(patch_offsets[b]) * P,
+                                         inputs[b].patches,
+                                         size_t(inputs[b].patch_count) * P * sizeof(float),
+                                         hipMemcpyHostToDevice, stream), "hipMemcpyAsync patches[b]");
+            }
+        }
+        if (pos_contiguous) {
+            hip_check(hipMemcpyAsync(d_pos_x, inputs[0].pos_x, size_t(S) * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_x");
+            hip_check(hipMemcpyAsync(d_pos_y, inputs[0].pos_y, size_t(S) * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_y");
+        } else {
+            for (size_t b = 0; b < B; ++b) {
+                const uint32_t off = patch_offsets[b];
+                const int32_t* px = inputs[b].pos_x ? inputs[b].pos_x : (host_pos_x_.data() + off);
+                const int32_t* py = inputs[b].pos_y ? inputs[b].pos_y : (host_pos_y_.data() + off);
+                hip_check(hipMemcpyAsync(d_pos_x + off, px, size_t(inputs[b].patch_count) * sizeof(int32_t),
+                                         hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_x[b]");
+                hip_check(hipMemcpyAsync(d_pos_y + off, py, size_t(inputs[b].patch_count) * sizeof(int32_t),
+                                         hipMemcpyHostToDevice, stream), "hipMemcpyAsync pos_y[b]");
+            }
+        }
+
+        // Per-image FP32 SGEMM with pre-summed W_still = W0 + W1 so every image uses the exact
+        // standalone GEMM shape (batch-composition and batch-order bit-exact invariance, while
+        // keeping W_still hot in L2/L3 across the batch).
+        for (size_t b = 0; b < B; ++b) {
+            const uint32_t off = patch_offsets[b];
+            const uint32_t nb = inputs[b].patch_count;
+            run_linear(plan_.patch_embd, WeightSlot{},
+                       patch_in + size_t(off) * P, false,
+                       x_fp32 + size_t(off) * H, nb,
+                       nullptr, allow_timing, stream);
+            vision_gpu::add_bias_and_bilinear_pos_embed_2d(
+                x_fp32 + size_t(off) * H,
+                weight_ptr<float>(plan_.patch_embd_bias),
+                weight_ptr<float>(plan_.pos_embd),
+                d_pos_x + off,
+                d_pos_y + off,
+                nb,
+                inputs[b].grid_w,
+                inputs[b].grid_h,
+                H,
+                cfg.position_embedding_size,
+                stream);
+        }
+        mark_ev(); // 1: after Phase 0
+
+        // Phase 1 & 2: 27 Pre-LN ViT Transformer layers
+        uint16_t* q_bf16 = scratch_ptr<uint16_t>(sc.q_bf16_off);
+        uint16_t* k_bf16 = scratch_ptr<uint16_t>(sc.k_bf16_off);
+        uint16_t* v_bf16 = scratch_ptr<uint16_t>(sc.v_bf16_off);
+        uint16_t* attn_ctx_bf16 = scratch_ptr<uint16_t>(sc.attn_ctx_bf16_off);
+        void* qkv_h_chunk = scratch_ptr<void>(sc.qkv_h_chunk_off);
+        float* qkv_tmp_chunk = scratch_ptr<float>(sc.qkv_tmp_chunk_off);
+        float* out_h_chunk = scratch_ptr<float>(sc.out_h_chunk_off);
+        float* out_tmp_chunk = scratch_ptr<float>(sc.out_tmp_chunk_off);
+
+        void* mlp_norm = scratch_ptr<void>(sc.mlp_norm_off);
+        float* mlp_up_fp32 = scratch_ptr<float>(sc.mlp_up_fp32_off);
+        uint16_t* mlp_mid_bf16 = scratch_ptr<uint16_t>(sc.mlp_mid_bf16_off);
+
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const auto& lp = plan_.layers[l];
+            const float* w_ln1 = weight_ptr<float>(lp.ln1);
+            const float* b_ln1 = weight_ptr<float>(lp.ln1_b);
+            const float* b_qkv = weight_ptr<float>(lp.attn_qkv_b);
+            const float* b_out = weight_ptr<float>(lp.attn_out_b);
+            const float* w_ln2 = weight_ptr<float>(lp.ln2);
+            const float* b_ln2 = weight_ptr<float>(lp.ln2_b);
+            const float* b_up = weight_ptr<float>(lp.ffn_up_b);
+            const float* b_down = weight_ptr<float>(lp.ffn_down_b);
+
+            // --- Phase 1a: Per-image chunked Pre-LN + QKV + Bias/Vision-2D-RoPE -> BF16 ---
+            // Execute per-image with standalone chunk lengths (keeping attn_qkv hot in L3 across B)
+            // so hipBLASLt/rocBLAS split-K/tile selection never depends on partner images or order.
+            const bool qkv_bf = (lp.attn_qkv.dtype == kGgmlBF16);
+            for (size_t b = 0; b < B; ++b) {
+                const uint32_t off = patch_offsets[b];
+                const uint32_t nb = inputs[b].patch_count;
+                for (uint32_t s0 = 0; s0 < nb; s0 += C_qkv) {
+                    const uint32_t len = std::min<uint32_t>(C_qkv, nb - s0);
+                    const uint32_t gs = off + s0;
+                    const float* x_chunk = x_fp32 + size_t(gs) * H;
+                    if (qkv_bf) {
+                        vision_gpu::layer_norm_fp32_to_bf16(
+                            x_chunk, w_ln1, b_ln1, static_cast<uint16_t*>(qkv_h_chunk),
+                            len, H, cfg.norm_eps, stream);
+                    } else {
+                        vision_gpu::layer_norm_fp32(
+                            x_chunk, w_ln1, b_ln1, static_cast<float*>(qkv_h_chunk),
+                            len, H, cfg.norm_eps, stream);
+                    }
+                    run_linear(lp.attn_qkv, WeightSlot{}, qkv_h_chunk, qkv_bf, qkv_tmp_chunk, len,
+                               nullptr, allow_timing, stream);
+                    vision_gpu::qkv_bias_rope_vision2d_to_bf16(
+                        qkv_tmp_chunk, b_qkv, d_pos_x + gs, d_pos_y + gs,
+                        q_bf16 + size_t(gs) * H, k_bf16 + size_t(gs) * H, v_bf16 + size_t(gs) * H,
+                        len, cfg.num_heads, cfg.head_dim, cfg.rope_theta, stream);
+                }
+            }
+            mark_ev(); // after Phase 1a
+
+            // --- Phase 1b: Per-image Bidirectional Self-Attention (D=72 WMMA with scale=1/sqrt(72)) ---
+            for (size_t b = 0; b < B; ++b) {
+                const size_t off_el = size_t(patch_offsets[b]) * H;
+                vision_gpu::vit_tiled_attention_bf16(
+                    q_bf16 + off_el, k_bf16 + off_el, v_bf16 + off_el, attn_ctx_bf16 + off_el, nullptr,
+                    inputs[b].patch_count, cfg.num_heads, cfg.head_dim, attn_scale, stream);
+            }
+            mark_ev(); // after Phase 1b
+
+            // --- Phase 1c: Per-image Attention Output Projection + Bias + FP32 Residual ---
+            for (size_t b = 0; b < B; ++b) {
+                const uint32_t off = patch_offsets[b];
+                const uint32_t nb = inputs[b].patch_count;
+                if (lp.attn_out.dtype == kGgmlBF16) {
+                    run_linear(lp.attn_out, WeightSlot{},
+                               attn_ctx_bf16 + size_t(off) * H, true, out_h_chunk, nb,
+                               nullptr, allow_timing, stream);
+                    vision_gpu::bias_residual_add_fp32(
+                        out_h_chunk, b_out, x_fp32 + size_t(off) * H, nb, H, stream);
+                } else {
+                    for (uint32_t s0 = 0; s0 < nb; s0 += C_mlp) {
+                        const uint32_t len = std::min<uint32_t>(C_mlp, nb - s0);
+                        const uint32_t gs = off + s0;
+                        const uint16_t* ctx_chunk = attn_ctx_bf16 + size_t(gs) * H;
+                        vision_gpu::cast_bf16_to_fp32(ctx_chunk, out_h_chunk, size_t(len) * H, stream);
+                        run_linear(lp.attn_out, WeightSlot{}, out_h_chunk, false, out_tmp_chunk, len,
+                                   nullptr, allow_timing, stream);
+                        vision_gpu::bias_residual_add_fp32(
+                            out_tmp_chunk, b_out, x_fp32 + size_t(gs) * H, len, H, stream);
+                    }
+                }
+            }
+            mark_ev(); // after Phase 1c
+
+            // --- Phase 2: Per-image chunked Pre-LN + Plain GELU-Tanh MLP + Bias + FP32 Residual ---
+            const bool up_bf = (lp.ffn_up.dtype == kGgmlBF16);
+            const bool down_bf = (lp.ffn_down.dtype == kGgmlBF16);
+            for (size_t b = 0; b < B; ++b) {
+                const uint32_t off = patch_offsets[b];
+                const uint32_t nb = inputs[b].patch_count;
+                for (uint32_t s0 = 0; s0 < nb; s0 += C_mlp) {
+                    const uint32_t len = std::min<uint32_t>(C_mlp, nb - s0);
+                    float* x_chunk = x_fp32 + size_t(off + s0) * H;
+                    if (up_bf) {
+                        vision_gpu::layer_norm_fp32_to_bf16(
+                            x_chunk, w_ln2, b_ln2, static_cast<uint16_t*>(mlp_norm),
+                            len, H, cfg.norm_eps, stream);
+                    } else {
+                        vision_gpu::layer_norm_fp32(
+                            x_chunk, w_ln2, b_ln2, static_cast<float*>(mlp_norm),
+                            len, H, cfg.norm_eps, stream);
+                    }
+                    run_linear(lp.ffn_up, WeightSlot{}, mlp_norm, up_bf, mlp_up_fp32, len,
+                               nullptr, allow_timing, stream);
+
+                    float* down_fp32 = static_cast<float*>(mlp_norm);
+                    if (down_bf) {
+                        vision_gpu::bias_gelu_fp32_to_bf16(
+                            mlp_up_fp32, b_up, mlp_mid_bf16, len, I,
+                            vision_gpu::GeluMode::tanh_approx, stream);
+                        run_linear(lp.ffn_down, WeightSlot{}, mlp_mid_bf16, true, down_fp32, len,
+                                   nullptr, allow_timing, stream);
+                    } else {
+                        vision_gpu::bias_gelu_fp32(
+                            mlp_up_fp32, b_up, mlp_up_fp32, len, I,
+                            vision_gpu::GeluMode::tanh_approx, stream);
+                        run_linear(lp.ffn_down, WeightSlot{}, mlp_up_fp32, false, down_fp32, len,
+                                   nullptr, allow_timing, stream);
+                    }
+                    vision_gpu::bias_residual_add_fp32(down_fp32, b_down, x_chunk, len, H, stream);
+                }
+            }
+            mark_ev(); // after Phase 2
+        }
+
+        // Phase 3: Chunked qwen3vl_merger (post_ln -> 2x2 zero-copy view -> mm.0 -> exact erf GELU -> mm.2 + bias)
+        const uint32_t n_soft = total_soft;
+        float* proj_dst = out_is_device ? out_embeddings : scratch_ptr<float>(sc.proj_out_fp32_off);
+        void* merger_in = scratch_ptr<void>(sc.merger_in_off);
+        float* merger_mid_fp32 = scratch_ptr<float>(sc.merger_mid_fp32_off);
+        uint16_t* merger_mid_bf16 = scratch_ptr<uint16_t>(sc.merger_mid_bf16_off);
+        const float* w_post_ln = weight_ptr<float>(plan_.post_ln);
+        const float* b_post_ln = weight_ptr<float>(plan_.post_ln_b);
+        const float* b_mm0 = weight_ptr<float>(plan_.mm_0_b);
+        const bool mm0_bf = (plan_.mm_0.dtype == kGgmlBF16);
+        const bool mm2_bf = (plan_.mm_2.dtype == kGgmlBF16);
+
+        for (size_t b = 0; b < B; ++b) {
+            const uint32_t soff = soft_offsets[b];
+            const uint32_t nb_soft = soft_counts[b];
+            for (uint32_t c0 = 0; c0 < nb_soft; c0 += C_mm) {
+                const uint32_t len = std::min<uint32_t>(C_mm, nb_soft - c0);
+                const uint32_t gc = soff + c0;
+                const float* x_chunk = x_fp32 + size_t(gc) * H4;
+                if (mm0_bf) {
+                    vision_gpu::layer_norm_fp32_to_bf16(
+                        x_chunk, w_post_ln, b_post_ln, static_cast<uint16_t*>(merger_in),
+                        len * 4u, H, cfg.norm_eps, stream);
+                } else {
+                    vision_gpu::layer_norm_fp32(
+                        x_chunk, w_post_ln, b_post_ln, static_cast<float*>(merger_in),
+                        len * 4u, H, cfg.norm_eps, stream);
+                }
+                run_linear(plan_.mm_0, WeightSlot{}, merger_in, mm0_bf, merger_mid_fp32, len,
+                           nullptr, allow_timing, stream);
+                // Spec Fix #1: Qwen4 patch merger uses exact erf GELU (nn.GELU()), not tanh approx!
+                float* out_chunk = proj_dst + size_t(gc) * D_proj;
+                if (mm2_bf) {
+                    vision_gpu::bias_gelu_fp32_to_bf16(
+                        merger_mid_fp32, b_mm0, merger_mid_bf16, len, H4,
+                        vision_gpu::GeluMode::exact_erf, stream);
+                    run_linear(plan_.mm_2, plan_.mm_2_b, merger_mid_bf16, true, out_chunk, len,
+                               nullptr, allow_timing, stream);
+                } else {
+                    vision_gpu::bias_gelu_fp32(
+                        merger_mid_fp32, b_mm0, merger_mid_fp32, len, H4,
+                        vision_gpu::GeluMode::exact_erf, stream);
+                    run_linear(plan_.mm_2, plan_.mm_2_b, merger_mid_fp32, false, out_chunk, len,
+                               nullptr, allow_timing, stream);
+                }
+            }
+        }
+        mark_ev(); // after Phase 3
+
+        if (!out_is_device) {
+            hip_check(hipMemcpyAsync(out_embeddings, proj_dst,
+                                     size_t(n_soft) * D_proj * sizeof(float),
+                                     hipMemcpyDeviceToHost, stream),
+                      "hipMemcpyAsync vision output");
+            mark_ev(); // after D2H
+            hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize vision output");
+        } else if (profile_enabled_) {
+            mark_ev(); // dummy D2H
+            hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize vision profile");
+        }
+
+        if (profile_enabled_) {
+            auto dt = [&](size_t a, size_t b) {
+                float ms = 0.0f;
+                hip_check(hipEventElapsedTime(&ms, prof_events_[a], prof_events_[b]), "hipEventElapsedTime");
+                return double(ms);
+            };
+            const double p0 = dt(0, 1);
+            double p1a = 0.0, p1b = 0.0, p1c = 0.0, p2 = 0.0;
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const size_t base = 1 + size_t(l) * 4;
+                p1a += dt(base, base + 1);
+                p1b += dt(base + 1, base + 2);
+                p1c += dt(base + 2, base + 3);
+                p2 += dt(base + 3, base + 4);
+            }
+            const size_t p3_start = 1 + size_t(cfg.num_layers) * 4;
+            const double p3 = dt(p3_start, p3_start + 1);
+            const double d2h = dt(p3_start + 1, p3_start + 2);
+            const double total = dt(0, p3_start + 2);
+            std::cerr << "[qwen4-vision-profile] S=" << S << " N_soft=" << n_soft
+                      << std::fixed << std::setprecision(3)
+                      << " total=" << total << "ms"
+                      << " p0=" << p0 << "ms"
+                      << " p1a_qkv=" << p1a << "ms"
+                      << " p1b_attn=" << p1b << "ms"
+                      << " p1c_out=" << p1c << "ms"
+                      << " p2_mlp=" << p2 << "ms"
+                      << " p3_merger=" << p3 << "ms"
+                      << " d2h=" << d2h << "ms\n";
+        }
+        if (out_soft_offsets) *out_soft_offsets = std::move(soft_offsets);
+        if (out_soft_counts) *out_soft_counts = std::move(soft_counts);
+        return n_soft;
+    }
+
     uint32_t encode_images(std::span<const PatchInput> inputs,
                            hipStream_t stream,
                            float* out_embeddings,
                            bool out_is_device,
                            std::vector<uint32_t>* out_soft_offsets,
                            std::vector<uint32_t>* out_soft_counts) {
+        if (!weight_arena_ || !scratch_arena_) {
+            fail("VisionEncoder (dynamic) GPU arena is not mounted; call mount_gpu() first");
+        }
+        if (mode_ == VisionMode::dynamic && stream != mounted_stream_) {
+            fail("VisionEncoder (dynamic) encode must use the mount stream");
+        }
+        if (plan_.cfg.arch == VisionArch::qwen3vl_merger) {
+            return encode_images_qwen4(inputs, stream, out_embeddings, out_is_device,
+                                       out_soft_offsets, out_soft_counts);
+        }
         const auto& cfg = plan_.cfg;
         const auto& sc = plan_.scratch;
 
@@ -1593,13 +2787,13 @@ struct VisionEncoder::Impl {
 };
 
 VisionEncoder::VisionEncoder(const GgufReader& gguf, VisionOptions options)
-    : impl_(std::make_unique<Impl>(gguf, options)) {}
+    : impl_(std::make_shared<Impl>(gguf, options)) {}
 
 VisionEncoder::VisionEncoder(const std::filesystem::path& mmproj_path, VisionOptions options) {
     // Open GgufReader in a tight scope so the file mmap is immediately unmapped once
     // weights are uploaded to GPU.
     GgufReader gguf(mmproj_path);
-    impl_ = std::make_unique<Impl>(gguf, options);
+    impl_ = std::make_shared<Impl>(gguf, options);
 }
 
 VisionEncoder::~VisionEncoder() = default;
@@ -1629,6 +2823,9 @@ std::vector<float> VisionEncoder::encode_image_host(const PatchInput& input, hip
 const float* VisionEncoder::encode_image_device(const PatchInput& input,
                                                 hipStream_t stream,
                                                 uint32_t& out_soft_tokens) {
+    if (!impl_->weight_arena_ || !impl_->scratch_arena_) {
+        fail("VisionEncoder (dynamic) GPU arena is not mounted; call mount_gpu() first");
+    }
     float* dst = impl_->scratch_ptr<float>(impl_->plan_.scratch.proj_out_fp32_off);
     out_soft_tokens = impl_->encode_images(std::span<const PatchInput>(&input, 1), stream, dst,
                                            /*out_is_device=*/true, nullptr, nullptr);
@@ -1671,6 +2868,9 @@ const float* VisionEncoder::encode_images_device(std::span<const PatchInput> inp
                                                  hipStream_t stream,
                                                  std::vector<uint32_t>& out_soft_offsets,
                                                  std::vector<uint32_t>& out_soft_counts) {
+    if (!impl_->weight_arena_ || !impl_->scratch_arena_) {
+        fail("VisionEncoder (dynamic) GPU arena is not mounted; call mount_gpu() first");
+    }
     float* dst = impl_->scratch_ptr<float>(impl_->plan_.scratch.proj_out_fp32_off);
     (void)impl_->encode_images(inputs, stream, dst, /*out_is_device=*/true,
                                &out_soft_offsets, &out_soft_counts);
@@ -1679,6 +2879,56 @@ const float* VisionEncoder::encode_images_device(std::span<const PatchInput> inp
 
 uint64_t VisionEncoder::encode_alloc_count() const noexcept {
     return impl_->encode_alloc_count_;
+}
+
+VisionMode VisionEncoder::mode() const noexcept {
+    return impl_->mode_;
+}
+
+bool VisionEncoder::is_gpu_mounted() const noexcept {
+    return impl_->gpu_mounted_.load(std::memory_order_acquire);
+}
+
+size_t VisionEncoder::dynamic_arena_bytes() const noexcept {
+    return impl_->dynamic_arena_bytes_;
+}
+
+VisionEncoder::DynamicStats VisionEncoder::dynamic_stats() const noexcept {
+    DynamicStats s{};
+    s.dynamic = (impl_->mode_ == VisionMode::dynamic);
+    s.host_pinned = impl_->host_weight_pinned_;
+    s.gpu_mounted = impl_->gpu_mounted_.load(std::memory_order_acquire);
+    s.host_weight_bytes = s.dynamic ? impl_->plan_.inspection.weight_bytes : 0u;
+    s.arena_bytes = impl_->dynamic_arena_bytes_;
+    std::lock_guard<std::mutex> lk(impl_->dyn_mu_);
+    s.mounts = impl_->dynamic_mounts_;
+    s.last_upload_ms = impl_->last_upload_ms_;
+    s.total_upload_ms = impl_->total_upload_ms_;
+    return s;
+}
+
+void VisionEncoder::mount_gpu(void* external_arena, size_t external_bytes, hipStream_t stream) {
+    impl_->mount_gpu(external_arena, external_bytes, stream);
+}
+
+void VisionEncoder::unmount_gpu(hipStream_t stream) noexcept {
+    impl_->unmount_gpu(stream);
+}
+
+ScopedVisionMount::ScopedVisionMount(VisionEncoder& enc, void* external_arena,
+                                     size_t external_bytes, hipStream_t stream)
+    : impl_(enc.is_dynamic() ? enc.impl_ : nullptr), stream_(stream) {
+    if (impl_) {
+        impl_->mount_gpu(external_arena, external_bytes, stream_);
+    }
+}
+
+void ScopedVisionMount::reset() noexcept {
+    if (impl_) {
+        impl_->unmount_gpu(stream_);
+    }
+    impl_.reset();
+    stream_ = nullptr;
 }
 
 } // namespace g4

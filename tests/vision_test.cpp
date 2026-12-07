@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -1087,6 +1088,33 @@ bool proc_maps_contains(const std::string& needle) {
 #endif
 }
 
+void test_dynamic_stream_and_move(const std::filesystem::path& path, g4::VisionOptions opts,
+                                  const g4::PatchInput& input, const std::vector<float>& ref,
+                                  float tolerance) {
+    struct Stream {
+        hipStream_t handle = nullptr;
+        ~Stream() { if (handle) (void)hipStreamDestroy(handle); }
+    } stream;
+    hip_ok(hipStreamCreateWithFlags(&stream.handle, hipStreamNonBlocking), "create vision mount stream");
+    opts.mode = g4::VisionMode::dynamic;
+    g4::VisionEncoder encoder(path, opts);
+    g4::ScopedVisionMount mount(encoder, nullptr, 0, stream.handle);
+
+    bool rejected = false;
+    try {
+        (void)encoder.encode_image_host(input);
+    } catch (const std::exception& e) {
+        rejected = std::string_view(e.what()).find("encode must use the mount stream") != std::string_view::npos;
+    }
+    require(rejected, "dynamic encoder accepted a different stream");
+
+    g4::VisionEncoder moved(std::move(encoder));
+    const auto got = moved.encode_image_host(input, stream.handle);
+    require(max_abs_diff(got, ref) < tolerance, "dynamic encode differed from the reference");
+    mount.reset();
+    require(!moved.is_gpu_mounted(), "the guard failed to unmount the moved encoder");
+}
+
 // --- Test 2: Full Synthetic VisionEncoder End-to-End across F32, F16, BF16, Q8_0 + mmap release + zero-alloc ---
 void test_synthetic_end_to_end() {
     std::cout << "[test] End-to-end synthetic VisionEncoder across F32/F16/BF16/Q8_0...\n";
@@ -1128,18 +1156,20 @@ void test_synthetic_end_to_end() {
         g4::VisionEncoder enc(path, opts);
         require(!proc_maps_contains(path.filename().string()),
                 "mmproj GGUF mmap was not released after VisionEncoder construction!");
+        g4::PatchInput pin{};
+        pin.patches = patches.data();
+        pin.grid_w = gw;
+        pin.grid_h = gh;
+        pin.patch_count = S;
+        if (tc.dtype == 0u) {
+            test_dynamic_stream_and_move(path, opts, pin, ref_exact, tc.exact_abs_tol);
+        }
         // Remove file on disk right now to prove encoder holds zero file/mmap references.
         std::error_code ec;
         std::filesystem::remove(path, ec);
 #ifdef _WIN32
         require(!ec, "failed to remove mmproj file on Windows (file handle/mapping still held)");
 #endif
-
-        g4::PatchInput pin{};
-        pin.patches = patches.data();
-        pin.grid_w = gw;
-        pin.grid_h = gh;
-        pin.patch_count = S;
 
         // Verify out_is_device == true works on the very first call (before host encode) with no sync/timing
         DevBuf<float> d_out(ref_exact.size());

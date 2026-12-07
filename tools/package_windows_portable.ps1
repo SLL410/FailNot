@@ -6,6 +6,9 @@ param(
     [string]$DistRoot = "dist",
     [string]$BundleName = "",
     [switch]$DisableLocalPv,
+    [switch]$BuildTests,
+    [switch]$RunTests,
+    [switch]$SkipPackage,
     [switch]$SkipZip
 )
 
@@ -161,8 +164,9 @@ $ShaFullPath = "$ZipFullPath.sha256"
 $CMakeHipRoot = $HipRoot.Replace('\', '/')
 $CMakeClang = $ClangExe.Replace('\', '/')
 $EnableLocalPvFlag = if ($DisableLocalPv) { "OFF" } else { "ON" }
+$EnableTestsFlag = if ($BuildTests -or $RunTests) { "ON" } else { "OFF" }
 
-Write-Host "Configuring CMake in $BuildPath (Models: $ModelSlug, HIP arch: $NormalizedArch)..."
+Write-Host "Configuring CMake in $BuildPath (Models: $ModelSlug, HIP arch: $NormalizedArch, Tests: $EnableTestsFlag)..."
 & cmake -S $RepoRoot -B $BuildPath -G Ninja `
     "-DCMAKE_BUILD_TYPE=Release" `
     "-DCMAKE_CXX_COMPILER=$CMakeClang" `
@@ -175,12 +179,28 @@ Write-Host "Configuring CMake in $BuildPath (Models: $ModelSlug, HIP arch: $Norm
     "-DG4_ENABLE_GEMMA4_31B=$Enable31B" `
     "-DG4_ENABLE_QWEN4_35B=$EnableQwen4" `
     "-DG4_ENABLE_GFX1100_LOCAL_PV=$EnableLocalPvFlag" `
-    "-DBUILD_TESTING=OFF"
+    "-DBUILD_TESTING=$EnableTestsFlag"
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
-Write-Host "Building portable executables..."
-& cmake --build $BuildPath --target g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe
-if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+if ($BuildTests -or $RunTests) {
+    Write-Host "Building all targets (including CTest suites)..."
+    & cmake --build $BuildPath
+    if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+    if ($RunTests) {
+        Write-Host "Running CTest suite..."
+        & ctest --test-dir $BuildPath --output-on-failure
+        if ($LASTEXITCODE -ne 0) { throw "CTest failed" }
+    }
+} else {
+    Write-Host "Building portable executables..."
+    & cmake --build $BuildPath --target g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe
+    if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+}
+
+if ($SkipPackage) {
+    Write-Host "SkipPackage set; build completed in $BuildPath."
+    exit 0
+}
 
 if (Test-Path -LiteralPath $StagePath) { Remove-Item -Recurse -Force -LiteralPath $StagePath }
 New-Item -ItemType Directory -Force -Path $StagePath | Out-Null
@@ -214,20 +234,67 @@ $DllPatterns = @(
     "hipblaslt*.dll",
     "libhipblaslt*.dll",
     "hipblas*.dll",
-    "libtensilelite-host.dll",
-    "origami.dll",
-    "rocm_kpack.dll",
+    "*tensilelite*.dll",
+    "*origami*.dll",
+    "*rocm_kpack*.dll",
+    "*rocprofiler-register*.dll",
+    "*rocroller*.dll",
     "amd_comgr*.dll",
     "roctx*.dll",
     "libomp*.dll"
 )
-$HipDllDirs = @((Join-Path $HipRoot "bin"), (Split-Path -Parent $ClangExe))
+$HipDllDirs = @((Join-Path $HipRoot "bin"), (Split-Path -Parent $ClangExe)) |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
+    Select-Object -Unique
 $CopiedDlls = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($dir in $HipDllDirs) {
     foreach ($pat in $DllPatterns) {
         Get-ChildItem -LiteralPath $dir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
             if ($CopiedDlls.Add($_.Name)) {
                 Copy-Item -LiteralPath $_.FullName -Destination $StagePath -Force
+            }
+        }
+    }
+}
+# Transitively bundle any additional PE DLL imports provided by the HIP SDK / LLVM runtime.
+$DumpbinCmd = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+$ObjdumpExe = @(
+    (Join-Path (Split-Path -Parent $ClangExe) "llvm-objdump.exe"),
+    (Join-Path $HipRoot "bin\llvm-objdump.exe")
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if ($DumpbinCmd -or $ObjdumpExe) {
+    $ScanQueue = [System.Collections.Generic.Queue[string]]::new()
+    $Scanned = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    Get-ChildItem -LiteralPath $StagePath -File | Where-Object { $_.Extension -in @(".exe", ".dll") } | ForEach-Object {
+        if ($Scanned.Add($_.Name)) { $ScanQueue.Enqueue($_.FullName) }
+    }
+    while ($ScanQueue.Count -gt 0) {
+        $binFile = $ScanQueue.Dequeue()
+        $imports = @()
+        if ($DumpbinCmd) {
+            $outLines = & $DumpbinCmd.Source /nologo /dependents $binFile 2>$null
+            foreach ($ln in $outLines) {
+                if ($ln -match '^\s+([A-Za-z0-9_.+-]+\.dll)\s*$') { $imports += $Matches[1] }
+            }
+        } elseif ($ObjdumpExe) {
+            $outLines = & $ObjdumpExe -p $binFile 2>$null
+            foreach ($ln in $outLines) {
+                if ($ln -match 'DLL Name:\s*([A-Za-z0-9_.+-]+\.dll)\s*$') { $imports += $Matches[1] }
+            }
+        }
+        foreach ($dep in $imports) {
+            $dstFile = Join-Path $StagePath $dep
+            if (Test-Path -LiteralPath $dstFile -PathType Leaf) { continue }
+            foreach ($dir in $HipDllDirs) {
+                $cand = Join-Path $dir $dep
+                if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                    if ($CopiedDlls.Add($dep)) {
+                        Copy-Item -LiteralPath $cand -Destination $dstFile -Force
+                        Write-Host "  [dep] bundled transitive DLL: $dep"
+                    }
+                    if ($Scanned.Add($dep)) { $ScanQueue.Enqueue($dstFile) }
+                    break
+                }
             }
         }
     }
@@ -248,14 +315,21 @@ foreach ($libRel in @("bin\rocblas\library", "bin\hipblaslt\library", "lib\rocbl
 
     if ($subName -eq "hipblaslt") {
         $matchedArchDirs = @()
+        $missingArchDirs = @()
         foreach ($arch in $TargetArches) {
             $cand = Join-Path $srcLib $arch
             if (Test-Path -LiteralPath $cand -PathType Container) {
                 $matchedArchDirs += @{ Arch = $arch; Path = $cand }
+            } else {
+                $missingArchDirs += $arch
             }
         }
         if ($matchedArchDirs.Count -gt 0) {
-            Write-Host "Bundling hipblaslt kernel library for $($TargetArches -join ', ') ($srcLib)..."
+            $bundledNames = ($matchedArchDirs | ForEach-Object { $_.Arch }) -join ', '
+            Write-Host "Bundling hipblaslt kernel library for $bundledNames ($srcLib)..."
+            if ($missingArchDirs.Count -gt 0) {
+                Write-Warning "hipblaslt kernel tables missing in SDK for: $($missingArchDirs -join ', ') (native HIP kernels still embedded)."
+            }
             New-Item -ItemType Directory -Force -Path $dstLib | Out-Null
             Get-ChildItem -LiteralPath $srcLib -File -ErrorAction SilentlyContinue | ForEach-Object {
                 Copy-Item -LiteralPath $_.FullName -Destination $dstLib -Force
@@ -272,12 +346,23 @@ foreach ($libRel in @("bin\rocblas\library", "bin\hipblaslt\library", "lib\rocbl
     Copy-Item -Recurse -Force -LiteralPath $srcLib -Destination $dstLib
 }
 
-# 4. Bundle .kpack device code archives for targeted architectures (ROCm 10.2 kpack SDKs)
+# 4. Bundle BLAS/HIP .kpack device code archives for targeted architectures (ROCm 10.2 kpack SDKs)
 $KpackSrc = Join-Path $HipRoot ".kpack"
 if (Test-Path -LiteralPath $KpackSrc -PathType Container) {
     $kpackFiles = @()
     foreach ($arch in $TargetArches) {
-        $kpackFiles += @(Get-ChildItem -LiteralPath $KpackSrc -Filter "*$arch*.kpack" -File -Force -ErrorAction SilentlyContinue)
+        $archMatches = @()
+        $archMatches += @(Get-ChildItem -LiteralPath $KpackSrc -Filter "*blas*$arch*.kpack" -File -Force -ErrorAction SilentlyContinue)
+        $archMatches += @(Get-ChildItem -LiteralPath $KpackSrc -Filter "*hip*$arch*.kpack" -File -Force -ErrorAction SilentlyContinue)
+        $archMatches = @($archMatches | Where-Object { $null -ne $_ })
+        if ($archMatches.Count -eq 0) {
+            $archMatches = @(Get-ChildItem -LiteralPath $KpackSrc -Filter "*$arch*.kpack" -File -Force -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+        }
+        if ($archMatches.Count -eq 0) {
+            Write-Warning "No .kpack device archive found in $KpackSrc for target $arch."
+        } else {
+            $kpackFiles += $archMatches
+        }
     }
     $kpackFiles = @($kpackFiles | Sort-Object -Property Name -Unique)
     if ($kpackFiles.Count -gt 0) {
@@ -290,26 +375,23 @@ if (Test-Path -LiteralPath $KpackSrc -PathType Container) {
     }
 }
 
-# 5. Generate self-contained Windows batch launchers (v1.1.0 parity with package_linux_portable.sh)
+# 5. Generate self-contained Windows batch launchers (parity with package_linux_portable.sh;
+#    supports Gemma 4 26B/31B and Qwen4-35B-A3B, without nested if-blocks around %* so literal
+#    parentheses and exclamation marks in paths/prompts stay intact).
 $ResolveEnvSnippet = @'
 set "ROOT=%~dp0"
 if not defined G4_MODEL_DIR set "G4_MODEL_DIR=%ROOT%model"
 if not defined G4_MMPROJ_DIR set "G4_MMPROJ_DIR=%ROOT%mmproj"
-set "ROCBLAS_TENSILE_LIBPATH=%ROOT%rocblas\library"
-set "HIPBLASLT_TENSILE_LIBPATH="
+if exist "%ROOT%rocblas\library\" set "ROCBLAS_TENSILE_LIBPATH=%ROOT%rocblas\library"
 set "_G4_LT_DIR="
 set "_G4_LT_COUNT=0"
 for /d %%D in ("%ROOT%hipblaslt\library\gfx*") do (
     set /a "_G4_LT_COUNT+=1"
     set "_G4_LT_DIR=%%~fD"
 )
-if "%_G4_LT_COUNT%"=="1" (
-    set "HIPBLASLT_TENSILE_LIBPATH=%_G4_LT_DIR%"
-) else if "%_G4_LT_COUNT%"=="0" (
-    if exist "%ROOT%hipblaslt\library\TensileLibrary*" (
-        set "HIPBLASLT_TENSILE_LIBPATH=%ROOT%hipblaslt\library"
-    )
-)
+if "%_G4_LT_COUNT%"=="1" set "HIPBLASLT_TENSILE_LIBPATH=%_G4_LT_DIR%"
+if "%_G4_LT_COUNT%"=="0" if exist "%ROOT%hipblaslt\library\TensileLibrary*" set "HIPBLASLT_TENSILE_LIBPATH=%ROOT%hipblaslt\library"
+if not "%_G4_LT_COUNT%"=="0" if not "%_G4_LT_COUNT%"=="1" set "HIPBLASLT_TENSILE_LIBPATH=%ROOT%hipblaslt\library"
 '@
 
 $RunBat = @"
@@ -322,6 +404,7 @@ goto :dispatch
 
 :usage
 echo Usage: run_gemma4.bat [model_path_or_name] [extra g4_infer args...]
+echo Supports Gemma 4 26B-A4B / 31B and Qwen4-35B-A3B GGUF checkpoints.
 echo.
 echo GPU selection (Windows HIP auto-selection skips unsupported APU iGPUs):
 echo   --gpu ^<auto^|N^>               Select AMD GPU by HIP index N or auto
@@ -330,38 +413,51 @@ echo   --list-gpus                  List detected AMD HIP GPUs and exit
 echo.
 echo Model ^& projector discovery:
 echo   Place .gguf checkpoints in .\model. Keep all parts of a split GGUF together.
-echo   Place optional Gemma vision projectors in .\mmproj.
+echo   Place optional Gemma 4 / Qwen4 vision projectors in .\mmproj.
 echo   Omit [model_path_or_name] (or pass auto) to auto-select a unique .gguf in .\model.
 echo   --list-models                List discovered models in model\ and projectors in mmproj\
 echo   --model-dir ^<DIR^>            Override model directory (env: G4_MODEL_DIR)
 echo   --mmproj-dir ^<DIR^>           Override mmproj directory (env: G4_MMPROJ_DIR)
 echo.
-echo Speed ^& MTP speculative modes (default: lossless skip0 prefill):
+echo Speed, LoRA ^& MTP speculative modes:
 echo   --fast ^| --no-fast           Unified fast mode (env: G4_FAST=1)
 echo   --mtp-model ^<path^|name^|auto^> Opt-in Gemma 4 26B/31B MTP assistant GGUF (+0 B VRAM when omitted)
+echo   --lora ^<path^> [--lora-scale F]  Optional Qwen4-35B GGUF LoRA adapter
+echo   --ple-cache-mib ^<N^>          Qwen4 Layer-1 PLE host RAM cache in MiB (0 = NVMe streaming)
 echo   set G4_ULTRA_FAST=1          Ultra-fast skip3 1-pass prefill mode
 echo   set G4_FP16_PREFILL_FAST_WMMA=0  0-bit exact FP32 prefill mode
 echo.
-echo Sampling ^& KV cache:
+echo Sampling, tools, KV cache ^& offload:
 echo   --greedy                     Deterministic exact argmax decoding
-echo   --kv-format ^<f16^|q8_0^|q4_0^> --paged-kv --kv-pool-tokens ^<N^|auto^>
+echo   --tools-json ^<path^>          OpenAI tool schema JSON for chat tool-call parsing
+echo   --kv-k-format ^<f16^|q8_0^|q4_0^> --kv-v-format ^<f16^|q8_0^|q4_0^>
+echo   --kv-transform ^<none^|hadamard^|bms^|hadamard_bms^>
+echo   --paged-kv --kv-pool-tokens ^<N^|auto^>
+echo   --auto-offload ^| --no-auto-offload  --elastic-offload ^| --no-elastic-offload
+echo   --offload-experts-per-layer ^<N^> --vram-budget-mib ^<N^> --vram-reserve-mib ^<N^>
+echo.
+echo Opt-in multimodal still-image vision (+0 B VRAM when omitted):
 echo   --mmproj ^<path^|name^|auto^> --image ^<path^>
+echo   --vision ^<resident^|dynamic^>  dynamic pins weights in host RAM (borrows VRAM on demand)
+echo   --vision-max-tokens ^<N^>      Gemma 4: 70^|140^|280^|560^|1120 (def 280); Qwen4: 16..4096 (def 576)
+echo   --vision-batch-tokens ^<auto^|N^>
 exit /b 0
 
 :dispatch
 if "%~1"=="" goto :auto
 set "_FIRST=%~1"
-if "%_FIRST:~0,1%"=="-" (
-    "%ROOT%g4_infer.exe" --diagnostic run ^
-        --kv-format f16 --backend packed4 --prefill-backend wmma ^
-        --prefill-chunk 1024 --fast-attention --tiled-prefill-attention ^
-        --decode-graph %*
-) else (
-    "%ROOT%g4_infer.exe" --diagnostic run ^
-        --kv-format f16 --backend packed4 --prefill-backend wmma ^
-        --prefill-chunk 1024 --fast-attention --tiled-prefill-attention ^
-        --decode-graph --model %*
-)
+if "%_FIRST:~0,1%"=="-" goto :flags_only
+"%ROOT%g4_infer.exe" --diagnostic run ^
+    --kv-format f16 --backend packed4 --prefill-backend wmma ^
+    --prefill-chunk 1024 --fast-attention --tiled-prefill-attention ^
+    --decode-graph --model %*
+exit /b %ERRORLEVEL%
+
+:flags_only
+"%ROOT%g4_infer.exe" --diagnostic run ^
+    --kv-format f16 --backend packed4 --prefill-backend wmma ^
+    --prefill-chunk 1024 --fast-attention --tiled-prefill-attention ^
+    --decode-graph %*
 exit /b %ERRORLEVEL%
 
 :auto
@@ -382,6 +478,7 @@ goto :dispatch
 
 :usage
 echo Usage: serve_gemma4.bat [model_path_or_name] [extra failnot-server args...]
+echo Supports Gemma 4 26B-A4B / 31B and Qwen4-35B-A3B GGUF checkpoints.
 echo.
 echo GPU selection (Windows HIP auto-selection skips unsupported APU iGPUs):
 echo   --gpu ^<auto^|N^>               Select AMD GPU by HIP index N or auto
@@ -390,7 +487,7 @@ echo   --list-gpus                  List detected AMD HIP GPUs and exit
 echo.
 echo Model ^& projector discovery:
 echo   Place .gguf checkpoints in .\model. Keep all parts of a split GGUF together.
-echo   Place optional Gemma vision projectors in .\mmproj.
+echo   Place optional Gemma 4 / Qwen4 vision projectors in .\mmproj.
 echo   Omit [model_path_or_name] (or pass auto) to auto-select a unique .gguf in .\model.
 echo   --list-models                List discovered models in model\ and projectors in mmproj\
 echo.
@@ -398,9 +495,15 @@ echo Default: OpenAI-compatible HTTP/SSE server on http://127.0.0.1:8080
 echo   --host 127.0.0.1 --port 8080
 echo   --fast ^| --no-fast           Unified fast mode (env: G4_FAST=1)
 echo   --mtp-model ^<path^|name^|auto^> Opt-in Gemma 4 26B/31B MTP assistant GGUF
-echo   --sessions 4 --context 262144 --paged-kv --kv-pool-tokens 262144
+echo   --lora ^<path^> [--lora-scale F]  Optional Qwen4-35B GGUF LoRA adapter
+echo   --ple-cache-mib ^<N^>          Qwen4 Layer-1 PLE host RAM cache in MiB (0 = NVMe streaming)
+echo   --sessions 4 --context 200000 --paged-kv --kv-pool-tokens ^<N^|auto^>
+echo   --kv-k-format ^<f16^|q8_0^|q4_0^> --kv-v-format ^<f16^|q8_0^|q4_0^>
+echo   --kv-transform ^<none^|hadamard^|bms^|hadamard_bms^>
+echo   --auto-offload ^| --no-auto-offload  --elastic-offload ^| --no-elastic-offload
+echo   --offload-experts-per-layer ^<N^> --vram-budget-mib ^<N^> --vram-reserve-mib ^<N^>
 echo   --prefix-cache ^| --no-prefix-cache ^| --shared-prefix-cache
-echo   --mmproj ^<path^|name^|auto^> [--vision-max-tokens ^<70^|140^|280^|560^|1120^>]
+echo   --mmproj ^<path^|name^|auto^> [--vision ^<resident^|dynamic^>] [--vision-max-tokens ^<N^>]
 echo   --thinking ^| --no-thinking ^| --thinking-budget ^<N^>
 echo   --temp 1.0 --top-k 64 --top-p 0.95 --repeat-penalty 1.0
 exit /b 0
@@ -408,11 +511,12 @@ exit /b 0
 :dispatch
 if "%~1"=="" goto :auto
 set "_FIRST=%~1"
-if "%_FIRST:~0,1%"=="-" (
-    "%ROOT%failnot-server.exe" %*
-) else (
-    "%ROOT%failnot-server.exe" --model %*
-)
+if "%_FIRST:~0,1%"=="-" goto :flags_only
+"%ROOT%failnot-server.exe" --model %*
+exit /b %ERRORLEVEL%
+
+:flags_only
+"%ROOT%failnot-server.exe" %*
 exit /b %ERRORLEVEL%
 
 :auto
@@ -439,6 +543,7 @@ echo.
 echo Options:
 echo   --greedy                         (deterministic exact argmax decoding)
 echo   --kv-k-format ^<f16^|q8_0^|q4_0^> --kv-v-format ^<f16^|q8_0^|q4_0^>
+echo   --kv-transform ^<none^|hadamard^|bms^|hadamard_bms^>
 echo   --paged-kv --kv-pool-tokens ^<N^|auto^>
 exit /b 1
 
@@ -501,7 +606,8 @@ foreach ($noticeRel in @("share\doc", "share\licenses")) {
 Write-Host "Portable bundle staged at: $StagePath"
 Write-Host "Checking executable startup with the bundled runtime..."
 $SavedEnvironment = @{}
-$RuntimeVariables = @("PATH", "HIP_PATH", "ROCM_PATH", "ROCM_HOME", "HIP_DEVICE_LIB_PATH")
+$RuntimeVariables = @("PATH", "HIP_PATH", "ROCM_PATH", "ROCM_HOME", "HIP_DEVICE_LIB_PATH",
+                      "ROCBLAS_TENSILE_LIBPATH", "HIPBLASLT_TENSILE_LIBPATH")
 Push-Location -LiteralPath $StagePath
 try {
     foreach ($name in $RuntimeVariables) {
@@ -512,6 +618,10 @@ try {
     foreach ($exe in $PortableExecutables) {
         & (Join-Path $StagePath $exe) --help | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "$exe did not start with the bundled DLLs (exit $LASTEXITCODE)." }
+    }
+    foreach ($bat in @("run_gemma4.bat", "serve_gemma4.bat")) {
+        & cmd.exe /d /c ".\$bat --help" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "$bat --help failed (exit $LASTEXITCODE)." }
     }
 } finally {
     foreach ($name in $SavedEnvironment.Keys) {
