@@ -517,54 +517,6 @@ void launch_seal_tensor(
     hip_check(hipGetLastError());
 }
 
-void launch_seal_inplace_tensor(
-    KvFormat fmt,
-    unsigned char* cache_buf,
-    const int32_t* page_table,
-    uint16_t* mu_out,
-    uint8_t* sealed_out,
-    uint32_t start_logical_page,
-    uint32_t num_pages,
-    uint32_t num_kv_heads,
-    bool apply_hadamard,
-    bool apply_bms,
-    bool write_sealed,
-    hipStream_t stream) {
-    const dim3 grid(num_pages, num_kv_heads);
-    const dim3 block(256);
-    switch (fmt) {
-        case KvFormat::f16:
-            hipLaunchKernelGGL(
-                (kv_page_seal_bms_kernel<KvFormat::f16, KvFormat::f16, false>),
-                grid, block, 0, stream,
-                nullptr, cache_buf, page_table, mu_out, sealed_out,
-                start_logical_page, num_kv_heads, apply_hadamard, apply_bms, write_sealed);
-            break;
-        case KvFormat::f32:
-            hipLaunchKernelGGL(
-                (kv_page_seal_bms_kernel<KvFormat::f32, KvFormat::f32, false>),
-                grid, block, 0, stream,
-                nullptr, cache_buf, page_table, mu_out, sealed_out,
-                start_logical_page, num_kv_heads, apply_hadamard, apply_bms, write_sealed);
-            break;
-        case KvFormat::q8_0:
-            hipLaunchKernelGGL(
-                (kv_page_seal_bms_kernel<KvFormat::q8_0, KvFormat::q8_0, false>),
-                grid, block, 0, stream,
-                nullptr, cache_buf, page_table, mu_out, sealed_out,
-                start_logical_page, num_kv_heads, apply_hadamard, apply_bms, write_sealed);
-            break;
-        case KvFormat::q4_0:
-            hipLaunchKernelGGL(
-                (kv_page_seal_bms_kernel<KvFormat::q4_0, KvFormat::q4_0, false>),
-                grid, block, 0, stream,
-                nullptr, cache_buf, page_table, mu_out, sealed_out,
-                start_logical_page, num_kv_heads, apply_hadamard, apply_bms, write_sealed);
-            break;
-    }
-    hip_check(hipGetLastError());
-}
-
 void launch_seal_decode_if_full_tensor(
     KvFormat fmt,
     unsigned char* cache_buf,
@@ -825,77 +777,6 @@ void kv_page_seal_bms_from_f32(
         pt, bms_meta.mu_v, bms_meta.sealed,
         start_logical_page, num_pages, kv_cache.num_kv_heads,
         mode.has_hadamard(), mode.has_bms(), true, stream);
-}
-
-void kv_page_seal_bms_from_f16(
-    const uint16_t* k_src,
-    const uint16_t* v_src,
-    const KvTransformCacheView& kv_cache,
-    const KvBmsMetaView& bms_meta,
-    KvTransformMode mode,
-    uint32_t start_logical_page,
-    uint32_t num_pages,
-    hipStream_t stream) {
-    require(k_src != nullptr && v_src != nullptr, "seal_from_f16: null k_src/v_src");
-    require(kv_cache.cache_k != nullptr && kv_cache.cache_v != nullptr, "seal_from_f16: null cache_k/v");
-    require(kv_cache.num_kv_heads > 0u, "seal_from_f16: num_kv_heads must be > 0");
-    if (mode.has_bms()) {
-        require(bms_meta.mu_k != nullptr && bms_meta.mu_v != nullptr && bms_meta.sealed != nullptr,
-                "seal_from_f16: BMS mode requires non-null mu_k, mu_v, sealed");
-    }
-    if (num_pages == 0u) return;
-
-    const int32_t* pt = session_page_table_ptr(kv_cache);
-    launch_seal_tensor<KvFormat::f16, true>(
-        kv_cache.k_fmt,
-        reinterpret_cast<const unsigned char*>(k_src),
-        static_cast<unsigned char*>(kv_cache.cache_k),
-        pt, bms_meta.mu_k, bms_meta.sealed,
-        start_logical_page, num_pages, kv_cache.num_kv_heads,
-        mode.has_hadamard(), mode.has_bms(), false, stream);
-    launch_seal_tensor<KvFormat::f16, true>(
-        kv_cache.v_fmt,
-        reinterpret_cast<const unsigned char*>(v_src),
-        static_cast<unsigned char*>(kv_cache.cache_v),
-        pt, bms_meta.mu_v, bms_meta.sealed,
-        start_logical_page, num_pages, kv_cache.num_kv_heads,
-        mode.has_hadamard(), mode.has_bms(), true, stream);
-}
-
-void kv_page_seal_bms_inplace(
-    const KvTransformCacheView& kv_cache,
-    const KvBmsMetaView& bms_meta,
-    KvTransformMode mode,
-    uint32_t start_logical_page,
-    uint32_t num_pages,
-    bool apply_hadamard_on_read,
-    hipStream_t stream) {
-    require(kv_cache.cache_k != nullptr && kv_cache.cache_v != nullptr, "seal_inplace: null cache_k/v");
-    require(kv_cache.num_kv_heads > 0u, "seal_inplace: num_kv_heads must be > 0");
-    if (mode.has_bms()) {
-        require(bms_meta.mu_k != nullptr && bms_meta.mu_v != nullptr && bms_meta.sealed != nullptr,
-                "seal_inplace: BMS mode requires non-null mu_k, mu_v, sealed");
-    }
-    if (num_pages == 0u) return;
-
-    const bool do_hadamard = apply_hadamard_on_read && mode.has_hadamard();
-    if (!do_hadamard && !mode.has_bms()) {
-        return;
-    }
-
-    const int32_t* pt = session_page_table_ptr(kv_cache);
-    launch_seal_inplace_tensor(
-        kv_cache.k_fmt,
-        static_cast<unsigned char*>(kv_cache.cache_k),
-        pt, bms_meta.mu_k, bms_meta.sealed,
-        start_logical_page, num_pages, kv_cache.num_kv_heads,
-        do_hadamard, mode.has_bms(), false, stream);
-    launch_seal_inplace_tensor(
-        kv_cache.v_fmt,
-        static_cast<unsigned char*>(kv_cache.cache_v),
-        pt, bms_meta.mu_v, bms_meta.sealed,
-        start_logical_page, num_pages, kv_cache.num_kv_heads,
-        do_hadamard, mode.has_bms(), true, stream);
 }
 
 void kv_page_seal_bms_decode_if_full(

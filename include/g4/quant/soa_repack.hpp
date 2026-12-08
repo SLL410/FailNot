@@ -64,9 +64,6 @@ constexpr size_t soa_q8_0_row_d_offset(int cols) noexcept {
 constexpr size_t soa_q8_0_d_offset(int rows, int cols) noexcept {
     return static_cast<size_t>(rows) * static_cast<size_t>(cols);
 }
-constexpr size_t soa_q8_0_total_bytes(int rows, int cols) noexcept {
-    return ggml_expert_bytes(GgmlType::Q8_0, rows, cols);
-}
 
 constexpr size_t soa_q6_K_row_stride_bytes(int cols) noexcept {
     return ggml_row_bytes(GgmlType::Q6_K, cols);
@@ -90,9 +87,6 @@ constexpr size_t soa_q6_K_scales_offset(int rows, int cols) noexcept {
 }
 constexpr size_t soa_q6_K_d_offset(int rows, int cols) noexcept {
     return static_cast<size_t>(rows) * static_cast<size_t>(cols / 256) * 208u;
-}
-constexpr size_t soa_q6_K_total_bytes(int rows, int cols) noexcept {
-    return ggml_expert_bytes(GgmlType::Q6_K, rows, cols);
 }
 
 // GPU load-time lossless repacking: standard GGML packed BlockQ8_0 -> 16B-aligned SoA (0 B extra VRAM).

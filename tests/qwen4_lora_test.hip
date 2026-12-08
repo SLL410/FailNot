@@ -1,5 +1,6 @@
 #include "g4/lora.hpp"
 #include "g4/quant/gemv_decode.hpp"
+#include "g4/quant/gemv_f16.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -387,12 +388,12 @@ void test_fused(const std::filesystem::path& root) {
             w.is_soa = true;
         }
         DeviceBuffer<float> x(static_cast<size_t>(max_batch) * cols), y(max_batch * rows);
-        DeviceBuffer<BlockQ8_1> q(static_cast<size_t>(max_batch) * cols / 32);
+        DeviceBuffer<__half> xf16(static_cast<size_t>(max_batch) * cols);
         DeviceBuffer<int32_t> argmax(max_batch), top(max_batch * 16);
         DeviceBuffer<float> values(max_batch * 16);
         DeviceBuffer<std::byte> temp(max_batch * 192 * 16 * (sizeof(float) + sizeof(int32_t)));
         x.put(random_values(x.count, 0.125f, 17));
-        quant_q8_1_vec(x.ptr, q.ptr, max_batch, cols);
+        quant_f32_to_f16_vec(x.ptr, xf16.ptr, max_batch, cols);
 
         for (GgmlType dtype : types) {
             // Check FP32 B at both the common padded rank and the fused rank limit.
@@ -411,10 +412,10 @@ void test_fused(const std::filesystem::path& root) {
                 const bool non_temporal = batch == 16;
                 auto launch_fused = [&](hipStream_t stream) {
                     lora_project_a(adapter, x.ptr, z.ptr, batch, stream);
-                    quant_gemv_decode_lm_head_q8_1_argmax(w, q.ptr, argmax.ptr, temp.ptr,
+                    quant_gemv_decode_lm_head_f16_argmax(w, xf16.ptr, argmax.ptr, temp.ptr,
                                                          batch, stream, non_temporal, &epi);
-                    quant_gemv_decode_lm_head_q8_1_topk16(w, q.ptr, top.ptr, values.ptr,
-                                                          temp.ptr, batch, scale, stream, non_temporal, &epi);
+                    quant_gemv_decode_lm_head_f16_topk16(w, xf16.ptr, top.ptr, values.ptr,
+                                                         temp.ptr, batch, scale, stream, non_temporal, &epi);
                 };
                 if (replay) {
                     hipStream_t stream;
@@ -439,7 +440,7 @@ void test_fused(const std::filesystem::path& root) {
                 const auto top_ids = top.get(batch * 16);
                 const auto top_vals = values.get(batch * 16);
 
-                quant_gemv_decode_q8_1(w, q.ptr, y.ptr, batch, nullptr, false, 0, non_temporal);
+                quant_gemv_decode_f16(w, xf16.ptr, y.ptr, batch, nullptr, false, 0, non_temporal);
                 if (batch == 1 && dtype == GgmlType::F16) {
                     const auto baseline = y.get(rows);
                     const LoraFile zero_file(path, -0.0f);
@@ -451,9 +452,9 @@ void test_fused(const std::filesystem::path& root) {
                     const auto actual = y.get(rows);
                     require(std::memcmp(baseline.data(), actual.data(), rows * sizeof(float)) == 0,
                             "zero scale changed materialized logits");
-                    quant_gemv_decode_lm_head_q8_1_argmax(w, q.ptr, argmax.ptr, temp.ptr, batch);
+                    quant_gemv_decode_lm_head_f16_argmax(w, xf16.ptr, argmax.ptr, temp.ptr, batch);
                     const int32_t off = argmax.get(1)[0];
-                    quant_gemv_decode_lm_head_q8_1_argmax(w, q.ptr, argmax.ptr, temp.ptr, batch,
+                    quant_gemv_decode_lm_head_f16_argmax(w, xf16.ptr, argmax.ptr, temp.ptr, batch,
                                                          nullptr, false, zero.active() ? &epi : nullptr);
                     require(off == argmax.get(1)[0], "zero scale changed fused argmax");
                     const int base_argmax = static_cast<int>(
@@ -528,24 +529,24 @@ void benchmark(const LoraPair& p) {
     DeviceBuffer<float> x(static_cast<size_t>(max_batch) * cols);
     DeviceBuffer<float> y(static_cast<size_t>(max_batch) * rows);
     DeviceBuffer<float> z(p.z_bytes(max_batch) / sizeof(float));
-    DeviceBuffer<BlockQ8_1> q(static_cast<size_t>(max_batch) * cols / 32);
+    DeviceBuffer<__half> xf16(static_cast<size_t>(max_batch) * cols);
     DeviceBuffer<int32_t> output(max_batch);
     DeviceBuffer<std::byte> temp(max_batch * 192 * (sizeof(float) + sizeof(int32_t)));
     x.put(random_values(x.count, 0.125f));
     LoraDevicePair w_lora(p);
     const auto epi = w_lora.epilogue(z.ptr);
-    quant_q8_1_vec(x.ptr, q.ptr, max_batch, cols);
+    quant_f32_to_f16_vec(x.ptr, xf16.ptr, max_batch, cols);
 
     std::puts("Standalone RX 7900 XTX GPU events with synthetic Q6_K SoA base, real LoRA weights");
     std::puts("B trial     head OFF us   head + LoRA us   project A + add B us");
     for (int b : {1, 2, 4, 7, 8}) {
         for (int trial = 1; trial <= 5; ++trial) {
             const auto off = measure_us([&] {
-                quant_gemv_decode_lm_head_q8_1_argmax(w, q.ptr, output.ptr, temp.ptr, b);
+                quant_gemv_decode_lm_head_f16_argmax(w, xf16.ptr, output.ptr, temp.ptr, b);
             });
             const auto on = measure_us([&] {
                 lora_project_a(w_lora, x.ptr, z.ptr, b);
-                quant_gemv_decode_lm_head_q8_1_argmax(w, q.ptr, output.ptr, temp.ptr, b, nullptr, false, &epi);
+                quant_gemv_decode_lm_head_f16_argmax(w, xf16.ptr, output.ptr, temp.ptr, b, nullptr, false, &epi);
             });
             check(hipMemset(y.ptr, 0, y.count * sizeof(float)));
             const auto standalone = measure_us([&] {

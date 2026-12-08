@@ -219,62 +219,6 @@ void hc_combine_and_norm_q8_1(float* res_hc_inplace,
                               const float* block_out2_opt = nullptr,
                               float* deferred_inv_rms_out_opt = nullptr);
 
-// Phase 4C/6 1-launch fused B=1,2,4 decode HC (generalized across Q8_0/Q6_K/Q5_K/Q4_K w_down
-// and Q8_0/Q6_K/Q5_K/Q4_K/BF16 w_up, packed+SoA):
-//   [Optional Combine: res_hc += (block_out + block_out2_opt) * 2*sigmoid(inject_in_opt)]
-//   -> Grouped RMSNorm (+ xn_q8) -> hc_down (+ inject split) -> hc_up + sigmoid mix (+ bit-exact mixed_q8_out).
-// Falls back transparently to weight-shared B<=32 fused multi-launch path (or QuantBlas) when
-// tokens > 4, shapes/dtypes don't match, or co-residency is unavailable.
-void hc_combine_norm_mix_decode_q8_0(float* res_hc_inplace,
-                                     const float* block_out_opt,
-                                     const float* block_out2_opt,
-                                     const float* inject_in_opt,
-                                     const float* w_norm,
-                                     const g4::quant::TensorRef& w_down_or_down_inject,
-                                     const g4::quant::TensorRef& w_up,
-                                     float* mixed_out,
-                                     float* inject_out, // nullptr for output_hc_mix
-                                     const HcMixScratch& scratch,
-                                     uint32_t* grid_bar,
-                                     int tokens,
-                                     int hc = kHcCount,
-                                     int d_model = kHidden,
-                                     int low_rank = kHcLowRank,
-                                     float eps = kRmsEps,
-                                     hipStream_t stream = nullptr,
-                                     g4::quant::QuantBlas* blas = nullptr,
-                                     g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
-                                     g4::quant::BlockQ8_1* mixed_q8_out = nullptr,
-                                     bool non_temporal = false);
-
-// Phase 5D Phase-0-Free, Single-Barrier B=1 Decode HC:
-// Consumes in-place updated res_hc[4, 2048] + lock-free per-block partial sum-of-squares
-// partial_rms_sq_in[64, 4] (1 KiB) + pre-inv_rms Q8 codes y_q8_qs[4, 2048] & FP32 scales y_q8_d[4, 64] (9 KiB)
-// emitted by the preceding 64-CTA GEMV/MoE-down HcCombineEpilogue.
-// Eliminates Phase 0 (4-CTA serial bottleneck), L2 Barrier #1, and all Phase-1 res_hc/w_norm reads!
-// Falls back transparently to hc_mix_forward if shapes/dtypes/residency don't match.
-void hc_mix_from_res_rmssq_decode_q8_0(const float* res_hc,
-                                       const float* partial_rms_sq_in,
-                                       const int8_t* y_q8_qs_in,
-                                       const float* y_q8_d_in,
-                                       const float* w_norm,
-                                       const g4::quant::TensorRef& w_down_or_down_inject,
-                                       const g4::quant::TensorRef& w_up,
-                                       float* mixed_out,
-                                       float* inject_out, // nullptr for output_hc_mix
-                                       const HcMixScratch& scratch,
-                                       uint32_t* grid_bar,
-                                       int tokens,
-                                       int hc = kHcCount,
-                                       int d_model = kHidden,
-                                       int low_rank = kHcLowRank,
-                                       float eps = kRmsEps,
-                                       hipStream_t stream = nullptr,
-                                       g4::quant::QuantBlas* blas = nullptr,
-                                       g4::quant::GemvActMode mode = g4::quant::GemvActMode::q8_1_dp4a,
-                                       g4::quant::BlockQ8_1* mixed_q8_out = nullptr,
-                                       bool non_temporal = false);
-
 // D5 FP16-activation v_dot2_f32_f16 (f16_fdot2) Hyper-Connections support query.
 // Returns true for hc==4, d_model==2048, low_rank==256, w_down in {Q8_0 (packed/SoA), Q6_K (packed/SoA),
 // Q5_K, Q4_K}, and w_up in {Q8_0 (packed/SoA), Q6_K (packed/SoA), Q5_K, Q4_K, BF16}.
@@ -1192,57 +1136,6 @@ void moe_router_f32_prefill_tiled(const float* w_router_f32,
 
 // High-BW 2-launch fused Q8_0 Shared Expert decode + optional gated residual add into out:
 //   if add_residual == true:  out += sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate(x)) * up(x))
-//   if add_residual == false: out  = sigmoid(w_gate_inp_shexp . x) * down_shexp(silu(gate(x)) * up(x))
-// Setting add_residual=false with a dedicated output buffer enables 100% race-free multi-stream
-// concurrency alongside Router + MoE-8 inside hipGraph!
-// Supports optional pre-quantized BlockQ8_1* x_q8 (e.g. from hc_mix_forward mixed_q8_out) to skip
-// activation quantization. Requires scratch_gate_scalar[tokens] and scratch_hidden[tokens * d_ff].
-void shared_expert_decode_fused_q8_0(const g4::quant::TensorRef& w_gate_shexp,
-                                     const g4::quant::TensorRef& w_up_shexp,
-                                     const g4::quant::TensorRef& w_down_shexp,
-                                     const float* w_gate_inp_shexp,
-                                     const float* x,
-                                     const g4::quant::BlockQ8_1* x_q8, // optional (nullptr quantizes x)
-                                     float* moe_out_inplace,
-                                     float* scratch_gate_scalar,
-                                     float* scratch_hidden,
-                                     int tokens,
-                                     hipStream_t stream = nullptr,
-                                     bool add_residual = true,
-                                     bool non_temporal = false);
-
-// Phase 4C/6 1-Launch Super-Fused B=1,2,4 Decode Router + Shared Expert (128 CTAs x 256T,
-// generalized across Q8_0/Q6_K/Q5_K/Q4_K shared expert weights, packed+SoA):
-//   Phase 0: F32 Router GEMV [256, 2048] + SharedExp gate/up+SiLU [512, 2048] + gate_scalar[0..B-1]
-//   Barrier: self-resetting 2-word L2 grid barrier (grid_bar[0..1], zero-initialized once)
-//   Phase 1: SharedExp down * gate_scalar -> shexp_out [B, 2048] AND Router softmax+top-8+renorm
-//            overlapped across CTA 33 waves 0..B-1 (zero serial softmax tail!).
-// Writes shexp_out directly (add_residual=false) for zero-overhead dual-residual HC combine.
-// Falls back automatically to weight-shared separate router + shared_expert_decode_fused_q8_0
-// when tokens > 4, grid_bar is null, or co-residency prerequisites are not met.
-void moe_router_and_shexp_decode_q8_0(const float* w_router_f32,
-                                      const g4::quant::TensorRef& w_gate_shexp,
-                                      const g4::quant::TensorRef& w_up_shexp,
-                                      const g4::quant::TensorRef& w_down_shexp,
-                                      const float* w_gate_inp_shexp,
-                                      const float* x,
-                                      const g4::quant::BlockQ8_1* x_q8,
-                                      float* scratch_router_logits,
-                                      int32_t* top_ids,
-                                      float* top_weights,
-                                      float* scratch_gate_scalar,
-                                      float* scratch_hidden,
-                                      float* shexp_out,
-                                      uint32_t* grid_bar,
-                                      uint32_t* fallback_router_done,
-                                      hipStream_t stream = nullptr,
-                                      bool non_temporal = false,
-                                      int tokens = 1,
-                                      uint32_t* route_hits_banks = nullptr,
-                                      const RouteCounterCtrl* d_route_ctrl = nullptr,
-                                      uint32_t route_bank_stride = kRouteCounterBankElems,
-                                      uint32_t route_layer_offset = 0u);
-
 // D5 FP16-activation v_dot2_f32_f16 (f16_fdot2) 2-launch fused Shared Expert decode (B = 1..32):
 //   - Exact FP32 gate_scalar = sigmoid(dot(w_gate_inp_shexp, x_f32))
 //   - fdot2 gate/up + SiLU -> __half scratch_hidden_f16[tokens, d_ff] (consumes x_f16, or casts x_f32 if nullptr)

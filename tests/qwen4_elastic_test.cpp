@@ -273,7 +273,7 @@ void test_gpu_vs_cpu_expert_dtypes() {
         g4::quant::TensorRef rg{d_g, gu_dt, 512, 2048, 1};
         g4::quant::TensorRef ru{d_u, gu_dt, 512, 2048, 1};
         g4::quant::TensorRef rd{d_dn, dn_dt, 2048, 512, 1};
-        g4::quant::quant_moe_gate_up_silu_q8_1_nt(rg, ru, d_xq8, d_ids, d_hid, 1, 8, false, nullptr);
+        g4::quant::quant_moe_gate_up_silu(rg, ru, d_x, d_ids, d_hid, 1, 8, nullptr, g4::quant::GemvActMode::q8_1_dp4a);
         g4::quant::quant_moe_down_weighted_sum(rd, d_hid, d_ids, d_wt, d_out, 1, 8, nullptr, false,
                                                g4::quant::GemvActMode::q8_1_dp4a, false);
         require(hipDeviceSynchronize() == hipSuccess, "sync gpu expert");
@@ -311,13 +311,13 @@ void test_gpu_vs_cpu_expert_dtypes() {
             const std::array<float, 8> weights{0.4834f, 0.2416f, 0.1261f, 0.0553f, 0.0397f, 0.0324f, 0.0132f, 0.0083f};
             require(hipMemcpy(d_ids, full_ids.data(), sizeof(full_ids), hipMemcpyHostToDevice) == hipSuccess, "copy full IDs");
             require(hipMemcpy(d_wt, weights.data(), sizeof(weights), hipMemcpyHostToDevice) == hipSuccess, "copy weights");
-            g4::quant::quant_moe_gate_up_silu_q8_1_nt(rg, ru, d_xq8, d_ids, d_hid, 1, 8, false, nullptr);
+            g4::quant::quant_moe_gate_up_silu(rg, ru, d_x, d_ids, d_hid, 1, 8, nullptr, g4::quant::GemvActMode::q8_1_dp4a);
             g4::quant::quant_moe_down_weighted_sum(rd, d_hid, d_ids, d_wt, d_out, 1, 8);
             std::vector<float> full(2048), split(2048);
             require(hipMemcpy(full.data(), d_out, full.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "read full reduction");
             require(hipMemcpy(d_ids, masked_ids.data(), sizeof(masked_ids), hipMemcpyHostToDevice) == hipSuccess, "copy masked IDs");
             g4::quant::quant_moe_down_weighted_sum(rd, d_hid, d_ids, d_wt, d_out, 1, 8, nullptr, false,
-                g4::quant::GemvActMode::q8_1_dp4a, false, nullptr, d_cold);
+                g4::quant::GemvActMode::q8_1_dp4a, false, d_cold);
             require(hipMemcpy(split.data(), d_out, split.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "read split reduction");
             require(std::equal(full.begin(), full.end(), split.begin(), float_bits_equal),
                     "cold projections changed the native slot reduction");

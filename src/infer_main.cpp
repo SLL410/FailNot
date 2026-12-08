@@ -1,3 +1,4 @@
+#include "engine_entrypoints.hpp"
 #include "g4/chat.hpp"
 #include "g4/gpu_select.hpp"
 #include "g4/image.hpp"
@@ -80,7 +81,7 @@ g4::TokenId close_thinking_token(const g4::Tokenizer& tok) {
 }
 } // namespace
 
-int main(int argc, char** argv) {
+extern "C" G4_ENGINE_API int failnot_infer_main(int argc, char** argv) {
     try {
         std::string path, mtp_model_path, mmproj_path, model_dir, mmproj_dir, text, system_text, tools_json_path, dump_prefix;
         bool list_models = false;
@@ -381,12 +382,15 @@ int main(int argc, char** argv) {
         const std::string kv_format = (kv_k_fmt == kv_v_fmt) ? kv_k_fmt : (kv_k_fmt + "/" + kv_v_fmt);
         std::unique_ptr<g4::VisionEncoder> vision;
         std::optional<g4::VisionInspection> vision_plan;
-        if (fast_mode && !prefill_passes_set) {
-            set_env_if_unset("G4_ULTRA_FAST", "1");
-        }
         std::cerr << "[startup] opening GGUF " << path << "..." << std::endl;
         auto reader = std::make_unique<g4::GgufReader>(path);
         const bool is_qwen4 = g4::is_qwen4_35b(*reader);
+        if (is_qwen4 && !prefill_passes_set) {
+            options.prefill_passes = 1;
+        }
+        if (fast_mode && !prefill_passes_set && !is_qwen4) {
+            set_env_if_unset("G4_ULTRA_FAST", "1");
+        }
         if (!options.lora_path.empty() && !is_qwen4)
             throw std::invalid_argument("--lora is only supported on Qwen4-35B-A3B");
         const uint32_t target_hidden_dim = read_model_embedding_length(*reader);

@@ -1,3 +1,4 @@
+#include "engine_entrypoints.hpp"
 #include "g4/chat.hpp"
 #include "g4/gpu_select.hpp"
 #include "g4/image.hpp"
@@ -23,7 +24,7 @@
 #include <windows.h>
 using SocketHandle = SOCKET;
 constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
-inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) closesocket(s); }
+static inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) closesocket(s); }
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -33,7 +34,7 @@ inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) closesocket(
 #include <unistd.h>
 using SocketHandle = int;
 constexpr SocketHandle kInvalidSocket = -1;
-inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) ::close(s); }
+static inline void close_socket(SocketHandle s) { if (s != kInvalidSocket) ::close(s); }
 #endif
 
 #include <algorithm>
@@ -2457,7 +2458,7 @@ void print_help() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+extern "C" G4_ENGINE_API int failnot_server_main(int argc, char** argv) {
     try {
         ServerConfig cfg;
         auto env_truthy = [](const char* v) {
@@ -2730,6 +2731,9 @@ int main(int argc, char** argv) {
         std::cerr << "[startup] opening GGUF " << cfg.model_path << "..." << std::endl;
         auto reader = std::make_unique<g4::GgufReader>(cfg.model_path);
         const bool is_qwen4 = g4::is_qwen4_35b(*reader);
+        if (is_qwen4) {
+            cfg.model_opts.prefill_passes = 1;
+        }
         if (!cfg.model_opts.lora_path.empty() && !is_qwen4)
             throw std::invalid_argument("--lora is only supported on Qwen4-35B-A3B");
         const uint32_t target_hidden_dim = read_model_embedding_length(*reader);
@@ -2748,7 +2752,7 @@ int main(int argc, char** argv) {
         if (auto resolved_mmproj = cfg.registry->resolve_mmproj(cfg.mmproj_path, target_hidden_dim)) {
             cfg.mmproj_path = resolved_mmproj->string();
         }
-        if (cfg.fast_mode) {
+        if (cfg.fast_mode && !is_qwen4) {
             set_env_if_unset("G4_ULTRA_FAST", "1");
         }
         std::unique_ptr<g4::GgufReader> mtp_reader;

@@ -4,16 +4,11 @@
 #include "g4/kv_format.hpp"
 #include "g4/model.hpp"
 #include "g4/model_engine.hpp"
+#include "g4/models/qwen4_35b_inspect.hpp"
 #include <cstdint>
 #include <memory>
 
 namespace g4 {
-
-// Fast architecture detector for Qwen4-35B-A3B MoE checkpoints
-// (general.architecture == "qwen4exp").
-inline bool is_qwen4_35b(const GgufReader& r) {
-    return r.get_string("general.architecture") == "qwen4exp";
-}
 
 // Host-only GGUF validation and exact VRAM inspection for Qwen4-35B-A3B MoE.
 // Excludes Shard 2 PLE N-gram table (per_layer_token_embd.weight) and optional

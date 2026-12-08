@@ -1224,17 +1224,13 @@ void run_benchmarks(hipStream_t stream) {
 
         TensorRef w_soa{d_w_soa, GgmlType::Q6_K, rows, cols, 1, true};
         for (int B : batches) {
-            quant_q8_1_vec(d_x, d_x_q8, B, cols, stream);
             quant_f32_to_f16_vec(d_x, d_x_f16, B, cols, stream);
             check_hip(hipStreamSynchronize(stream), "prep");
             const int iters = (B >= 8) ? 8 : 10;
-            auto st_q8 = measure_5trials(static_cast<double>(w_bytes), iters, stream, [&](int) {
-                quant_gemv_decode_lm_head_q8_1_argmax(w_soa, d_x_q8, d_ids, d_ws, B, stream, true);
-            });
             auto st_f16 = measure_5trials(static_cast<double>(w_bytes), iters, stream, [&](int) {
                 quant_gemv_decode_lm_head_f16_argmax(w_soa, d_x_f16, d_ids, d_ws, B, stream, true);
             });
-            print_row("lm_head_q6K_argmax (cold)", B, st_q8, st_f16);
+            print_row("lm_head_q6K_argmax (cold)", B, st_f16, st_f16);
         }
         for (int B : batches) {
             quant_q8_1_vec(d_x, d_x_q8, B, cols, stream);
@@ -1368,9 +1364,8 @@ void run_benchmarks(hipStream_t stream) {
                 const int iters = cold ? std::max(n_bufs * 2, 32) : 60;
                 auto st_q8 = measure_5trials(static_cast<double>(ba + bb), iters, stream, [&](int step) {
                     const int k = cold ? (step % n_bufs) : 0;
-                    quant_gemv_decode_pair_q8_1({da[k], GgmlType::Q5_K, ra, cols, 1, false},
-                                                {db[k], GgmlType::Q8_0, rb, cols, 1, true},
-                                                d_x_q8, d_ya, d_yb, B, stream, false);
+                    quant_gemv_decode_q8_1({da[k], GgmlType::Q5_K, ra, cols, 1, false}, d_x_q8, d_ya, B, stream, false, 0, false);
+                    quant_gemv_decode_q8_1({db[k], GgmlType::Q8_0, rb, cols, 1, true},  d_x_q8, d_yb, B, stream, false, 0, false);
                 });
                 auto st_f16 = measure_5trials(static_cast<double>(ba + bb), iters, stream, [&](int step) {
                     const int k = cold ? (step % n_bufs) : 0;
@@ -1432,10 +1427,9 @@ void run_benchmarks(hipStream_t stream) {
                 const int iters = cold ? std::max(n_bufs * 2, 32) : 60;
                 auto st_q8 = measure_5trials(static_cast<double>(tot), iters, stream, [&](int step) {
                     const int k = cold ? (step % n_bufs) : 0;
-                    quant_gemv_decode_q8_0_soa_qkv({dq[k], GgmlType::Q8_0, rq, cols, 1, true},
-                                                   {dk[k], GgmlType::Q8_0, rk, cols, 1, true},
-                                                   {dv[k], GgmlType::Q8_0, rv, cols, 1, true},
-                                                   d_x_q8, dyq, dyk, dyv, B, stream, false);
+                    quant_gemv_decode_q8_0_soa_q8_1({dq[k], GgmlType::Q8_0, rq, cols, 1, true}, d_x_q8, dyq, B, stream, false);
+                    quant_gemv_decode_q8_0_soa_q8_1({dk[k], GgmlType::Q8_0, rk, cols, 1, true}, d_x_q8, dyk, B, stream, false);
+                    quant_gemv_decode_q8_0_soa_q8_1({dv[k], GgmlType::Q8_0, rv, cols, 1, true}, d_x_q8, dyv, B, stream, false);
                 });
                 auto st_f16 = measure_5trials(static_cast<double>(tot), iters, stream, [&](int step) {
                     const int k = cold ? (step % n_bufs) : 0;

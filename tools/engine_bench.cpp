@@ -1,3 +1,4 @@
+#include "engine_entrypoints.hpp"
 #include "g4/model.hpp"
 #ifndef _WIN32
 #include <unistd.h>
@@ -551,7 +552,7 @@ void emit(std::ostream& out,const Trial& t,const Options& o,uint32_t index) {
 }
 } // namespace
 
-int main(int argc,char** argv) {
+extern "C" G4_ENGINE_API int failnot_engine_bench_main(int argc,char** argv) {
     std::ofstream file; std::ostream* output=&std::cout;
     try {
         if(argc==2 && std::string(argv[1])=="--help") { help(); return 0; }

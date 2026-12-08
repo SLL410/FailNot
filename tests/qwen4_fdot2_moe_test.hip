@@ -1302,106 +1302,41 @@ void run_benchmarks(hipStream_t stream) {
             const int iters = (B >= 8) ? 16 : 32;
 
             // 1. Decode gate_up_silu
-            auto t_gu_q8 = measure_5trial_cold(iters, stream, [&](int step) {
-                const int bk = step & 1;
-                const auto& rr = routings[bi][step % kRotSets];
-                if (sp.use_soa) {
-                    quant_moe_gate_up_silu_soa_q8_1(wg_ref[bk], wu_ref[bk], d_x_q8, rr.d_eids,
-                                                    d_inter_f32, B, kTopK, stream, nullptr, true);
-                } else {
-                    quant_moe_gate_up_silu_q8_1_nt(wg_ref[bk], wu_ref[bk], d_x_q8, rr.d_eids,
-                                                   d_inter_f32, B, kTopK, true, stream, nullptr);
-                }
-            });
             auto t_gu_f16 = measure_5trial_cold(iters, stream, [&](int step) {
                 const int bk = step & 1;
                 const auto& rr = routings[bi][step % kRotSets];
                 quant_moe_gate_up_silu_f16(wg_ref[bk], wu_ref[bk], d_x_f16, rr.d_eids,
                                            nullptr, B, kTopK, stream, d_inter_f16, true);
             });
-            print_row("dec_gate_up", B, t_gu_q8.median_us, t_gu_f16.median_us);
+            print_row("dec_gate_up", B, t_gu_f16.median_us, t_gu_f16.median_us);
 
             // 2. Decode down_weighted_sum
-            auto t_dn_q8 = measure_5trial_cold(iters, stream, [&](int step) {
-                const int bk = step & 1;
-                const auto& rr = routings[bi][step % kRotSets];
-                if (sp.use_soa) {
-                    quant_moe_down_weighted_sum_soa(wd_ref[bk], d_inter_f32, rr.d_eids, rr.d_ewts,
-                                                    d_out_f32, B, kTopK, stream, false, true);
-                } else {
-                    quant_moe_down_weighted_sum(wd_ref[bk], d_inter_f32, rr.d_eids, rr.d_ewts,
-                                                d_out_f32, B, kTopK, stream, false, GemvActMode::q8_1_dp4a, true);
-                }
-            });
             auto t_dn_f16 = measure_5trial_cold(iters, stream, [&](int step) {
                 const int bk = step & 1;
                 const auto& rr = routings[bi][step % kRotSets];
                 quant_moe_down_weighted_sum_f16(wd_ref[bk], d_inter_f16, rr.d_eids, rr.d_ewts,
                                                 d_out_f32, B, kTopK, stream, false, true);
             });
-            print_row("dec_down", B, t_dn_q8.median_us, t_dn_f16.median_us);
+            print_row("dec_down", B, t_dn_f16.median_us, t_dn_f16.median_us);
 
-            // 3 & 4. GPU-Bucketed Verify (B >= 2, packed weights for apples-to-apples vs existing verify;
-            //        also time SoA f16 verify against packed q8 verify!)
+            // 3 & 4. GPU-Bucketed Verify (B >= 2)
             if (B >= 2) {
                 const int max_act = std::min(kExperts, B * kTopK);
-                if (!sp.use_soa) {
-                    auto t_vgu_q8 = measure_5trial_cold(iters, stream, [&](int step) {
-                        const int bk = step & 1;
-                        const auto& rr = routings[bi][step % kRotSets];
-                        quant_moe_verify_gate_up_silu(wg_ref[bk], wu_ref[bk], d_x_q8,
+                auto t_vgu_f16 = measure_5trial_cold(iters, stream, [&](int step) {
+                    const int bk = step & 1;
+                    const auto& rr = routings[bi][step % kRotSets];
+                    quant_moe_verify_gate_up_silu_f16(wg_ref[bk], wu_ref[bk], d_x_f16,
                                                       rr.d_off, rr.d_stok, rr.d_aexp, rr.d_nact,
-                                                      d_inter_f32, max_act, stream);
-                    });
-                    auto t_vgu_f16 = measure_5trial_cold(iters, stream, [&](int step) {
-                        const int bk = step & 1;
-                        const auto& rr = routings[bi][step % kRotSets];
-                        quant_moe_verify_gate_up_silu_f16(wg_ref[bk], wu_ref[bk], d_x_f16,
-                                                          rr.d_off, rr.d_stok, rr.d_aexp, rr.d_nact,
-                                                          nullptr, max_act, stream, d_inter_f16, true);
-                    });
-                    print_row("ver_gate_up", B, t_vgu_q8.median_us, t_vgu_f16.median_us);
-
-                    auto t_vdn_q8 = measure_5trial_cold(iters, stream, [&](int step) {
-                        const int bk = step & 1;
-                        const auto& rr = routings[bi][step % kRotSets];
-                        quant_moe_verify_down_f32(wd_ref[bk], d_inter_f32, rr.d_off,
-                                                  rr.d_aexp, rr.d_nact, d_bucket_out, max_act, stream);
-                    });
-                    auto t_vdn_f16 = measure_5trial_cold(iters, stream, [&](int step) {
-                        const int bk = step & 1;
-                        const auto& rr = routings[bi][step % kRotSets];
-                        quant_moe_verify_down_f16(wd_ref[bk], d_inter_f16, rr.d_off,
-                                                  rr.d_aexp, rr.d_nact, d_bucket_out, max_act, stream, true);
-                    });
-                    print_row("ver_down", B, t_vdn_q8.median_us, t_vdn_f16.median_us);
-                } else {
-                    auto t_vgu_f16 = measure_5trial_cold(iters, stream, [&](int step) {
-                        const int bk = step & 1;
-                        const auto& rr = routings[bi][step % kRotSets];
-                        quant_moe_verify_gate_up_silu_f16(wg_ref[bk], wu_ref[bk], d_x_f16,
-                                                          rr.d_off, rr.d_stok, rr.d_aexp, rr.d_nact,
-                                                          nullptr, max_act, stream, d_inter_f16, true);
-                    });
-                    auto t_vdn_f16 = measure_5trial_cold(iters, stream, [&](int step) {
-                        const int bk = step & 1;
-                        const auto& rr = routings[bi][step % kRotSets];
-                        quant_moe_verify_down_f16(wd_ref[bk], d_inter_f16, rr.d_off,
-                                                  rr.d_aexp, rr.d_nact, d_bucket_out, max_act, stream, true);
-                    });
-                    std::cout << "| " << std::left << std::setw(15) << label
-                              << " | " << std::setw(14) << "ver_gu_soa"
-                              << " | " << std::right << std::setw(2) << B
-                              << " | " << std::setw(14) << "N/A"
-                              << " | " << std::fixed << std::setprecision(2) << std::setw(14) << t_vgu_f16.median_us
-                              << " |     -   |\n";
-                    std::cout << "| " << std::left << std::setw(15) << label
-                              << " | " << std::setw(14) << "ver_dn_soa"
-                              << " | " << std::right << std::setw(2) << B
-                              << " | " << std::setw(14) << "N/A"
-                              << " | " << std::fixed << std::setprecision(2) << std::setw(14) << t_vdn_f16.median_us
-                              << " |     -   |\n";
-                }
+                                                      nullptr, max_act, stream, d_inter_f16, true);
+                });
+                auto t_vdn_f16 = measure_5trial_cold(iters, stream, [&](int step) {
+                    const int bk = step & 1;
+                    const auto& rr = routings[bi][step % kRotSets];
+                    quant_moe_verify_down_f16(wd_ref[bk], d_inter_f16, rr.d_off,
+                                              rr.d_aexp, rr.d_nact, d_bucket_out, max_act, stream, true);
+                });
+                print_row(sp.use_soa ? "ver_gu_soa" : "ver_gate_up", B, t_vgu_f16.median_us, t_vgu_f16.median_us);
+                print_row(sp.use_soa ? "ver_dn_soa" : "ver_down",    B, t_vdn_f16.median_us, t_vdn_f16.median_us);
             }
         }
 
@@ -1518,7 +1453,6 @@ void run_profile_d5(hipStream_t stream) {
     check_hip(hipMemset(d_wnorm, 0, 4 * kDModel * sizeof(float)), "z");
 
     HcF16Epilogue f16_epi{d_res_hc, d_inject, d_bo2, d_wnorm, d_part_sq, d_yf16};
-    HcCombineEpilogue q8_epi{d_res_hc, d_inject, d_bo2, d_wnorm, d_part_sq, d_yq8_qs, d_yq8_d};
 
     struct RotRouting {
         int32_t *d_eids = nullptr, *d_off = nullptr, *d_stok = nullptr, *d_s2s = nullptr, *d_aexp = nullptr, *d_nact = nullptr;
@@ -1629,14 +1563,14 @@ void run_profile_d5(hipStream_t stream) {
             const int B = batches[bi];
             for (int nt_i = 1; nt_i >= 0; --nt_i) {
                 const bool nt = (nt_i != 0);
-                // 1. gate_up_silu (production default moe_preq=0 q8_1 vs f16 with out_f16_opt)
+                // 1. gate_up_silu
                 auto [gu_q, gu_f] = measure_5trial_interleaved(
                     iters, stream,
                     [&](int step) {
                         const int bk = step & (kBanks - 1);
                         const auto& rr = routings[bi][step % kRotSets];
-                        quant_moe_gate_up_silu_q8_1_nt(wg_ref[bk], wu_ref[bk], d_x_q8, rr.d_eids,
-                                                       d_inter_f32, B, kTopK, nt, stream, nullptr);
+                        quant_moe_gate_up_silu(wg_ref[bk], wu_ref[bk], d_x_f32, rr.d_eids,
+                                               d_inter_f32, B, kTopK, stream, GemvActMode::q8_1_dp4a);
                     },
                     [&](int step) {
                         const int bk = step & (kBanks - 1);
@@ -1648,7 +1582,7 @@ void run_profile_d5(hipStream_t stream) {
                 if (nt) { st->gu_q8[bi] = gu_q.median_us; st->gu_f16[bi] = gu_f.median_us; }
                 else    { st->gu_f16_nt0[bi] = gu_f.median_us; }
 
-                // 2. down_weighted_sum (no epi: production default moe_preq=0 RegQuant512 q8_1 vs f16)
+                // 2. down_weighted_sum
                 auto [dn_q, dn_f] = measure_5trial_interleaved(
                     iters, stream,
                     [&](int step) {
@@ -1674,8 +1608,8 @@ void run_profile_d5(hipStream_t stream) {
                         [&](int step) {
                             const int bk = step & (kBanks - 1);
                             const auto& rr = routings[bi][step % kRotSets];
-                            quant_moe_down_weighted_sum(wd_ref[bk], d_inter_f32, rr.d_eids, rr.d_ewts,
-                                                        nullptr, B, kTopK, stream, false, GemvActMode::q8_1_dp4a, nt, &q8_epi);
+                            quant_moe_down_weighted_sum_f16(wd_ref[bk], d_inter_f16, rr.d_eids, rr.d_ewts,
+                                                            d_out_f32, B, kTopK, stream, false, nt);
                         },
                         [&](int step) {
                             const int bk = step & (kBanks - 1);

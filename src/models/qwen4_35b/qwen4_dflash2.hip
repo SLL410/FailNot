@@ -3255,7 +3255,7 @@ void gemv_b8(const quant::TensorRef& w,
         else               launch_gemv_bf16_b8_impl<4>(wp, x_f32, y, w.rows, w.cols, batch, stream);
     } else if (w.dtype == quant::GgmlType::Q6_K) {
         require(x_q8 != nullptr, "gemv_b8(Q6_K): null x_q8");
-        quant::quant_gemv_decode_q8_1(w, x_q8, y, batch, stream, false, 0, false, nullptr);
+        quant::quant_gemv_decode_q8_1(w, x_q8, y, batch, stream, false, 0, false);
     } else {
         throw std::invalid_argument("dflash2::gemv_b8: only Q8_0, Q6_K and BF16 supported");
     }

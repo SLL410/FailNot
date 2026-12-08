@@ -729,31 +729,6 @@ void kv_page_seal_bms_from_f32(
     uint32_t num_pages,
     hipStream_t stream = nullptr);
 
-// Seal `num_pages` complete 64-token pages starting at logical page `start_logical_page`
-// directly from prefill FP16 K/V buffers [num_pages * 64, num_kv_heads, 256].
-void kv_page_seal_bms_from_f16(
-    const uint16_t* k_src,
-    const uint16_t* v_src,
-    const KvTransformCacheView& kv_cache,
-    const KvBmsMetaView& bms_meta,
-    KvTransformMode mode,
-    uint32_t start_logical_page,
-    uint32_t num_pages,
-    hipStream_t stream = nullptr);
-
-// Seal `num_pages` complete 64-token pages starting at logical page `start_logical_page`
-// IN-PLACE from existing unsealed KV page buffers (F16/F32/Q8_0/Q4_0).
-// - `apply_hadamard_on_read`: set false when unsealed append already applied FWHT-256;
-//   set true when converting raw unrotated KV pages.
-void kv_page_seal_bms_inplace(
-    const KvTransformCacheView& kv_cache,
-    const KvBmsMetaView& bms_meta,
-    KvTransformMode mode,
-    uint32_t start_logical_page,
-    uint32_t num_pages,
-    bool apply_hadamard_on_read = false,
-    hipStream_t stream = nullptr);
-
 // HIP-Graph capture-safe T=1 decode page-seal trigger.
 // Reads pos = device_pos[0]. Returns immediately unless mode.has_bms() && (pos & 63) == 63,
 // in which case it seals logical page (pos >> 6) in-place (assuming unsealed tokens were

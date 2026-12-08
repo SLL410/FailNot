@@ -2,7 +2,7 @@
 #include "g4/json.hpp"
 #include "g4/memory.hpp"
 #ifdef G4_INSPECT_QWEN4
-#include "g4/model.hpp"
+#include "g4/models/qwen4_35b_inspect.hpp"
 #endif
 #include <charconv>
 #include <iostream>
@@ -48,19 +48,19 @@ int main(int argc, char** argv) {
             if (sessions < 1 || sessions > 4 || context < 1 || context > std::numeric_limits<uint32_t>::max() ||
                 (bytes != 2 && bytes != 4) || (page_given && page != g4::kKvPageTokens))
                 throw std::invalid_argument("Qwen4 requires sessions=1..4, a positive context, KV bytes=2 or 4, and 64-token pages");
-            g4::ModelOptions options{};
+            g4::Qwen4InspectOptions options{};
             options.sessions = static_cast<uint32_t>(sessions);
             options.context = static_cast<uint32_t>(context);
             options.kv_format = bytes == 2 ? g4::KvFormat::f16 : g4::KvFormat::f32;
             options.paged_kv = true;
             options.reserve_bytes = reserve;
             options.diagnostic_name = "inspect";
-            const auto plan = g4::inspect_model(r, options);
+            const auto plan = g4::inspect_qwen4_35b_cpu(r, options);
             b = {sessions, context, g4::kKvPageTokens, bytes, plan.weight_bytes,
                  plan.kv_bytes, plan.reserve_bytes, plan.total_bytes(), device, {}};
             workspace_bytes = plan.workspace_bytes;
 #else
-            throw std::invalid_argument("Qwen4 inspection requires a build with the HIP and Qwen4 engines enabled");
+            throw std::invalid_argument("Qwen4 inspection requires a build with the Qwen4 engine enabled");
 #endif
         } else {
             b = g4::memory_budget(r, sessions, context, bytes, page, reserve, device);

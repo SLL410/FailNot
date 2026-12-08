@@ -132,11 +132,12 @@ cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DG4_ENABLE_QWEN4_35B="$ENABLE_QWEN4" \
   -DBUILD_TESTING=OFF \
   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-  -DCMAKE_INSTALL_RPATH='$ORIGIN/lib' \
+  -DCMAKE_INSTALL_RPATH='$ORIGIN/lib:$ORIGIN/lib/rocm_sysdeps/lib' \
   -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF \
-  -DCMAKE_EXE_LINKER_FLAGS="-Wl,--disable-new-dtags"
+  -DCMAKE_EXE_LINKER_FLAGS="-Wl,--disable-new-dtags" \
+  -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--disable-new-dtags"
 
-cmake --build "$BUILD_DIR" --target g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe --parallel "$JOBS"
+cmake --build "$BUILD_DIR" --target failnot_engine g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe --parallel "$JOBS"
 
 echo "Staging portable bundle in $STAGE_DIR..."
 rm -rf "$STAGE_DIR"
@@ -149,6 +150,24 @@ for b in "${BINS[@]}"; do
   cp -f "$BUILD_DIR/$b" "$STAGE_DIR/$b"
   chmod 755 "$STAGE_DIR/$b"
 done
+
+if [[ ! -f "$BUILD_DIR/libfailnot_engine.so" ]]; then
+  echo "error: expected shared engine library missing: $BUILD_DIR/libfailnot_engine.so" >&2
+  exit 1
+fi
+shopt -s nullglob
+for _eng in "$BUILD_DIR"/libfailnot_engine.so*; do
+  [[ -e "$_eng" ]] || continue
+  _eng_base="$(basename "$_eng")"
+  if [[ "$_eng_base" == "libfailnot_engine.so" || "$_eng_base" =~ ^libfailnot_engine\.so\.[0-9] ]]; then
+    cp -a "$_eng" "$STAGE_DIR/lib/"
+    if [[ ! -L "$STAGE_DIR/lib/$_eng_base" ]]; then
+      chmod 755 "$STAGE_DIR/lib/$_eng_base"
+    fi
+  fi
+done
+shopt -u nullglob
+unset _eng _eng_base
 
 # Collect all transitive ROCm/HIP shared libraries resolved under ROCM_ROOT.
 declare -A COPIED_LIBS=()
@@ -174,14 +193,73 @@ collect_deps() {
   done < <(LD_LIBRARY_PATH="$ROCM_ROOT/lib:$ROCM_ROOT/lib/rocm_sysdeps/lib" ldd "$target" 2>/dev/null || true)
 }
 
+collect_deps "$STAGE_DIR/lib/libfailnot_engine.so"
 for b in "${BINS[@]}"; do
   collect_deps "$STAGE_DIR/$b"
 done
 
-# Bundle Tensile / hipBLASLt kernel tables (filtering hipblaslt gfx* subdirs to TARGET_ARCHES when present).
+# Bundle Tensile / hipBLASLt kernel tables (filtering both rocblas and hipblaslt to TARGET_ARCHES when present).
 if [[ -d "$ROCM_ROOT/lib/rocblas/library" ]]; then
-  mkdir -p "$STAGE_DIR/lib/rocblas"
-  cp -aL "$ROCM_ROOT/lib/rocblas/library" "$STAGE_DIR/lib/rocblas/library"
+  _rb_src="$ROCM_ROOT/lib/rocblas/library"
+  _rb_dst="$STAGE_DIR/lib/rocblas/library"
+  _rb_arch_files=()
+  _rb_common_files=()
+  _rb_matched_dirs=()
+  declare -A _RB_SEEN_ARCH=()
+  while IFS= read -r -d '' _rb_f; do
+    _rb_base="$(basename "$_rb_f")"
+    _rb_hit=0
+    for raw_arch in "${TARGET_ARCHES[@]}"; do
+      base_arch="${raw_arch%%:*}"
+      [[ -n "$base_arch" ]] || continue
+      if [[ "${_rb_base,,}" =~ (^|[^[:alnum:]])${base_arch,,}([^[:alnum:]]|$) ]]; then
+        _rb_hit=1
+        _RB_SEEN_ARCH["$base_arch"]=1
+      fi
+    done
+    if (( _rb_hit == 1 )); then
+      _rb_arch_files+=("$_rb_f")
+    elif [[ ! "${_rb_base,,}" =~ gfx[0-9] ]]; then
+      _rb_common_files+=("$_rb_f")
+    fi
+  done < <(find -L "$_rb_src" -maxdepth 1 -type f -print0)
+  for raw_arch in "${TARGET_ARCHES[@]}"; do
+    base_arch="${raw_arch%%:*}"
+    [[ -n "$base_arch" ]] || continue
+    if [[ -d "$_rb_src/$base_arch" ]]; then
+      _rb_matched_dirs+=("$base_arch")
+      _RB_SEEN_ARCH["$base_arch"]=1
+    fi
+  done
+  if [[ "${#_rb_arch_files[@]}" -gt 0 || "${#_rb_matched_dirs[@]}" -gt 0 ]]; then
+    mkdir -p "$_rb_dst"
+    if [[ "${#_rb_common_files[@]}" -gt 0 ]]; then
+      cp -aL -- "${_rb_common_files[@]}" "$_rb_dst/"
+    fi
+    if [[ "${#_rb_arch_files[@]}" -gt 0 ]]; then
+      cp -aL -- "${_rb_arch_files[@]}" "$_rb_dst/"
+    fi
+    for base_arch in "${_rb_matched_dirs[@]}"; do
+      cp -aL "$_rb_src/$base_arch" "$_rb_dst/$base_arch"
+    done
+    _rb_missing=()
+    for raw_arch in "${TARGET_ARCHES[@]}"; do
+      base_arch="${raw_arch%%:*}"
+      [[ -n "$base_arch" ]] || continue
+      if [[ -z "${_RB_SEEN_ARCH[$base_arch]:-}" ]]; then
+        _rb_missing+=("$base_arch")
+      fi
+    done
+    if [[ "${#_rb_missing[@]}" -gt 0 ]]; then
+      echo "note: rocblas kernel tables absent in ROCM_ROOT for: ${_rb_missing[*]}." >&2
+    fi
+    unset _rb_missing
+  else
+    echo "note: no rocblas kernel library files matched TARGET_ARCHES in $_rb_src; falling back to full copy." >&2
+    mkdir -p "$STAGE_DIR/lib/rocblas"
+    cp -aL "$_rb_src" "$_rb_dst"
+  fi
+  unset _rb_src _rb_dst _rb_arch_files _rb_common_files _rb_matched_dirs _RB_SEEN_ARCH _rb_f _rb_base _rb_hit
 fi
 if [[ -d "$ROCM_ROOT/lib/hipblaslt/library" ]]; then
   _lt_src="$ROCM_ROOT/lib/hipblaslt/library"
@@ -212,20 +290,27 @@ if [[ -d "$ROCM_ROOT/lib/hipblaslt/library" ]]; then
   fi
 fi
 
-# Bundle BLAS/HIP kpack device code archives for all targeted architectures (ROCm kpack SDKs).
+# Bundle BLAS .kpack device code archives for all targeted architectures (ROCm kpack SDKs).
+# Only bundle BLAS kpacks actually used by rocBLAS/hipBLASLt (explicitly excluding hiptensor/etc.).
 if [[ -d "$ROCM_ROOT/.kpack" ]]; then
   declare -A _KP_COPIED=()
   for raw_arch in "${TARGET_ARCHES[@]}"; do
     base_arch="${raw_arch%%:*}"
     [[ -n "$base_arch" ]] || continue
     shopt -s nullglob
-    _kp_matches=("$ROCM_ROOT/.kpack"/*blas*"${base_arch}"*.kpack "$ROCM_ROOT/.kpack"/*hip*"${base_arch}"*.kpack)
+    _kp_matches=("$ROCM_ROOT/.kpack"/*blas*"${base_arch}"*.kpack)
     shopt -u nullglob
     _kp_found=0
     for _kp in "${_kp_matches[@]}"; do
       [[ -f "$_kp" ]] || continue
-      _kp_found=1
       _kp_base="$(basename "$_kp")"
+      if [[ "${_kp_base,,}" == *hiptensor* ]]; then
+        continue
+      fi
+      if [[ ! "${_kp_base,,}" =~ (^|[^[:alnum:]])${base_arch,,}([^[:alnum:]]|$) ]]; then
+        continue
+      fi
+      _kp_found=1
       if [[ -z "${_KP_COPIED[$_kp_base]:-}" ]]; then
         mkdir -p "$STAGE_DIR/.kpack"
         cp -L "$_kp" "$STAGE_DIR/.kpack/$_kp_base"
@@ -233,7 +318,7 @@ if [[ -d "$ROCM_ROOT/.kpack" ]]; then
       fi
     done
     if (( _kp_found == 0 )); then
-      echo "note: no BLAS/HIP .kpack archive found in $ROCM_ROOT/.kpack for $base_arch." >&2
+      echo "note: no BLAS .kpack archive found in $ROCM_ROOT/.kpack for $base_arch." >&2
     fi
   done
   unset _KP_COPIED _kp_matches _kp_found _kp _kp_base
@@ -650,23 +735,29 @@ for notice_dir in share/doc share/licenses lib/rocm_sysdeps/share/doc lib/rocm_s
 done
 
 echo "Verifying self-contained runtime linkage and executable startup..."
-for b in "${BINS[@]}"; do
-  _ldd_out="$(env -i PATH=/usr/bin:/bin ldd "$STAGE_DIR/$b" 2>&1)"
+verify_ldd() {
+  local target="$1"
+  local _ldd_out
+  _ldd_out="$(env -i PATH=/usr/bin:/bin ldd "$target" 2>&1)"
   if grep -q "not found" <<< "$_ldd_out"; then
-    echo "error: unresolved shared library in $STAGE_DIR/$b:" >&2
+    echo "error: unresolved shared library in $target:" >&2
     grep "not found" <<< "$_ldd_out" >&2
     exit 1
   fi
   if grep -Fq "$ROCM_ROOT/" <<< "$_ldd_out"; then
-    echo "error: $STAGE_DIR/$b still references build-host ROCM_ROOT ($ROCM_ROOT):" >&2
+    echo "error: $target still references build-host ROCM_ROOT ($ROCM_ROOT):" >&2
     grep -F "$ROCM_ROOT/" <<< "$_ldd_out" >&2
     exit 1
   fi
+}
+verify_ldd "$STAGE_DIR/lib/libfailnot_engine.so"
+for b in "${BINS[@]}"; do
+  verify_ldd "$STAGE_DIR/$b"
   env -i PATH=/usr/bin:/bin HOME="${HOME:-/tmp}" "$STAGE_DIR/$b" --help >/dev/null
 done
 env -i PATH=/usr/bin:/bin HOME="${HOME:-/tmp}" "$STAGE_DIR/run_gemma4.sh" --help >/dev/null
 env -i PATH=/usr/bin:/bin HOME="${HOME:-/tmp}" "$STAGE_DIR/serve_gemma4.sh" --help >/dev/null
-echo "Self-contained ldd + --help checks passed for all ${#BINS[@]} binaries."
+echo "Self-contained ldd + --help checks passed for libfailnot_engine.so and all ${#BINS[@]} binaries."
 
 if [[ "${G4_SKIP_TAR:-0}" == "1" ]]; then
   echo "G4_SKIP_TAR=1; portable bundle staged at $STAGE_DIR."

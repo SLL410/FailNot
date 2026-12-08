@@ -24,33 +24,9 @@ enum class GemvActMode : uint8_t {
     f16_fdot2 = 2,
 };
 
-// Number of lock-free partial sum-of-squares slots per batch row emitted by HcCombineEpilogue
-// (64 CTAs x 4 HC streams = 256 floats = 1 KiB; each CTA owns one 32-element block and also
-// emits pre-inv_rms Q8 codes y_q8_qs[4, 2048] + FP32 scales y_q8_d[4, 64] = 9 KiB, zero atomics!).
+// Number of lock-free partial sum-of-squares slots per batch row emitted by HcCombineEpilogueF16
+// (64 CTAs x 4 HC streams = 256 floats = 1 KiB).
 constexpr int kHcPartialRmsSqSlots = 64;
-
-// Optional fused Hyper-Connection (hc=4) in-place residual combine + lock-free partial sum-of-squares
-// + pre-inv_rms Q8_1 quantization epilogue for decode GEMVs (ssm_out, attn_output, MoE-8 down, d_model=2048).
-// When passed as nullptr (default), zero overhead and identical existing behavior.
-// When non-null:
-//   val = dot_out[b, d] (+ block_out2_opt[b, d] if non-null)
-//   for c in 0..3:
-//     r = res_hc[b, c, d] + val * (2.0f * sigmoid(inject[b, c]))
-//     res_hc[b, c, d] = r
-//     if partial_rms_sq_out != nullptr:
-//       - writes 32-elem block partial sum of r^2 to partial_rms_sq_out[b, blk64, c] (64x4 floats = 1 KiB)
-//       - computes y = r * w_norm[c, d] and quantizes the 32-elem block to (y_q8_qs_out, y_q8_d_out)
-//         so the following single-barrier HC kernel skips Phase 0, L2 Barrier #1, and all Phase-1 res_hc reads!
-// When hc_epilogue != nullptr on fused fast paths, `y`/`out` may be nullptr to skip d_block_out writes.
-struct HcCombineEpilogue {
-    float* res_hc = nullptr;               // [batch, 4, d_model] updated in-place
-    const float* inject = nullptr;         // [batch, 4] pre-sigmoid injection logits
-    const float* block_out2_opt = nullptr; // optional [batch, d_model] second residual (e.g. SharedExp)
-    const float* w_norm = nullptr;         // optional [4, d_model] next HC RMSNorm weight (required if partial_rms_sq_out != nullptr)
-    float* partial_rms_sq_out = nullptr;   // optional [batch, 64, 4] lock-free partial sum-of-squares
-    int8_t* y_q8_qs_out = nullptr;         // optional [batch, 4, 2048] pre-inv_rms Q8 codes of (res_hc * w_norm)
-    float* y_q8_d_out = nullptr;           // optional [batch, 4, 64] FP32 scales of (res_hc * w_norm)
-};
 
 // Standalone activation quantizer: FP32 x[rows, cols] -> BlockQ8_1 dst[rows, cols/32].
 // cols must be a positive multiple of 32.
@@ -71,8 +47,8 @@ void quant_gemv_decode(const TensorRef& w,
                        GemvActMode mode = GemvActMode::q8_1_dp4a,
                        int expert_idx = 0);
 
-// Decode GEMV consuming pre-quantized BlockQ8_1 activations (for quantized types;
-// rejects F32/F16/BF16 which take FP32 activations directly).
+// Decode GEMV consuming pre-quantized BlockQ8_1 activations (used by DFlash 2 draft).
+// Rejects F32/F16/BF16 which take FP32 activations directly.
 void quant_gemv_decode_q8_1(const TensorRef& w,
                             const BlockQ8_1* x_q8,
                             float* y,
@@ -80,82 +56,7 @@ void quant_gemv_decode_q8_1(const TensorRef& w,
                             hipStream_t stream = nullptr,
                             bool add_residual = false,
                             int expert_idx = 0,
-                            bool non_temporal = false,
-                            const HcCombineEpilogue* hc_epilogue = nullptr);
-
-// Fused 3-matrix Q8_0 QKV decode GEMV sharing ONE pre-quantized BlockQ8_1 input x in 1 launch:
-//   y_q[b, :] = x[b, :] @ w_q^T
-//   y_k[b, :] = x[b, :] @ w_k^T
-//   y_v[b, :] = x[b, :] @ w_v^T
-// All three weights must have dtype == Q8_0 and identical cols (K).
-void quant_gemv_decode_q8_0_qkv(const TensorRef& w_q,
-                                const TensorRef& w_k,
-                                const TensorRef& w_v,
-                                const BlockQ8_1* x_q8,
-                                float* y_q,
-                                float* y_k,
-                                float* y_v,
-                                int batch = 1,
-                                hipStream_t stream = nullptr,
-                                bool non_temporal = false);
-
-// Fused 3-matrix Q8_0 QKV decode GEMV taking FP32 input x in 1 launch (in-register / LDS q8_1
-// quantization in q8_1_dp4a mode, or exact FP32 in fp32_ref mode).
-void quant_gemv_decode_q8_0_qkv(const TensorRef& w_q,
-                                const TensorRef& w_k,
-                                const TensorRef& w_v,
-                                const float* x,
-                                float* y_q,
-                                float* y_k,
-                                float* y_v,
-                                int batch = 1,
-                                hipStream_t stream = nullptr,
-                                GemvActMode mode = GemvActMode::q8_1_dp4a);
-
-// Fused Q6_K + Q8_0 dual-projection decode GEMV sharing input x in 1 launch
-// (e.g. Qwen4 GDN attn_qkv_gate [12288, 2048] Q6_K + ssm_beta_alpha [64, 2048] Q8_0).
-void quant_gemv_decode_q6_K_q8_0_pair(const TensorRef& w_q6k,
-                                      const TensorRef& w_q8_0,
-                                      const float* x,
-                                      float* y_q6k,
-                                      float* y_q8_0,
-                                      int batch = 1,
-                                      hipStream_t stream = nullptr,
-                                      GemvActMode mode = GemvActMode::q8_1_dp4a);
-
-void quant_gemv_decode_q6_K_q8_0_pair_q8_1(const TensorRef& w_q6k,
-                                           const TensorRef& w_q8_0,
-                                           const BlockQ8_1* x_q8,
-                                           float* y_q6k,
-                                           float* y_q8_0,
-                                           int batch = 1,
-                                           hipStream_t stream = nullptr,
-                                           bool non_temporal = false);
-
-// Fused Q5_K + Q8_0 dual-projection decode GEMV sharing pre-quantized x_q8 in 1 launch
-// (e.g. Qwen4 UD-IQ4_XS GDN attn_qkv_gate [12288, 2048] Q5_K + ssm_beta_alpha [64, 2048] Q8_0).
-// Weight-shared across batch in 1..32 (StaticB=1,2,4,8 + tiled B=9..32); supports packed or SoA w_q8_0.
-void quant_gemv_decode_q5_K_q8_0_pair_q8_1(const TensorRef& w_q5k,
-                                           const TensorRef& w_q8_0,
-                                           const BlockQ8_1* x_q8,
-                                           float* y_q5k,
-                                           float* y_q8_0,
-                                           int batch = 1,
-                                           hipStream_t stream = nullptr,
-                                           bool non_temporal = false);
-
-// Generalized 1-launch weight-shared dual-projection decode GEMV (B=1..32):
-//   y_a[b, :] = x_q8[b, :] @ w_a^T,  y_b[b, :] = x_q8[b, :] @ w_b^T
-// Fast 1-launch fused paths for w_a in {Q4_K, Q5_K, Q6_K (packed/SoA), Q8_0 (packed/SoA)}
-// paired with w_b in {Q8_0 (packed/SoA)}; falls back cleanly to 2 weight-shared GEMVs for other pairs.
-void quant_gemv_decode_pair_q8_1(const TensorRef& w_a,
-                                 const TensorRef& w_b,
-                                 const BlockQ8_1* x_q8,
-                                 float* y_a,
-                                 float* y_b,
-                                 int batch = 1,
-                                 hipStream_t stream = nullptr,
-                                 bool non_temporal_a = false);
+                            bool non_temporal = false);
 
 // Fused MoE gate + up + SiLU projection for top-k routed experts in 1 kernel launch:
 //   For each b in [0, batch), k in [0, top_k), r in [0, d_ff):
@@ -173,23 +74,6 @@ void quant_moe_gate_up_silu(const TensorRef& w_gate,
                             int top_k,
                             hipStream_t stream = nullptr,
                             GemvActMode mode = GemvActMode::q8_1_dp4a);
-
-// Pre-quantized BlockQ8_1 variant of quant_moe_gate_up_silu (eliminates redundant x quantization;
-// x_q8 has shape [batch, d_model/32]). Supports all 18 quantized GGML types.
-// When out_q8_opt != nullptr, also fuses BlockQ8_1 quantization of the [batch * top_k, d_ff]
-// SiLU(gate)*up output directly in the epilogue (bit-exact with quant_q8_1_vec, eliminating
-// a standalone quant_q8_1_vec launch before quant_moe_down_weighted_sum_q8_1; out may be
-// nullptr when out_q8_opt != nullptr, and d_ff must be a multiple of 32).
-void quant_moe_gate_up_silu_q8_1(const TensorRef& w_gate,
-                                 const TensorRef& w_up,
-                                 const BlockQ8_1* x_q8,
-                                 const int32_t* expert_ids,
-                                 float* out,
-                                 int batch,
-                                 int top_k,
-                                 hipStream_t stream = nullptr,
-                                 BlockQ8_1* out_q8_opt = nullptr,
-                                 bool non_temporal = false);
 
 // Fused MoE down projection + weighted reduction across top-k routed experts in 1 kernel:
 //   For each b in [0, batch), r in [0, d_model):
@@ -210,21 +94,7 @@ void quant_moe_down_weighted_sum(const TensorRef& w_down,
                                  bool add_residual = false,
                                  GemvActMode mode = GemvActMode::q8_1_dp4a,
                                  bool non_temporal = false,
-                                 const HcCombineEpilogue* hc_epilogue = nullptr,
                                  const float* cold_outputs = nullptr);
-
-// Pre-quantized BlockQ8_1 variant of quant_moe_down_weighted_sum (zero hidden quantization,
-// zero h_lds; hidden_q8 has shape [batch * top_k, d_ff/32]). Supports all 18 quantized types.
-void quant_moe_down_weighted_sum_q8_1(const TensorRef& w_down,
-                                      const BlockQ8_1* hidden_q8,
-                                      const int32_t* expert_ids,
-                                      const float* expert_weights,
-                                      float* out,
-                                      int batch,
-                                      int top_k,
-                                      hipStream_t stream = nullptr,
-                                      bool add_residual = false,
-                                      const float* cold_outputs = nullptr);
 
 // ============================================================================
 // Tier 2 Single-Launch Fused Batched-MoE Quantized Prefill Kernels (ALL 21 Types)
@@ -276,52 +146,6 @@ void quant_moe_prefill_down(const TensorRef& w_down,
                             const float* bucket_weights = nullptr,
                             int scatter_tokens = 0,
                             bool zero_scatter_out = false);
-
-// Compact active-expert low-batch (B<=8) verify MoE:
-//   - Launches only grid.y = max_active (<= total_assignments, e.g. 64 instead of 256) and early-exits
-//     when blockIdx.y >= *d_num_active.
-//   - Uses TTile=4 with uniform CTA active_t early-break (zero wasted dp4a for cnt=1..2 experts!).
-//   - Keeps intermediate in FP32 and quantizes down inputs in-LDS with FP32 (d, s) scales, matching
-//     B=1 PREQ=0 k_moe_down_wsum_par8 precision exactly (zero FP16 BlockQ8_1 scale truncation!).
-void quant_moe_verify_gate_up_silu(const TensorRef& w_gate,
-                                   const TensorRef& w_up,
-                                   const BlockQ8_1* x_q8,
-                                   const int32_t* expert_offsets,
-                                   const int32_t* bucket_token_ids,
-                                   const int32_t* active_experts,
-                                   const int32_t* d_num_active,
-                                   float* bucket_inter_f32,
-                                   int max_active,
-                                   hipStream_t stream = nullptr);
-
-void quant_moe_verify_down_f32(const TensorRef& w_down,
-                               const float* bucket_inter_f32,
-                               const int32_t* expert_offsets,
-                               const int32_t* active_experts,
-                               const int32_t* d_num_active,
-                               float* bucket_out,
-                               int max_active,
-                               hipStream_t stream = nullptr);
-
-// Fused compact active-expert batched (B<=32) verify Down Projection + weighted scatter-add:
-//   out[bucket_token_ids[s] * d_model + r] += bucket_weights[s] * dot(w_down[e, r, :], quant(bucket_inter_f32[s, :]))
-// Eliminates the [B*top_k, d_model] bucket_out DRAM round-trip and separate moe_gather_weighted_sum launch.
-// Uses strict MALL Non-Temporal weight loads across IQ3_XXS/IQ3_S/IQ4_XS/IQ4_NL/Q4_K/Q5_K/Q6_K/Q8_0
-// to preserve the Infinity Cache for HC/ShExp/GDN/QSA, and hardware FP32 L2 atomics (unsafeAtomicAdd).
-// When zero_out is false, caller guarantees out[0..tokens*d_model) was already zeroed
-// (e.g. via moe_build_buckets_gpu's zero_out_opt) or pre-populated (e.g. with shared-expert output).
-void quant_moe_verify_down_gather_f32(const TensorRef& w_down,
-                                      const float* bucket_inter_f32,
-                                      const int32_t* expert_offsets,
-                                      const int32_t* bucket_token_ids,
-                                      const float* bucket_weights,
-                                      const int32_t* active_experts,
-                                      const int32_t* d_num_active,
-                                      float* out,
-                                      int tokens,
-                                      int max_active,
-                                      bool zero_out = true,
-                                      hipStream_t stream = nullptr);
 
 // ============================================================================
 // Tier 2 FP16-X & FP16 bucket_inter Grouped WMMA Batched-MoE Prefill (ALL 21 Types)
@@ -393,86 +217,6 @@ void quant_gemv_decode_q6_K_soa_q8_1(const TensorRef& w_soa,
                                      bool add_residual = false,
                                      int expert_idx = 0,
                                      bool non_temporal = false);
-
-void quant_gemv_decode_q6_K_q8_0_pair_soa_q8_1(const TensorRef& w_q6k_soa,
-                                               const TensorRef& w_q8_0_soa,
-                                               const BlockQ8_1* x_q8,
-                                               float* y_q6k,
-                                               float* y_q8_0,
-                                               int batch = 1,
-                                               hipStream_t stream = nullptr,
-                                               bool non_temporal_q6k = false);
-
-void quant_gemv_decode_q8_0_soa_qkv(const TensorRef& w_q_soa,
-                                    const TensorRef& w_k_soa,
-                                    const TensorRef& w_v_soa,
-                                    const BlockQ8_1* x_q8,
-                                    float* y_q,
-                                    float* y_k,
-                                    float* y_v,
-                                    int batch = 1,
-                                    hipStream_t stream = nullptr,
-                                    bool non_temporal = false);
-
-// Aligned Row-Local SoA MoE-8 decode entry points for IQ3_XXS, IQ3_S, IQ4_XS (0 B extra VRAM,
-// compatible with quant_moe_prefill_*_f16(..., weights_soa=true)).
-void quant_moe_gate_up_silu_soa_q8_1(const TensorRef& w_gate_soa,
-                                     const TensorRef& w_up_soa,
-                                     const BlockQ8_1* x_q8,
-                                     const int32_t* expert_ids,
-                                     float* out,
-                                     int batch,
-                                     int top_k,
-                                     hipStream_t stream = nullptr,
-                                     BlockQ8_1* out_q8_opt = nullptr,
-                                     bool non_temporal = false);
-
-void quant_moe_down_weighted_sum_soa(const TensorRef& w_down_soa,
-                                     const float* hidden,
-                                     const int32_t* expert_ids,
-                                     const float* expert_weights,
-                                     float* out,
-                                     int batch,
-                                     int top_k,
-                                     hipStream_t stream = nullptr,
-                                     bool add_residual = false,
-                                     bool non_temporal = false);
-
-void quant_moe_down_weighted_sum_soa_q8_1(const TensorRef& w_down_soa,
-                                          const BlockQ8_1* hidden_q8,
-                                          const int32_t* expert_ids,
-                                          const float* expert_weights,
-                                          float* out,
-                                          int batch,
-                                          int top_k,
-                                          hipStream_t stream = nullptr,
-                                          bool add_residual = false,
-                                          bool non_temporal = false);
-
-// MALL Non-Temporal streaming-load A/B test entry points for MoE-8 decode
-// (supports IQ3_XXS, IQ3_S, IQ4_XS, Q4_K for controlled A/B evaluation).
-void quant_moe_gate_up_silu_q8_1_nt(const TensorRef& w_gate,
-                                    const TensorRef& w_up,
-                                    const BlockQ8_1* x_q8,
-                                    const int32_t* expert_ids,
-                                    float* out,
-                                    int batch,
-                                    int top_k,
-                                    bool non_temporal,
-                                    hipStream_t stream = nullptr,
-                                    BlockQ8_1* out_q8_opt = nullptr);
-
-void quant_moe_down_weighted_sum_q8_1_nt(const TensorRef& w_down,
-                                         const BlockQ8_1* hidden_q8,
-                                         const int32_t* expert_ids,
-                                         const float* expert_weights,
-                                         float* out,
-                                         int batch,
-                                         int top_k,
-                                         bool non_temporal,
-                                         hipStream_t stream = nullptr,
-                                         bool add_residual = false,
-                                         const float* cold_outputs = nullptr);
 
 constexpr int kLoraFusedMaxRankPad = 256;
 
@@ -551,29 +295,6 @@ void quant_gemv_decode_lm_head_q8_1_topk16(const TensorRef& w,
                                            float logit_scale,
                                            hipStream_t stream = nullptr,
                                            bool non_temporal = false,
-                                            const LoraOutputEpilogue* lora = nullptr);
-
-// Fused LM-head projection + exact finite-checked greedy argmax (B <= 32).
-// Supports Q6_K (SoA/packed), Q8_0 (SoA/packed), Q5_K, and Q4_K weights.
-// Reads LM-head weights ONCE across all batch rows and never materializes the [batch, vocab] logit matrix.
-// `workspace` must hold >= batch * 192 * (sizeof(float) + sizeof(int32_t)) bytes.
-void quant_gemv_decode_q6_K_soa_q8_1_argmax(const TensorRef& w_soa,
-                                            const BlockQ8_1* x_q8,
-                                            int32_t* out_ids,
-                                            void* workspace,
-                                            int batch,
-                                            hipStream_t stream = nullptr,
-                                            bool non_temporal = false,
-                                            const LoraOutputEpilogue* lora = nullptr);
-
-// Dtype-general alias for quant_gemv_decode_q6_K_soa_q8_1_argmax (Q6_K/Q8_0/Q5_K/Q4_K, B <= 32).
-void quant_gemv_decode_lm_head_q8_1_argmax(const TensorRef& w,
-                                           const BlockQ8_1* x_q8,
-                                           int32_t* out_ids,
-                                           void* workspace,
-                                           int batch,
-                                           hipStream_t stream = nullptr,
-                                           bool non_temporal = false,
-                                            const LoraOutputEpilogue* lora = nullptr);
+                                           const LoraOutputEpilogue* lora = nullptr);
 
 } // namespace g4::quant

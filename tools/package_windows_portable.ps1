@@ -192,8 +192,8 @@ if ($BuildTests -or $RunTests) {
         if ($LASTEXITCODE -ne 0) { throw "CTest failed" }
     }
 } else {
-    Write-Host "Building portable executables..."
-    & cmake --build $BuildPath --target g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe
+    Write-Host "Building portable engine library and executables..."
+    & cmake --build $BuildPath --target failnot_engine g4_infer failnot-server g4_engine_bench g4_inspect g4_device_probe
     if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
 }
 
@@ -213,8 +213,10 @@ foreach ($sub in @("model\README.md", "mmproj\README.md")) {
     }
 }
 
-# 1. Copy compiled executables
+# 1. Copy compiled executables and shared engine library
 $PortableExecutables = @("g4_infer.exe", "failnot-server.exe", "g4_engine_bench.exe", "g4_inspect.exe", "g4_device_probe.exe")
+$PortableEngineDlls = @("failnot_engine.dll")
+$CopiedDlls = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($exe in $PortableExecutables) {
     $src = Join-Path $BuildPath $exe
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
@@ -222,47 +224,78 @@ foreach ($exe in $PortableExecutables) {
     }
     Copy-Item -LiteralPath $src -Destination $StagePath -Force
 }
-
-# 2. Bundle the app-local Visual C++ and AMD runtimes.
-Get-ChildItem -LiteralPath $VcRuntimeDir -Filter "*.dll" -File | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination $StagePath -Force
+foreach ($dll in $PortableEngineDlls) {
+    $src = Join-Path $BuildPath $dll
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+        throw "Expected shared engine library missing: $src"
+    }
+    Copy-Item -LiteralPath $src -Destination $StagePath -Force
+    [void]$CopiedDlls.Add($dll)
 }
-$DllPatterns = @(
-    "amdhip64*.dll",
-    "hiprtc*.dll",
-    "rocblas*.dll",
-    "hipblaslt*.dll",
-    "libhipblaslt*.dll",
-    "hipblas*.dll",
-    "*tensilelite*.dll",
-    "*origami*.dll",
-    "*rocm_kpack*.dll",
-    "*rocprofiler-register*.dll",
-    "*rocroller*.dll",
+
+# 2. Bundle the app-local Visual C++ and AMD runtimes driven by the actual PE dependency closure.
+$HipDllDirs = @(@((Join-Path $HipRoot "bin"), (Split-Path -Parent $ClangExe)) |
+    Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
+    Select-Object -Unique)
+# Resolve VC CRT DLLs from the matching VS Build Tools redist first, then AMD/LLVM runtime DLLs.
+$RuntimeDllDirs = @(@($VcRuntimeDir) + $HipDllDirs |
+    Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
+    Select-Object -Unique)
+
+# Dynamically-loaded runtime DLLs not listed in static PE import tables:
+# - amd_comgr*.dll: loaded via LoadLibrary by amdhip64_7.dll (ExtractFatBinaryUsingCOMGR)
+# - *rocm_kpack*.dll: kpack archive loader (also pulled transitively if statically imported)
+$DynamicRuntimeDllPatterns = @(
     "amd_comgr*.dll",
-    "roctx*.dll",
-    "libomp*.dll"
+    "*rocm_kpack*.dll"
 )
-$HipDllDirs = @((Join-Path $HipRoot "bin"), (Split-Path -Parent $ClangExe)) |
-    Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
-    Select-Object -Unique
-$CopiedDlls = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($dir in $HipDllDirs) {
-    foreach ($pat in $DllPatterns) {
+    foreach ($pat in $DynamicRuntimeDllPatterns) {
         Get-ChildItem -LiteralPath $dir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
             if ($CopiedDlls.Add($_.Name)) {
                 Copy-Item -LiteralPath $_.FullName -Destination $StagePath -Force
+                Write-Host "  [dyn] bundled runtime DLL: $($_.Name)"
             }
         }
     }
 }
-# Transitively bundle any additional PE DLL imports provided by the HIP SDK / LLVM runtime.
+
 $DumpbinCmd = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
 $ObjdumpExe = @(
     (Join-Path (Split-Path -Parent $ClangExe) "llvm-objdump.exe"),
     (Join-Path $HipRoot "bin\llvm-objdump.exe")
 ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+
+function Get-PeImportedDlls {
+    param(
+        [string]$BinaryPath,
+        [string]$DumpbinPath,
+        [string]$ObjdumpPath
+    )
+    $imports = @()
+    if ($DumpbinPath) {
+        $outLines = & $DumpbinPath /nologo /dependents $BinaryPath 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($ln in $outLines) {
+                if ($ln -match '^\s+([A-Za-z0-9_.+-]+\.dll)\s*$') { $imports += $Matches[1] }
+            }
+            return $imports
+        }
+    }
+    if ($ObjdumpPath) {
+        $outLines = & $ObjdumpPath -p $BinaryPath 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($ln in $outLines) {
+                if ($ln -match 'DLL Name:\s*([A-Za-z0-9_.+-]+\.dll)\s*$') { $imports += $Matches[1] }
+            }
+            return $imports
+        }
+    }
+    throw "Failed to inspect PE imports for $BinaryPath using dumpbin/llvm-objdump."
+}
+
 if ($DumpbinCmd -or $ObjdumpExe) {
+    $DumpbinPath = if ($DumpbinCmd) { $DumpbinCmd.Source } else { "" }
     $ScanQueue = [System.Collections.Generic.Queue[string]]::new()
     $Scanned = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     Get-ChildItem -LiteralPath $StagePath -File | Where-Object { $_.Extension -in @(".exe", ".dll") } | ForEach-Object {
@@ -270,48 +303,123 @@ if ($DumpbinCmd -or $ObjdumpExe) {
     }
     while ($ScanQueue.Count -gt 0) {
         $binFile = $ScanQueue.Dequeue()
-        $imports = @()
-        if ($DumpbinCmd) {
-            $outLines = & $DumpbinCmd.Source /nologo /dependents $binFile 2>$null
-            foreach ($ln in $outLines) {
-                if ($ln -match '^\s+([A-Za-z0-9_.+-]+\.dll)\s*$') { $imports += $Matches[1] }
-            }
-        } elseif ($ObjdumpExe) {
-            $outLines = & $ObjdumpExe -p $binFile 2>$null
-            foreach ($ln in $outLines) {
-                if ($ln -match 'DLL Name:\s*([A-Za-z0-9_.+-]+\.dll)\s*$') { $imports += $Matches[1] }
-            }
-        }
-        foreach ($dep in $imports) {
-            $dstFile = Join-Path $StagePath $dep
-            if (Test-Path -LiteralPath $dstFile -PathType Leaf) { continue }
-            foreach ($dir in $HipDllDirs) {
+        $imports = Get-PeImportedDlls -BinaryPath $binFile -DumpbinPath $DumpbinPath -ObjdumpPath $ObjdumpExe
+        foreach ($dep in @($imports)) {
+            if (-not $dep) { continue }
+            $existing = Join-Path $StagePath $dep
+            if (Test-Path -LiteralPath $existing -PathType Leaf) { continue }
+            foreach ($dir in $RuntimeDllDirs) {
                 $cand = Join-Path $dir $dep
                 if (Test-Path -LiteralPath $cand -PathType Leaf) {
-                    if ($CopiedDlls.Add($dep)) {
+                    $actualName = (Get-Item -LiteralPath $cand).Name
+                    $dstFile = Join-Path $StagePath $actualName
+                    if ($CopiedDlls.Add($actualName)) {
                         Copy-Item -LiteralPath $cand -Destination $dstFile -Force
-                        Write-Host "  [dep] bundled transitive DLL: $dep"
+                        Write-Host "  [dep] bundled runtime DLL: $actualName"
                     }
-                    if ($Scanned.Add($dep)) { $ScanQueue.Enqueue($dstFile) }
+                    if ($Scanned.Add($actualName)) { $ScanQueue.Enqueue($dstFile) }
                     break
                 }
             }
         }
     }
-}
-foreach ($pat in @("amdhip64*.dll", "rocblas*.dll", "*hipblaslt*.dll")) {
-    if (-not ($CopiedDlls | Where-Object { $_ -like $pat })) {
-        throw "Missing required AMD runtime DLL ($pat) in $HipRoot."
+} else {
+    Write-Warning "Neither dumpbin.exe nor llvm-objdump.exe was found; falling back to minimal explicit DLL bundling."
+    Get-ChildItem -LiteralPath $VcRuntimeDir -Filter "*.dll" -File |
+        Where-Object { $_.Name -notlike "concrt*" -and $_.Name -notlike "vccorlib*" } |
+        ForEach-Object {
+            if ($CopiedDlls.Add($_.Name)) {
+                Copy-Item -LiteralPath $_.FullName -Destination $StagePath -Force
+            }
+        }
+    $FallbackDllPatterns = @(
+        "amdhip64*.dll",
+        "rocblas*.dll",
+        "hipblaslt*.dll",
+        "libhipblaslt*.dll",
+        "*tensilelite*.dll",
+        "*origami*.dll",
+        "*rocm_kpack*.dll",
+        "*rocprofiler-register*.dll",
+        "*rocroller*.dll",
+        "amd_comgr*.dll",
+        "roctx*.dll",
+        "libomp*.dll"
+    )
+    foreach ($dir in $HipDllDirs) {
+        foreach ($pat in $FallbackDllPatterns) {
+            Get-ChildItem -LiteralPath $dir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($CopiedDlls.Add($_.Name)) {
+                    Copy-Item -LiteralPath $_.FullName -Destination $StagePath -Force
+                }
+            }
+        }
     }
 }
 
-# 3. Bundle Tensile / hipBLASLt kernel library tables
+foreach ($pat in @("failnot_engine.dll", "amdhip64*.dll", "rocblas*.dll", "*hipblaslt*.dll", "amd_comgr*.dll")) {
+    if (-not ($CopiedDlls | Where-Object { $_ -like $pat })) {
+        throw "Missing required runtime DLL ($pat) in staged bundle ($StagePath / $HipRoot)."
+    }
+}
+
+# 3. Bundle Tensile / hipBLASLt kernel library tables (filtered to TargetArches)
 foreach ($libRel in @("bin\rocblas\library", "bin\hipblaslt\library", "lib\rocblas\library", "lib\hipblaslt\library")) {
     $srcLib = Join-Path $HipRoot $libRel
     if (-not (Test-Path -LiteralPath $srcLib -PathType Container)) { continue }
     $subName = ($libRel -split "\\")[-2]
     $dstLib = Join-Path $StagePath "$subName\library"
     if (Test-Path -LiteralPath $dstLib) { continue }
+
+    if ($subName -eq "rocblas") {
+        $allLibFiles = @(Get-ChildItem -LiteralPath $srcLib -File -ErrorAction SilentlyContinue)
+        $archMatchedFiles = @()
+        $commonFiles = @()
+        $matchedArches = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($f in $allLibFiles) {
+            $matchedThisFile = $false
+            foreach ($arch in $TargetArches) {
+                $archPattern = '(?<![A-Za-z0-9])' + [regex]::Escape($arch) + '(?![A-Za-z0-9])'
+                if ($f.Name -match $archPattern) {
+                    $matchedThisFile = $true
+                    [void]$matchedArches.Add($arch)
+                }
+            }
+            if ($matchedThisFile) {
+                $archMatchedFiles += $f
+            } elseif ($f.Name -notmatch 'gfx[0-9]') {
+                $commonFiles += $f
+            }
+        }
+        $matchedArchDirs = @()
+        foreach ($arch in $TargetArches) {
+            $cand = Join-Path $srcLib $arch
+            if (Test-Path -LiteralPath $cand -PathType Container) {
+                $matchedArchDirs += @{ Arch = $arch; Path = $cand }
+                [void]$matchedArches.Add($arch)
+            }
+        }
+        if ($archMatchedFiles.Count -gt 0 -or $matchedArchDirs.Count -gt 0) {
+            $missingArches = @($TargetArches | Where-Object { -not $matchedArches.Contains($_) })
+            $bundledNames = ($TargetArches | Where-Object { $matchedArches.Contains($_) }) -join ', '
+            Write-Host "Bundling rocblas kernel library for $bundledNames ($($archMatchedFiles.Count) arch files, $($commonFiles.Count) common files from $srcLib)..."
+            if ($missingArches.Count -gt 0) {
+                Write-Warning "rocblas kernel tables missing in SDK for: $($missingArches -join ', ')."
+            }
+            New-Item -ItemType Directory -Force -Path $dstLib | Out-Null
+            foreach ($f in $commonFiles) {
+                Copy-Item -LiteralPath $f.FullName -Destination $dstLib -Force
+            }
+            foreach ($f in $archMatchedFiles) {
+                Copy-Item -LiteralPath $f.FullName -Destination $dstLib -Force
+            }
+            foreach ($entry in $matchedArchDirs) {
+                Copy-Item -Recurse -Force -LiteralPath $entry.Path -Destination (Join-Path $dstLib $entry.Arch)
+            }
+            continue
+        }
+        Write-Warning "No rocblas kernel library files matched target arch(es) ($($TargetArches -join ', ')) in $srcLib; falling back to full copy."
+    }
 
     if ($subName -eq "hipblaslt") {
         $matchedArchDirs = @()
@@ -346,20 +454,19 @@ foreach ($libRel in @("bin\rocblas\library", "bin\hipblaslt\library", "lib\rocbl
     Copy-Item -Recurse -Force -LiteralPath $srcLib -Destination $dstLib
 }
 
-# 4. Bundle BLAS/HIP .kpack device code archives for targeted architectures (ROCm 10.2 kpack SDKs)
+# 4. Bundle BLAS .kpack device code archives for targeted architectures (ROCm 10.2 kpack SDKs)
+#    Only bundle BLAS kpacks actually used by rocBLAS/hipBLASLt (explicitly excluding hiptensor/etc.).
 $KpackSrc = Join-Path $HipRoot ".kpack"
 if (Test-Path -LiteralPath $KpackSrc -PathType Container) {
     $kpackFiles = @()
     foreach ($arch in $TargetArches) {
-        $archMatches = @()
-        $archMatches += @(Get-ChildItem -LiteralPath $KpackSrc -Filter "*blas*$arch*.kpack" -File -Force -ErrorAction SilentlyContinue)
-        $archMatches += @(Get-ChildItem -LiteralPath $KpackSrc -Filter "*hip*$arch*.kpack" -File -Force -ErrorAction SilentlyContinue)
-        $archMatches = @($archMatches | Where-Object { $null -ne $_ })
+        $archPattern = '(?<![A-Za-z0-9])' + [regex]::Escape($arch) + '(?![A-Za-z0-9])'
+        $archMatches = @(
+            Get-ChildItem -LiteralPath $KpackSrc -Filter "*blas*$arch*.kpack" -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $null -ne $_ -and $_.Name -match $archPattern -and $_.Name -notlike "*hiptensor*" }
+        )
         if ($archMatches.Count -eq 0) {
-            $archMatches = @(Get-ChildItem -LiteralPath $KpackSrc -Filter "*$arch*.kpack" -File -Force -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
-        }
-        if ($archMatches.Count -eq 0) {
-            Write-Warning "No .kpack device archive found in $KpackSrc for target $arch."
+            Write-Warning "No BLAS .kpack device archive found in $KpackSrc for target $arch."
         } else {
             $kpackFiles += $archMatches
         }
@@ -368,7 +475,7 @@ if (Test-Path -LiteralPath $KpackSrc -PathType Container) {
     if ($kpackFiles.Count -gt 0) {
         $KpackDst = Join-Path $StagePath ".kpack"
         New-Item -ItemType Directory -Force -Path $KpackDst | Out-Null
-        Write-Host "Bundling $($kpackFiles.Count) .kpack archive(s)..."
+        Write-Host "Bundling $($kpackFiles.Count) BLAS .kpack archive(s): $(($kpackFiles | ForEach-Object Name) -join ', ')..."
         foreach ($kf in $kpackFiles) {
             Copy-Item -LiteralPath $kf.FullName -Destination $KpackDst -Force
         }

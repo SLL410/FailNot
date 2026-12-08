@@ -56,10 +56,6 @@ constexpr uint32_t qsa_completed_blocks(uint32_t seq_len) noexcept {
     return seq_len >> 2;
 }
 
-constexpr uint32_t qsa_tail_tokens(uint32_t seq_len) noexcept {
-    return seq_len & 3u;
-}
-
 // Bytes per 64-token physical KV page for one QSA full-attention layer (K or V individually).
 constexpr size_t qsa_kv_page_bytes(KvFormat fmt) noexcept {
     return size_t(kKvPageTokens) * kv_token_bytes(fmt, uint32_t(kQsaNumKvHeads), uint32_t(kQsaHeadDim));
@@ -86,10 +82,10 @@ constexpr size_t qsa_align_up(size_t n, size_t align = 256) noexcept {
     return (n + align - 1) & ~(align - 1);
 }
 
-// Workspace required by qsa_decode_attn (split-K partials: 16 heads * splits * (256 + 2) floats).
+// Workspace required by qsa_prep_select_and_attn_decode (split-K partials: 16 heads * splits * (256 + 2) floats, min 4 splits).
 constexpr size_t qsa_decode_attn_workspace_bytes(int max_splits) noexcept {
-    const int s = (max_splits < 1) ? 1 : (max_splits > kQsaMaxDecodeSplits ? kQsaMaxDecodeSplits : max_splits);
-    return (s <= 1) ? 0 : qsa_align_up(size_t(kQsaNumHeads) * size_t(s) * size_t(kQsaHeadDim + 2) * sizeof(float));
+    const int s = (max_splits < 4) ? 4 : (max_splits > kQsaMaxDecodeSplits ? kQsaMaxDecodeSplits : max_splits);
+    return qsa_align_up(size_t(kQsaNumHeads) * size_t(s) * size_t(kQsaHeadDim + 2) * sizeof(float));
 }
 
 // Multi-CTA radix scratch bytes for fast long-context T=1 top-512 selection.
@@ -246,32 +242,8 @@ inline void qsa_idx_qk_proj_bf16_decode(
 }
 
 // ============================================================================
-// 0B. Heterogeneous-CTA Fused Q8_0 QKV + BF16 Indexer Q/K Decode Projection
+// 0B. Heterogeneous-CTA Fused Q8_0 (v_dot2_f32_f16) QKV + BF16 Indexer Q/K Decode
 // ============================================================================
-
-// Computes BOTH Q8_0 QKV (w_q [rows_q, cols], w_k [rows_k, cols], w_v [rows_v, cols])
-// AND BF16 Lightning Indexer Q/K (w_idx_q [idx_q_rows, cols], w_idx_k [idx_k_rows, cols])
-// in ONE single heterogeneous-CTA kernel launch (zero fork/join event overhead, zero LDS).
-// - When x_q8 != nullptr, the Q8_0 QKV CTAs consume pre-quantized BlockQ8_1 activations
-//   (exact parity with quant_gemv_decode_q8_0_qkv); when x_q8 == nullptr, x_f32 is quantized
-//   in-register on the fly.
-// - The BF16 indexer CTAs consume x_f32 directly (exact parity with qsa_idx_qk_proj_bf16_decode).
-// - Supports arbitrary batch >= 1 and HIP-Graph capture. `cols` must be divisible by 32.
-void qsa_qkv_and_idx_decode_q8_0_bf16(
-    const g4::quant::TensorRef& w_q,
-    const g4::quant::TensorRef& w_k,
-    const g4::quant::TensorRef& w_v,
-    const g4::quant::TensorRef& w_idx_q,
-    const g4::quant::TensorRef& w_idx_k,
-    const float* x_f32,
-    const g4::quant::BlockQ8_1* x_q8,
-    float* y_q,
-    float* y_k,
-    float* y_v,
-    float* idx_q_out,
-    float* idx_k_out,
-    int batch = 1,
-    hipStream_t stream = nullptr);
 
 // Heterogeneous-CTA Fused Q8_0 (v_dot2_f32_f16) QKV + BF16 Indexer Q/K Decode Projection:
 // - Q/K/V CTAs consume pre-cast FP16 activations `x_f16` (if nullptr, casts `x_f32` to FP16
@@ -398,17 +370,6 @@ void qsa_indexer_score_prefill(
     bool score_all_tokens = false,
     hipStream_t stream = nullptr);
 
-// HIP-Graph capture-safe T=1 decode indexer scorer.
-// Reads pos = device_pos[0], n_vis = (pos + 1) / 4.
-// If !force_score and n_vis <= 512, returns immediately (zero-cost bypass).
-void qsa_indexer_score_decode(
-    const float* idx_q,
-    const QsaIndexerCacheView& idx_cache,
-    const uint32_t* device_pos,
-    float* scores_out,
-    bool force_score = false,
-    hipStream_t stream = nullptr);
-
 // Exact per-token Top-512 selection with deterministic smaller-index tie-breaking:
 //   (score[a] > score[b]) || (score[a] == score[b] && a < b).
 // For each token t with n_vis = (start_pos + t + 1) / 4:
@@ -423,70 +384,9 @@ void qsa_top512_select_prefill(
     uint32_t* selected_counts_out,
     hipStream_t stream = nullptr);
 
-// HIP-Graph capture-safe T=1 decode Top-512 selector.
-// If n_vis <= 512: sets *selected_count_out = n_vis and returns without sorting.
-// If n_vis >  512: writes exact top-512 block IDs into selected_blocks_out[0..511] and *selected_count_out = 512.
-// When `radix_scratch` (>= qsa_radix_scratch_bytes()) is provided, uses the fast 64-CTA parallel
-// radix selector (~20 us even at 50,000 blocks / 200k context); otherwise falls back to 1-CTA radix select.
-void qsa_top512_select_decode(
-    const float* scores,
-    const uint32_t* device_pos,
-    int32_t* selected_blocks_out,
-    uint32_t* selected_count_out,
-    hipStream_t stream = nullptr,
-    void* radix_scratch = nullptr,
-    size_t radix_scratch_bytes = 0);
-
 // ============================================================================
 // 3. Sparse / Dense Gated GQA Decode & Prefill Attention
 // ============================================================================
-
-// Fast wave32 GQA decode attention (16 Q heads, 2 KV heads, head_dim = 256) with
-// fused output gating: out[h, d] = attn_out[h, d] * sigmoid(gate[h, d]) (when gate != nullptr).
-// - When selected_blocks == nullptr OR ((device_pos[0] + 1) / 4) <= 512:
-//     dense bypass path attending all positions [0 .. device_pos[0]].
-// - Otherwise:
-//     attends all selected_count[0] (<= 512) blocks (4 contiguous tokens each) +
-//     the (device_pos[0] + 1) % 4 incomplete tail tokens.
-// - Supports f16, q8_0, q4_0, f32 KV formats and paged or linear caches.
-// - Optional `out_q8_opt` ([4096 / 32] = 128 BlockQ8_1): when non-null, emits
-//   quantized BlockQ8_1 activations of the gated output in the same epilogue,
-//   eliminating a separate quant_q8_1_vec launch before attn_output.
-// - HIP-Graph capture-safe (reads pos and selected_count from device memory).
-void qsa_decode_attn(
-    const float* q,
-    const float* gate,
-    const QsaKvCacheView& kv_cache,
-    const uint32_t* device_pos,
-    const int32_t* selected_blocks,
-    const uint32_t* selected_count,
-    float* out,
-    void* workspace,
-    size_t workspace_bytes,
-    int max_splits = 16,
-    hipStream_t stream = nullptr,
-    g4::quant::BlockQ8_1* out_q8_opt = nullptr,
-    __half* out_f16_opt = nullptr);
-
-// End-to-end T=1 decode helper: runs indexer score + top-512 selection (auto-bypassed
-// with zero extra launches when n_vis_blocks <= 512) + qsa_decode_attn using a single
-// workspace buffer sized via qsa_decode_workspace_bytes(max_blocks, max_splits).
-// Optional `out_q8_opt` / `out_f16_opt` fuse BlockQ8_1 / FP16 cast of the [4096] gated output.
-void qsa_decode_select_and_attn(
-    const float* q,
-    const float* gate,
-    const float* idx_q,
-    const QsaKvCacheView& kv_cache,
-    const QsaIndexerCacheView& idx_cache,
-    const uint32_t* device_pos,
-    uint32_t max_blocks,
-    float* out,
-    void* workspace,
-    size_t workspace_bytes,
-    int max_splits = 16,
-    hipStream_t stream = nullptr,
-    g4::quant::BlockQ8_1* out_q8_opt = nullptr,
-    __half* out_f16_opt = nullptr);
 
 // End-to-end fused QSA T=1 decode (zero-spin, zero cooperative-launch tax, zero static globals):
 // Fuses qsa_qkv_prep_and_store_decode (Q/gate split, Q/K RMSNorm, partial IMRoPE-64,
